@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=lindm
+Comment=Pure-Rust Linux Download Manager
+Exec=/usr/bin/lindm-ui
+Icon=lindm
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true

@@ -1,0 +1,27 @@
+[package]
+name = "lindm-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust background download daemon for lindm"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+lindm-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+futures-util = "0.3"
+reqwest.workspace = true
+tempfile = "3"
+tokio-tungstenite = "0.24"
+
+[lints]
+workspace = true

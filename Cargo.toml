@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lindm-core",
+    "crates/lindm-daemon",
+    "crates/lindm-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "lindm: pure-Rust Linux download manager workspace"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["ws"] }
+bytes = "1"
+getrandom = "0.2"
+httpdate = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+# Prefer rustls over OpenSSL for static portability across Kali Linux and Zorin OS.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
+lindm-core = { path = "crates/lindm-core" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+strip = "symbols"

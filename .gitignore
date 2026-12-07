@@ -1,0 +1,20 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Extension (TypeScript / Node)
+extension/node_modules/
+extension/dist/
+extension/dist-test/
+extension/*.tsbuildinfo
+
+# Packaging build outputs
+packaging/out/
+*.deb
+*.AppImage
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

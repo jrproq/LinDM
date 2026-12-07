@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LinDM Extension Settings</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="options-body">
+    <header class="site-header">
+      <div class="options-main" style="padding-top: 0; padding-bottom: 0;">
+        <h1 class="brand-title">LinDM Extension Settings</h1>
+        <p class="header-subtitle">Configure daemon connection, auth token, and download interception rules.</p>
+      </div>
+    </header>
+
+    <main class="options-main">
+      <section class="panel" aria-label="Extension configuration">
+        <p id="options-loading" class="state-note" role="status">Loading saved settings...</p>
+        <div id="options-error" class="alert-banner hidden" role="alert"></div>
+
+        <form id="options-form" class="form-stack hidden" novalidate>
+          <div class="field">
+            <label class="field-label" for="daemon-port">Daemon port</label>
+            <div class="field-row">
+              <input
+                id="daemon-port"
+                class="text-input mono"
+                type="number"
+                min="1"
+                max="65535"
+                step="1"
+                required
+                aria-describedby="daemon-port-help daemon-port-error"
+              />
+              <button id="test-daemon-btn" class="btn" type="button">Test connection</button>
+            </div>
+            <p id="daemon-port-help" class="field-help">
+              Loopback address: <span id="endpoint-preview" class="mono">http://127.0.0.1:47291</span>
+            </p>
+            <p id="daemon-port-error" class="field-error hidden" role="alert"></p>
+            <p id="daemon-test-status" class="status-note hidden" role="status" aria-live="polite"></p>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="auth-token">Daemon bearer token</label>
+            <div class="field-row">
+              <input
+                id="auth-token"
+                class="text-input mono"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="auth-token-help"
+              />
+              <button id="toggle-token-btn" class="btn" type="button" aria-pressed="false">Show</button>
+            </div>
+            <p id="auth-token-help" class="field-help">
+              Paste the bearer token from <code class="mono">~/.config/lindm/auth.token</code>.
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="extensions">Intercepted file extensions</label>
+            <textarea
+              id="extensions"
+              class="text-area mono"
+              rows="3"
+              spellcheck="false"
+              aria-describedby="extensions-help"
+            ></textarea>
+            <div class="field-row">
+              <p id="extensions-help" class="field-help" style="flex: 1 1 240px;">
+                Comma or space separated, without leading dots. Leave empty to disable automatic interception.
+              </p>
+              <button id="reset-extensions-btn" class="btn" type="button">Reset defaults</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="min-size-kb">Minimum file size threshold (KB)</label>
+            <input
+              id="min-size-kb"
+              class="text-input mono"
+              type="number"
+              min="0"
+              step="1"
+              required
+              aria-describedby="min-size-help min-size-error"
+            />
+            <p id="min-size-help" class="field-help">
+              Downloads smaller than <span id="min-size-preview" class="mono">1.0 MB</span> stay in the browser. Set 0 to intercept all sizes.
+            </p>
+            <p id="min-size-error" class="field-error hidden" role="alert"></p>
+          </div>
+
+          <div class="form-actions">
+            <button id="save-btn" class="btn btn-primary" type="submit">Save settings</button>
+            <p id="save-status" class="status-note" role="status" aria-live="polite"></p>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <script src="options.js" defer></script>
+  </body>
+</html>

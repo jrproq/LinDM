@@ -1,0 +1,704 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG,
+    LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use lindm_core::{
+    decode_response, encode_command, DaemonCommand, DaemonResponse, DownloadConfig,
+    DownloadRequest, DownloadStatus, PersistedStatus, Settings, TlsBackend, PROTOCOL_VERSION,
+};
+use lindm_daemon::{
+    is_autostart_enabled_at, load_or_create_token, set_autostart_at, start_server, CancelResponse,
+    CreateDownloadRequest, DaemonError, DaemonRuntime, DownloadItem, HealthResponse,
+    ProgressFrame, ServerConfig, AUTH_TOKEN_FILENAME,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+#[derive(Default)]
+struct RecordedHeaders {
+    cookie: Option<String>,
+    referer: Option<String>,
+    user_agent: Option<String>,
+    custom_x_token: Option<String>,
+}
+
+#[derive(Clone)]
+struct MockFileState {
+    payload: Bytes,
+    recorded: Arc<Mutex<RecordedHeaders>>,
+}
+
+fn make_payload(size: usize) -> Bytes {
+    let mut data = vec![0u8; size];
+    for (idx, byte) in data.iter_mut().enumerate() {
+        *byte = ((idx * 31 + 17) & 0xff) as u8;
+    }
+    Bytes::from(data)
+}
+
+fn insert_header(headers: &mut HeaderMap, name: axum::http::HeaderName, value: &str) {
+    if let Ok(val) = HeaderValue::from_str(value) {
+        headers.insert(name, val);
+    }
+}
+
+fn parse_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: usize = start_s.trim().parse().ok()?;
+    let end: usize = if end_s.trim().is_empty() {
+        total.saturating_sub(1)
+    } else {
+        end_s.trim().parse().ok()?
+    };
+    if start >= total || start > end {
+        return None;
+    }
+    Some((start, end.min(total - 1)))
+}
+
+fn record_headers(state: &MockFileState, req_headers: &HeaderMap) {
+    let mut guard = state
+        .recorded
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(val) = req_headers.get(COOKIE).and_then(|v| v.to_str().ok()) {
+        guard.cookie = Some(val.to_string());
+    }
+    if let Some(val) = req_headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+        guard.referer = Some(val.to_string());
+    }
+    if let Some(val) = req_headers.get(USER_AGENT).and_then(|v| v.to_str().ok()) {
+        guard.user_agent = Some(val.to_string());
+    }
+    if let Some(val) = req_headers.get("x-custom-test").and_then(|v| v.to_str().ok()) {
+        guard.custom_x_token = Some(val.to_string());
+    }
+}
+
+async fn mock_head(State(state): State<MockFileState>, req_headers: HeaderMap) -> Response {
+    record_headers(&state, &req_headers);
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    insert_header(headers, CONTENT_LENGTH, &state.payload.len().to_string());
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(ETAG, HeaderValue::from_static("\"mock-etag-v1\""));
+    headers.insert(
+        LAST_MODIFIED,
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"default.bin\""),
+    );
+    resp
+}
+
+async fn mock_get(State(state): State<MockFileState>, req_headers: HeaderMap) -> Response {
+    record_headers(&state, &req_headers);
+    let total = state.payload.len();
+    if let Some(raw_range) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((start, end)) = parse_range(raw_range, total) {
+            let slice = state.payload.slice(start..=end);
+            let mut resp = Response::new(Body::from(slice.clone()));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let headers = resp.headers_mut();
+            insert_header(headers, CONTENT_LENGTH, &slice.len().to_string());
+            insert_header(
+                headers,
+                CONTENT_RANGE,
+                &format!("bytes {start}-{end}/{total}"),
+            );
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(ETAG, HeaderValue::from_static("\"mock-etag-v1\""));
+            return resp;
+        }
+    }
+
+    let mut resp = Response::new(Body::from(state.payload.clone()));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    insert_header(headers, CONTENT_LENGTH, &total.to_string());
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(ETAG, HeaderValue::from_static("\"mock-etag-v1\""));
+    resp
+}
+
+async fn start_mock_file_server(
+    payload: Bytes,
+) -> anyhow::Result<(SocketAddr, Arc<Mutex<RecordedHeaders>>, oneshot::Sender<()>)> {
+    let recorded = Arc::new(Mutex::new(RecordedHeaders::default()));
+    let state = MockFileState {
+        payload,
+        recorded: recorded.clone(),
+    };
+    let app = Router::new()
+        .route("/file.bin", get(mock_get).head(mock_head))
+        .with_state(state);
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+    Ok((addr, recorded, stop_tx))
+}
+
+fn test_server_config(temp: &TempDir, bandwidth_limit_kbps: u64) -> ServerConfig {
+    let mut settings = Settings::default();
+    settings.general.download_dir = temp.path().join("downloads");
+    settings.general.temp_dir = temp.path().join("tmp");
+    settings.general.max_connections = 4;
+    settings.general.bandwidth_limit_kbps = bandwidth_limit_kbps;
+
+    ServerConfig {
+        port: 0,
+        config_dir: temp.path().join("config"),
+        autostart_path: Some(temp.path().join("autostart").join("lindm.desktop")),
+        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        initial_settings: Some(settings),
+    }
+}
+
+#[test]
+fn daemon_rejects_invalid_configuration() {
+    let invalid = DownloadConfig {
+        max_concurrent_downloads: 0,
+        ..DownloadConfig::default()
+    };
+    assert!(DaemonRuntime::new(invalid).is_err());
+}
+
+#[test]
+fn daemon_handles_ping_enqueue_and_status_lifecycle() -> anyhow::Result<()> {
+    let mut daemon = DaemonRuntime::new(DownloadConfig::default())?;
+    assert_eq!(daemon.config().tls_backend, TlsBackend::Rustls);
+
+    let pong = daemon.handle_command(DaemonCommand::Ping)?;
+    assert_eq!(
+        pong,
+        DaemonResponse::Pong {
+            version: PROTOCOL_VERSION
+        }
+    );
+
+    let accepted = daemon.handle_command(DaemonCommand::Enqueue(DownloadRequest {
+        url: "https://cdimage.kali.org/current/kali.iso".to_string(),
+        filename: Some("kali.iso".to_string()),
+        referer: None,
+    }))?;
+
+    let id = match accepted {
+        DaemonResponse::Accepted { id } => id,
+        other => anyhow::bail!("expected Accepted response, got {other:?}"),
+    };
+
+    assert_eq!(daemon.download_count(), 1);
+
+    let status = daemon.handle_command(DaemonCommand::Status { id: id.clone() })?;
+    assert_eq!(
+        status,
+        DaemonResponse::Status {
+            id,
+            status: DownloadStatus::Queued
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
+fn daemon_propagates_structured_errors_without_panicking() -> anyhow::Result<()> {
+    let mut daemon = DaemonRuntime::new(DownloadConfig::default())?;
+
+    let missing = daemon.handle_command(DaemonCommand::Status {
+        id: "dl-999".to_string(),
+    });
+    assert!(matches!(missing, Err(DaemonError::DownloadNotFound(_))));
+
+    let bad_enqueue = encode_command(&DaemonCommand::Enqueue(DownloadRequest {
+        url: "ftp://unsupported.example.com/archive.zip".to_string(),
+        filename: None,
+        referer: None,
+    }))?;
+    let json_reply = daemon.handle_json_message(&bad_enqueue)?;
+    let decoded = decode_response(&json_reply)?;
+    assert!(matches!(decoded, DaemonResponse::Error { .. }));
+
+    Ok(())
+}
+
+#[test]
+fn autostart_helper_writes_and_removes_desktop_entry() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let desktop_path = temp.path().join("autostart").join("lindm.desktop");
+
+    assert!(!is_autostart_enabled_at(&desktop_path));
+
+    set_autostart_at(&desktop_path, true, "/usr/bin/lindm-daemon")?;
+    assert!(is_autostart_enabled_at(&desktop_path));
+    let contents = std::fs::read_to_string(&desktop_path)?;
+    assert!(contents.contains("[Desktop Entry]"));
+    assert!(contents.contains("Exec=/usr/bin/lindm-daemon"));
+    assert!(contents.contains("X-GNOME-Autostart-enabled=true"));
+
+    set_autostart_at(&desktop_path, false, "/usr/bin/lindm-daemon")?;
+    assert!(!is_autostart_enabled_at(&desktop_path));
+    // Removing twice must be idempotent.
+    set_autostart_at(&desktop_path, false, "/usr/bin/lindm-daemon")?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+
+    // Bound exclusively to 127.0.0.1.
+    assert_eq!(daemon.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    // Token is 32-byte hex (64 lowercase hex chars) saved with 0600 permissions.
+    assert_eq!(daemon.token.len(), 64);
+    assert!(daemon.token.chars().all(|c| c.is_ascii_hexdigit()));
+    let mode = std::fs::metadata(&daemon.token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "auth.token must have 0600 permissions");
+
+    // Re-loading the token file returns the exact same token.
+    assert_eq!(load_or_create_token(&daemon.token_path)?, daemon.token);
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", daemon.addr);
+
+    // Unauthenticated GET /health is allowed.
+    let health_resp = client.get(format!("{base}/health")).send().await?;
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health: HealthResponse = health_resp.json().await?;
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.version, "0.1.0");
+
+    // Missing Authorization header -> 401.
+    let no_auth_post = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&CreateDownloadRequest {
+            url: "http://127.0.0.1/file.bin".to_string(),
+            ..Default::default()
+        })
+        .send()
+        .await?;
+    assert_eq!(no_auth_post.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong Bearer token -> 401 on mutations and reads.
+    let wrong_post = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth("deadbeef")
+        .json(&CreateDownloadRequest {
+            url: "http://127.0.0.1/file.bin".to_string(),
+            ..Default::default()
+        })
+        .send()
+        .await?;
+    assert_eq!(wrong_post.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_settings = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth("wrong-token")
+        .json(&Settings::default())
+        .send()
+        .await?;
+    assert_eq!(wrong_settings.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_pause = client
+        .post(format!("{base}/api/v1/downloads/dl-1/pause"))
+        .bearer_auth("wrong-token")
+        .send()
+        .await?;
+    assert_eq!(wrong_pause.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_ws = client
+        .get(format!("{base}/api/v1/events"))
+        .bearer_auth("wrong-token")
+        .send()
+        .await?;
+    assert_eq!(wrong_ws.status(), StatusCode::UNAUTHORIZED);
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> anyhow::Result<()> {
+    // 1.5 MiB payload throttled at 1500 KB/s (~1.0s) guarantees live 250ms WS frames + completion.
+    let payload = make_payload(1536 * 1024);
+    let (mock_addr, recorded, mock_stop) = start_mock_file_server(payload.clone()).await?;
+
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 1500)).await?;
+    let base = format!("http://{}", daemon.addr);
+
+    // Connect WebSocket client with Bearer auth header BEFORE starting download.
+    let mut ws_req = format!("ws://{}/api/v1/events", daemon.addr).into_client_request()?;
+    ws_req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", daemon.token))?,
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req).await?;
+
+    // Queue download via authorized POST /api/v1/downloads with cookies/referer/UA/headers/category.
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Custom-Test".to_string(), "lindm-header-ok".to_string());
+
+    let client = reqwest::Client::new();
+    let create_resp = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&CreateDownloadRequest {
+            url: format!("http://{mock_addr}/file.bin"),
+            filename: Some("verified.bin".to_string()),
+            cookies: Some("session=abc123".to_string()),
+            referer: Some("https://example.org/releases".to_string()),
+            user_agent: Some("CustomTestAgent/1.0".to_string()),
+            headers,
+            category: Some("ISOs".to_string()),
+        })
+        .send()
+        .await?;
+
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: DownloadItem = create_resp.json().await?;
+    assert_eq!(created.filename, "verified.bin");
+    assert_eq!(created.category.as_deref(), Some("ISOs"));
+    assert_eq!(created.total_bytes, Some(payload.len() as u64));
+
+    // Collect WebSocket progress frames until completed (with timeout).
+    let mut frames: Vec<ProgressFrame> = Vec::new();
+    let mut downloading_timestamps: Vec<Instant> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    while Instant::now() < deadline {
+        let next_msg = tokio::time::timeout(Duration::from_secs(5), ws_stream.next()).await?;
+        let Some(Ok(WsMessage::Text(text))) = next_msg else {
+            continue;
+        };
+        let frame: ProgressFrame = serde_json::from_str(&text)?;
+        if frame.download_id != created.id {
+            continue;
+        }
+        if frame.status == "downloading" {
+            downloading_timestamps.push(Instant::now());
+        }
+        let is_completed = frame.status == "completed";
+        frames.push(frame);
+        if is_completed {
+            break;
+        }
+    }
+
+    assert!(
+        !downloading_timestamps.is_empty(),
+        "expected at least one live downloading WebSocket progress frame"
+    );
+
+    // Verify 250ms throttling between consecutive downloading frames.
+    for pair in downloading_timestamps.windows(2) {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(
+            gap >= Duration::from_millis(180),
+            "expected ~250ms throttled interval, got {gap:?}"
+        );
+    }
+
+    // Verify per-segment byte ranges, speed, ETA, and terminal status on frames.
+    assert!(
+        frames.iter().any(|f| !f.segments.is_empty()),
+        "expected per-segment byte ranges in progress frames"
+    );
+    let final_frame = frames
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("missing final progress frame"))?;
+    assert_eq!(final_frame.status, "completed");
+    assert_eq!(final_frame.downloaded_bytes, payload.len() as u64);
+    assert_eq!(final_frame.total_bytes, Some(payload.len() as u64));
+    assert_eq!(final_frame.eta_seconds, Some(0));
+    assert!(!final_frame.segments.is_empty());
+    assert!(final_frame.segments.iter().all(|s| s.completed));
+
+    // Verify mock server received forwarded Cookie, Referer, User-Agent, and custom headers.
+    {
+        let rec = recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(rec.cookie.as_deref(), Some("session=abc123"));
+        assert_eq!(rec.referer.as_deref(), Some("https://example.org/releases"));
+        assert_eq!(rec.user_agent.as_deref(), Some("CustomTestAgent/1.0"));
+        assert_eq!(rec.custom_x_token.as_deref(), Some("lindm-header-ok"));
+    }
+
+    // Verify file content on disk inside category folder matches exact payload.
+    let expected_path = temp
+        .path()
+        .join("downloads")
+        .join("ISOs")
+        .join("verified.bin");
+    let disk_bytes = std::fs::read(&expected_path)?;
+    assert_eq!(disk_bytes.as_slice(), payload.as_ref());
+
+    // Verify GET /api/v1/downloads lists the completed download.
+    let list_resp = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let items: Vec<DownloadItem> = list_resp.json().await?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, created.id);
+    assert_eq!(items[0].status, PersistedStatus::Completed);
+
+    let _ = mock_stop.send(());
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<()> {
+    // 2 MiB payload throttled at 500 KB/s (~4s) so we can pause and cancel mid-flight.
+    let payload = make_payload(2 * 1024 * 1024);
+    let (mock_addr, _recorded, mock_stop) = start_mock_file_server(payload.clone()).await?;
+
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 500);
+    let autostart_path = cfg
+        .autostart_path
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("missing autostart_path"))?;
+    let daemon = start_server(cfg).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    // GET /api/v1/settings and PUT /api/v1/settings (including autostart toggle + validation).
+    let mut settings: Settings = client
+        .get(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!settings.general.autostart);
+
+    settings.general.autostart = true;
+    let put_resp = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    assert!(is_autostart_enabled_at(&autostart_path));
+
+    // Invalid settings rejected with 400.
+    let mut bad_settings = settings.clone();
+    bad_settings.general.max_connections = 0;
+    let bad_resp = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&bad_settings)
+        .send()
+        .await?;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Disable autostart via PUT /api/v1/settings.
+    settings.general.autostart = false;
+    let put_off = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+    assert_eq!(put_off.status(), StatusCode::OK);
+    assert!(!is_autostart_enabled_at(&autostart_path));
+
+    // Queue a download, pause it mid-flight, then resume it to completion (removing throttle first).
+    let created: DownloadItem = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&CreateDownloadRequest {
+            url: format!("http://{mock_addr}/file.bin"),
+            filename: Some("resumable.bin".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let paused: DownloadItem = client
+        .post(format!("{base}/api/v1/downloads/{}/pause", created.id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(paused.status, PersistedStatus::Paused);
+
+    // Uncap bandwidth so resume finishes quickly.
+    settings.general.bandwidth_limit_kbps = 0;
+    let _ = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+
+    let resume_resp = client
+        .post(format!("{base}/api/v1/downloads/{}/resume", created.id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+
+    // Wait for resumed download to complete.
+    let mut completed = false;
+    for _ in 0..50 {
+        let items: Vec<DownloadItem> = client
+            .get(format!("{base}/api/v1/downloads"))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        if items
+            .iter()
+            .any(|i| i.id == created.id && i.status == PersistedStatus::Completed)
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "resumed download did not reach completed state");
+    let final_bytes = std::fs::read(temp.path().join("downloads").join("resumable.bin"))?;
+    assert_eq!(final_bytes.as_slice(), payload.as_ref());
+
+    // Queue another throttled download and cancel it.
+    settings.general.bandwidth_limit_kbps = 200;
+    let _ = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+
+    let to_cancel: DownloadItem = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&CreateDownloadRequest {
+            url: format!("http://{mock_addr}/file.bin"),
+            filename: Some("cancelled.bin".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let cancel_resp: CancelResponse = client
+        .post(format!("{base}/api/v1/downloads/{}/cancel", to_cancel.id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(cancel_resp.id, to_cancel.id);
+    assert_eq!(cancel_resp.status, "cancelled");
+    assert!(!temp
+        .path()
+        .join("tmp")
+        .join(format!("{}.part", to_cancel.id))
+        .exists());
+
+    let remaining: Vec<DownloadItem> = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!remaining.iter().any(|d| d.id == to_cancel.id));
+
+    let _ = mock_stop.send(());
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_binary_starts_and_serves_health_endpoint() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let probe_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let port = probe_listener.local_addr()?.port();
+    drop(probe_listener);
+
+    let config_dir = temp.path().join("bin-config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lindm-daemon"))
+        .args([
+            "--port",
+            &port.to_string(),
+            "--config-dir",
+            config_dir
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-utf8 temp path"))?,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let mut health: Option<HealthResponse> = None;
+
+    for _ in 0..40 {
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status() == StatusCode::OK {
+                health = Some(resp.json().await?);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let health = health.ok_or_else(|| anyhow::anyhow!("lindm-daemon binary did not answer /health"))?;
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.version, "0.1.0");
+    assert!(config_dir.join(AUTH_TOKEN_FILENAME).exists());
+
+    Ok(())
+}

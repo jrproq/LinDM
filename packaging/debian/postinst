@@ -1,0 +1,33 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+
+    cat <<'EOF'
+lindm installed.
+
+Enable the background daemon for your user session:
+  systemctl --user daemon-reload
+  systemctl --user enable --now lindm.service
+
+Browser extension setup:
+  Chromium / Chrome / Brave (unpacked):
+    Open chrome://extensions, enable Developer mode, click "Load unpacked", and select:
+    /usr/share/lindm/extensions/chrome
+
+  Firefox (unpacked temporary add-on):
+    Open about:debugging#/runtime/this-firefox, click "Load Temporary Add-on...", and select:
+    /usr/share/lindm/extensions/firefox/manifest.json
+
+  Signed packages:
+    Install the signed lindm .xpi (Firefox) or .crx (Chromium) package from the release artifacts if available.
+EOF
+fi
+
+exit 0

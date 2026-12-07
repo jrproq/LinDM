@@ -1,0 +1,429 @@
+use std::collections::BTreeMap;
+
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+};
+use reqwest::{Client, Proxy, RequestBuilder, StatusCode};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::config::{ProxyMode, Settings};
+use crate::error::CoreError;
+use crate::validate_download_url;
+
+/// Optional per-request HTTP headers applied during probing and downloading.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeOptions {
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub cookies: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Metadata extracted by probing a remote HTTP(S) resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub final_url: String,
+    pub status_code: u16,
+    pub content_length: Option<u64>,
+    pub accept_ranges: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub filename: Option<String>,
+}
+
+impl ProbeResult {
+    /// Returns the preferred validator for HTTP `If-Range` requests (`ETag` preferred over
+    /// `Last-Modified`).
+    pub fn if_range_validator(&self) -> Option<&str> {
+        self.etag.as_deref().or(self.last_modified.as_deref())
+    }
+
+    /// Determines a safe local filename using `Content-Disposition`, then the final URL path,
+    /// falling back to `"download.bin"`.
+    pub fn suggested_filename(&self) -> String {
+        if let Some(name) = self.filename.as_deref().and_then(sanitize_filename) {
+            return name;
+        }
+
+        if let Ok(parsed) = Url::parse(&self.final_url) {
+            if let Some(segments) = parsed.path_segments() {
+                if let Some(last) = segments.rev().find(|seg| !seg.is_empty()) {
+                    let decoded = percent_decode(last);
+                    if let Some(name) = sanitize_filename(&decoded) {
+                        return name;
+                    }
+                }
+            }
+        }
+
+        "download.bin".to_string()
+    }
+}
+
+/// Builds a `reqwest::Client` configured with `rustls`, default User-Agent, and optional
+/// HTTP or SOCKS5 proxy settings.
+pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
+    settings.validate()?;
+
+    let mut builder = Client::builder().user_agent(settings.general.default_ua.clone());
+
+    if settings.proxy.mode != ProxyMode::None {
+        if let Some(proxy_url) = settings.proxy.proxy_url() {
+            let mut proxy = Proxy::all(&proxy_url)?;
+            if let Some(auth) = &settings.proxy.auth {
+                proxy = proxy.basic_auth(&auth.username, &auth.password);
+            }
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    builder.build().map_err(CoreError::from)
+}
+
+/// Applies User-Agent, Referer, Cookies, custom headers, and domain credentials from `Settings`.
+pub(crate) fn apply_request_settings(
+    mut req: RequestBuilder,
+    raw_url: &str,
+    settings: &Settings,
+    options: &ProbeOptions,
+) -> RequestBuilder {
+    for (raw_name, raw_value) in &options.headers {
+        let Ok(name) = HeaderName::from_bytes(raw_name.trim().as_bytes()) else {
+            continue;
+        };
+        // Never allow caller headers to clobber segment range framing or forced UA.
+        if name == RANGE || name == IF_RANGE || name == USER_AGENT {
+            continue;
+        }
+        if let Ok(value) = HeaderValue::from_str(raw_value.trim()) {
+            req = req.header(name, value);
+        }
+    }
+
+    if let Some(cookies) = options
+        .cookies
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        if let Ok(value) = HeaderValue::from_str(cookies) {
+            req = req.header(COOKIE, value);
+        }
+    }
+
+    let ua = settings
+        .general
+        .effective_user_agent(options.user_agent.as_deref());
+    req = req.header(USER_AGENT, ua);
+
+    if let Some(referer) = options
+        .referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        req = req.header(REFERER, referer);
+    }
+
+    if let Some(cred) = settings.passwords.get_for_url(raw_url) {
+        req = req.basic_auth(&cred.username, Some(&cred.password));
+    }
+
+    req
+}
+
+/// Probes `raw_url` using `HEAD` with automatic fallback to `GET` + `Range: bytes=0-0`.
+///
+/// Extracts `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`, and
+/// `Content-Disposition` filename.
+pub async fn probe_url(
+    client: &Client,
+    raw_url: &str,
+    settings: &Settings,
+    options: &ProbeOptions,
+) -> Result<ProbeResult, CoreError> {
+    validate_download_url(raw_url)?;
+
+    let head_req = apply_request_settings(client.head(raw_url), raw_url, settings, options);
+    let head_attempt = head_req.send().await;
+
+    let mut head_partial: Option<ProbeResult> = None;
+
+    if let Ok(resp) = head_attempt {
+        let status = resp.status();
+        if status.is_success() {
+            let result = extract_from_headers(resp.url().as_str(), status.as_u16(), resp.headers());
+            // Return immediately when HEAD already yielded Content-Length or explicitly rejected ranges.
+            if result.content_length.is_some()
+                || header_explicitly_forbids_ranges(resp.headers())
+            {
+                return Ok(result);
+            }
+            head_partial = Some(result);
+        }
+    }
+
+    // Fallback to GET with Range: bytes=0-0 (for servers rejecting HEAD or omitting Content-Length on HEAD).
+    let get_req = apply_request_settings(
+        client.get(raw_url).header(RANGE, "bytes=0-0"),
+        raw_url,
+        settings,
+        options,
+    );
+    let resp = get_req.send().await?;
+    let status = resp.status();
+    let final_url = resp.url().as_str().to_string();
+    let headers = resp.headers().clone();
+
+    if status == StatusCode::PARTIAL_CONTENT {
+        let total_from_range = headers
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        let fallback_len = parse_content_length(&headers);
+
+        return Ok(merge_probe_results(
+            ProbeResult {
+                final_url,
+                status_code: status.as_u16(),
+                content_length: total_from_range.or(fallback_len),
+                accept_ranges: true,
+                etag: header_string(&headers, ETAG),
+                last_modified: header_string(&headers, LAST_MODIFIED),
+                filename: header_string(&headers, CONTENT_DISPOSITION)
+                    .as_deref()
+                    .and_then(parse_content_disposition),
+            },
+            head_partial,
+        ));
+    }
+
+    if status.is_success() {
+        let result = ProbeResult {
+            final_url,
+            status_code: status.as_u16(),
+            content_length: parse_content_length(&headers),
+            // Server ignored `Range: bytes=0-0` and responded with 200 OK.
+            accept_ranges: false,
+            etag: header_string(&headers, ETAG),
+            last_modified: header_string(&headers, LAST_MODIFIED),
+            filename: header_string(&headers, CONTENT_DISPOSITION)
+                .as_deref()
+                .and_then(parse_content_disposition),
+        };
+        return Ok(merge_probe_results(result, head_partial));
+    }
+
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        let total = headers
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        if total == Some(0) {
+            return Ok(merge_probe_results(
+                ProbeResult {
+                    final_url,
+                    status_code: status.as_u16(),
+                    content_length: Some(0),
+                    accept_ranges: false,
+                    etag: header_string(&headers, ETAG),
+                    last_modified: header_string(&headers, LAST_MODIFIED),
+                    filename: header_string(&headers, CONTENT_DISPOSITION)
+                        .as_deref()
+                        .and_then(parse_content_disposition),
+                },
+                head_partial,
+            ));
+        }
+    }
+
+    if let Some(partial) = head_partial {
+        return Ok(partial);
+    }
+
+    Err(CoreError::HttpStatus {
+        url: final_url,
+        status: status.as_u16(),
+    })
+}
+
+fn merge_probe_results(primary: ProbeResult, fallback: Option<ProbeResult>) -> ProbeResult {
+    let Some(fb) = fallback else {
+        return primary;
+    };
+    ProbeResult {
+        final_url: primary.final_url,
+        status_code: primary.status_code,
+        content_length: primary.content_length.or(fb.content_length),
+        accept_ranges: primary.accept_ranges || fb.accept_ranges,
+        etag: primary.etag.or(fb.etag),
+        last_modified: primary.last_modified.or(fb.last_modified),
+        filename: primary.filename.or(fb.filename),
+    }
+}
+
+fn extract_from_headers(final_url: &str, status_code: u16, headers: &HeaderMap) -> ProbeResult {
+    let accept_ranges = headers
+        .get(ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("bytes"))
+        })
+        .unwrap_or(false);
+
+    ProbeResult {
+        final_url: final_url.to_string(),
+        status_code,
+        content_length: parse_content_length(headers),
+        accept_ranges,
+        etag: header_string(headers, ETAG),
+        last_modified: header_string(headers, LAST_MODIFIED),
+        filename: header_string(headers, CONTENT_DISPOSITION)
+            .as_deref()
+            .and_then(parse_content_disposition),
+    }
+}
+
+fn header_explicitly_forbids_ranges(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().eq_ignore_ascii_case("none"))
+        .unwrap_or(false)
+}
+
+fn header_string(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Parses total entity size from an HTTP `Content-Range` header (e.g., `bytes 0-0/10485760`
+/// or `bytes */0`).
+pub fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    let (_, total_part) = header_value.rsplit_once('/')?;
+    let trimmed = total_part.trim();
+    if trimmed == "*" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+/// Extracts and sanitizes a filename from an HTTP `Content-Disposition` header.
+///
+/// Prefers RFC 5987 `filename*=` over legacy `filename=` when both are present.
+pub fn parse_content_disposition(header_value: &str) -> Option<String> {
+    let mut legacy_filename: Option<String> = None;
+    let mut ext_filename: Option<String> = None;
+
+    for raw_part in header_value.split(';').skip(1) {
+        let part = raw_part.trim();
+        let Some((key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = raw_val.trim();
+
+        if key.eq_ignore_ascii_case("filename*") {
+            let unquoted = strip_quotes(val);
+            // Format: charset'language'encoded_value (e.g., UTF-8''hello%20world.bin)
+            let encoded = match unquoted.split_once("''") {
+                Some((_, rest)) => rest,
+                None => unquoted.rsplit_once('\'').map(|(_, rest)| rest).unwrap_or(unquoted),
+            };
+            let decoded = percent_decode(encoded);
+            if let Some(sanitized) = sanitize_filename(&decoded) {
+                ext_filename = Some(sanitized);
+            }
+        } else if key.eq_ignore_ascii_case("filename") {
+            let unquoted = unescape_quoted_string(strip_quotes(val));
+            if let Some(sanitized) = sanitize_filename(&unquoted) {
+                legacy_filename = Some(sanitized);
+            }
+        }
+    }
+
+    ext_filename.or(legacy_filename)
+}
+
+fn strip_quotes(input: &str) -> &str {
+    input
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(input)
+}
+
+fn unescape_quoted_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Removes directory components and unsafe control characters from a proposed filename.
+pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
+    let candidate = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+
+    let cleaned: String = candidate
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect();
+
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    Some(trimmed.to_string())
+}

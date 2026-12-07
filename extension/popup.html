@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LinDM Companion</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="popup-body">
+    <header class="site-header">
+      <div class="header-bar">
+        <h1 class="brand-title">LinDM</h1>
+        <div class="header-actions">
+          <button id="refresh-btn" class="btn" type="button">Refresh</button>
+          <button id="open-options-btn" class="btn" type="button">Options</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="popup-main">
+      <section class="panel" aria-label="Daemon status and interception">
+        <div class="status-row">
+          <span id="daemon-status" class="status-indicator" data-state="checking" role="status" aria-live="polite">
+            Checking daemon...
+          </span>
+          <span id="daemon-endpoint" class="endpoint-text mono">127.0.0.1:47291</span>
+        </div>
+
+        <label class="toggle-row" for="toggle-enabled">
+          <span>Intercept browser downloads</span>
+          <input id="toggle-enabled" class="toggle-input" type="checkbox" role="switch" />
+        </label>
+      </section>
+
+      <div id="error-banner" class="alert-banner hidden" role="alert"></div>
+
+      <section class="panel" aria-labelledby="media-heading">
+        <div class="section-head">
+          <h2 id="media-heading" class="section-title">Detected page media</h2>
+          <span id="media-count" class="section-meta mono">0 links</span>
+        </div>
+
+        <p id="media-loading" class="state-note" role="status">
+          Loading daemon status and tab media...
+        </p>
+        <p id="media-empty" class="state-note hidden">
+          No video, audio, or HLS (.m3u8) streams detected on this tab yet.
+        </p>
+        <p id="media-error" class="alert-banner hidden" role="alert"></p>
+        <ul id="media-list" class="media-list hidden"></ul>
+      </section>
+    </main>
+
+    <footer class="popup-footer">
+      <span>Handoffs: <strong id="handoff-count" class="mono">0</strong></span>
+      <span id="filter-summary" class="mono">0 extensions</span>
+    </footer>
+
+    <script src="popup.js" defer></script>
+  </body>
+</html>

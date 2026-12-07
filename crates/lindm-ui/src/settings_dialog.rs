@@ -1,0 +1,612 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label, ListBox,
+    Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode, SpinButton, StringList,
+    Window,
+};
+use lindm_core::{
+    GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
+    MAX_CONNECTIONS, MIN_CONNECTIONS,
+};
+
+use crate::client::DaemonClient;
+
+/// Opens the exact 3-tab (`General`, `Proxy/Socks`, `Passwords`) Settings dialog
+/// bound to `GET/PUT /api/v1/settings`.
+pub fn open_settings_dialog<F>(
+    parent: &Window,
+    client: DaemonClient,
+    rt: Arc<tokio::runtime::Runtime>,
+    initial: Settings,
+    on_saved: F,
+) where
+    F: Fn(Settings) + 'static,
+{
+    let dialog = Window::builder()
+        .title("lindm Settings")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(560)
+        .default_height(460)
+        .resizable(true)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+
+    let notebook = Notebook::new();
+    notebook.set_vexpand(true);
+
+    // --- Tab 1: General ---
+    let general_ui = build_general_tab(&dialog, &initial.general);
+    notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
+
+    // --- Tab 2: Proxy/Socks ---
+    let proxy_ui = build_proxy_tab(&initial.proxy);
+    notebook.append_page(&proxy_ui.container, Some(&Label::new(Some("Proxy/Socks"))));
+
+    // --- Tab 3: Passwords ---
+    let passwords_ui = build_passwords_tab(&initial.passwords);
+    notebook.append_page(
+        &passwords_ui.container,
+        Some(&Label::new(Some("Passwords"))),
+    );
+
+    root.append(&notebook);
+
+    // Footer: status/error label + Cancel + Save
+    let status_label = Label::new(Some("Loading current settings…"));
+    status_label.set_halign(Align::Start);
+    status_label.set_wrap(true);
+    status_label.add_css_class("dim-label");
+
+    let footer = GtkBox::new(Orientation::Horizontal, 8);
+    status_label.set_hexpand(true);
+    let cancel_btn = Button::with_label("Cancel");
+    let save_btn = Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+
+    footer.append(&status_label);
+    footer.append(&cancel_btn);
+    footer.append(&save_btn);
+    root.append(&footer);
+
+    dialog.set_child(Some(&root));
+
+    let cancel_dialog = dialog.clone();
+    cancel_btn.connect_clicked(move |_| cancel_dialog.close());
+
+    // Fetch authoritative settings via GET /api/v1/settings when opening.
+    {
+        let client_get = client.clone();
+        let rt_get = rt.clone();
+        let general_apply = general_ui.clone();
+        let proxy_apply = proxy_ui.clone();
+        let passwords_apply = passwords_ui.clone();
+        let status_get = status_label.clone();
+
+        gtk4::glib::MainContext::default().spawn_local(async move {
+            let res = rt_get
+                .spawn(async move { client_get.get_settings().await })
+                .await;
+            match res {
+                Ok(Ok(fresh)) => {
+                    general_apply.apply(&fresh.general);
+                    proxy_apply.apply(&fresh.proxy);
+                    passwords_apply.apply(&fresh.passwords);
+                    status_get.set_text("");
+                }
+                Ok(Err(err)) => {
+                    status_get.set_text(&format!("Could not refresh settings: {err}"));
+                }
+                Err(err) => {
+                    status_get.set_text(&format!("Settings task failed: {err}"));
+                }
+            }
+        });
+    }
+
+    // Persist settings via PUT /api/v1/settings on Save.
+    let on_saved = Rc::new(on_saved);
+    let save_dialog = dialog.clone();
+    let save_status = status_label.clone();
+    let save_btn_clone = save_btn.clone();
+    save_btn.connect_clicked(move |_| {
+        let candidate = Settings {
+            general: general_ui.collect(),
+            proxy: proxy_ui.collect(),
+            passwords: passwords_ui.collect(),
+            tls_backend: initial.tls_backend,
+        };
+
+        if let Err(err) = candidate.validate() {
+            save_status.set_text(&format!("Invalid settings: {err}"));
+            return;
+        }
+
+        save_btn_clone.set_sensitive(false);
+        save_status.set_text("Saving…");
+
+        let client_put = client.clone();
+        let rt_put = rt.clone();
+        let dialog_put = save_dialog.clone();
+        let status_put = save_status.clone();
+        let btn_put = save_btn_clone.clone();
+        let on_saved_put = on_saved.clone();
+
+        gtk4::glib::MainContext::default().spawn_local(async move {
+            let res = rt_put
+                .spawn(async move { client_put.update_settings(&candidate).await })
+                .await;
+            match res {
+                Ok(Ok(saved)) => {
+                    on_saved_put(saved);
+                    dialog_put.close();
+                }
+                Ok(Err(err)) => {
+                    status_put.set_text(&format!("Save failed: {err}"));
+                    btn_put.set_sensitive(true);
+                }
+                Err(err) => {
+                    status_put.set_text(&format!("Save task failed: {err}"));
+                    btn_put.set_sensitive(true);
+                }
+            }
+        });
+    });
+
+    dialog.present();
+}
+
+#[derive(Clone)]
+struct GeneralTab {
+    container: ScrolledWindow,
+    max_connections: SpinButton,
+    spawn_mode: DropDown,
+    bandwidth_limit: SpinButton,
+    default_ua: Entry,
+    force_default_ua: CheckButton,
+    download_dir: Entry,
+    create_category_folders: CheckButton,
+    temp_dir: Entry,
+    preserve_server_mtime: CheckButton,
+    show_completion_dialog: CheckButton,
+    autostart: CheckButton,
+}
+
+impl GeneralTab {
+    fn apply(&self, g: &GeneralSettings) {
+        self.max_connections.set_value(f64::from(g.max_connections));
+        self.spawn_mode.set_selected(match g.spawn_mode {
+            SpawnMode::AllAtOnce => 0,
+            SpawnMode::OneByOne => 1,
+        });
+        self.bandwidth_limit.set_value(g.bandwidth_limit_kbps as f64);
+        self.default_ua.set_text(&g.default_ua);
+        self.force_default_ua.set_active(g.force_default_ua);
+        self.download_dir
+            .set_text(&g.download_dir.to_string_lossy());
+        self.create_category_folders
+            .set_active(g.create_category_folders);
+        self.temp_dir.set_text(&g.temp_dir.to_string_lossy());
+        self.preserve_server_mtime
+            .set_active(g.preserve_server_mtime);
+        self.show_completion_dialog
+            .set_active(g.show_completion_dialog);
+        self.autostart.set_active(g.autostart);
+    }
+
+    fn collect(&self) -> GeneralSettings {
+        let spawn_mode = match self.spawn_mode.selected() {
+            1 => SpawnMode::OneByOne,
+            _ => SpawnMode::AllAtOnce,
+        };
+        GeneralSettings {
+            max_connections: self
+                .max_connections
+                .value_as_int()
+                .clamp(i32::from(MIN_CONNECTIONS), i32::from(MAX_CONNECTIONS))
+                as u8,
+            spawn_mode,
+            bandwidth_limit_kbps: self.bandwidth_limit.value_as_int().max(0) as u64,
+            default_ua: self.default_ua.text().trim().to_string(),
+            force_default_ua: self.force_default_ua.is_active(),
+            download_dir: PathBuf::from(self.download_dir.text().trim()),
+            create_category_folders: self.create_category_folders.is_active(),
+            temp_dir: PathBuf::from(self.temp_dir.text().trim()),
+            preserve_server_mtime: self.preserve_server_mtime.is_active(),
+            show_completion_dialog: self.show_completion_dialog.is_active(),
+            autostart: self.autostart.is_active(),
+        }
+    }
+}
+
+fn build_general_tab(parent: &Window, initial: &GeneralSettings) -> GeneralTab {
+    let grid = make_form_grid();
+
+    let max_connections = SpinButton::with_range(
+        f64::from(MIN_CONNECTIONS),
+        f64::from(MAX_CONNECTIONS),
+        1.0,
+    );
+    max_connections.set_halign(Align::Start);
+
+    let spawn_modes = StringList::new(&["All at once", "One by one"]);
+    let spawn_mode = DropDown::new(Some(spawn_modes), gtk4::Expression::NONE);
+    spawn_mode.set_halign(Align::Start);
+
+    let bandwidth_limit = SpinButton::with_range(0.0, 1_000_000.0, 64.0);
+    bandwidth_limit.set_halign(Align::Start);
+    bandwidth_limit.set_tooltip_text(Some("Per-download speed limit in KB/s (0 = unlimited)"));
+
+    let default_ua = Entry::new();
+    default_ua.set_hexpand(true);
+
+    let force_default_ua = CheckButton::with_label("Force default User-Agent on all downloads");
+
+    let download_dir = Entry::new();
+    download_dir.set_hexpand(true);
+    let download_dir_row = make_dir_picker_row(parent, &download_dir, "Select Download Folder");
+
+    let create_category_folders =
+        CheckButton::with_label("Sort downloads into category subfolders");
+
+    let temp_dir = Entry::new();
+    temp_dir.set_hexpand(true);
+    let temp_dir_row = make_dir_picker_row(parent, &temp_dir, "Select Temporary Folder");
+
+    let preserve_server_mtime = CheckButton::with_label("Preserve server Last-Modified timestamp");
+    let show_completion_dialog = CheckButton::with_label("Show completion dialog when finished");
+    let autostart = CheckButton::with_label("Start lindm-daemon automatically on login");
+
+    attach_row(&grid, 0, "Max connections:", &max_connections);
+    attach_row(&grid, 1, "Connection spawn:", &spawn_mode);
+    attach_row(&grid, 2, "Speed limit (KB/s):", &bandwidth_limit);
+    attach_row(&grid, 3, "Default User-Agent:", &default_ua);
+    grid.attach(&force_default_ua, 1, 4, 1, 1);
+    attach_row(&grid, 5, "Download folder:", &download_dir_row);
+    grid.attach(&create_category_folders, 1, 6, 1, 1);
+    attach_row(&grid, 7, "Temporary folder:", &temp_dir_row);
+    grid.attach(&preserve_server_mtime, 1, 8, 1, 1);
+    grid.attach(&show_completion_dialog, 1, 9, 1, 1);
+    grid.attach(&autostart, 1, 10, 1, 1);
+
+    let scroller = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&grid)
+        .build();
+
+    let tab = GeneralTab {
+        container: scroller,
+        max_connections,
+        spawn_mode,
+        bandwidth_limit,
+        default_ua,
+        force_default_ua,
+        download_dir,
+        create_category_folders,
+        temp_dir,
+        preserve_server_mtime,
+        show_completion_dialog,
+        autostart,
+    };
+    tab.apply(initial);
+    tab
+}
+
+#[derive(Clone)]
+struct ProxyTab {
+    container: GtkBox,
+    mode: DropDown,
+    host: Entry,
+    port: SpinButton,
+    use_auth: CheckButton,
+    username: Entry,
+    password: PasswordEntry,
+}
+
+impl ProxyTab {
+    fn apply(&self, p: &ProxySettings) {
+        self.mode.set_selected(match p.mode {
+            ProxyMode::None => 0,
+            ProxyMode::Http => 1,
+            ProxyMode::Socks5 => 2,
+        });
+        self.host.set_text(&p.host);
+        self.port.set_value(f64::from(p.port));
+        if let Some(auth) = &p.auth {
+            self.use_auth.set_active(true);
+            self.username.set_text(&auth.username);
+            self.password.set_text(&auth.password);
+        } else {
+            self.use_auth.set_active(false);
+            self.username.set_text("");
+            self.password.set_text("");
+        }
+        self.sync_sensitivity();
+    }
+
+    fn sync_sensitivity(&self) {
+        let enabled = self.mode.selected() != 0;
+        self.host.set_sensitive(enabled);
+        self.port.set_sensitive(enabled);
+        self.use_auth.set_sensitive(enabled);
+        let auth_enabled = enabled && self.use_auth.is_active();
+        self.username.set_sensitive(auth_enabled);
+        self.password.set_sensitive(auth_enabled);
+    }
+
+    fn collect(&self) -> ProxySettings {
+        let mode = match self.mode.selected() {
+            1 => ProxyMode::Http,
+            2 => ProxyMode::Socks5,
+            _ => ProxyMode::None,
+        };
+        let auth = if mode != ProxyMode::None && self.use_auth.is_active() {
+            Some(ProxyAuth {
+                username: self.username.text().to_string(),
+                password: self.password.text().to_string(),
+            })
+        } else {
+            None
+        };
+        ProxySettings {
+            mode,
+            host: self.host.text().trim().to_string(),
+            port: self.port.value_as_int().clamp(0, 65535) as u16,
+            auth,
+        }
+    }
+}
+
+fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
+    let grid = make_form_grid();
+
+    let modes = StringList::new(&["No Proxy", "HTTP Proxy", "SOCKS5 Proxy"]);
+    let mode = DropDown::new(Some(modes), gtk4::Expression::NONE);
+    mode.set_halign(Align::Start);
+
+    let host = Entry::new();
+    host.set_hexpand(true);
+    host.set_placeholder_text(Some("127.0.0.1"));
+
+    let port = SpinButton::with_range(0.0, 65535.0, 1.0);
+    port.set_halign(Align::Start);
+
+    let use_auth = CheckButton::with_label("Proxy requires authentication");
+
+    let username = Entry::new();
+    username.set_hexpand(true);
+
+    let password = PasswordEntry::new();
+    password.set_hexpand(true);
+    password.set_show_peek_icon(true);
+
+    attach_row(&grid, 0, "Proxy type:", &mode);
+    attach_row(&grid, 1, "Host:", &host);
+    attach_row(&grid, 2, "Port:", &port);
+    grid.attach(&use_auth, 1, 3, 1, 1);
+    attach_row(&grid, 4, "Username:", &username);
+    attach_row(&grid, 5, "Password:", &password);
+
+    let container = GtkBox::new(Orientation::Vertical, 8);
+    container.append(&grid);
+
+    let tab = ProxyTab {
+        container,
+        mode: mode.clone(),
+        host,
+        port,
+        use_auth: use_auth.clone(),
+        username,
+        password,
+    };
+    tab.apply(initial);
+
+    let tab_mode = tab.clone();
+    mode.connect_selected_notify(move |_| tab_mode.sync_sensitivity());
+    let tab_auth = tab.clone();
+    use_auth.connect_toggled(move |_| tab_auth.sync_sensitivity());
+
+    tab
+}
+
+#[derive(Clone)]
+struct PasswordsTab {
+    container: GtkBox,
+    store: Rc<RefCell<PasswordStore>>,
+    list: ListBox,
+}
+
+impl PasswordsTab {
+    fn apply(&self, passwords: &PasswordStore) {
+        *self.store.borrow_mut() = passwords.clone();
+        self.rebuild_list();
+    }
+
+    fn collect(&self) -> PasswordStore {
+        self.store.borrow().clone()
+    }
+
+    fn rebuild_list(&self) {
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+
+        let entries = self.store.borrow().entries.clone();
+        if entries.is_empty() {
+            let empty = Label::new(Some("No saved domain credentials."));
+            empty.add_css_class("dim-label");
+            empty.set_margin_top(16);
+            empty.set_margin_bottom(16);
+            self.list.append(&empty);
+            return;
+        }
+
+        for entry in entries {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.set_margin_top(4);
+            row.set_margin_bottom(4);
+            row.set_margin_start(8);
+            row.set_margin_end(8);
+
+            let domain_lbl = Label::new(Some(&entry.domain));
+            domain_lbl.set_halign(Align::Start);
+            domain_lbl.set_hexpand(true);
+            domain_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+            let user_lbl = Label::new(Some(&entry.username));
+            user_lbl.set_halign(Align::Start);
+            user_lbl.add_css_class("dim-label");
+
+            let mask_lbl = Label::new(Some("••••••"));
+            mask_lbl.add_css_class("dim-label");
+
+            let remove_btn = Button::with_label("Remove");
+            remove_btn.add_css_class("flat");
+            remove_btn.add_css_class("destructive-action");
+
+            let tab_clone = self.clone();
+            let domain = entry.domain.clone();
+            remove_btn.connect_clicked(move |_| {
+                tab_clone.store.borrow_mut().remove(&domain);
+                tab_clone.rebuild_list();
+            });
+
+            row.append(&domain_lbl);
+            row.append(&user_lbl);
+            row.append(&mask_lbl);
+            row.append(&remove_btn);
+            self.list.append(&row);
+        }
+    }
+}
+
+fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
+    let container = GtkBox::new(Orientation::Vertical, 10);
+    container.set_margin_top(12);
+    container.set_margin_bottom(12);
+    container.set_margin_start(12);
+    container.set_margin_end(12);
+
+    let hint = Label::new(Some(
+        "HTTP Basic Auth credentials matched automatically by domain:",
+    ));
+    hint.set_halign(Align::Start);
+    hint.add_css_class("dim-label");
+    container.append(&hint);
+
+    let list = ListBox::new();
+    list.set_selection_mode(SelectionMode::None);
+    list.add_css_class("boxed-list");
+
+    let scroller = ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&list)
+        .build();
+    container.append(&scroller);
+
+    // Compact add/update row
+    let form = GtkBox::new(Orientation::Horizontal, 6);
+    let domain_entry = Entry::builder()
+        .placeholder_text("Domain (e.g. downloads.example.com)")
+        .hexpand(true)
+        .build();
+    let user_entry = Entry::builder()
+        .placeholder_text("Username")
+        .width_chars(12)
+        .build();
+    let pass_entry = PasswordEntry::new();
+    pass_entry.set_placeholder_text(Some("Password"));
+    pass_entry.set_show_peek_icon(true);
+    let add_btn = Button::with_label("Add");
+
+    form.append(&domain_entry);
+    form.append(&user_entry);
+    form.append(&pass_entry);
+    form.append(&add_btn);
+    container.append(&form);
+
+    let tab = PasswordsTab {
+        container,
+        store: Rc::new(RefCell::new(initial.clone())),
+        list,
+    };
+    tab.rebuild_list();
+
+    let tab_add = tab.clone();
+    add_btn.connect_clicked(move |_| {
+        let domain = domain_entry.text().trim().to_string();
+        if domain.is_empty() {
+            return;
+        }
+        let user = user_entry.text().to_string();
+        let pass = pass_entry.text().to_string();
+        tab_add.store.borrow_mut().upsert(domain, user, pass);
+        domain_entry.set_text("");
+        user_entry.set_text("");
+        pass_entry.set_text("");
+        tab_add.rebuild_list();
+    });
+
+    tab
+}
+
+fn make_form_grid() -> Grid {
+    let grid = Grid::new();
+    grid.set_row_spacing(8);
+    grid.set_column_spacing(12);
+    grid.set_margin_top(12);
+    grid.set_margin_bottom(12);
+    grid.set_margin_start(12);
+    grid.set_margin_end(12);
+    grid
+}
+
+fn attach_row(grid: &Grid, row: i32, label_text: &str, widget: &impl IsA<gtk4::Widget>) {
+    let label = Label::new(Some(label_text));
+    label.set_halign(Align::End);
+    grid.attach(&label, 0, row, 1, 1);
+    grid.attach(widget, 1, row, 1, 1);
+}
+
+fn make_dir_picker_row(parent: &Window, entry: &Entry, title: &'static str) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 6);
+    row.set_hexpand(true);
+    row.append(entry);
+
+    let browse = Button::with_label("Browse…");
+    let parent_clone = parent.clone();
+    let entry_clone = entry.clone();
+    browse.connect_clicked(move |_| {
+        let dialog = FileDialog::builder().title(title).modal(true).build();
+        let current = entry_clone.text().trim().to_string();
+        if !current.is_empty() {
+            let folder = gtk4::gio::File::for_path(&current);
+            dialog.set_initial_folder(Some(&folder));
+        }
+        let entry_result = entry_clone.clone();
+        dialog.select_folder(
+            Some(&parent_clone),
+            gtk4::gio::Cancellable::NONE,
+            move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        entry_result.set_text(&path.to_string_lossy());
+                    }
+                }
+            },
+        );
+    });
+    row.append(&browse);
+    row
+}
