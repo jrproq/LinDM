@@ -1,5 +1,5 @@
 # Rust
-/target/
+target/
 **/*.rs.bk
 
 # Extension (TypeScript / Node)
@@ -8,13 +8,50 @@ extension/dist/
 extension/dist-test/
 extension/*.tsbuildinfo
 
-# Packaging build outputs
+# Packaging & release outputs
 packaging/out/
+release-assets/
 *.deb
 *.AppImage
+*.zip
+*.xpi
+*.crx
+
+# Local state, logs & secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.token
+*.log
+*.pem
+*.key
+.env
+.env.*
+
+# AI agents & local rules
+.antigravity/
+.agents/
+.claude/
+.cursor/
+.gemini/
+.codex/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+anti-slop/
+.antislop-pixel/
+
+# Reference binaries / installers
+NeatDM*
 
 # OS / Editor
 .DS_Store
+Thumbs.db
 *.swp
+*.tmp
+*.bak
+*~
 .idea/
 .vscode/

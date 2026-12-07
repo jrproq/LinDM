@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Build on Ubuntu 24.04 for GLIBC/GTK4 compatibility across Zorin OS 18, Ubuntu 24.04+, Debian, and Kali.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            tag="${INPUT_TAG}"
+          else
+            version="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            tag="v${version}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config zip
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+
+      - name: Build and verify browser extensions
+        working-directory: extension
+        run: |
+          npm ci
+          npm run build:all
+          npm run lint
+          npm test
+
+      - name: Package standalone extension archives
+        run: |
+          mkdir -p release-assets
+          (cd extension/dist/chrome && zip -r ../../../release-assets/lindm-chrome.zip .)
+          (cd extension/dist/firefox && zip -r ../../../release-assets/lindm-firefox.zip .)
+
+      - name: Build release binaries and Debian package
+        run: |
+          # Build both binaries first because cargo-deb -p lindm-ui alone skips lindm-daemon.
+          cargo build --release --locked --bin lindm-daemon --bin lindm-ui
+          chmod 0755 packaging/debian/postinst
+          cargo deb -p lindm-ui --no-build --output release-assets/
+
+      - name: Verify Debian package contents
+        run: |
+          deb_file="$(ls release-assets/lindm_*.deb | head -n 1)"
+          contents="$(dpkg-deb --contents "$deb_file")"
+          for path in \
+            "./usr/bin/lindm-daemon" \
+            "./usr/bin/lindm-ui" \
+            "./usr/share/applications/lindm.desktop" \
+            "./usr/share/icons/hicolor/scalable/apps/lindm.svg" \
+            "./usr/lib/systemd/user/lindm.service" \
+            "./usr/share/lindm/extensions/chrome/manifest.json" \
+            "./usr/share/lindm/extensions/firefox/manifest.json"; do
+            printf '%s\n' "$contents" | grep -Fq "$path" || { echo "Missing $path in $deb_file" >&2; exit 1; }
+          done
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum lindm_*.deb lindm-chrome.zip lindm-firefox.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/lindm_*.deb
+            release-assets/lindm-chrome.zip
+            release-assets/lindm-firefox.zip
+            release-assets/SHA256SUMS.txt

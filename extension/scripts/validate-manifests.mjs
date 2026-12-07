@@ -96,6 +96,11 @@ async function validateFirefox() {
     EXPECTED_GECKO_ID,
     `[firefox] browser_specific_settings.gecko.id must equal "${EXPECTED_GECKO_ID}"`
   );
+  assert.deepEqual(
+    manifest.browser_specific_settings?.gecko?.data_collection_permissions?.required,
+    ["none"],
+    '[firefox] browser_specific_settings.gecko.data_collection_permissions.required must be ["none"]'
+  );
   console.log("PASS dist/firefox/manifest.json schema & assets valid");
 }
 
