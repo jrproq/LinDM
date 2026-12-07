@@ -9,7 +9,11 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::StatusCode;
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ORIGIN, VARY,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,10 +39,14 @@ pub const DEFAULT_PORT: u16 = 47291;
 /// Throttle interval for live WebSocket progress frames.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Default expiration window for in-memory browser pairing requests.
+pub const PAIRING_TTL: Duration = Duration::from_secs(120);
+
 const SETTINGS_FILENAME: &str = "settings.json";
 const DATABASE_FILENAME: &str = "state.sqlite";
 const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENTS_CHANNEL_CAPACITY: usize = 256;
+const MAX_PENDING_PAIRINGS: usize = 32;
 
 /// Configuration for starting the `lindm-daemon` HTTP + WebSocket server.
 #[derive(Debug, Clone)]
@@ -129,8 +137,52 @@ pub struct DownloadItem {
     pub status: PersistedStatus,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub speed_bps: u64,
     pub active_workers: usize,
     pub segments: Vec<SegmentSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PairRequestBody {
+    #[serde(default)]
+    pub client_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairRequestResponse {
+    pub request_id: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairStatusResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairDecisionResponse {
+    pub request_id: String,
+    pub status: String,
+}
+
+/// WebSocket event emitted when an extension initiates browser pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRequestedEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub request_id: String,
+    pub code: String,
+    pub client_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WsEvent {
+    Progress(ProgressFrame),
+    PairingRequested(PairingRequestedEvent),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,12 +226,26 @@ struct ActiveDownload {
     last_speed_bps: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingState {
+    Pending,
+    Approved,
+    Denied,
+}
+
+struct PairingRequest {
+    origin: String,
+    status: PairingState,
+    expires_at: Instant,
+}
+
 struct DaemonInner {
     engine: DownloadEngine,
     settings: Settings,
     active: HashMap<String, ActiveDownload>,
     // shortcut: per-request headers/cookies/category live in memory, persist to SQLite if cross-restart authenticated resume is needed
     meta: HashMap<String, DownloadMeta>,
+    pairings: HashMap<String, PairingRequest>,
 }
 
 #[derive(Clone)]
@@ -188,13 +254,22 @@ struct AppState {
     settings_path: PathBuf,
     autostart_path: Option<PathBuf>,
     exec_path: String,
+    pairing_ttl: Duration,
     store: CheckpointStore,
     inner: Arc<Mutex<DaemonInner>>,
-    events_tx: broadcast::Sender<ProgressFrame>,
+    events_tx: broadcast::Sender<WsEvent>,
 }
 
 /// Starts the `lindm-daemon` HTTP + WebSocket server bound exclusively to `127.0.0.1:<port>`.
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon> {
+    start_server_with_pairing_ttl(config, PAIRING_TTL).await
+}
+
+/// Starts `lindm-daemon` with a custom pairing request TTL (used by integration tests).
+pub async fn start_server_with_pairing_ttl(
+    config: ServerConfig,
+    pairing_ttl: Duration,
+) -> anyhow::Result<RunningDaemon> {
     fs::create_dir_all(&config.config_dir).with_context(|| {
         format!(
             "failed to create daemon config directory {}",
@@ -225,12 +300,14 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
         exec_path: config
             .exec_path
             .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string()),
+        pairing_ttl,
         store,
         inner: Arc::new(Mutex::new(DaemonInner {
             engine,
             settings,
             active: HashMap::new(),
             meta: HashMap::new(),
+            pairings: HashMap::new(),
         })),
         events_tx,
     };
@@ -301,6 +378,8 @@ fn build_router(state: AppState) -> Router {
             "/api/v1/settings",
             get(get_settings).put(update_settings),
         )
+        .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
+        .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
         .route("/api/v1/events", get(events_ws))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -309,6 +388,14 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route(
+            "/api/v1/pair/request",
+            post(request_pairing).options(pair_preflight),
+        )
+        .route(
+            "/api/v1/pair/status/:request_id",
+            get(pairing_status).options(pair_preflight),
+        )
         .merge(protected)
         .with_state(state)
 }
@@ -443,9 +530,12 @@ async fn list_downloads(State(state): State<AppState>) -> Response {
         records
             .into_iter()
             .map(|rec| {
-                let live = guard.active.get(&rec.id).map(|a| a.handle.progress());
+                let (live, speed_bps) = match guard.active.get(&rec.id) {
+                    Some(a) => (Some(a.handle.progress()), a.last_speed_bps),
+                    None => (None, 0),
+                };
                 let category = guard.meta.get(&rec.id).and_then(|m| m.category.clone());
-                merge_download_item(rec, live, category)
+                merge_download_item(rec, live, category, speed_bps)
             })
             .collect()
     };
@@ -597,7 +687,7 @@ async fn cancel_download(
     }
 
     let downloaded = sum_segment_bytes(&record.segments);
-    let _ = state.events_tx.send(ProgressFrame {
+    let _ = state.events_tx.send(WsEvent::Progress(ProgressFrame {
         download_id: id.clone(),
         status: "cancelled".to_string(),
         downloaded_bytes: downloaded,
@@ -605,7 +695,7 @@ async fn cancel_download(
         total_speed_bps: 0,
         eta_seconds: None,
         segments: record.segments,
-    });
+    }));
 
     (
         StatusCode::OK,
@@ -702,7 +792,7 @@ async fn events_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respo
     ws.on_upgrade(move |socket| serve_ws(socket, rx))
 }
 
-async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<ProgressFrame>) {
+async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<WsEvent>) {
     loop {
         tokio::select! {
             recv = rx.recv() => {
@@ -733,6 +823,231 @@ async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<ProgressFra
             }
         }
     }
+}
+
+fn extract_extension_origin(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(ORIGIN)?.to_str().ok()?.trim();
+    let rest = raw
+        .strip_prefix("chrome-extension://")
+        .or_else(|| raw.strip_prefix("moz-extension://"))?;
+    if rest.is_empty() || rest.contains('/') || rest.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn with_extension_cors(mut resp: Response, origin: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(origin) {
+        resp.headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    resp.headers_mut().insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    resp.headers_mut().insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type"),
+    );
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Origin"));
+    resp
+}
+
+fn generate_pairing_id_and_code() -> anyhow::Result<(String, String)> {
+    let mut id_bytes = [0u8; 16];
+    getrandom::getrandom(&mut id_bytes)
+        .map_err(|err| anyhow::anyhow!("failed to generate pairing request id: {err}"))?;
+    let mut request_id = String::with_capacity(32);
+    for b in id_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut request_id, "{b:02x}");
+    }
+
+    let mut code_bytes = [0u8; 4];
+    getrandom::getrandom(&mut code_bytes)
+        .map_err(|err| anyhow::anyhow!("failed to generate pairing code: {err}"))?;
+    let code_num = u32::from_be_bytes(code_bytes) % 1_000_000;
+    Ok((request_id, format!("{code_num:06}")))
+}
+
+fn prune_expired_pairings(pairings: &mut HashMap<String, PairingRequest>, now: Instant) {
+    pairings.retain(|_, entry| entry.expires_at > now);
+}
+
+async fn pair_preflight(headers: HeaderMap) -> Response {
+    let Some(origin) = extract_extension_origin(&headers) else {
+        return api_error(StatusCode::FORBIDDEN, "extension Origin required");
+    };
+    with_extension_cors(StatusCode::NO_CONTENT.into_response(), &origin)
+}
+
+async fn request_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<PairRequestBody>>,
+) -> Response {
+    let Some(origin) = extract_extension_origin(&headers) else {
+        return api_error(StatusCode::FORBIDDEN, "extension Origin required");
+    };
+
+    let client_name = body
+        .and_then(|Json(b)| b.client_name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if origin.starts_with("moz-extension://") {
+                "Firefox Extension".to_string()
+            } else {
+                "Chrome Extension".to_string()
+            }
+        });
+
+    let (request_id, code) = match generate_pairing_id_and_code() {
+        Ok(pair) => pair,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let now = Instant::now();
+    let expires_at = now + state.pairing_ttl;
+    {
+        let mut guard = state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_expired_pairings(&mut guard.pairings, now);
+        if guard.pairings.len() >= MAX_PENDING_PAIRINGS {
+            return with_extension_cors(
+                api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many pending pairing requests",
+                ),
+                &origin,
+            );
+        }
+        guard.pairings.insert(
+            request_id.clone(),
+            PairingRequest {
+                origin: origin.clone(),
+                status: PairingState::Pending,
+                expires_at,
+            },
+        );
+    }
+
+    let _ = state.events_tx.send(WsEvent::PairingRequested(
+        PairingRequestedEvent {
+            kind: "pairing_requested".to_string(),
+            request_id: request_id.clone(),
+            code: code.clone(),
+            client_name,
+        },
+    ));
+
+    with_extension_cors(
+        (StatusCode::OK, Json(PairRequestResponse { request_id, code })).into_response(),
+        &origin,
+    )
+}
+
+async fn pairing_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    let Some(origin) = extract_extension_origin(&headers) else {
+        return api_error(StatusCode::FORBIDDEN, "extension Origin required");
+    };
+
+    let now = Instant::now();
+    let outcome = {
+        let mut guard = state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_expired_pairings(&mut guard.pairings, now);
+        match guard.pairings.get(&request_id) {
+            None => Ok(PairStatusResponse {
+                status: "expired".to_string(),
+                token: None,
+            }),
+            Some(entry) if entry.origin != origin => Err(StatusCode::FORBIDDEN),
+            Some(entry) => match entry.status {
+                PairingState::Pending => Ok(PairStatusResponse {
+                    status: "pending".to_string(),
+                    token: None,
+                }),
+                PairingState::Denied => {
+                    guard.pairings.remove(&request_id);
+                    Ok(PairStatusResponse {
+                        status: "denied".to_string(),
+                        token: None,
+                    })
+                }
+                PairingState::Approved => {
+                    // Once-only token delivery: consume immediately.
+                    guard.pairings.remove(&request_id);
+                    Ok(PairStatusResponse {
+                        status: "approved".to_string(),
+                        token: Some((*state.token).clone()),
+                    })
+                }
+            },
+        }
+    };
+
+    match outcome {
+        Ok(resp) => with_extension_cors((StatusCode::OK, Json(resp)).into_response(), &origin),
+        Err(status) => api_error(status, "origin mismatch for pairing request"),
+    }
+}
+
+async fn approve_pairing(
+    State(state): State<AppState>,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    resolve_pairing(&state, request_id, PairingState::Approved, "approved")
+}
+
+async fn deny_pairing(
+    State(state): State<AppState>,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    resolve_pairing(&state, request_id, PairingState::Denied, "denied")
+}
+
+fn resolve_pairing(
+    state: &AppState,
+    request_id: String,
+    target_state: PairingState,
+    status_label: &str,
+) -> Response {
+    let now = Instant::now();
+    let mut guard = state
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_expired_pairings(&mut guard.pairings, now);
+
+    let Some(entry) = guard.pairings.get_mut(&request_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "pairing request not found or expired",
+        );
+    };
+    if entry.status != PairingState::Pending {
+        return api_error(StatusCode::CONFLICT, "pairing request already resolved");
+    }
+    entry.status = target_state;
+
+    (
+        StatusCode::OK,
+        Json(PairDecisionResponse {
+            request_id,
+            status: status_label.to_string(),
+        }),
+    )
+        .into_response()
 }
 
 fn register_active_download(
@@ -800,7 +1115,7 @@ fn register_active_download(
             None
         };
 
-        let _ = watcher_state.events_tx.send(ProgressFrame {
+        let _ = watcher_state.events_tx.send(WsEvent::Progress(ProgressFrame {
             download_id: id,
             status: status_to_str(status).to_string(),
             downloaded_bytes: progress.downloaded_bytes,
@@ -808,24 +1123,29 @@ fn register_active_download(
             total_speed_bps,
             eta_seconds,
             segments: progress.segments,
-        });
+        }));
 
         let _ = done_tx.send(true);
     });
 }
 
 fn emit_progress_tick(state: &AppState) {
-    if state.events_tx.receiver_count() == 0 {
-        return;
-    }
+    let has_subscribers = state.events_tx.receiver_count() > 0;
 
     let frames: Vec<ProgressFrame> = {
         let mut guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.active.is_empty() {
+            return;
+        }
         let now = Instant::now();
-        let mut out = Vec::with_capacity(guard.active.len());
+        let mut out = if has_subscribers {
+            Vec::with_capacity(guard.active.len())
+        } else {
+            Vec::new()
+        };
 
         for (id, entry) in guard.active.iter_mut() {
             let progress = entry.handle.progress();
@@ -841,23 +1161,26 @@ fn emit_progress_tick(state: &AppState) {
             entry.last_sample = now;
             entry.last_speed_bps = speed_bps;
 
-            let eta_seconds = compute_eta(progress.downloaded_bytes, progress.total_bytes, speed_bps);
+            if has_subscribers {
+                let eta_seconds =
+                    compute_eta(progress.downloaded_bytes, progress.total_bytes, speed_bps);
 
-            out.push(ProgressFrame {
-                download_id: id.clone(),
-                status: status_to_str(progress.status).to_string(),
-                downloaded_bytes: progress.downloaded_bytes,
-                total_bytes: progress.total_bytes,
-                total_speed_bps: speed_bps,
-                eta_seconds,
-                segments: progress.segments,
-            });
+                out.push(ProgressFrame {
+                    download_id: id.clone(),
+                    status: status_to_str(progress.status).to_string(),
+                    downloaded_bytes: progress.downloaded_bytes,
+                    total_bytes: progress.total_bytes,
+                    total_speed_bps: speed_bps,
+                    eta_seconds,
+                    segments: progress.segments,
+                });
+            }
         }
         out
     };
 
     for frame in frames {
-        let _ = state.events_tx.send(frame);
+        let _ = state.events_tx.send(WsEvent::Progress(frame));
     }
 }
 
@@ -887,20 +1210,27 @@ fn build_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
 ) -> DownloadItem {
-    let category = {
+    let (category, speed_bps) = {
         let guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.meta.get(&record.id).and_then(|m| m.category.clone())
+        let category = guard.meta.get(&record.id).and_then(|m| m.category.clone());
+        let speed_bps = guard
+            .active
+            .get(&record.id)
+            .map(|a| a.last_speed_bps)
+            .unwrap_or(0);
+        (category, speed_bps)
     };
-    merge_download_item(record, live, category)
+    merge_download_item(record, live, category, speed_bps)
 }
 
 fn merge_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
     category: Option<String>,
+    speed_bps: u64,
 ) -> DownloadItem {
     match live {
         Some(progress) => DownloadItem {
@@ -912,6 +1242,7 @@ fn merge_download_item(
             status: progress.status,
             downloaded_bytes: progress.downloaded_bytes,
             total_bytes: progress.total_bytes.or(record.total_size),
+            speed_bps,
             active_workers: progress.active_workers,
             segments: if progress.segments.is_empty() {
                 record.segments
@@ -936,6 +1267,7 @@ fn merge_download_item(
                 status: record.status,
                 downloaded_bytes,
                 total_bytes: record.total_size,
+                speed_bps: 0,
                 active_workers: 0,
                 segments: record.segments,
             }

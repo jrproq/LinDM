@@ -22,9 +22,10 @@ use lindm_core::{
     DownloadRequest, DownloadStatus, PersistedStatus, Settings, TlsBackend, PROTOCOL_VERSION,
 };
 use lindm_daemon::{
-    is_autostart_enabled_at, load_or_create_token, set_autostart_at, start_server, CancelResponse,
-    CreateDownloadRequest, DaemonError, DaemonRuntime, DownloadItem, HealthResponse,
-    ProgressFrame, ServerConfig, AUTH_TOKEN_FILENAME,
+    is_autostart_enabled_at, load_or_create_token, set_autostart_at, start_server,
+    start_server_with_pairing_ttl, CancelResponse, CreateDownloadRequest, DaemonError,
+    DaemonRuntime, DownloadItem, HealthResponse, PairRequestBody, PairRequestResponse,
+    PairStatusResponse, PairingRequestedEvent, ProgressFrame, ServerConfig, AUTH_TOKEN_FILENAME,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -700,5 +701,221 @@ async fn daemon_binary_starts_and_serves_health_endpoint() -> anyhow::Result<()>
     assert_eq!(health.version, "0.1.0");
     assert!(config_dir.join(AUTH_TOKEN_FILENAME).exists());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    // Missing Origin and non-extension web origins must be rejected with 403.
+    let no_origin = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .send()
+        .await?;
+    assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+
+    for bad_origin in [
+        "https://evil.example.com",
+        "http://127.0.0.1:47291",
+        "chrome-extension://",
+        "null",
+    ] {
+        let resp = client
+            .post(format!("{base}/api/v1/pair/request"))
+            .header("Origin", bad_origin)
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for Origin={bad_origin}"
+        );
+    }
+
+    // Subscribe authenticated UI WebSocket to observe PairingRequested event.
+    let mut ws_req = format!("ws://{}/api/v1/events", daemon.addr).into_client_request()?;
+    ws_req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", daemon.token))?,
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req).await?;
+
+    let ext_origin = "chrome-extension://abcdefghijklmnop";
+    let pair_resp = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", ext_origin)
+        .json(&PairRequestBody {
+            client_name: Some("Chrome Extension".to_string()),
+        })
+        .send()
+        .await?;
+    assert_eq!(pair_resp.status(), StatusCode::OK);
+    let created: PairRequestResponse = pair_resp.json().await?;
+    assert!(!created.request_id.is_empty());
+    assert_eq!(created.code.len(), 6);
+    assert!(created.code.chars().all(|c| c.is_ascii_digit()));
+
+    // Verify PairingRequested broadcast over /api/v1/events.
+    let ws_msg = tokio::time::timeout(Duration::from_secs(3), ws_stream.next()).await?;
+    let Some(Ok(WsMessage::Text(text))) = ws_msg else {
+        anyhow::bail!("expected PairingRequested WS text message");
+    };
+    let event: PairingRequestedEvent = serde_json::from_str(&text)?;
+    assert_eq!(event.kind, "pairing_requested");
+    assert_eq!(event.request_id, created.request_id);
+    assert_eq!(event.code, created.code);
+    assert_eq!(event.client_name, "Chrome Extension");
+
+    // Polling from a web origin or a different extension origin must fail with 403.
+    let web_poll = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await?;
+    assert_eq!(web_poll.status(), StatusCode::FORBIDDEN);
+
+    let other_ext_poll = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", "moz-extension://different-extension-id")
+        .send()
+        .await?;
+    assert_eq!(other_ext_poll.status(), StatusCode::FORBIDDEN);
+
+    // Same origin poll returns pending before approval.
+    let pending: PairStatusResponse = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pending.status, "pending");
+    assert!(pending.token.is_none());
+
+    // Approve endpoint requires valid Bearer auth.
+    let unauth_approve = client
+        .post(format!("{base}/api/v1/pair/approve/{}", created.request_id))
+        .send()
+        .await?;
+    assert_eq!(unauth_approve.status(), StatusCode::UNAUTHORIZED);
+
+    let approve_resp = client
+        .post(format!("{base}/api/v1/pair/approve/{}", created.request_id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    // First poll after approval returns token exactly once.
+    let approved: PairStatusResponse = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(approved.status, "approved");
+    assert_eq!(approved.token.as_deref(), Some(daemon.token.as_str()));
+
+    // Second poll must not re-deliver the token (once-only consumption).
+    let second: PairStatusResponse = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(second.status, "expired");
+    assert!(second.token.is_none());
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_pairing_denies_and_expires_cleanly() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let daemon =
+        start_server_with_pairing_ttl(test_server_config(&temp, 0), Duration::from_millis(150))
+            .await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+    let ext_origin = "moz-extension://12345678-1234-1234-1234-123456789abc";
+
+    // Flow 1: Authenticated deny
+    let denied_req: PairRequestResponse = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let unauth_deny = client
+        .post(format!("{base}/api/v1/pair/deny/{}", denied_req.request_id))
+        .send()
+        .await?;
+    assert_eq!(unauth_deny.status(), StatusCode::UNAUTHORIZED);
+
+    let deny_resp = client
+        .post(format!("{base}/api/v1/pair/deny/{}", denied_req.request_id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(deny_resp.status(), StatusCode::OK);
+
+    let denied_status: PairStatusResponse = client
+        .get(format!(
+            "{base}/api/v1/pair/status/{}",
+            denied_req.request_id
+        ))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(denied_status.status, "denied");
+    assert!(denied_status.token.is_none());
+
+    // Flow 2: TTL expiry
+    let expiring_req: PairRequestResponse = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    let expired_status: PairStatusResponse = client
+        .get(format!(
+            "{base}/api/v1/pair/status/{}",
+            expiring_req.request_id
+        ))
+        .header("Origin", ext_origin)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(expired_status.status, "expired");
+    assert!(expired_status.token.is_none());
+
+    let late_approve = client
+        .post(format!(
+            "{base}/api/v1/pair/approve/{}",
+            expiring_req.request_id
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(late_approve.status(), StatusCode::NOT_FOUND);
+
+    daemon.shutdown().await?;
     Ok(())
 }

@@ -138,6 +138,23 @@ pub struct ProgressFrame {
     pub segments: Vec<SegmentSnapshot>,
 }
 
+/// Incoming browser pairing request pushed over `WS /api/v1/events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRequest {
+    pub request_id: String,
+    pub code: String,
+    pub client_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsPairingEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    request_id: String,
+    code: String,
+    client_name: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct ErrorBody {
     error: String,
@@ -151,6 +168,7 @@ pub enum DaemonEvent {
     DownloadsLoaded(Vec<DownloadItem>),
     Progress(ProgressFrame),
     SettingsLoaded(Settings),
+    PairingRequested(PairingRequest),
 }
 
 /// Authenticated HTTP + WebSocket client for `lindm-daemon`.
@@ -189,6 +207,11 @@ impl DaemonClient {
     /// Returns the configured daemon endpoint.
     pub fn endpoint(&self) -> &DaemonEndpoint {
         &self.endpoint
+    }
+
+    /// Returns the daemon Bearer token currently held by this client.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// Queries `GET /health`.
@@ -299,6 +322,37 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
+    /// Calls `POST /api/v1/pair/approve/:request_id`.
+    pub async fn approve_pairing(&self, request_id: &str) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/api/v1/pair/approve/{request_id}",
+            self.endpoint.base_url()
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let _: serde_json::Value = parse_json_response(resp).await?;
+        Ok(())
+    }
+
+    /// Calls `POST /api/v1/pair/deny/:request_id`.
+    pub async fn deny_pairing(&self, request_id: &str) -> anyhow::Result<()> {
+        let url = format!("{}/api/v1/pair/deny/{request_id}", self.endpoint.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let _: serde_json::Value = parse_json_response(resp).await?;
+        Ok(())
+    }
+
     /// Runs a reconnecting WebSocket subscriber for `WS /api/v1/events`.
     pub async fn run_events_loop(self, tx: mpsc::UnboundedSender<DaemonEvent>) {
         let mut client = self;
@@ -361,6 +415,18 @@ impl DaemonClient {
                 Ok(WsMessage::Text(text)) => {
                     if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
                         if tx.send(DaemonEvent::Progress(frame)).is_err() {
+                            break;
+                        }
+                    } else if let Ok(ev) = serde_json::from_str::<WsPairingEnvelope>(&text) {
+                        if ev.kind == "pairing_requested"
+                            && tx
+                                .send(DaemonEvent::PairingRequested(PairingRequest {
+                                    request_id: ev.request_id,
+                                    code: ev.code,
+                                    client_name: ev.client_name,
+                                }))
+                                .is_err()
+                        {
                             break;
                         }
                     }

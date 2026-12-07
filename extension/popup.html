@@ -11,13 +11,24 @@
       <div class="header-bar">
         <h1 class="brand-title">LinDM</h1>
         <div class="header-actions">
-          <button id="refresh-btn" class="btn" type="button">Refresh</button>
-          <button id="open-options-btn" class="btn" type="button">Options</button>
+          <button id="refresh-btn" class="btn btn-compact" type="button">Refresh</button>
+          <button id="open-options-btn" class="btn btn-compact" type="button">Options</button>
         </div>
       </div>
     </header>
 
     <main class="popup-main">
+      <section id="pair-panel" class="panel pair-panel hidden" aria-label="Browser pairing">
+        <button id="pair-btn" class="btn btn-primary btn-block" type="button">
+          Connect to LinDM
+        </button>
+        <div id="pair-pending" class="pair-pending hidden" role="status" aria-live="polite">
+          <p class="pair-hint">Approve this code in the LinDM window:</p>
+          <p id="pair-code" class="pair-code mono">000000</p>
+          <p id="pair-status-note" class="pair-sub">Waiting for approval...</p>
+        </div>
+      </section>
+
       <section class="panel" aria-label="Daemon status and interception">
         <div class="status-row">
           <span id="daemon-status" class="status-indicator" data-state="checking" role="status" aria-live="polite">
@@ -33,6 +44,15 @@
       </section>
 
       <div id="error-banner" class="alert-banner hidden" role="alert"></div>
+
+      <section id="downloads-panel" class="panel hidden" aria-labelledby="downloads-heading">
+        <div class="section-head">
+          <h2 id="downloads-heading" class="section-title">Active downloads</h2>
+          <span id="downloads-count" class="section-meta mono">0 active</span>
+        </div>
+        <p id="downloads-empty" class="state-note">No active downloads.</p>
+        <ul id="downloads-list" class="dl-list hidden"></ul>
+      </section>
 
       <section class="panel" aria-labelledby="media-heading">
         <div class="section-head">

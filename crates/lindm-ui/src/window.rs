@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use crate::client::{
     format_bytes, format_eta, format_speed, format_status_label, segment_fraction,
     CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
-    DownloadTableModel, DownloadView,
+    DownloadTableModel, DownloadView, PairingRequest,
 };
 use crate::settings_dialog::open_settings_dialog;
 use crate::tray::{
@@ -62,6 +62,17 @@ const COMPACT_CSS: &str = r#"
     padding: 4px 10px;
     border-top: 1px solid @borders;
     font-size: 0.85em;
+}
+.lindm-pair-bar {
+    padding: 8px 12px;
+    border-bottom: 1px solid @borders;
+    background-color: alpha(@accent_bg_color, 0.12);
+}
+.lindm-pair-code {
+    font-family: monospace;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.08em;
 }
 "#;
 
@@ -190,6 +201,14 @@ struct UiController {
     segment_box: GtkBox,
     segment_rows: RefCell<Vec<SegmentRowWidgets>>,
 
+    // Pairing confirmation bar
+    pair_revealer: Revealer,
+    pair_label: Label,
+    pair_code_label: Label,
+    pair_approve_btn: Button,
+    pair_deny_btn: Button,
+    pending_pairing_id: RefCell<Option<String>>,
+
     // Footer status bar
     status_label: Label,
     connection_label: Label,
@@ -235,6 +254,36 @@ impl UiController {
         window.set_titlebar(Some(&header));
 
         let root = GtkBox::new(Orientation::Vertical, 0);
+
+        // Browser pairing confirmation bar (revealed on PairingRequested WS event)
+        let pair_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideDown)
+            .transition_duration(150)
+            .reveal_child(false)
+            .build();
+
+        let pair_bar = GtkBox::new(Orientation::Horizontal, 10);
+        pair_bar.add_css_class("lindm-pair-bar");
+
+        let pair_label = Label::new(None);
+        pair_label.set_halign(Align::Start);
+        pair_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+        let pair_code_label = Label::new(None);
+        pair_code_label.add_css_class("lindm-pair-code");
+        pair_code_label.set_hexpand(true);
+        pair_code_label.set_halign(Align::Start);
+
+        let pair_deny_btn = Button::with_label("Deny");
+        let pair_approve_btn = Button::with_label("Approve");
+        pair_approve_btn.add_css_class("suggested-action");
+
+        pair_bar.append(&pair_label);
+        pair_bar.append(&pair_code_label);
+        pair_bar.append(&pair_deny_btn);
+        pair_bar.append(&pair_approve_btn);
+        pair_revealer.set_child(Some(&pair_bar));
+        root.append(&pair_revealer);
 
         // Compact table header
         let cols = ColumnGroups::new();
@@ -350,6 +399,12 @@ impl UiController {
             drawer_subtitle,
             segment_box,
             segment_rows: RefCell::new(Vec::new()),
+            pair_revealer,
+            pair_label,
+            pair_code_label,
+            pair_approve_btn,
+            pair_deny_btn,
+            pending_pairing_id: RefCell::new(None),
             status_label,
             connection_label,
         });
@@ -431,6 +486,16 @@ impl UiController {
         {
             let ctrl = self.clone();
             self.settings_btn.connect_clicked(move |_| ctrl.open_settings());
+        }
+        {
+            let ctrl = self.clone();
+            self.pair_approve_btn
+                .connect_clicked(move |_| ctrl.respond_to_pairing(true));
+        }
+        {
+            let ctrl = self.clone();
+            self.pair_deny_btn
+                .connect_clicked(move |_| ctrl.respond_to_pairing(false));
         }
     }
 
@@ -568,7 +633,68 @@ impl UiController {
             DaemonEvent::SettingsLoaded(settings) => {
                 *self.settings.borrow_mut() = settings;
             }
+            DaemonEvent::PairingRequested(req) => {
+                self.show_pairing_request(req);
+            }
         }
+    }
+
+    fn show_pairing_request(&self, req: PairingRequest) {
+        *self.pending_pairing_id.borrow_mut() = Some(req.request_id);
+        self.pair_label
+            .set_text(&format!("Pair {} — Code:", req.client_name));
+        self.pair_code_label.set_text(&req.code);
+        self.pair_approve_btn.set_sensitive(true);
+        self.pair_deny_btn.set_sensitive(true);
+        self.pair_revealer.set_reveal_child(true);
+        self.status_label
+            .set_text(&format!("Pairing requested by {} (code {})", req.client_name, req.code));
+        self.window.present();
+    }
+
+    fn respond_to_pairing(self: &Rc<Self>, approve: bool) {
+        let Some(request_id) = self.pending_pairing_id.borrow_mut().take() else {
+            self.pair_revealer.set_reveal_child(false);
+            return;
+        };
+        let Some(client) = self.client.borrow().clone() else {
+            self.pair_revealer.set_reveal_child(false);
+            return;
+        };
+
+        self.pair_approve_btn.set_sensitive(false);
+        self.pair_deny_btn.set_sensitive(false);
+
+        let ctrl = self.clone();
+        let rt = self.rt.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move {
+                    if approve {
+                        client.approve_pairing(&request_id).await
+                    } else {
+                        client.deny_pairing(&request_id).await
+                    }
+                })
+                .await;
+
+            ctrl.pair_revealer.set_reveal_child(false);
+            match res {
+                Ok(Ok(())) => {
+                    ctrl.status_label.set_text(if approve {
+                        "Browser extension paired"
+                    } else {
+                        "Pairing request denied"
+                    });
+                }
+                Ok(Err(err)) => ctrl
+                    .status_label
+                    .set_text(&format!("Pairing update failed: {err}")),
+                Err(err) => ctrl
+                    .status_label
+                    .set_text(&format!("Pairing task failed: {err}")),
+            }
+        });
     }
 
     fn refresh_downloads_async(self: &Rc<Self>) {

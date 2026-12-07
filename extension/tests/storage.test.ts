@@ -3,11 +3,15 @@ import { describe, test } from "node:test";
 
 import {
   BackgroundDependencies,
+  CONTEXT_MENU_ID,
+  handleContextMenuClick,
   handleDownloadCreated,
   handleExtensionMessage,
   handleHeadersReceived,
   handleInstalled,
   handlePingDaemon,
+  handlePollPairing,
+  handleStartPairing,
   handleTabCleared,
   PopupStateSnapshot,
 } from "../src/background.js";
@@ -15,6 +19,7 @@ import type { BrowserCookie, FetchLike } from "../src/messaging.js";
 import {
   DEFAULT_DAEMON_PORT,
   ExtensionStorageBackend,
+  loadSettings,
   normalizeExtensions,
   saveSettings,
   StorageAreaLike,
@@ -342,5 +347,140 @@ describe("Passive media sniffer and popup actions", () => {
     });
     const session = await handlePingDaemon(rt.deps);
     assert.equal(session.daemonReachable, false);
+  });
+});
+
+describe("Pairing, context menu, and active downloads", () => {
+  test("pairs via request + poll and persists returned token into storage.local", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    let pollCount = 0;
+    const rt = createMockRuntime(storage, async (url, init) => {
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.1.0" });
+      }
+      if (url.endsWith("/api/v1/pair/request") && init?.method === "POST") {
+        return jsonResponse({ request_id: "req-1", code: "482910" });
+      }
+      if (url.endsWith("/api/v1/pair/status/req-1") && init?.method === "GET") {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return jsonResponse({ status: "pending" });
+        }
+        return jsonResponse({ status: "approved", token: "paired-token-xyz" });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+
+    await handleInstalled(rt.deps);
+    const started = await handleStartPairing(rt.deps);
+    assert.deepEqual(started, { ok: true, status: "pending", code: "482910", requestId: "req-1" });
+
+    const firstPoll = await handlePollPairing(rt.deps);
+    assert.deepEqual(firstPoll, { ok: true, status: "pending", code: "482910", requestId: "req-1" });
+
+    const secondPoll = await handlePollPairing(rt.deps);
+    assert.deepEqual(secondPoll, { ok: true, status: "approved" });
+
+    const saved = await loadSettings(storage);
+    assert.equal(saved.authToken, "paired-token-xyz");
+  });
+
+  test("context menu sends link or media URL with cookies and referer directly to daemon", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const pdfUrl = "https://docs.example.org/manual.pdf";
+    const rt = createMockRuntime(
+      storage,
+      async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.1.0" });
+        }
+        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+          return jsonResponse({ id: "dl-pdf", url: pdfUrl, filename: "manual.pdf", status: "downloading" }, 201);
+        }
+        return jsonResponse({ error: "unexpected" }, 500);
+      },
+      { [pdfUrl]: [{ name: "auth", value: "tok1" }] }
+    );
+
+    await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: false, // Context menu must work even when automatic interception is paused.
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "paired-token-xyz",
+      extensions: ["zip"],
+      minSizeBytes: 1024 * 1024,
+    });
+
+    const res = await handleContextMenuClick(rt.deps, {
+      menuItemId: CONTEXT_MENU_ID,
+      linkUrl: pdfUrl,
+      pageUrl: "https://docs.example.org/index.html",
+    });
+
+    assert.ok(res && res.ok);
+    const postReq = rt.requests.find((r) => r.url.endsWith("/api/v1/downloads"));
+    assert.ok(postReq);
+    const parsed = JSON.parse(String(postReq.init?.body)) as Record<string, unknown>;
+    assert.equal(parsed["url"], pdfUrl);
+    assert.equal(parsed["cookies"], "auth=tok1");
+    assert.equal(parsed["referer"], "https://docs.example.org/index.html");
+    assert.equal(parsed["user_agent"], "LinDM-Test-Browser/1.0");
+  });
+
+  test("popup state caps active downloads to 5 and supports inline pause/resume", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const rt = createMockRuntime(storage, async (url, init) => {
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.1.0" });
+      }
+      if (url.endsWith("/api/v1/downloads") && init?.method === "GET") {
+        return jsonResponse([
+          { id: "done-1", url: "https://e.org/0", filename: "done.zip", status: "completed", downloaded_bytes: 100, total_bytes: 100, speed_bps: 0 },
+          { id: "p-1", url: "https://e.org/1", filename: "p1.iso", status: "paused", downloaded_bytes: 50, total_bytes: 100, speed_bps: 0 },
+          { id: "d-1", url: "https://e.org/2", filename: "d1.iso", status: "downloading", downloaded_bytes: 20, total_bytes: 100, speed_bps: 5000 },
+          { id: "d-2", url: "https://e.org/3", filename: "d2.iso", status: "downloading", downloaded_bytes: 30, total_bytes: 100, speed_bps: 6000 },
+          { id: "d-3", url: "https://e.org/4", filename: "d3.iso", status: "downloading", downloaded_bytes: 40, total_bytes: 100, speed_bps: 7000 },
+          { id: "d-4", url: "https://e.org/5", filename: "d4.iso", status: "downloading", downloaded_bytes: 50, total_bytes: 100, speed_bps: 8000 },
+          { id: "d-5", url: "https://e.org/6", filename: "d5.iso", status: "downloading", downloaded_bytes: 60, total_bytes: 100, speed_bps: 9000 },
+        ]);
+      }
+      if (url.endsWith("/api/v1/downloads/d-1/pause") && init?.method === "POST") {
+        return jsonResponse({ id: "d-1", url: "https://e.org/2", filename: "d1.iso", status: "paused" });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+
+    await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "valid-token",
+      extensions: ["iso"],
+      minSizeBytes: 0,
+    });
+
+    const snapshot = (await handleExtensionMessage(rt.deps, {
+      kind: "get_popup_state",
+      tabId: 7,
+    })) as PopupStateSnapshot;
+    assert.equal(snapshot.authValid, true);
+    assert.equal(snapshot.downloads.length, 5);
+    assert.equal(snapshot.downloads.every((d) => d.status === "downloading"), true);
+
+    const paused = await handleExtensionMessage(rt.deps, {
+      kind: "control_download",
+      id: "d-1",
+      action: "pause",
+    });
+    assert.ok("ok" in paused && paused.ok);
   });
 });

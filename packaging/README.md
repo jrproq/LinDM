@@ -9,7 +9,8 @@ This directory contains distribution assets for **Kali Linux** (Debian testing/r
 
 ## Contents
 
+- `lindm.service` — Canonical user `systemd` service unit installed to `/usr/lib/systemd/user/lindm.service`.
 - `desktop/lindm.desktop` — Freedesktop application entry installed to `/usr/share/applications/lindm.desktop`.
-- `systemd/lindm-daemon.service` — User `systemd` service unit installed to `/usr/lib/systemd/user/lindm-daemon.service`.
-- `native-messaging/chromium.json` — Native Messaging host manifest for Chromium / Chrome / Brave (`/etc/chromium/native-messaging-hosts/com.lindm.daemon.json` or `~/.config/chromium/NativeMessagingHosts/com.lindm.daemon.json`).
-- `native-messaging/firefox.json` — Native Messaging host manifest for Firefox (`/usr/lib/mozilla/native-messaging-hosts/com.lindm.daemon.json` or `~/.mozilla/native-messaging-hosts/com.lindm.daemon.json`).
+- `icons/hicolor/scalable/apps/lindm.svg` — Application icon installed to `/usr/share/icons/hicolor/scalable/apps/lindm.svg`.
+- `debian/postinst` — Post-install hook refreshing desktop/icon caches and printing extension setup paths.
+- `build-deb.sh` — Local `.deb` builder wrapping `cargo-deb` (with a `dpkg-deb` fallback).

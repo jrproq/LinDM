@@ -55,12 +55,19 @@ export interface ActiveHandoff {
   createdAtIso: string;
 }
 
+export interface PendingPairing {
+  requestId: string;
+  code: string;
+  expiresAtMs: number;
+}
+
 export interface SessionState {
   daemonReachable: boolean;
   daemonVersion: string | null;
   lastCheckedAtIso: string | null;
   lastError: string | null;
   activeHandoffs: ActiveHandoff[];
+  pendingPairing: PendingPairing | null;
 }
 
 export type MediaKind = "video" | "audio" | "hls";
@@ -95,6 +102,7 @@ export const DEFAULT_SESSION_STATE: SessionState = {
   lastCheckedAtIso: null,
   lastError: null,
   activeHandoffs: [],
+  pendingPairing: null,
 };
 
 export function normalizeExtensions(input: string | readonly string[]): string[] {
@@ -185,6 +193,18 @@ export async function loadSessionState(storage: ExtensionStorageBackend): Promis
         ? candidate.lastError
         : DEFAULT_SESSION_STATE.lastError,
     activeHandoffs: Array.isArray(candidate.activeHandoffs) ? [...candidate.activeHandoffs] : [],
+    pendingPairing:
+      candidate.pendingPairing &&
+      typeof candidate.pendingPairing === "object" &&
+      typeof candidate.pendingPairing.requestId === "string" &&
+      typeof candidate.pendingPairing.code === "string" &&
+      typeof candidate.pendingPairing.expiresAtMs === "number"
+        ? {
+            requestId: candidate.pendingPairing.requestId,
+            code: candidate.pendingPairing.code,
+            expiresAtMs: candidate.pendingPairing.expiresAtMs,
+          }
+        : null,
   };
 }
 

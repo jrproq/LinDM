@@ -1,9 +1,0 @@
-{
-  "name": "com.lindm.daemon",
-  "description": "lindm pure-Rust download manager native messaging host",
-  "path": "/usr/bin/lindm-daemon",
-  "type": "stdio",
-  "allowed_extensions": [
-    "lindm@example.org"
-  ]
-}

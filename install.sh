@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="jrproq/LinDM"
+API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+INSTALL_DIR="/tmp/lindm-install"
+
+require_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "error: required command '$1' not found in PATH" >&2
+        exit 1
+    fi
+}
+
+require_cmd curl
+require_cmd grep
+require_cmd sed
+require_cmd sha256sum
+require_cmd sudo
+require_cmd apt-get
+
+cleanup() {
+    rm -rf "$INSTALL_DIR"
+}
+trap cleanup EXIT
+
+rm -rf "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR"
+chmod 755 "$INSTALL_DIR"
+
+curl_args=(-sS -L -H "Accept: application/vnd.github+json" -H "User-Agent: LinDM-Installer")
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+    curl_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+fi
+
+echo "Fetching latest LinDM release from ${REPO}..."
+http_code="$(curl "${curl_args[@]}" -o "${INSTALL_DIR}/release.json" -w "%{http_code}" "$API_URL")"
+
+if [ "$http_code" = "404" ]; then
+    echo "error: no published GitHub release found for ${REPO} (HTTP 404)." >&2
+    echo "Maintainer: push a v* tag first (e.g. git tag v0.1.0 && git push origin v0.1.0) to trigger a release." >&2
+    exit 1
+fi
+
+if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+    echo "error: failed to query GitHub Releases API (HTTP ${http_code})." >&2
+    exit 1
+fi
+
+asset_urls="$(grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' "${INSTALL_DIR}/release.json" \
+    | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+
+deb_url="$(printf '%s\n' "$asset_urls" | grep -E '_amd64\.deb$' | head -n 1 || true)"
+sums_url="$(printf '%s\n' "$asset_urls" | grep -E '/SHA256SUMS\.txt$' | head -n 1 || true)"
+
+if [ -z "$deb_url" ]; then
+    echo "error: latest release for ${REPO} has no *_amd64.deb asset." >&2
+    echo "Maintainer: ensure a v* tag release completed successfully." >&2
+    exit 1
+fi
+
+if [ -z "$sums_url" ]; then
+    echo "error: latest release for ${REPO} is missing SHA256SUMS.txt." >&2
+    exit 1
+fi
+
+deb_file="$(basename "$deb_url")"
+deb_path="${INSTALL_DIR}/${deb_file}"
+sums_path="${INSTALL_DIR}/SHA256SUMS.txt"
+
+echo "Downloading ${deb_file}..."
+curl -fsSL -o "$deb_path" "$deb_url"
+curl -fsSL -o "$sums_path" "$sums_url"
+
+echo "Verifying SHA-256 checksum..."
+expected_line="$(grep -F "$deb_file" "$sums_path" | head -n 1 || true)"
+if [ -z "$expected_line" ]; then
+    echo "error: ${deb_file} not found in SHA256SUMS.txt." >&2
+    exit 1
+fi
+(cd "$INSTALL_DIR" && printf '%s\n' "$expected_line" | sha256sum -c -)
+
+chmod 644 "$deb_path"
+
+echo "Installing ${deb_file}..."
+sudo apt-get install -y "$deb_path"
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    echo "Enabling user service lindm.service..."
+    systemctl --user daemon-reload
+    systemctl --user enable --now lindm.service
+else
+    echo "Note: no active user D-Bus session detected; skipped enabling lindm.service."
+    echo "Run inside your desktop session: systemctl --user daemon-reload && systemctl --user enable --now lindm.service"
+fi
+
+cat <<'EOF'
+
+LinDM installed successfully.
+
+Next steps:
+  1. Chrome / Brave / Chromium / Edge:
+     Open chrome://extensions, enable Developer mode, click "Load unpacked", and select:
+       /usr/share/lindm/extensions/chrome/
+  2. Firefox:
+     Open about:debugging#/runtime/this-firefox, click "Load Temporary Add-on...", and select:
+       /usr/share/lindm/extensions/firefox/manifest.json
+  3. Pair the extension:
+     Open LinDM (lindm-ui), click the LinDM extension icon -> "Connect to LinDM",
+     then click "Approve" in LinDM.
+EOF

@@ -33,10 +33,26 @@ export interface DownloadItemResponse {
   url: string;
   filename: string;
   status: string;
+  downloaded_bytes?: number;
+  total_bytes?: number | null;
+  speed_bps?: number;
 }
 
 export type DaemonPostResult =
   | { ok: true; item: DownloadItemResponse }
+  | { ok: false; status: number; error: string };
+
+export type DaemonListResult =
+  | { ok: true; items: DownloadItemResponse[] }
+  | { ok: false; status: number; error: string };
+
+export type PairRequestResult =
+  | { ok: true; request_id: string; code: string }
+  | { ok: false; status: number; error: string };
+
+export type PairStatusResult =
+  | { ok: true; status: "pending" | "denied" | "expired" }
+  | { ok: true; status: "approved"; token: string }
   | { ok: false; status: number; error: string };
 
 export type ExtensionMessage =
@@ -44,6 +60,9 @@ export type ExtensionMessage =
   | { kind: "set_enabled"; enabled: boolean }
   | { kind: "ping_daemon" }
   | { kind: "download_media"; url: string; filename?: string; referer?: string }
+  | { kind: "start_pairing" }
+  | { kind: "poll_pairing" }
+  | { kind: "control_download"; id: string; action: "pause" | "resume" }
   | { kind: "get_settings" }
   | { kind: "save_settings"; settings: PersistedSettings };
 
@@ -327,5 +346,136 @@ export async function postDaemonDownload(
   } catch (err) {
     const message = err instanceof Error ? err.message : "Network error";
     return { ok: false, status: 0, error: message };
+  }
+}
+
+async function readErrorMessage(response: Response): Promise<string> {
+  let message = `HTTP ${response.status}`;
+  try {
+    const errBody = (await response.json()) as { error?: string };
+    if (typeof errBody.error === "string" && errBody.error.trim().length > 0) {
+      message = errBody.error.trim();
+    }
+  } catch {
+    // Keep HTTP status fallback when response body is not JSON.
+  }
+  return message;
+}
+
+export async function fetchDaemonDownloads(
+  fetchFn: FetchLike,
+  port: number,
+  authToken: string,
+  timeoutMs: number = ENQUEUE_TIMEOUT_MS
+): Promise<DaemonListResult> {
+  const headers: Record<string, string> = {};
+  const trimmedToken = authToken.trim();
+  if (trimmedToken.length > 0) {
+    headers["Authorization"] = `Bearer ${trimmedToken}`;
+  }
+  try {
+    const response = await fetchWithTimeout(
+      fetchFn,
+      `${daemonBaseUrl(port)}/api/v1/downloads`,
+      { method: "GET", headers },
+      timeoutMs
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: await readErrorMessage(response) };
+    }
+    const items = (await response.json()) as DownloadItemResponse[];
+    return { ok: true, items: Array.isArray(items) ? items : [] };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
+  }
+}
+
+export async function controlDaemonDownload(
+  fetchFn: FetchLike,
+  port: number,
+  authToken: string,
+  id: string,
+  action: "pause" | "resume",
+  timeoutMs: number = ENQUEUE_TIMEOUT_MS
+): Promise<DaemonPostResult> {
+  const headers: Record<string, string> = {};
+  const trimmedToken = authToken.trim();
+  if (trimmedToken.length > 0) {
+    headers["Authorization"] = `Bearer ${trimmedToken}`;
+  }
+  try {
+    const response = await fetchWithTimeout(
+      fetchFn,
+      `${daemonBaseUrl(port)}/api/v1/downloads/${encodeURIComponent(id)}/${action}`,
+      { method: "POST", headers },
+      timeoutMs
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: await readErrorMessage(response) };
+    }
+    const item = (await response.json()) as DownloadItemResponse;
+    return { ok: true, item };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
+  }
+}
+
+export async function requestDaemonPairing(
+  fetchFn: FetchLike,
+  port: number,
+  clientName?: string,
+  timeoutMs: number = ENQUEUE_TIMEOUT_MS
+): Promise<PairRequestResult> {
+  try {
+    const response = await fetchWithTimeout(
+      fetchFn,
+      `${daemonBaseUrl(port)}/api/v1/pair/request`,
+      {
+        method: "POST",
+        mode: "cors",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(clientName ? { client_name: clientName } : {}),
+      },
+      timeoutMs
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: await readErrorMessage(response) };
+    }
+    const body = (await response.json()) as { request_id?: string; code?: string };
+    if (typeof body.request_id !== "string" || typeof body.code !== "string") {
+      return { ok: false, status: response.status, error: "Invalid pairing response." };
+    }
+    return { ok: true, request_id: body.request_id, code: body.code };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
+  }
+}
+
+export async function pollDaemonPairingStatus(
+  fetchFn: FetchLike,
+  port: number,
+  requestId: string,
+  timeoutMs: number = ENQUEUE_TIMEOUT_MS
+): Promise<PairStatusResult> {
+  try {
+    const response = await fetchWithTimeout(
+      fetchFn,
+      `${daemonBaseUrl(port)}/api/v1/pair/status/${encodeURIComponent(requestId)}`,
+      { method: "GET", mode: "cors" },
+      timeoutMs
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: await readErrorMessage(response) };
+    }
+    const body = (await response.json()) as { status?: string; token?: string };
+    if (body.status === "approved" && typeof body.token === "string" && body.token.length > 0) {
+      return { ok: true, status: "approved", token: body.token };
+    }
+    if (body.status === "pending" || body.status === "denied" || body.status === "expired") {
+      return { ok: true, status: body.status };
+    }
+    return { ok: false, status: response.status, error: "Invalid pairing status response." };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
   }
 }

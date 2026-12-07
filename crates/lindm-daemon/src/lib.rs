@@ -19,8 +19,10 @@ pub use autostart::{
     AUTOSTART_FILENAME,
 };
 pub use server::{
-    start_server, CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse,
-    ProgressFrame, RunningDaemon, ServerConfig, DEFAULT_PORT, PROGRESS_INTERVAL,
+    start_server, start_server_with_pairing_ttl, CancelResponse, CreateDownloadRequest,
+    DownloadItem, HealthResponse, PairDecisionResponse, PairRequestBody, PairRequestResponse,
+    PairStatusResponse, PairingRequestedEvent, ProgressFrame, RunningDaemon, ServerConfig,
+    DEFAULT_PORT, PAIRING_TTL, PROGRESS_INTERVAL,
 };
 
 /// Structured domain errors for `lindm-daemon`.

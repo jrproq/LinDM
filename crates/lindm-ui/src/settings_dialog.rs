@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label, ListBox,
@@ -46,7 +47,7 @@ pub fn open_settings_dialog<F>(
     notebook.set_vexpand(true);
 
     // --- Tab 1: General ---
-    let general_ui = build_general_tab(&dialog, &initial.general);
+    let general_ui = build_general_tab(&dialog, &initial.general, client.token().to_string());
     notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
 
     // --- Tab 2: Proxy/Socks ---
@@ -229,7 +230,7 @@ impl GeneralTab {
     }
 }
 
-fn build_general_tab(parent: &Window, initial: &GeneralSettings) -> GeneralTab {
+fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: String) -> GeneralTab {
     let grid = make_form_grid();
 
     let max_connections = SpinButton::with_range(
@@ -267,6 +268,26 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings) -> GeneralTab {
     let show_completion_dialog = CheckButton::with_label("Show completion dialog when finished");
     let autostart = CheckButton::with_label("Start lindm-daemon automatically on login");
 
+    let token_row = GtkBox::new(Orientation::Horizontal, 8);
+    let copy_token_btn = Button::with_label("Copy Auth Token");
+    copy_token_btn.set_tooltip_text(Some(
+        "Manual fallback: copy daemon Bearer token for browser extension Options",
+    ));
+    let copy_feedback = Label::new(None);
+    copy_feedback.add_css_class("dim-label");
+    token_row.append(&copy_token_btn);
+    token_row.append(&copy_feedback);
+
+    let feedback_clone = copy_feedback.clone();
+    copy_token_btn.connect_clicked(move |_| {
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&auth_token);
+            feedback_clone.set_text("Copied to clipboard");
+        } else {
+            feedback_clone.set_text("Clipboard unavailable");
+        }
+    });
+
     attach_row(&grid, 0, "Max connections:", &max_connections);
     attach_row(&grid, 1, "Connection spawn:", &spawn_mode);
     attach_row(&grid, 2, "Speed limit (KB/s):", &bandwidth_limit);
@@ -278,6 +299,7 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings) -> GeneralTab {
     grid.attach(&preserve_server_mtime, 1, 8, 1, 1);
     grid.attach(&show_completion_dialog, 1, 9, 1, 1);
     grid.attach(&autostart, 1, 10, 1, 1);
+    attach_row(&grid, 11, "Browser extension:", &token_row);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)

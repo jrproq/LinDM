@@ -1,9 +1,13 @@
 import {
   basenameFromPath,
   BrowserCookie,
+  controlDaemonDownload,
   CreateDownloadRequest,
   DaemonPostResult,
   detectMediaFromResponse,
+  DownloadItemResponse,
+  ExtensionMessage,
+  fetchDaemonDownloads,
   FetchLike,
   filenameFromUrl,
   formatCookieHeader,
@@ -13,8 +17,9 @@ import {
   isSupportedDownloadUrl,
   matchesExtensionWhitelist,
   pingDaemonHealth,
+  pollDaemonPairingStatus,
   postDaemonDownload,
-  ExtensionMessage,
+  requestDaemonPairing,
 } from "./messaging.js";
 import {
   addTabMedia,
@@ -74,7 +79,22 @@ export interface PopupStateSnapshot {
   session: SessionState;
   tabId: number | null;
   media: DetectedMediaItem[];
+  downloads: DownloadItemResponse[];
+  authValid: boolean;
 }
+
+export interface ContextMenuClickInfo {
+  menuItemId: string | number;
+  linkUrl?: string;
+  srcUrl?: string;
+  pageUrl?: string;
+  frameUrl?: string;
+}
+
+export type PairingPollOutcome =
+  | { ok: true; status: "pending"; code: string; requestId: string }
+  | { ok: true; status: "approved" | "denied" | "expired" }
+  | { ok: false; error: string };
 
 export type InterceptionResult =
   | { intercepted: false; reason: "disabled" | "unsupported_url" | "below_min_size" | "extension_filtered" | "daemon_offline" }
@@ -83,10 +103,18 @@ export type InterceptionResult =
 export type ExtensionMessageResponse =
   | PopupStateSnapshot
   | PersistedSettings
+  | PairingPollOutcome
   | { ok: true; downloadId: string }
+  | { ok: true; item: DownloadItemResponse }
   | { ok: false; error: string };
 
+export const CONTEXT_MENU_ID = "lindm-download-target";
 const BADGE_BG_COLOR = "#1D4ED8";
+const PAIRING_TTL_MS = 120_000;
+const PAIRING_POLL_INTERVAL_MS = 1_000;
+const MAX_POPUP_DOWNLOADS = 5;
+
+let activePairingPollTimer: ReturnType<typeof setTimeout> | null = null;
 
 export async function handleInstalled(deps: BackgroundDependencies): Promise<void> {
   const existing = await loadSettings(deps.storage);
@@ -165,12 +193,163 @@ async function submitToDaemon(
     const session = await loadSessionState(deps.storage);
     const errorMessage =
       result.status === 401
-        ? "Daemon rejected token (HTTP 401). Paste ~/.config/lindm/auth.token in Options."
+        ? "Daemon rejected token (HTTP 401). Click Connect to LinDM in the popup."
         : `Daemon handoff failed: ${result.error}`;
     await saveSessionState(deps.storage, { ...session, lastError: errorMessage });
   }
 
   return result;
+}
+
+export async function handleContextMenuClick(
+  deps: BackgroundDependencies,
+  info: ContextMenuClickInfo
+): Promise<DaemonPostResult | null> {
+  if (info.menuItemId !== CONTEXT_MENU_ID) {
+    return null;
+  }
+  const targetUrl = info.linkUrl ?? info.srcUrl;
+  if (!targetUrl || !isSupportedDownloadUrl(targetUrl)) {
+    return null;
+  }
+
+  const settings = await loadSettings(deps.storage);
+  const session = await handlePingDaemon(deps);
+  if (!session.daemonReachable) {
+    await saveSessionState(deps.storage, {
+      ...session,
+      lastError: `LinDM daemon offline on 127.0.0.1:${settings.daemonPort}.`,
+    });
+    return { ok: false, status: 0, error: "Daemon offline" };
+  }
+
+  const referer = info.pageUrl ?? info.frameUrl;
+  return submitToDaemon(deps, settings, {
+    url: targetUrl,
+    ...(referer ? { referer } : {}),
+  });
+}
+
+function defaultClientName(): string {
+  return typeof __LINDM_TARGET__ !== "undefined" && __LINDM_TARGET__ === "firefox"
+    ? "Firefox Extension"
+    : "Chrome Extension";
+}
+
+export async function handleStartPairing(deps: BackgroundDependencies): Promise<PairingPollOutcome> {
+  const settings = await loadSettings(deps.storage);
+  const session = await handlePingDaemon(deps);
+  if (!session.daemonReachable) {
+    return { ok: false, error: `LinDM daemon offline on 127.0.0.1:${settings.daemonPort}.` };
+  }
+
+  const res = await requestDaemonPairing(deps.fetchFn, settings.daemonPort, defaultClientName());
+  if (!res.ok) {
+    return { ok: false, error: res.error };
+  }
+
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+  await saveSessionState(deps.storage, {
+    ...session,
+    lastError: null,
+    pendingPairing: {
+      requestId: res.request_id,
+      code: res.code,
+      expiresAtMs: nowMs + PAIRING_TTL_MS,
+    },
+  });
+
+  return { ok: true, status: "pending", code: res.code, requestId: res.request_id };
+}
+
+export async function handlePollPairing(deps: BackgroundDependencies): Promise<PairingPollOutcome> {
+  const [settings, session] = await Promise.all([
+    loadSettings(deps.storage),
+    loadSessionState(deps.storage),
+  ]);
+  const pending = session.pendingPairing;
+  if (!pending) {
+    return { ok: true, status: "expired" };
+  }
+
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+  if (nowMs >= pending.expiresAtMs) {
+    await saveSessionState(deps.storage, { ...session, pendingPairing: null });
+    return { ok: true, status: "expired" };
+  }
+
+  const res = await pollDaemonPairingStatus(deps.fetchFn, settings.daemonPort, pending.requestId);
+  if (!res.ok) {
+    if (res.status === 403 || res.status === 404) {
+      await saveSessionState(deps.storage, { ...session, pendingPairing: null });
+    }
+    return { ok: false, error: res.error };
+  }
+
+  if (res.status === "approved") {
+    await saveSettings(deps.storage, { ...settings, authToken: res.token });
+    await saveSessionState(deps.storage, {
+      ...session,
+      lastError: null,
+      pendingPairing: null,
+    });
+    return { ok: true, status: "approved" };
+  }
+
+  if (res.status === "denied" || res.status === "expired") {
+    await saveSessionState(deps.storage, { ...session, pendingPairing: null });
+    return { ok: true, status: res.status };
+  }
+
+  return { ok: true, status: "pending", code: pending.code, requestId: pending.requestId };
+}
+
+function selectActiveDownloads(items: readonly DownloadItemResponse[]): DownloadItemResponse[] {
+  const active = items.filter((item) => item.status === "downloading" || item.status === "paused");
+  active.sort((a, b) => {
+    if (a.status === b.status) {
+      return 0;
+    }
+    return a.status === "downloading" ? -1 : 1;
+  });
+  return active.slice(0, MAX_POPUP_DOWNLOADS);
+}
+
+async function buildPopupSnapshot(
+  deps: BackgroundDependencies,
+  settings: PersistedSettings,
+  session: SessionState,
+  requestedTabId?: number
+): Promise<PopupStateSnapshot> {
+  const tabId =
+    typeof requestedTabId === "number"
+      ? requestedTabId
+      : deps.tabs
+        ? await deps.tabs.getActiveTabId()
+        : null;
+  const media = tabId !== null && tabId >= 0 ? await loadTabMedia(deps.storage, tabId) : [];
+
+  let downloads: DownloadItemResponse[] = [];
+  let authValid = settings.authToken.length > 0;
+
+  if (session.daemonReachable && settings.authToken.length > 0) {
+    const listRes = await fetchDaemonDownloads(deps.fetchFn, settings.daemonPort, settings.authToken);
+    if (listRes.ok) {
+      downloads = selectActiveDownloads(listRes.items);
+      authValid = true;
+    } else if (listRes.status === 401) {
+      authValid = false;
+    }
+  }
+
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+  let effectiveSession = session;
+  if (session.pendingPairing && nowMs >= session.pendingPairing.expiresAtMs) {
+    effectiveSession = { ...session, pendingPairing: null };
+    await saveSessionState(deps.storage, effectiveSession);
+  }
+
+  return { settings, session: effectiveSession, tabId, media, downloads, authValid };
 }
 
 export async function handleDownloadCreated(
@@ -269,31 +448,40 @@ export async function handleExtensionMessage(
         loadSettings(deps.storage),
         handlePingDaemon(deps),
       ]);
-      const tabId =
-        typeof message.tabId === "number"
-          ? message.tabId
-          : deps.tabs
-            ? await deps.tabs.getActiveTabId()
-            : null;
-      const media = tabId !== null && tabId >= 0 ? await loadTabMedia(deps.storage, tabId) : [];
-      return { settings, session, tabId, media };
+      return buildPopupSnapshot(deps, settings, session, message.tabId);
     }
     case "set_enabled": {
       const current = await loadSettings(deps.storage);
       const updated = await saveSettings(deps.storage, { ...current, enabled: message.enabled });
       const session = await loadSessionState(deps.storage);
-      const tabId = deps.tabs ? await deps.tabs.getActiveTabId() : null;
-      const media = tabId !== null && tabId >= 0 ? await loadTabMedia(deps.storage, tabId) : [];
-      return { settings: updated, session, tabId, media };
+      return buildPopupSnapshot(deps, updated, session);
     }
     case "ping_daemon": {
       const [settings, session] = await Promise.all([
         loadSettings(deps.storage),
         handlePingDaemon(deps),
       ]);
-      const tabId = deps.tabs ? await deps.tabs.getActiveTabId() : null;
-      const media = tabId !== null && tabId >= 0 ? await loadTabMedia(deps.storage, tabId) : [];
-      return { settings, session, tabId, media };
+      return buildPopupSnapshot(deps, settings, session);
+    }
+    case "start_pairing": {
+      return handleStartPairing(deps);
+    }
+    case "poll_pairing": {
+      return handlePollPairing(deps);
+    }
+    case "control_download": {
+      const settings = await loadSettings(deps.storage);
+      const res = await controlDaemonDownload(
+        deps.fetchFn,
+        settings.daemonPort,
+        settings.authToken,
+        message.id,
+        message.action
+      );
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      return { ok: true, item: res.item };
     }
     case "download_media": {
       if (!isSupportedDownloadUrl(message.url)) {
@@ -317,7 +505,7 @@ export async function handleExtensionMessage(
           ok: false,
           error:
             result.status === 401
-              ? "Unauthorized: paste ~/.config/lindm/auth.token in Options."
+              ? "Unauthorized: click Connect to LinDM in the popup."
               : result.error,
         };
       }
@@ -390,11 +578,82 @@ function getRuntimeDependencies(): BackgroundDependencies {
   };
 }
 
+function registerContextMenu(api: typeof chrome): void {
+  if (!api.contextMenus?.create) {
+    return;
+  }
+  const createItem = (): void => {
+    try {
+      api.contextMenus.create(
+        {
+          id: CONTEXT_MENU_ID,
+          title: "Download with LinDM",
+          contexts: ["link", "video", "audio", "image"],
+        },
+        () => {
+          // Read lastError to avoid unchecked runtime.lastError warnings on duplicate create.
+          void api.runtime?.lastError;
+        }
+      );
+    } catch {
+      // Ignore duplicate menu registration errors.
+    }
+  };
+
+  if (api.contextMenus.removeAll) {
+    try {
+      void api.contextMenus.removeAll(() => {
+        void api.runtime?.lastError;
+        createItem();
+      });
+    } catch {
+      createItem();
+    }
+  } else {
+    createItem();
+  }
+}
+
+function scheduleBackgroundPairingPoll(): void {
+  if (activePairingPollTimer !== null) {
+    clearTimeout(activePairingPollTimer);
+    activePairingPollTimer = null;
+  }
+  activePairingPollTimer = setTimeout(() => {
+    activePairingPollTimer = null;
+    void handlePollPairing(getRuntimeDependencies()).then((outcome) => {
+      if (outcome.ok && outcome.status === "pending") {
+        scheduleBackgroundPairingPoll();
+      }
+    });
+  }, PAIRING_POLL_INTERVAL_MS);
+}
+
 // Register MV3 listeners only inside a browser extension runtime, never during Node tests.
 const runtimeApi = getExtensionApi();
 if (runtimeApi?.runtime && runtimeApi.storage) {
   runtimeApi.runtime.onInstalled.addListener(() => {
+    registerContextMenu(runtimeApi);
     void handleInstalled(getRuntimeDependencies());
+  });
+
+  runtimeApi.runtime.onStartup?.addListener(() => {
+    registerContextMenu(runtimeApi);
+  });
+
+  runtimeApi.contextMenus?.onClicked.addListener((info, tab) => {
+    const clickInfo: ContextMenuClickInfo = {
+      menuItemId: info.menuItemId,
+      ...(typeof info.linkUrl === "string" ? { linkUrl: info.linkUrl } : {}),
+      ...(typeof info.srcUrl === "string" ? { srcUrl: info.srcUrl } : {}),
+      ...(typeof info.pageUrl === "string"
+        ? { pageUrl: info.pageUrl }
+        : typeof tab?.url === "string"
+          ? { pageUrl: tab.url }
+          : {}),
+      ...(typeof info.frameUrl === "string" ? { frameUrl: info.frameUrl } : {}),
+    };
+    void handleContextMenuClick(getRuntimeDependencies(), clickInfo);
   });
 
   runtimeApi.downloads?.onCreated.addListener((downloadItem) => {
@@ -446,7 +705,18 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     }
 
     void handleExtensionMessage(getRuntimeDependencies(), rawMessage as ExtensionMessage).then(
-      (response) => sendResponse(response)
+      (response) => {
+        if (
+          (rawMessage as ExtensionMessage).kind === "start_pairing" &&
+          "ok" in response &&
+          response.ok &&
+          "status" in response &&
+          response.status === "pending"
+        ) {
+          scheduleBackgroundPairingPoll();
+        }
+        sendResponse(response);
+      }
     );
     return true;
   });
