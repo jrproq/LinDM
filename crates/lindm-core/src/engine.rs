@@ -3544,7 +3544,7 @@ fn fit_filename_to_dir(dir: &Path, filename: &str) -> String {
     {
         use std::os::windows::ffi::OsStrExt;
         let dir_units = dir.as_os_str().encode_wide().count();
-        return fit_filename_with_dir_units(dir_units, filename);
+        fit_filename_with_dir_units(dir_units, filename)
     }
     #[cfg(not(windows))]
     {
