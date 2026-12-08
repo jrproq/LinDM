@@ -1,27 +1,69 @@
 # LinDM
 
-LinDM is an open-source lightweight download manager. It has a Rust background daemon, a GTK4 desktop app, and a Manifest V3 browser extension for Chrome and Firefox. Because the desktop app uses `rustls` with no Electron or Node.js runtime, a single `.deb` package runs on Zorin OS 18, Ubuntu 24.04+, Debian, and Kali Linux.
+LinDM is an open-source download manager for Linux and Windows. It pairs a Rust background service with a native desktop window and a Manifest V3 browser extension for Chrome and Firefox. Because it uses `rustls` with no Electron or Node.js runtime, it stays small and installs cleanly across Linux distributions and Windows 10/11.
+
+## Supported Platforms
+
+- Linux (Zorin OS 18, Ubuntu 24.04+, Debian, and Kali Linux): GTK4 desktop app (`lindm-ui`), `systemd` user service or XDG autostart, and a single `.deb` package.
+- Windows 10 and 11 (64-bit): desktop window (`eframe`/`egui`) that starts only when you open it, a lightweight system tray icon (`tray-icon`), a per-user Inno Setup installer (no admin rights required), and a portable ZIP.
+
+## Features
+
+- Splits downloads across multiple connections (default 8, up to 32) with pause and resume, a concurrent download queue, and optional speed limits.
+- Saves progress to a local SQLite database with WAL checkpoints so active and paused downloads pick up where they left off after a restart.
+- Tags finished Windows files with NTFS Mark of the Web (`Zone.Identifier`) so Windows knows they came from the internet.
+- Listens on `127.0.0.1` only with token authentication, keeping the browser extension's scoped `extension.token` separate from full app access.
+- Pairs automatically with the Firefox and Chromium extensions over Native Messaging, with a pairing popup and manual token copy as fallbacks.
+- Keeps downloads running in the system tray when you close the window (`close_to_tray`, on by default).
+- Shows a completion dialog when a download finishes, with a "Never show this again" checkbox.
 
 ## Quick Setup
 
 ### 1. Install LinDM
 
-Run the install script to download the latest `.deb` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest), verify its SHA-256 checksum, install the package, and enable `lindm.service`:
+#### Linux
+
+Run the install script to download the latest `.deb` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest), verify its SHA-256 checksum, install the package, register Firefox auto-pairing, and enable `lindm.service`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash
 ```
 
+To also set up auto-pairing for Chrome, Brave, Chromium, or Vivaldi, pass your unpacked extension ID:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | LINDM_CHROME_EXTENSION_ID=<32-char-id> bash
+```
+
 If you prefer a manual install, `.deb` packages, standalone extension archives, and `SHA256SUMS.txt` are on the [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) page.
+
+#### Windows
+
+Download `LinDM-Setup-<version>-x64.exe` (per-user installer) or `LinDM-portable-<version>-x64.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) or the Windows CI artifacts.
+
+- Installer: installs LinDM for your user account without an admin prompt, sets up Firefox auto-pairing, and optionally starts LinDM when you sign in.
+- Portable ZIP: extract all files into one folder and run `lindm-daemon.exe` and `lindm-tray.exe` (or open `lindm-ui-win.exe` directly).
+
+To enable auto-pairing for Chrome or Edge, or for Firefox with the portable ZIP, run the bundled script from the LinDM folder:
+
+```powershell
+.\register-native-host.ps1 -ChromeExtensionId <32-char-id>
+# Or for Edge:
+.\register-native-host.ps1 -EdgeExtensionId <32-char-id>
+```
 
 ### 2. Load the browser extension
 
-- **Chrome, Brave, Chromium, or Edge**: open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and select `/usr/share/lindm/extensions/chrome/`.
-- **Firefox**: open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json` (or `lindm-firefox.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest)).
+- Chrome, Brave, Chromium, or Edge: open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and select `/usr/share/lindm/extensions/chrome/` on Linux or an unzipped `lindm-chrome.zip`.
+- Firefox: open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json` on Linux or `lindm-firefox.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest).
 
 ### 3. Connect the extension
 
-1. Open LinDM from your application menu (or run `lindm-ui`).
+If auto-pairing is registered (handled for Firefox by both installers), the extension connects automatically using `extension.token`.
+
+Otherwise:
+
+1. Open LinDM from your application menu or system tray (`lindm-ui` on Linux, `lindm-ui-win.exe` on Windows).
 2. Click the LinDM icon in your browser toolbar, then click **Connect to LinDM**.
 3. Check the 6-digit code in the popup and click **Approve** in the LinDM window.
 
@@ -29,13 +71,15 @@ If you need to connect manually, copy the token from **Settings > Copy Extension
 
 ## Using the Extension
 
-Matching downloads go to LinDM automatically, and you can pause or resume them from the popup toggle or the active downloads list. If the daemon is stopped, your browser downloads files normally.
+Matching downloads go to LinDM automatically, and you can pause or resume them from the popup toggle or the active downloads list. If the background service is stopped, your browser downloads files normally.
 
-To send a specific item, right-click any link, PDF, image, video, or audio element and choose **Download with LinDM**. The extension forwards it to the daemon along with your browser cookies and referer.
+To send a specific item, right-click any link, PDF, image, video, or audio element and choose **Download with LinDM**. The extension forwards it to LinDM along with your browser cookies and referer.
 
 ## Build from Source
 
-Install `libgtk-4-dev`, `pkg-config`, Rust (via `rustup`), and Node.js 20+, then build the extension and `.deb` package:
+### Linux
+
+Install `libgtk-4-dev`, `pkg-config`, Rust 1.75+ (via `rustup`), and Node.js 20+, then build the extension and `.deb` package:
 
 ```bash
 npm --prefix extension ci
@@ -51,7 +95,25 @@ npm --prefix extension run lint
 npm --prefix extension test
 ```
 
+### Windows (PowerShell)
+
+Install Rust 1.75+ (MSVC toolchain) and Inno Setup 6 (`ISCC.exe`), plus Node.js 20+ if you also want to build the browser extension.
+
+Build the binaries, per-user installer, portable ZIP, and `SHA256SUMS.txt` into `dist\windows`:
+
+```powershell
+pwsh -File packaging/windows/build-windows.ps1
+```
+
+Run the tests:
+
+```powershell
+cargo test -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win -- --test-threads=2
+```
+
 ## Uninstall
+
+### Linux
 
 Stop the background service and remove the package:
 
@@ -60,7 +122,14 @@ systemctl --user disable --now lindm.service
 sudo apt remove lindm
 ```
 
-To also clear your saved settings, download history, and auth token, delete `~/.config/lindm`.
+To also clear your saved settings, download history, and auth tokens, delete `~/.config/lindm`.
+
+### Windows
+
+- Installed version: uninstall LinDM from Windows Settings (Installed Apps) or run `unins000.exe` in the install folder. This stops running LinDM processes and removes shortcuts, sign-in autostart, and Firefox pairing.
+- Portable version: if you ran `register-native-host.ps1`, remove the browser entries with `.\register-native-host.ps1 -Uninstall`, then delete the folder.
+
+To also clear your saved settings, download history, and auth tokens, delete `%LOCALAPPDATA%\lindm`.
 
 ## License
 

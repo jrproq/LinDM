@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LinDM | Lightweight Rust Download Manager for Linux &amp; Windows</title>
+  <meta name="description" content="LinDM is a lightweight, memory-safe Rust download manager for Linux and Windows with multi-connection downloads, browser Native Messaging integration, and a strict loopback security model.">
+  <link rel="icon" type="image/svg+xml" href="assets/lindm.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="assets/lindm.svg" alt="" width="28" height="28" decoding="async">
+        <span>LinDM</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#verify">Verify</a>
+        <a href="https://github.com/jrproq/LinDM">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container">
+        <div class="hero-mark">
+          <img src="assets/lindm.svg" alt="LinDM application icon" width="56" height="56" fetchpriority="high">
+          <h1 id="hero-title">LinDM</h1>
+        </div>
+        <p class="hero-lead">
+          A lightweight, memory-safe Rust download manager for Linux and Windows.
+          Pairs a native desktop window and background service with a Manifest V3 browser extension, with no Electron or Node.js runtime.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/jrproq/LinDM/releases/latest">Download Latest Release</a>
+          <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM">View Source on GitHub</a>
+        </div>
+
+        <dl class="spec-strip" aria-label="Technical overview">
+          <div class="spec-item">
+            <dt>Platforms</dt>
+            <dd>Linux &amp; Windows x64</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Connections</dt>
+            <dd class="num">Default 8, up to 32</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Safety</dt>
+            <dd><code>#![forbid(unsafe_code)]</code></dd>
+          </div>
+          <div class="spec-item">
+            <dt>TLS &amp; Storage</dt>
+            <dd><code>rustls</code> &amp; SQLite WAL</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="features" class="section" aria-labelledby="features-title">
+      <div class="container">
+        <h2 id="features-title">Built for predictable local downloads</h2>
+        <div class="feature-grid">
+          <article class="panel">
+            <h3>Multi-connection engine</h3>
+            <p>
+              Splits transfers across multiple connections (default <span class="num">8</span>, up to <span class="num">32</span>) with pause and resume, a concurrent download queue, and optional speed limits.
+              Progress is saved to a local SQLite database with WAL checkpoints so active and paused downloads pick up after a restart.
+            </p>
+          </article>
+
+          <article class="panel">
+            <h3>Browser integration</h3>
+            <p>
+              Includes a Manifest V3 extension for Firefox and Chromium browsers (Chrome, Brave, Chromium, Edge, Vivaldi).
+              Pairs automatically over Native Messaging, with a <span class="num">6</span>-digit pairing popup and manual token copy as fallbacks, plus right-click <strong>Download with LinDM</strong> forwarding cookies and referer.
+            </p>
+          </article>
+
+          <article class="panel">
+            <h3>Local security model</h3>
+            <p>
+              Listens on <code>127.0.0.1</code> only with token authentication, separating the browser extension's scoped <code>extension.token</code> from full app access.
+              Compiled with <code>#![forbid(unsafe_code)]</code> across the workspace, and tags finished Windows files with NTFS Mark of the Web (<code>Zone.Identifier</code>).
+            </p>
+          </article>
+
+          <article class="panel">
+            <h3>Lightweight background footprint</h3>
+            <p>
+              Runs a native Rust background service using <code>rustls</code> with <code>close_to_tray</code> enabled by default.
+              Uses a native GTK4 desktop app (<code>lindm-ui</code>) on Linux and a spawn-on-demand <code>egui</code> window paired with a minimal system tray icon on Windows.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section" aria-labelledby="install-title">
+      <div class="container">
+        <h2 id="install-title">Platform install overview</h2>
+        <div class="platform-grid">
+          <article class="panel">
+            <h3>Linux</h3>
+            <p class="platform-targets">Zorin OS 18, Ubuntu 24.04+, Debian, and Kali Linux</p>
+            <p>
+              Installs the single <code>.deb</code> package (GTK4 <code>lindm-ui</code> + <code>systemd</code> user service or XDG autostart), verifies the SHA-256 checksum, registers Firefox auto-pairing, and enables <code>lindm.service</code>:
+            </p>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
+            <p class="panel-note">
+              Manual <code>.deb</code> packages and standalone extension archives are also published on
+              <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a>.
+            </p>
+          </article>
+
+          <article class="panel">
+            <h3>Windows 10 &amp; 11 (64-bit)</h3>
+            <p class="platform-targets">Per-user Inno Setup installer or Portable ZIP</p>
+            <ul class="detail-list">
+              <li>
+                <strong>Installer (<code>LinDM-Setup-&lt;version&gt;-x64.exe</code>):</strong>
+                installs for your user account without admin rights, registers Firefox auto-pairing, and optionally starts on sign-in.
+              </li>
+              <li>
+                <strong>Portable ZIP (<code>LinDM-portable-&lt;version&gt;-x64.zip</code>):</strong>
+                extract into one folder and run <code>lindm-daemon.exe</code> and <code>lindm-tray.exe</code> (or open <code>lindm-ui-win.exe</code> directly).
+              </li>
+            </ul>
+            <p class="panel-note">
+              Chrome, Edge, and portable Firefox auto-pairing can be registered with the bundled <code>register-native-host.ps1</code> script.
+            </p>
+          </article>
+        </div>
+
+        <aside id="verify" class="verify-box" aria-labelledby="verify-title">
+          <div>
+            <h3 id="verify-title">Verify release checksums</h3>
+            <p>
+              Every release publishes <code>SHA256SUMS.txt</code> alongside the Linux <code>.deb</code>, Windows installer, portable ZIP, and browser extension archives.
+              Verify downloaded files before installing, or let <code>install.sh</code> check them automatically on Linux.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">View SHA256SUMS.txt on Releases</a>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>LinDM is open-source software under the <a href="https://github.com/jrproq/LinDM/blob/main/LICENSE">MIT License</a>.</p>
+      <ul class="footer-links">
+        <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
+        <li><a href="https://github.com/jrproq/LinDM#quick-setup">Documentation</a></li>
+        <li><a href="https://github.com/jrproq/LinDM">Source Code</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>
