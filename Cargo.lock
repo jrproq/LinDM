@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "lindm-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "lindm-daemon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "lindm-ui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures-util",

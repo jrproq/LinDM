@@ -61,3 +61,7 @@ sudo apt remove lindm
 ```
 
 To also clear your saved settings, download history, and auth token, delete `~/.config/lindm`.
+
+## License
+
+LinDM is licensed under the [MIT License](LICENSE).

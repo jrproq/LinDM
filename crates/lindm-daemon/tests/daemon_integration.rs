@@ -331,7 +331,7 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
     assert_eq!(health_resp.status(), StatusCode::OK);
     let health: HealthResponse = health_resp.json().await?;
     assert_eq!(health.status, "ok");
-    assert_eq!(health.version, "0.1.1");
+    assert_eq!(health.version, "0.2.0");
 
     let no_auth_post = client
         .post(format!("{base}/api/v1/downloads"))
@@ -668,7 +668,7 @@ async fn daemon_binary_starts_and_serves_health_endpoint() -> anyhow::Result<()>
     let health =
         health.ok_or_else(|| anyhow::anyhow!("lindm-daemon binary did not answer /health"))?;
     assert_eq!(health.status, "ok");
-    assert_eq!(health.version, "0.1.1");
+    assert_eq!(health.version, "0.2.0");
     assert!(config_dir.join(AUTH_TOKEN_FILENAME).exists());
 
     Ok(())
