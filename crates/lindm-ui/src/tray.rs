@@ -4,7 +4,6 @@ use std::process::Stdio;
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
 
-/// User actions triggered from the StatusNotifierItem system tray icon/menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ToggleWindow,
@@ -13,7 +12,6 @@ pub enum TrayCommand {
     QuitUi,
 }
 
-/// System tray item backed by `ksni` (pure-Rust D-Bus StatusNotifierItem).
 #[derive(Debug)]
 pub struct LindmTray {
     tx: mpsc::UnboundedSender<TrayCommand>,
@@ -102,9 +100,6 @@ impl ksni::Tray for LindmTray {
     }
 }
 
-/// Spawns the StatusNotifierItem tray service on the active Tokio runtime.
-///
-/// Returns `None` gracefully when no D-Bus session bus / tray watcher is available.
 pub async fn spawn_tray(tx: mpsc::UnboundedSender<TrayCommand>) -> Option<ksni::Handle<LindmTray>> {
     match LindmTray::new(tx).assume_sni_available(true).spawn().await {
         Ok(handle) => Some(handle),
@@ -115,7 +110,6 @@ pub async fn spawn_tray(tx: mpsc::UnboundedSender<TrayCommand>) -> Option<ksni::
     }
 }
 
-/// Builds `notify-send` CLI arguments with `--` before positional arguments to block option injection.
 pub fn completion_notification_args(filename: &str, dest_path: &Path) -> [String; 5] {
     [
         "--app-name=lindm".to_string(),
@@ -126,9 +120,7 @@ pub fn completion_notification_args(filename: &str, dest_path: &Path) -> [String
     ]
 }
 
-/// Sends a best-effort desktop notification on download completion via `notify-send`.
 pub async fn send_completion_notification(filename: &str, dest_path: &Path) {
-    // shortcut: uses notify-send CLI for broad Kali Xfce/GNOME/Zorin support without requiring a registered desktop-id portal; switch to zbus org.freedesktop.Notifications if interactive notification actions are needed.
     let _ = tokio::process::Command::new("notify-send")
         .args(completion_notification_args(filename, dest_path))
         .stdin(Stdio::null())
@@ -138,7 +130,6 @@ pub async fn send_completion_notification(filename: &str, dest_path: &Path) {
         .await;
 }
 
-/// Opens a file or directory using the desktop's default handler (`xdg-open`).
 pub async fn open_with_default_app(path: &Path) {
     let _ = tokio::process::Command::new("xdg-open")
         .arg(path)

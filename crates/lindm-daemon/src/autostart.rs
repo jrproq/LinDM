@@ -7,21 +7,18 @@ use anyhow::{bail, Context};
 
 use crate::auth::xdg_config_home;
 
-/// Default filename under `~/.config/autostart/`.
 pub const AUTOSTART_FILENAME: &str = "lindm.desktop";
 
-/// Canonical systemd user service unit name installed by packaging.
 pub const SYSTEMD_USER_UNIT: &str = "lindm.service";
 
-/// Default binary path written to the autostart `.desktop` entry when `current_exe` is unavailable.
 pub const DEFAULT_DAEMON_EXEC: &str = "/usr/bin/lindm-daemon";
 
-/// Returns the default XDG autostart desktop file path (`~/.config/autostart/lindm.desktop`).
 pub fn default_autostart_path() -> anyhow::Result<PathBuf> {
-    Ok(xdg_config_home()?.join("autostart").join(AUTOSTART_FILENAME))
+    Ok(xdg_config_home()?
+        .join("autostart")
+        .join(AUTOSTART_FILENAME))
 }
 
-/// Writes or removes an XDG autostart `.desktop` entry at `path`.
 pub fn set_autostart_at(path: &Path, enabled: bool, exec_path: &str) -> anyhow::Result<()> {
     if !enabled {
         match fs::remove_file(path) {
@@ -38,10 +35,7 @@ pub fn set_autostart_at(path: &Path, enabled: bool, exec_path: &str) -> anyhow::
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed to create autostart directory {}",
-                    parent.display()
-                )
+                format!("failed to create autostart directory {}", parent.display())
             })?;
         }
     }
@@ -67,7 +61,6 @@ pub fn set_autostart_at(path: &Path, enabled: bool, exec_path: &str) -> anyhow::
     Ok(())
 }
 
-/// Standard directories searched by `systemd --user` for installed unit files.
 fn default_systemd_unit_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(5);
     if let Ok(config_home) = xdg_config_home() {
@@ -84,7 +77,6 @@ fn is_systemd_unit_installed_in(dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|dir| dir.join(SYSTEMD_USER_UNIT).is_file())
 }
 
-/// Returns `true` if `lindm.service` is installed in a standard systemd user unit directory.
 pub fn is_systemd_unit_installed() -> bool {
     is_systemd_unit_installed_in(&default_systemd_unit_dirs())
 }
@@ -94,7 +86,9 @@ fn toggle_systemd_unit(enabled: bool) -> anyhow::Result<()> {
     let output = Command::new("systemctl")
         .args(["--user", action, SYSTEMD_USER_UNIT])
         .output()
-        .with_context(|| format!("failed to run `systemctl --user {action} {SYSTEMD_USER_UNIT}`"))?;
+        .with_context(|| {
+            format!("failed to run `systemctl --user {action} {SYSTEMD_USER_UNIT}`")
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -118,15 +112,13 @@ where
 {
     if is_systemd_unit_installed_in(unit_dirs) {
         toggle_systemd(enabled)?;
-        // Remove any stale XDG .desktop entry so systemd and desktop autostart never race on port 47291.
+
         set_autostart_at(desktop_path, false, exec_path)?;
         return Ok(());
     }
     set_autostart_at(desktop_path, enabled, exec_path)
 }
 
-/// Toggles autostart for the current user session, preferring systemd user unit `lindm.service`
-/// when installed to avoid dual-autostart port conflicts with `~/.config/autostart/lindm.desktop`.
 pub fn set_autostart_for_session(
     desktop_path: &Path,
     enabled: bool,
@@ -141,7 +133,6 @@ pub fn set_autostart_for_session(
     )
 }
 
-/// Toggles autostart via `lindm.service` when installed, or `~/.config/autostart/lindm.desktop`.
 pub fn set_autostart(enabled: bool) -> anyhow::Result<PathBuf> {
     let path = default_autostart_path()?;
     let exec_path = std::env::current_exe()
@@ -152,7 +143,6 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Returns `true` if the autostart `.desktop` entry exists at `path`.
 pub fn is_autostart_enabled_at(path: &Path) -> bool {
     path.exists()
 }

@@ -31,9 +31,7 @@ fn parse_cli_config() -> anyhow::Result<ServerConfig> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" | "-p" => {
-                let value = args
-                    .next()
-                    .context("expected port number after --port")?;
+                let value = args.next().context("expected port number after --port")?;
                 port = value
                     .parse::<u16>()
                     .with_context(|| format!("invalid --port value `{value}`"))?;
@@ -59,8 +57,8 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate())
-            .context("failed to install SIGTERM signal handler")?;
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM signal handler")?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
                 res.context("failed waiting for Ctrl-C")?;

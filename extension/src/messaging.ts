@@ -145,7 +145,7 @@ export function extractExtension(filename: string | undefined, rawUrl: string): 
       candidates.push(decodeURIComponent(segment));
     }
   } catch {
-    // Ignore malformed URLs; caller already checks protocol.
+
   }
 
   for (const name of candidates) {
@@ -344,7 +344,7 @@ export async function postDaemonDownload(
           message = errBody.error.trim();
         }
       } catch {
-        // Keep HTTP status fallback when response body is not JSON.
+
       }
       return { ok: false, status: response.status, error: message };
     }
@@ -365,7 +365,7 @@ async function readErrorMessage(response: Response): Promise<string> {
       message = errBody.error.trim();
     }
   } catch {
-    // Keep HTTP status fallback when response body is not JSON.
+
   }
   return message;
 }

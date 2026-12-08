@@ -31,7 +31,6 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     );
     settings.validate()?;
 
-    // Proxy validation and SOCKS5 client construction
     settings.proxy.mode = ProxyMode::Socks5;
     settings.proxy.host = "127.0.0.1".to_string();
     settings.proxy.port = 1080;
@@ -46,7 +45,6 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     );
     let _client = build_http_client(&settings)?;
 
-    // Invalid proxy port rejected
     settings.proxy.port = 0;
     assert!(matches!(
         settings.validate(),
@@ -57,7 +55,6 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     ));
     settings.proxy.mode = ProxyMode::None;
 
-    // Force default UA behavior
     settings.general.force_default_ua = false;
     assert_eq!(
         settings.general.effective_user_agent(Some("CustomUA/2.0")),
@@ -69,12 +66,9 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         settings.general.default_ua.as_str()
     );
 
-    // Password store: HTTPS-only, exact-host default, explicit *. wildcard specificity.
     settings.passwords.upsert("example.org", "apex", "pw0");
     settings.passwords.upsert("*.example.org", "root", "pw1");
-    settings
-        .passwords
-        .upsert("dl.example.org", "mirror", "pw2");
+    settings.passwords.upsert("dl.example.org", "mirror", "pw2");
     assert_eq!(
         settings
             .passwords
@@ -96,7 +90,7 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
             .map(|c| c.username.as_str()),
         Some("root")
     );
-    // Plain HTTP must never receive Basic Auth credentials.
+
     assert!(settings
         .passwords
         .get_for_url("http://dl.example.org/file.iso")
@@ -105,7 +99,7 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         .passwords
         .get_for_url("http://cdn.example.org/file.iso")
         .is_none());
-    // Exact entry without *. must NOT implicitly match subdomains.
+
     settings.passwords.upsert("strict.net", "exactonly", "pw3");
     assert!(settings
         .passwords
@@ -115,7 +109,7 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         .passwords
         .get_for_url("https://other.net/file.iso")
         .is_none());
-    // Bare wildcard pattern is invalid.
+
     let mut bad_pw = settings.clone();
     bad_pw.passwords.upsert("*.", "bad", "pw");
     assert!(matches!(
@@ -126,7 +120,6 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         })
     ));
 
-    // Content-Disposition parsing (RFC 5987, quoted, path traversal & BiDi sanitization)
     assert_eq!(
         parse_content_disposition(
             "attachment; filename=\"fallback.bin\"; filename*=UTF-8''kali%20linux%202026.iso"
@@ -147,7 +140,10 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         parse_content_disposition("attachment; filename=\".bashrc\"").as_deref(),
         Some("bashrc")
     );
-    assert_eq!(parse_content_disposition("attachment; filename=\"...\""), None);
+    assert_eq!(
+        parse_content_disposition("attachment; filename=\"...\""),
+        None
+    );
     assert_eq!(
         parse_content_disposition(
             "attachment; filename=\"\u{FEFF}invoice\u{202E}fdp.exe\u{2066}\u{061C}\u{200B}\""
@@ -164,7 +160,11 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     let capped = parse_content_disposition(&long_utf8);
     assert!(capped.is_some());
     if let Some(name) = capped {
-        assert!(name.len() <= 255, "filename exceeded 255 bytes: {}", name.len());
+        assert!(
+            name.len() <= 255,
+            "filename exceeded 255 bytes: {}",
+            name.len()
+        );
         assert!(name.ends_with(".iso"));
     }
 
@@ -173,9 +173,14 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
 
 #[test]
 fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
-    // Delta-seconds: basic, zero, whitespace, boundary at 120s.
-    assert_eq!(parse_retry_after("0"), Some(RetryAfter::Delay(Duration::ZERO)));
-    assert_eq!(parse_retry_after("5"), Some(RetryAfter::Delay(Duration::from_secs(5))));
+    assert_eq!(
+        parse_retry_after("0"),
+        Some(RetryAfter::Delay(Duration::ZERO))
+    );
+    assert_eq!(
+        parse_retry_after("5"),
+        Some(RetryAfter::Delay(Duration::from_secs(5)))
+    );
     assert_eq!(
         parse_retry_after("  42  "),
         Some(RetryAfter::Delay(Duration::from_secs(42)))
@@ -185,7 +190,6 @@ fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
         Some(RetryAfter::Delay(Duration::from_secs(120)))
     );
 
-    // Clamping: > 120s and <= 300s is accepted and clamped to 120s.
     assert_eq!(
         parse_retry_after("121"),
         Some(RetryAfter::Delay(Duration::from_secs(120)))
@@ -195,7 +199,6 @@ fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
         Some(RetryAfter::Delay(Duration::from_secs(120)))
     );
 
-    // Fail-fast: > 300s (including huge/overflowing integer) returns TooLong.
     assert_eq!(
         parse_retry_after("301"),
         Some(RetryAfter::TooLong(Duration::from_secs(301)))
@@ -209,7 +212,6 @@ fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
         Some(RetryAfter::TooLong(_))
     ));
 
-    // Invalid headers return None so callers use exponential fallback.
     for invalid in ["", "   ", "not-a-date", "-5", "+5", "12.5", "5s"] {
         assert_eq!(
             parse_retry_after(invalid),
@@ -218,7 +220,6 @@ fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
         );
     }
 
-    // Deterministic HTTP-date parsing relative to 2026-01-01 00:00:00 GMT.
     let base = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
     assert_eq!(
         parse_retry_after_at("Thu, 01 Jan 2026 00:00:15 GMT", base),

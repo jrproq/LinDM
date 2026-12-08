@@ -69,13 +69,11 @@ fn table_model_tracks_segments_completion_and_cancel() {
         last_error: None,
     };
 
-    // Initial sync must not fire completion notifications for historical items.
     let initial_completed = model.sync_downloads(vec![already_done, active]);
     assert!(initial_completed.is_empty());
     assert_eq!(model.active_count(), 1);
     assert_eq!(model.get("dl-2").map(|v| v.speed_bps), Some(1234));
 
-    // Mid-transfer progress updates speed, ETA, and per-segment ranges.
     let (needs_refresh, completed) = model.apply_progress(&ProgressFrame {
         download_id: "dl-2".to_string(),
         status: "downloading".to_string(),
@@ -112,7 +110,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         assert!((segment_fraction(&v.item.segments[1]) - 0.5).abs() < f64::EPSILON);
     }
 
-    // Verifying transient frame renders "Verifying…" while staying Downloading.
     let _ = model.apply_progress(&ProgressFrame {
         download_id: "dl-2".to_string(),
         status: "verifying".to_string(),
@@ -123,9 +120,11 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
     });
-    assert_eq!(model.get("dl-2").map(format_status_label).as_deref(), Some("Verifying…"));
+    assert_eq!(
+        model.get("dl-2").map(format_status_label).as_deref(),
+        Some("Verifying…")
+    );
 
-    // Live transition to completed fires exactly once.
     let (_, completed) = model.apply_progress(&ProgressFrame {
         download_id: "dl-2".to_string(),
         status: "completed".to_string(),
@@ -139,7 +138,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
     assert_eq!(completed.map(|c| c.id).as_deref(), Some("dl-2"));
     assert_eq!(model.active_count(), 0);
 
-    // Queued status label and progress transitions (queued -> downloading).
     model.upsert_item(DownloadItem {
         id: "q-1".to_string(),
         url: "https://example.com/queued.bin".to_string(),
@@ -168,9 +166,13 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
     });
-    assert_eq!(model.get("q-1").map(|v| (v.item.status, v.speed_bps, v.eta_seconds)), Some((PersistedStatus::Queued, 0, None)));
+    assert_eq!(
+        model
+            .get("q-1")
+            .map(|v| (v.item.status, v.speed_bps, v.eta_seconds)),
+        Some((PersistedStatus::Queued, 0, None))
+    );
 
-    // Failed frame propagates last_error onto the row view.
     let _ = model.apply_progress(&ProgressFrame {
         download_id: "q-1".to_string(),
         status: "failed".to_string(),
@@ -181,9 +183,11 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: Some("checksum mismatch".to_string()),
     });
-    assert_eq!(model.get("q-1").and_then(|v| v.item.last_error.as_deref()), Some("checksum mismatch"));
+    assert_eq!(
+        model.get("q-1").and_then(|v| v.item.last_error.as_deref()),
+        Some("checksum mismatch")
+    );
 
-    // Cancelled frame removes the row from the table model.
     let (_, _) = model.apply_progress(&ProgressFrame {
         download_id: "done-1".to_string(),
         status: "cancelled".to_string(),
@@ -229,7 +233,6 @@ async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::
     let downloads = client.list_downloads().await?;
     assert!(downloads.is_empty());
 
-    // Exercise all 3 settings sections: General, Proxy/Socks, Passwords.
     let mut settings: Settings = client.get_settings().await?;
     settings.general.max_connections = 12;
     settings.general.max_concurrent_downloads = 5;
@@ -257,7 +260,10 @@ async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::
     assert_eq!(reloaded.proxy.mode, ProxyMode::Socks5);
     assert_eq!(reloaded.proxy.port, 1080);
     assert_eq!(reloaded.passwords.entries.len(), 1);
-    assert_eq!(reloaded.passwords.entries[0].domain, "downloads.example.com");
+    assert_eq!(
+        reloaded.passwords.entries[0].domain,
+        "downloads.example.com"
+    );
 
     daemon.shutdown().await?;
     Ok(())
@@ -318,18 +324,20 @@ fn pairing_queue_preserves_fifo_order_and_skips_expired() {
         origin: "chrome-extension://cccccccccccccccc".to_string(),
     };
 
-    // First request becomes active immediately; subsequent requests queue without overwriting.
-    assert_eq!(queue.enqueue(req_a, t0).map(|r| r.request_id).as_deref(), Some("req-a"));
+    assert_eq!(
+        queue.enqueue(req_a, t0).map(|r| r.request_id).as_deref(),
+        Some("req-a")
+    );
     assert!(queue.enqueue(req_b, t0 + Duration::from_secs(1)).is_none());
     assert!(queue.enqueue(req_c, t0 + Duration::from_secs(50)).is_none());
     assert_eq!(queue.active_id(), Some("req-a"));
     assert_eq!(queue.queued_len(), 2);
 
-    // Stale expiry for a non-active ID is ignored.
-    assert!(queue.expire_active_and_next("req-b", t0 + Duration::from_secs(10), ttl).is_none());
+    assert!(queue
+        .expire_active_and_next("req-b", t0 + Duration::from_secs(10), ttl)
+        .is_none());
     assert_eq!(queue.active_id(), Some("req-a"));
 
-    // Finishing active req-a at t=125s skips already-expired req-b (t=1s) and promotes req-c (t=50s).
     let next = queue.finish_active_and_next(t0 + Duration::from_secs(125), ttl);
     let Some((promoted, remaining)) = next else {
         panic!("expected req-c to be promoted");
@@ -339,7 +347,6 @@ fn pairing_queue_preserves_fifo_order_and_skips_expired() {
     assert_eq!(queue.active_id(), Some("req-c"));
     assert_eq!(queue.queued_len(), 0);
 
-    // Expiring req-c leaves no active pairing.
     let after_expire = queue.expire_active_and_next("req-c", t0 + Duration::from_secs(180), ttl);
     assert_eq!(after_expire, Some(None));
     assert_eq!(queue.active_id(), None);
@@ -367,7 +374,6 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
         client1.run_events_loop(tx).await;
     });
 
-    // Wait for initial WS connection.
     let connected = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
             if matches!(ev, DaemonEvent::Connected) {
@@ -379,7 +385,6 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
     .await?;
     assert!(connected, "expected initial Connected event");
 
-    // Shut down daemon1, rotate auth.token, and restart daemon2 on the same port.
     daemon1.shutdown().await?;
     std::fs::remove_file(&token_path)?;
     let daemon2 = start_server(test_server_config(&dir, port)).await?;
@@ -475,7 +480,6 @@ fn selection_summary_and_clipboard_url_validation() {
     assert_eq!(clipboard_download_url("not a url at all"), None);
     assert_eq!(clipboard_download_url("   "), None);
 
-    // Fix #7: pairing banner label includes origin alongside client_name.
     let banner = lindm_ui::window::format_pairing_banner_label(&PairingRequest {
         request_id: "r1".to_string(),
         code: "123456".to_string(),
@@ -485,7 +489,6 @@ fn selection_summary_and_clipboard_url_validation() {
     assert!(banner.contains("Chrome Extension"));
     assert!(banner.contains("chrome-extension://abcdefghijklmnop"));
 
-    // Fix #9: notify-send args place "--" before positional summary/body.
     let args = lindm_ui::tray::completion_notification_args(
         "-t 0 --icon=evil.bin",
         std::path::Path::new("/tmp/-t 0 --icon=evil.bin"),
@@ -493,9 +496,10 @@ fn selection_summary_and_clipboard_url_validation() {
     assert_eq!(args[2], "--");
     assert_eq!(args[3], "Download Complete");
 
-    // Fix #10: Safe Delete completion snapshot excludes items that were still Downloading at dialog open.
     let snap = lindm_ui::window::snapshot_completed_ids(&[&done, &active]);
     assert!(lindm_ui::window::should_delete_file_for("d1", true, &snap));
     assert!(!lindm_ui::window::should_delete_file_for("a1", true, &snap));
-    assert!(!lindm_ui::window::should_delete_file_for("d1", false, &snap));
+    assert!(!lindm_ui::window::should_delete_file_for(
+        "d1", false, &snap
+    ));
 }

@@ -208,7 +208,7 @@ async function resolveCookieStore(
         store.id === "firefox-private" ||
         (store.incognito === undefined && store.id !== "0" && store.id !== "firefox-default")
     );
-    // Never fall back to the default profile store when an incognito/private store is unavailable.
+
     return privateStore ? { skip: false, storeId: privateStore.id } : { skip: true };
   }
 
@@ -222,7 +222,6 @@ async function resolveCookieStore(
   return { skip: false };
 }
 
-// shortcut: common 2-label ccTLD suffixes instead of bundling the full Public Suffix List; upgrade if full eTLD+1 fidelity is required.
 const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
   "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
   "com.br", "co.nz", "co.za", "co.in", "com.cn", "com.sg", "com.tw", "com.hk", "com.mx", "co.kr",
@@ -535,11 +534,10 @@ export async function handleDownloadCreated(
     return { intercepted: false, reason: "daemon_offline" };
   }
 
-  // Pause before POST so browser transfer waits without being lost if the daemon rejects or times out.
   try {
     await deps.downloads.pause(item.id);
   } catch {
-    // Download may have already finished or cannot be paused.
+
   }
 
   const result = await submitToDaemon(deps, settings, {
@@ -557,13 +555,13 @@ export async function handleDownloadCreated(
         await deps.downloads.erase(item.id);
       }
     } catch {
-      // Download may have already finished or been cancelled by the browser.
+
     }
   } else {
     try {
       await deps.downloads.resume(item.id);
     } catch {
-      // Download may no longer be resumable.
+
     }
   }
 
@@ -807,12 +805,12 @@ function registerContextMenu(api: typeof chrome): void {
           contexts: ["link", "video", "audio", "image"],
         },
         () => {
-          // Read lastError to avoid unchecked runtime.lastError warnings on duplicate create.
+
           void api.runtime?.lastError;
         }
       );
     } catch {
-      // Ignore duplicate menu registration errors.
+
     }
   };
 
@@ -852,7 +850,6 @@ function resumeBackgroundPairingPoll(): void {
   });
 }
 
-// Register MV3 listeners only inside a browser extension runtime, never during Node tests.
 const runtimeApi = getExtensionApi();
 if (runtimeApi?.runtime && runtimeApi.storage) {
   runtimeApi.runtime.onInstalled.addListener(() => {

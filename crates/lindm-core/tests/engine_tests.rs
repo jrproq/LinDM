@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE,
-    ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, REFERER, RETRY_AFTER,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG,
+    IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, REFERER, RETRY_AFTER,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -27,7 +27,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-const PAYLOAD_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
+const PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 const TEST_ETAG: &str = "\"lindm-test-10mb-v1\"";
 const TEST_LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const TEST_FILENAME: &str = "deterministic-10mb.bin";
@@ -53,7 +53,6 @@ fn generate_deterministic_payload(size: usize) -> Bytes {
     let mut data = vec![0u8; size];
     let mut state: u64 = 0x5EED_CAFE_1234_ABCD;
     for chunk in data.chunks_mut(8) {
-        // xorshift64* deterministic PRNG so any offset corruption breaks SHA-256.
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
@@ -182,7 +181,7 @@ async fn head_no_ranges(State(state): State<ServerState>) -> Response {
         CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment; filename=\"single-conn.bin\""),
     );
-    // Intentionally omit `Accept-Ranges`.
+
     resp
 }
 
@@ -217,7 +216,7 @@ async fn get_no_ranges(State(state): State<ServerState>) -> Response {
         CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment; filename=\"single-conn.bin\""),
     );
-    // Intentionally omit `Accept-Ranges` and ignore any `Range` header.
+
     resp
 }
 
@@ -228,7 +227,6 @@ async fn head_method_not_allowed() -> StatusCode {
 async fn get_skewed_payload(State(state): State<ServerState>, req_headers: HeaderMap) -> Response {
     if let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
         if let Some((start, _)) = parse_single_range(range_val, state.payload.len()) {
-            // Delay the first segment slightly so faster workers finish and steal its tail.
             if start == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
@@ -241,7 +239,10 @@ fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/payload.bin", get(get_payload).head(head_payload))
         .route("/no-ranges.bin", get(get_no_ranges).head(head_no_ranges))
-        .route("/no-head.bin", get(get_payload).head(head_method_not_allowed))
+        .route(
+            "/no-head.bin",
+            get(get_payload).head(head_method_not_allowed),
+        )
         .route("/skewed.bin", get(get_skewed_payload).head(head_payload))
         .with_state(state)
 }
@@ -260,15 +261,21 @@ async fn spawn_router(app: Router) -> std::io::Result<(SocketAddr, oneshot::Send
     Ok((addr, shutdown_tx))
 }
 
-fn head_response(len: usize, accept_ranges: Option<&'static str>, etag: Option<&'static str>) -> Response {
+fn head_response(
+    len: usize,
+    accept_ranges: Option<&'static str>,
+    etag: Option<&'static str>,
+) -> Response {
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::OK;
     insert_header(resp.headers_mut(), CONTENT_LENGTH, &len.to_string());
     if let Some(ar) = accept_ranges {
-        resp.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static(ar));
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static(ar));
     }
     if let Some(et) = etag {
-        resp.headers_mut().insert(ETAG, HeaderValue::from_static(et));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static(et));
     }
     resp
 }
@@ -350,12 +357,14 @@ async fn eight_connection_segmented_download_matches_sha256() {
     let actual_sha = sha256_file(&completed.final_path).unwrap();
     assert_eq!(actual_sha, expected_sha);
 
-    // Ensure the temporary .part file was moved into place and cleaned up.
     let part_path = settings
         .general
         .temp_dir
         .join(format!("{}.part", completed.download_id));
-    assert!(!part_path.exists(), ".part file should be removed after finalize");
+    assert!(
+        !part_path.exists(),
+        ".part file should be removed after finalize"
+    );
 
     let _ = shutdown.send(());
 }
@@ -365,8 +374,6 @@ fn pause_at_40_percent_drop_runtime_resume_from_sqlite_matches_sha256() {
     let payload = generate_deterministic_payload(PAYLOAD_SIZE);
     let expected_sha = sha256_bytes(&payload);
 
-    // Run the HTTP test server on an independent runtime thread so it survives
-    // dropping the client Tokio runtime completely.
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let server_metrics = Arc::new(ServerMetrics::default());
@@ -404,7 +411,6 @@ fn pause_at_40_percent_drop_runtime_resume_from_sqlite_matches_sha256() {
     let db_path = temp.path().join("checkpoints.sqlite");
     let target_pause_bytes = (PAYLOAD_SIZE as u64 * 40) / 100;
 
-    // Phase 1: Start in Runtime #1, pause at ~40%, persist to SQLite, then drop Runtime #1.
     let (download_id, bytes_before_pause, bytes_served_before_pause) = {
         let runtime1 = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -413,7 +419,6 @@ fn pause_at_40_percent_drop_runtime_resume_from_sqlite_matches_sha256() {
             .unwrap();
 
         let result = runtime1.block_on(async {
-            // Pace at 4 MB/s during phase 1 so ~40% is reached deterministically (~1.0s).
             let settings = make_settings(&temp, 8, 4096);
             let engine = DownloadEngine::new(settings, &db_path).unwrap();
 
@@ -442,14 +447,17 @@ fn pause_at_40_percent_drop_runtime_resume_from_sqlite_matches_sha256() {
             };
 
             let served = server_metrics.range_bytes_served.load(Ordering::Relaxed);
-            (handle.download_id().to_string(), paused.downloaded_bytes, served)
+            (
+                handle.download_id().to_string(),
+                paused.downloaded_bytes,
+                served,
+            )
         });
 
         drop(runtime1);
         result
     };
 
-    // Verify durable SQLite state right after Runtime #1 has been completely dropped.
     assert!(
         bytes_before_pause >= (PAYLOAD_SIZE as u64 * 35) / 100
             && bytes_before_pause < (PAYLOAD_SIZE as u64 * 85) / 100,
@@ -471,7 +479,6 @@ fn pause_at_40_percent_drop_runtime_resume_from_sqlite_matches_sha256() {
         assert!(persisted.part_path.exists());
     }
 
-    // Phase 2: Spin up a brand new Runtime #2, resume from SQLite, verify final SHA-256.
     let completed = {
         let runtime2 = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -597,7 +604,6 @@ async fn probe_falls_back_to_get_range_and_one_by_one_spawn_matches_sha256() {
     let client = build_http_client(&settings).unwrap();
     let url = format!("http://{addr}/no-head.bin");
 
-    // Verify HEAD 405 cleanly falls back to GET Range: bytes=0-0.
     let probe = probe_url(&client, &url, &settings, &ProbeOptions::default())
         .await
         .unwrap();
@@ -607,7 +613,6 @@ async fn probe_falls_back_to_get_range_and_one_by_one_spawn_matches_sha256() {
     assert_eq!(probe.last_modified.as_deref(), Some(TEST_LAST_MODIFIED));
     assert_eq!(probe.filename.as_deref(), Some(TEST_FILENAME));
 
-    // Verify OneByOne spawn mode downloads cleanly and matches SHA-256.
     let db_path = temp.path().join("one_by_one.sqlite");
     let engine = DownloadEngine::new(settings, &db_path).unwrap();
     let outcome = engine
@@ -634,7 +639,7 @@ async fn dynamic_work_stealing_splits_slow_segment_and_matches_sha256() {
     let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
 
     let temp = TempDir::new().unwrap();
-    // 4 connections over 10 MiB yields 2.5 MiB per initial segment (> 2 MiB steal threshold).
+
     let settings = make_settings(&temp, 4, 0);
     let db_path = temp.path().join("steal.sqlite");
     let engine = DownloadEngine::new(settings, &db_path).unwrap();
@@ -676,7 +681,6 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
     let origin_seen = Arc::new(Mutex::new(SeenHeaders::default()));
     let cdn_seen = Arc::new(Mutex::new(SeenHeaders::default()));
 
-    // Spawn CDN server on its own port (distinct origin).
     let cdn_payload = payload.clone();
     let cdn_seen_clone = cdn_seen.clone();
     let cdn_head_seen = cdn_seen.clone();
@@ -688,9 +692,7 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
             let cdn_seen_clone = cdn_seen_clone.clone();
             async move {
                 {
-                    let mut guard = cdn_seen_clone
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let mut guard = cdn_seen_clone.lock().unwrap_or_else(|p| p.into_inner());
                     for v in req_headers.get_all(COOKIE) {
                         if let Ok(s) = v.to_str() {
                             guard.cookies.push(s.to_string());
@@ -744,9 +746,7 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
             let cdn_head_seen = cdn_head_seen.clone();
             async move {
                 {
-                    let mut guard = cdn_head_seen
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let mut guard = cdn_head_seen.lock().unwrap_or_else(|p| p.into_inner());
                     for v in req_headers.get_all(COOKIE) {
                         if let Ok(s) = v.to_str() {
                             guard.cookies.push(s.to_string());
@@ -765,7 +765,6 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
 
     let (cdn_addr, cdn_stop_tx) = spawn_router(cdn_app).await.unwrap();
 
-    // Spawn Origin server on a different port that redirects to CDN server.
     let redirect_target = format!("http://{cdn_addr}/cdn.bin");
     let origin_seen_head = origin_seen.clone();
     let target_head = redirect_target.clone();
@@ -785,9 +784,7 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
             let target_head = target_head.clone();
             async move {
                 {
-                    let mut guard = origin_seen_head
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let mut guard = origin_seen_head.lock().unwrap_or_else(|p| p.into_inner());
                     for v in req_headers.get_all(COOKIE) {
                         if let Ok(s) = v.to_str() {
                             guard.cookies.push(s.to_string());
@@ -851,7 +848,6 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
     let completed = expect_completed(outcome);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
 
-    // Temp dir must be created with 0700 permissions.
     let temp_mode = std::fs::metadata(&settings.general.temp_dir)
         .unwrap()
         .permissions()
@@ -859,7 +855,6 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
         & 0o777;
     assert_eq!(temp_mode, 0o700);
 
-    // Origin server must see exact non-duplicated Cookie, Referer, and Authorization.
     {
         let origin = origin_seen.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(origin.cookies, vec!["session=real_cookie".to_string()]);
@@ -870,8 +865,6 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
         );
     }
 
-    // Cross-origin CDN server must NEVER receive Cookie, Authorization, or custom X-Api-Key,
-    // and its Referer must be trimmed to origin-only.
     {
         let cdn = cdn_seen.lock().unwrap_or_else(|p| p.into_inner());
         assert!(
@@ -915,12 +908,10 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
     let db_path = temp.path().join("collisions.sqlite");
     let engine = DownloadEngine::new(settings.clone(), &db_path).unwrap();
 
-    // 1. Pre-create "report.bin" on disk.
     std::fs::create_dir_all(&settings.general.download_dir).unwrap();
     let existing_disk = settings.general.download_dir.join("report.bin");
     std::fs::write(&existing_disk, b"existing-disk-file").unwrap();
 
-    // 2. Start a throttled download for "report.bin" and pause it so SQLite reserves "report (1).bin".
     let slow_settings = make_settings(&temp, 2, 128);
     let slow_engine = DownloadEngine::new(slow_settings, &db_path).unwrap();
     let (handle1, join1) = slow_engine
@@ -934,16 +925,13 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
     handle1.pause();
     let _ = join1.await.unwrap().unwrap();
 
-    let paused_rec = engine
-        .store()
-        .load_download(handle1.download_id())
-        .unwrap();
+    let paused_rec = engine.store().load_download(handle1.download_id()).unwrap();
     assert_eq!(paused_rec.filename, "report (1).bin");
     assert_eq!(
         paused_rec.dest_path,
         settings.general.download_dir.join("report (1).bin")
     );
-    // Verify .part file permissions are 0600.
+
     let part_mode = std::fs::metadata(&paused_rec.part_path)
         .unwrap()
         .permissions()
@@ -951,7 +939,6 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
         & 0o777;
     assert_eq!(part_mode, 0o600);
 
-    // 3. Start another download for "report.bin": must skip disk "report.bin" AND SQLite-reserved "report (1).bin".
     let outcome2 = engine
         .download(DownloadTaskSpec {
             url: format!("http://{addr}/payload.bin"),
@@ -967,14 +954,16 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
     );
     assert_eq!(sha256_file(&completed2.final_path).unwrap(), expected_sha);
 
-    // 4. Simulate an external file appearing at "report (1).bin" BEFORE download #1 finalizes!
     let external_path = settings.general.download_dir.join("report (1).bin");
     std::fs::write(&external_path, b"external-created-while-paused").unwrap();
 
     let resumed = engine.resume(handle1.download_id()).await.unwrap();
     let completed1 = expect_completed(resumed);
-    // External files must NEVER be overwritten.
-    assert_eq!(std::fs::read(&existing_disk).unwrap(), b"existing-disk-file");
+
+    assert_eq!(
+        std::fs::read(&existing_disk).unwrap(),
+        b"existing-disk-file"
+    );
     assert_eq!(
         std::fs::read(&external_path).unwrap(),
         b"external-created-while-paused"
@@ -982,10 +971,7 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
     assert_ne!(completed1.final_path, external_path);
     assert_eq!(sha256_file(&completed1.final_path).unwrap(), expected_sha);
 
-    let updated_rec = engine
-        .store()
-        .load_download(handle1.download_id())
-        .unwrap();
+    let updated_rec = engine.store().load_download(handle1.download_id()).unwrap();
     assert_eq!(updated_rec.dest_path, completed1.final_path);
 
     let _ = shutdown.send(());
@@ -1000,7 +986,6 @@ async fn content_range_mismatch_rejected_and_aborts_sibling_workers_fast() {
             if let Some(raw_range) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
                 if let Some((start, end)) = parse_single_range(raw_range, total_size) {
                     if start == 0 {
-                        // First worker gets a mismatched Content-Range start (123 != 0).
                         let mut resp = Response::new(Body::from(vec![0u8; end - start + 1]));
                         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
                         insert_header(
@@ -1012,7 +997,7 @@ async fn content_range_mismatch_rejected_and_aborts_sibling_workers_fast() {
                             .insert(ETAG, HeaderValue::from_static("\"bad-range-v1\""));
                         return resp;
                     }
-                    // Sibling workers stall for 10 seconds unless aborted immediately by abort_tx.
+
                     tokio::time::sleep(Duration::from_secs(10)).await;
                 }
             }
@@ -1168,27 +1153,35 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
         )
         .route(
             "/blob-v1",
-            get(move |State(st): State<MutatingState>, h: HeaderMap| async move {
-                if st.use_v2_redirect.load(Ordering::SeqCst) {
-                    return StatusCode::GONE.into_response();
-                }
-                serve_blob(st, h, false)
-            })
-            .head(move |State(st): State<MutatingState>, h: HeaderMap| async move {
-                if st.use_v2_redirect.load(Ordering::SeqCst) {
-                    return StatusCode::GONE.into_response();
-                }
-                serve_blob(st, h, true)
-            }),
+            get(
+                move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                    if st.use_v2_redirect.load(Ordering::SeqCst) {
+                        return StatusCode::GONE.into_response();
+                    }
+                    serve_blob(st, h, false)
+                },
+            )
+            .head(
+                move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                    if st.use_v2_redirect.load(Ordering::SeqCst) {
+                        return StatusCode::GONE.into_response();
+                    }
+                    serve_blob(st, h, true)
+                },
+            ),
         )
         .route(
             "/blob-v2",
-            get(move |State(st): State<MutatingState>, h: HeaderMap| async move {
-                serve_blob(st, h, false)
-            })
-            .head(move |State(st): State<MutatingState>, h: HeaderMap| async move {
-                serve_blob(st, h, true)
-            }),
+            get(
+                move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                    serve_blob(st, h, false)
+                },
+            )
+            .head(
+                move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                    serve_blob(st, h, true)
+                },
+            ),
         )
         .with_state(state.clone());
 
@@ -1214,7 +1207,6 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
 
     let fast_engine = DownloadEngine::new(make_settings(&temp, 2, 0), &db_path).unwrap();
 
-    // 1. Disappearing ETag must fail validation.
     state.drop_etag.store(true, Ordering::SeqCst);
     assert!(matches!(
         fast_engine.resume(&id).await,
@@ -1222,7 +1214,6 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
     ));
     state.drop_etag.store(false, Ordering::SeqCst);
 
-    // 2. Changed Last-Modified (even with identical ETag) must fail validation.
     state.change_lm.store(true, Ordering::SeqCst);
     assert!(matches!(
         fast_engine.resume(&id).await,
@@ -1230,7 +1221,6 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
     ));
     state.change_lm.store(false, Ordering::SeqCst);
 
-    // 3. Disappearing Accept-Ranges must fail validation.
     state.disable_ranges.store(true, Ordering::SeqCst);
     assert!(matches!(
         fast_engine.resume(&id).await,
@@ -1238,14 +1228,11 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
     ));
     state.disable_ranges.store(false, Ordering::SeqCst);
 
-    // 4. Expire /blob-v1 (410 Gone) and redirect /entry -> /blob-v2: resume re-probes record.url,
-    // refreshes record.final_url, and completes cleanly!
     state.use_v2_redirect.store(true, Ordering::SeqCst);
     let outcome = fast_engine.resume(&id).await.unwrap();
     let completed = expect_completed(outcome);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
 
-    // Cookies must be cleared on completion, and list_downloads returns the updated record.
     let listed = fast_engine.store().list_downloads().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].status, PersistedStatus::Completed);
@@ -1267,7 +1254,7 @@ async fn part_file_preallocates_disk_blocks_on_linux() {
     let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
 
     let temp = TempDir::new().unwrap();
-    // Very slow throttle so we pause before writing any data and inspect preallocated blocks.
+
     let settings = make_settings(&temp, 1, 1);
     let db_path = temp.path().join("fallocate.sqlite");
     let engine = DownloadEngine::new(settings, &db_path).unwrap();
@@ -1379,7 +1366,6 @@ async fn transient_body_error_flushes_buffer_and_retries_without_aborting_siblin
                 if start < 1024 * 1024 {
                     let attempt = seg0_attempts.fetch_add(1, Ordering::SeqCst);
                     if attempt == 0 {
-                        // Send 40 KiB (< 256 KiB write buffer) and abruptly drop TCP mid-body.
                         let _ = stream.write_all(&payload[start..start + 40 * 1024]).await;
                         let _ = stream.flush().await;
                         return;
@@ -1387,7 +1373,7 @@ async fn transient_body_error_flushes_buffer_and_retries_without_aborting_siblin
                     seg0_retry_start.store(start as u64, Ordering::SeqCst);
                 } else {
                     sibling_requests.fetch_add(1, Ordering::SeqCst);
-                    // Slight delay so sibling is actively streaming while seg0 drops & retries.
+
                     tokio::time::sleep(Duration::from_millis(60)).await;
                 }
 
@@ -1475,8 +1461,7 @@ async fn single_stream_buffered_and_zero_copy_pwrite_matches_sha256() {
                 if stream.write_all(hdr.as_bytes()).await.is_err() || is_head {
                     return;
                 }
-                // Mix small unaligned writes (19 KiB) and a large 300 KiB write to cover both
-                // buffered 256 KiB flushing and zero-copy bypass.
+
                 let mut pos = 0usize;
                 let plan = [19 * 1024, 19 * 1024, 300 * 1024, 240 * 1024, 37 * 1024];
                 for sz in plan {
@@ -1538,7 +1523,6 @@ async fn live_lowering_bandwidth_limit_slows_active_download() {
         .await
         .unwrap();
 
-    // Immediately lower the live limit to 256 KB/s so remaining bytes take ~1.5-2s instead of ~0.25s.
     tokio::time::sleep(Duration::from_millis(20)).await;
     handle.set_bandwidth_limit_kbps(256);
 
@@ -1654,7 +1638,6 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
             return status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "1");
         }
 
-        // Hold the slot briefly so concurrent requests overlap and trigger the >2 ceiling.
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let total = st.payload.len();
@@ -1684,7 +1667,6 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
         resp
     }
 
-    // 4 MiB with max_connections = 8 => 8 segments of 512 KiB each.
     let total_size = 4 * 1024 * 1024;
     let payload = generate_deterministic_payload(total_size);
     let expected_sha = sha256_bytes(&payload);
@@ -1773,7 +1755,6 @@ async fn aimd_pauses_promptly_mid_cooldown() {
         .await
         .unwrap();
 
-    // Wait for at least one 429 so workers are parked inside the 30s cooldown.
     let deadline = Instant::now() + Duration::from_secs(3);
     while !state.got_429.load(Ordering::SeqCst) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1897,7 +1878,9 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
     let app = Router::new()
         .route(
             "/too-long.bin",
-            get(get_never).head(head_too_long).with_state(state_long.clone()),
+            get(get_never)
+                .head(head_too_long)
+                .with_state(state_long.clone()),
         )
         .route(
             "/always-429.bin",
@@ -1910,7 +1893,6 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
     let settings = Settings::default();
     let client = build_http_client(&settings).unwrap();
 
-    // 1. Retry-After: 301 (> 300s) fails fast with CoreError::RateLimited without sleeping or GET fallback.
     let started = Instant::now();
     let err_long = probe_url(
         &client,
@@ -1937,7 +1919,6 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
     assert_eq!(state_long.head_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state_long.get_calls.load(Ordering::SeqCst), 0);
 
-    // 2. Persistent HEAD 429 retries 3 times (4 total HEADs) and fails with RateLimited without GET fallback.
     let err_exhaust = probe_url(
         &client,
         &format!("http://{addr}/always-429.bin"),
@@ -1964,16 +1945,34 @@ fn expected_checksum_parser_accepts_sha256_sha512_and_rejects_malformed() {
     let parsed_prefixed = ExpectedChecksum::parse(&format!("  SHA256:{hex256}  ")).unwrap();
     let parsed_bare = ExpectedChecksum::parse(&hex256.to_lowercase()).unwrap();
     assert_eq!(parsed_prefixed, parsed_bare);
-    assert_eq!(parsed_prefixed.to_canonical(), format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(
+        parsed_prefixed.to_canonical(),
+        format!("sha256:{}", "a".repeat(64))
+    );
 
     let hex512 = "0f".repeat(64);
     let parsed_512 = ExpectedChecksum::parse(&format!("sha512:{hex512}")).unwrap();
-    assert_eq!(parsed_512, ExpectedChecksum::parse(&hex512.to_uppercase()).unwrap());
+    assert_eq!(
+        parsed_512,
+        ExpectedChecksum::parse(&hex512.to_uppercase()).unwrap()
+    );
     assert_eq!(parsed_512.to_canonical(), format!("sha512:{hex512}"));
 
-    for bad in ["", "   ", "md5:d41d8cd98f00b204e9800998ecf8427e", "sha256:1234", &"z".repeat(64)] {
+    for bad in [
+        "",
+        "   ",
+        "md5:d41d8cd98f00b204e9800998ecf8427e",
+        "sha256:1234",
+        &"z".repeat(64),
+    ] {
         assert!(
-            matches!(ExpectedChecksum::parse(bad), Err(CoreError::InvalidConfig { field: "checksum", .. })),
+            matches!(
+                ExpectedChecksum::parse(bad),
+                Err(CoreError::InvalidConfig {
+                    field: "checksum",
+                    ..
+                })
+            ),
             "expected InvalidConfig for {bad:?}"
         );
     }
@@ -1986,9 +1985,9 @@ async fn checksum_verification_succeeds_and_fails_cleanly_with_persisted_last_er
     let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
 
     let temp = TempDir::new().unwrap();
-    let engine = DownloadEngine::new(make_settings(&temp, 4, 0), temp.path().join("state.sqlite")).unwrap();
+    let engine =
+        DownloadEngine::new(make_settings(&temp, 4, 0), temp.path().join("state.sqlite")).unwrap();
 
-    // 1. Valid SHA-256 completes and moves file to dest_path.
     let ok_outcome = engine
         .download(DownloadTaskSpec {
             id: Some("dl-sha-ok".to_string()),
@@ -2005,7 +2004,6 @@ async fn checksum_verification_succeeds_and_fails_cleanly_with_persisted_last_er
     assert_eq!(ok_rec.status, PersistedStatus::Completed);
     assert_eq!(ok_rec.last_error, None);
 
-    // 2. Mismatched SHA-256 fails with ChecksumMismatch, keeps dest_path absent, leaves .part, persists last_error.
     let err = engine
         .download(DownloadTaskSpec {
             id: Some("dl-sha-bad".to_string()),
@@ -2016,14 +2014,26 @@ async fn checksum_verification_succeeds_and_fails_cleanly_with_persisted_last_er
         })
         .await
         .unwrap_err();
-    assert!(matches!(err, CoreError::ChecksumMismatch { .. }), "got {err:?}");
+    assert!(
+        matches!(err, CoreError::ChecksumMismatch { .. }),
+        "got {err:?}"
+    );
 
     let bad_rec = engine.store().load_download("dl-sha-bad").unwrap();
     assert_eq!(bad_rec.status, PersistedStatus::Failed);
-    assert!(!bad_rec.dest_path.exists(), "corrupt file must never be finalized");
-    assert!(bad_rec.part_path.is_file(), ".part should remain in place on mismatch");
     assert!(
-        bad_rec.last_error.as_deref().is_some_and(|e| e.contains("checksum mismatch")),
+        !bad_rec.dest_path.exists(),
+        "corrupt file must never be finalized"
+    );
+    assert!(
+        bad_rec.part_path.is_file(),
+        ".part should remain in place on mismatch"
+    );
+    assert!(
+        bad_rec
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("checksum mismatch")),
         "expected persisted last_error, got {:?}",
         bad_rec.last_error
     );
@@ -2060,21 +2070,28 @@ fn pre_v0_2_0_sqlite_migrates_expected_checksum_and_last_error_cleanly() {
     assert_eq!(rec.expected_checksum, None);
     assert_eq!(rec.last_error, None);
 
-    store.save_failed_download("dl-legacy", &[], "disk full").unwrap();
+    store
+        .save_failed_download("dl-legacy", &[], "disk full")
+        .unwrap();
     let failed = store.load_download("dl-legacy").unwrap();
     assert_eq!(failed.status, PersistedStatus::Failed);
     assert_eq!(failed.last_error.as_deref(), Some("disk full"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn single_stream_aborts_when_response_exceeds_content_length() -> Result<(), Box<dyn std::error::Error>> {
+async fn single_stream_aborts_when_response_exceeds_content_length(
+) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let addr = listener.local_addr()?;
     let srv = tokio::spawn(async move {
         for _ in 0..2 {
-            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let mut buf = [0u8; 1024];
-            let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await else { continue };
+            let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await else {
+                continue;
+            };
             let is_head = buf[..n].starts_with(b"HEAD ");
             if is_head {
                 let _ = tokio::io::AsyncWriteExt::write_all(
@@ -2083,7 +2100,6 @@ async fn single_stream_aborts_when_response_exceeds_content_length() -> Result<(
                 )
                 .await;
             } else {
-                // Chunked body delivers 2048 bytes despite HEAD declaring Content-Length: 1024.
                 let chunk = vec![b'A'; 2048];
                 let _ = tokio::io::AsyncWriteExt::write_all(
                     &mut stream,
@@ -2114,21 +2130,27 @@ async fn single_stream_aborts_when_response_exceeds_content_length() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops()
--> Result<(), Box<dyn std::error::Error>> {
+async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
+) -> Result<(), Box<dyn std::error::Error>> {
     use axum::http::Uri;
 
     let app = Router::new()
-        .route("/scheme", get(|| async {
-            let mut r = StatusCode::FOUND.into_response();
-            insert_header(r.headers_mut(), LOCATION, "file:///etc/passwd");
-            r
-        }))
-        .route("/loop", get(|| async {
-            let mut r = StatusCode::FOUND.into_response();
-            insert_header(r.headers_mut(), LOCATION, "/loop");
-            r
-        }))
+        .route(
+            "/scheme",
+            get(|| async {
+                let mut r = StatusCode::FOUND.into_response();
+                insert_header(r.headers_mut(), LOCATION, "file:///etc/passwd");
+                r
+            }),
+        )
+        .route(
+            "/loop",
+            get(|| async {
+                let mut r = StatusCode::FOUND.into_response();
+                insert_header(r.headers_mut(), LOCATION, "/loop");
+                r
+            }),
+        )
         .fallback(get(|uri: Uri| async move {
             let target = match uri.path() {
                 "/to-loopback" => "http://127.0.0.1:9/secret",
@@ -2148,10 +2170,23 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
 
     let direct_settings = Settings::default();
     let direct_client = build_http_client(&direct_settings)?;
-    assert!(probe_url(&direct_client, &format!("http://{addr}/scheme"), &direct_settings, &ProbeOptions::default()).await.is_err());
-    assert!(probe_url(&direct_client, &format!("http://{addr}/loop"), &direct_settings, &ProbeOptions::default()).await.is_err());
+    assert!(probe_url(
+        &direct_client,
+        &format!("http://{addr}/scheme"),
+        &direct_settings,
+        &ProbeOptions::default()
+    )
+    .await
+    .is_err());
+    assert!(probe_url(
+        &direct_client,
+        &format!("http://{addr}/loop"),
+        &direct_settings,
+        &ProbeOptions::default()
+    )
+    .await
+    .is_err());
 
-    // Route public.example requests through the local mock as an HTTP proxy to test non-loopback -> private redirects offline.
     let mut proxy_settings = Settings::default();
     proxy_settings.proxy.mode = lindm_core::ProxyMode::Http;
     proxy_settings.proxy.host = "127.0.0.1".to_string();
@@ -2174,7 +2209,10 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
             &ProbeOptions::default(),
         )
         .await;
-        assert!(res.is_err(), "expected SSRF redirect guard to reject {path}");
+        assert!(
+            res.is_err(),
+            "expected SSRF redirect guard to reject {path}"
+        );
     }
 
     let _ = stop_tx.send(());
@@ -2182,8 +2220,8 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin()
--> Result<(), Box<dyn std::error::Error>> {
+async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin(
+) -> Result<(), Box<dyn std::error::Error>> {
     let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
     let seen_h = seen.clone();
     let app = Router::new().route(
@@ -2191,7 +2229,10 @@ async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin()
         get(|| async { StatusCode::OK }).head(move |headers: HeaderMap| {
             let seen_h = seen_h.clone();
             async move {
-                let r = headers.get(REFERER).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
+                let r = headers
+                    .get(REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
                 seen_h.lock().unwrap_or_else(|p| p.into_inner()).push(r);
                 head_response(16, Some("bytes"), None)
             }
@@ -2202,20 +2243,33 @@ async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin()
     let client = build_http_client(&settings)?;
     let url = format!("http://{addr}/probe.bin");
 
-    // 1. HTTPS Referer -> HTTP target must drop Referer completely.
-    probe_url(&client, &url, &settings, &ProbeOptions {
-        referer: Some("https://secure.example/private?tok=1".to_string()),
-        ..Default::default()
-    }).await?;
+    probe_url(
+        &client,
+        &url,
+        &settings,
+        &ProbeOptions {
+            referer: Some("https://secure.example/private?tok=1".to_string()),
+            ..Default::default()
+        },
+    )
+    .await?;
 
-    // 2. HTTP cross-origin Referer -> HTTP target must trim to origin-only.
-    probe_url(&client, &url, &settings, &ProbeOptions {
-        referer: Some("http://other.example:8080/secret/path?tok=2".to_string()),
-        ..Default::default()
-    }).await?;
+    probe_url(
+        &client,
+        &url,
+        &settings,
+        &ProbeOptions {
+            referer: Some("http://other.example:8080/secret/path?tok=2".to_string()),
+            ..Default::default()
+        },
+    )
+    .await?;
 
     let recorded = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    assert_eq!(recorded, vec![None, Some("http://other.example:8080/".to_string())]);
+    assert_eq!(
+        recorded,
+        vec![None, Some("http://other.example:8080/".to_string())]
+    );
 
     let _ = stop_tx.send(());
     Ok(())

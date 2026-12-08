@@ -27,7 +27,6 @@ pub use probe::{
 };
 pub use throttle::{BandwidthThrottle, BYTES_PER_KB};
 
-/// Validates that a download URL uses HTTP(S), contains a host, and has no whitespace.
 pub fn validate_download_url(raw_url: &str) -> Result<(), CoreError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {

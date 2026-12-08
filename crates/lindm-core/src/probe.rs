@@ -15,7 +15,6 @@ use crate::config::{ProxyMode, Settings};
 use crate::error::CoreError;
 use crate::validate_download_url;
 
-/// Optional per-request HTTP headers applied during probing and downloading.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeOptions {
     pub user_agent: Option<String>,
@@ -24,7 +23,6 @@ pub struct ProbeOptions {
     pub headers: BTreeMap<String, String>,
 }
 
-/// Metadata extracted by probing a remote HTTP(S) resource.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub final_url: String,
@@ -37,14 +35,10 @@ pub struct ProbeResult {
 }
 
 impl ProbeResult {
-    /// Returns the preferred validator for HTTP `If-Range` requests (`ETag` preferred over
-    /// `Last-Modified`).
     pub fn if_range_validator(&self) -> Option<&str> {
         self.etag.as_deref().or(self.last_modified.as_deref())
     }
 
-    /// Determines a safe local filename using `Content-Disposition`, then the final URL path,
-    /// falling back to `"download.bin"`.
     pub fn suggested_filename(&self) -> String {
         if let Some(name) = self.filename.as_deref().and_then(sanitize_filename) {
             return name;
@@ -76,27 +70,31 @@ fn is_loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(d)) => is_localhost_domain(d),
         Some(Host::Ipv4(v4)) => v4.is_loopback(),
-        Some(Host::Ipv6(v6)) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v| v.is_loopback()),
+        Some(Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+        }
         None => false,
     }
 }
 
 fn is_restricted_redirect_target(url: &Url) -> bool {
-    let bad_v4 = |ip: Ipv4Addr| ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified();
+    let bad_v4 = |ip: Ipv4Addr| {
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+    };
     match url.host() {
         Some(Host::Domain(d)) => is_localhost_domain(d),
         Some(Host::Ipv4(v4)) => bad_v4(v4),
         Some(Host::Ipv6(v6)) => {
-            v6.is_loopback() || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 || (v6.segments()[0] & 0xfe00) == 0xfc00
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || v6.to_ipv4_mapped().is_some_and(bad_v4)
         }
         None => true,
     }
 }
 
-/// Builds a `reqwest::Client` configured with `rustls`, default User-Agent, and optional
-/// HTTP or SOCKS5 proxy settings.
 pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     settings.validate()?;
 
@@ -134,8 +132,6 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     builder.build().map_err(CoreError::from)
 }
 
-/// Returns `true` only when `target_url` has the exact same `(scheme, host, port)` origin as
-/// `origin_url` (which also prevents HTTPS -> HTTP credential downgrades).
 pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
     let (Ok(origin), Ok(target)) = (Url::parse(origin_url), Url::parse(target_url)) else {
         return false;
@@ -160,7 +156,6 @@ fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
     }
 }
 
-/// Applies User-Agent, Referer, Cookies, custom headers, and domain credentials from `Settings`.
 pub(crate) fn apply_request_settings(
     mut req: RequestBuilder,
     origin_url: &str,
@@ -172,22 +167,46 @@ pub(crate) fn apply_request_settings(
 
     if allow_credentials {
         for (raw_name, raw_value) in &options.headers {
-            let Ok(name) = HeaderName::from_bytes(raw_name.trim().as_bytes()) else { continue };
-            // Never allow caller headers to clobber range framing, forced UA, or dedicated fields.
-            if matches!(name, RANGE | IF_RANGE | USER_AGENT | COOKIE | REFERER) { continue; }
-            if let Ok(value) = HeaderValue::from_str(raw_value.trim()) { req = req.header(name, value); }
+            let Ok(name) = HeaderName::from_bytes(raw_name.trim().as_bytes()) else {
+                continue;
+            };
+
+            if matches!(name, RANGE | IF_RANGE | USER_AGENT | COOKIE | REFERER) {
+                continue;
+            }
+            if let Ok(value) = HeaderValue::from_str(raw_value.trim()) {
+                req = req.header(name, value);
+            }
         }
-        if let Some(cookies) = options.cookies.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-            if let Ok(value) = HeaderValue::from_str(cookies) { req = req.header(COOKIE, value); }
+        if let Some(cookies) = options
+            .cookies
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            if let Ok(value) = HeaderValue::from_str(cookies) {
+                req = req.header(COOKIE, value);
+            }
         }
     }
 
-    req = req.header(USER_AGENT, settings.general.effective_user_agent(options.user_agent.as_deref()));
+    req = req.header(
+        USER_AGENT,
+        settings
+            .general
+            .effective_user_agent(options.user_agent.as_deref()),
+    );
 
-    if let Some(referer) = options.referer.as_deref().map(str::trim).filter(|r| !r.is_empty())
+    if let Some(referer) = options
+        .referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
         .and_then(|r| sanitize_referer(r, target_url))
     {
-        if let Ok(value) = HeaderValue::from_str(&referer) { req = req.header(REFERER, value); }
+        if let Ok(value) = HeaderValue::from_str(&referer) {
+            req = req.header(REFERER, value);
+        }
     }
 
     if allow_credentials {
@@ -199,29 +218,21 @@ pub(crate) fn apply_request_settings(
     req
 }
 
-/// Maximum accepted `Retry-After` delay; values between 120s and 300s are clamped here.
 pub const MAX_RETRY_AFTER_CLAMP: Duration = Duration::from_secs(120);
-/// Server-requested `Retry-After` values above this threshold fail fast instead of stalling.
+
 pub const MAX_RETRY_AFTER_ABORT: Duration = Duration::from_secs(300);
 
 const MAX_PROBE_RATE_LIMIT_RETRIES: usize = 3;
 const BASE_BACKOFF_MS: u64 = 1_000;
 const MAX_BACKOFF_MS: u64 = 30_000;
 
-/// Parsed RFC 9110 `Retry-After` outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAfter {
-    /// Accepted retry delay, clamped to `<= MAX_RETRY_AFTER_CLAMP` (120s).
     Delay(Duration),
-    /// Server requested a delay exceeding `MAX_RETRY_AFTER_ABORT` (300s); callers fail fast.
+
     TooLong(Duration),
 }
 
-/// Parses an RFC 9110 `Retry-After` header (delta-seconds or HTTP-date) relative to `now`.
-///
-/// Returns `None` if empty or invalid (caller should use exponential backoff),
-/// `Some(RetryAfter::Delay(d))` with `d <= 120s` when retryable, or
-/// `Some(RetryAfter::TooLong(requested))` when the server requested `> 300s`.
 pub fn parse_retry_after_at(header_value: &str, now: SystemTime) -> Option<RetryAfter> {
     let trimmed = header_value.trim();
     if trimmed.is_empty() {
@@ -245,7 +256,6 @@ pub fn parse_retry_after_at(header_value: &str, now: SystemTime) -> Option<Retry
     }
 }
 
-/// Parses an RFC 9110 `Retry-After` header relative to `SystemTime::now()`.
 pub fn parse_retry_after(header_value: &str) -> Option<RetryAfter> {
     parse_retry_after_at(header_value, SystemTime::now())
 }
@@ -276,10 +286,11 @@ pub(crate) fn retry_after_from_headers(
     }
 }
 
-/// Computes exponential backoff `1s * 2^attempt` capped at `30s` with ±20% lightweight jitter.
 pub(crate) fn exponential_backoff_with_jitter(attempt: u32, seed: u64) -> Duration {
     let shift = attempt.min(5);
-    let base_ms = BASE_BACKOFF_MS.saturating_mul(1u64 << shift).min(MAX_BACKOFF_MS);
+    let base_ms = BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_BACKOFF_MS);
     let mut z = seed
         .wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         .wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -315,11 +326,6 @@ async fn wait_probe_rate_limit(
     Ok(())
 }
 
-/// Probes `raw_url` using `HEAD` with automatic fallback to `GET` + `Range: bytes=0-0`.
-///
-/// Extracts `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`, and
-/// `Content-Disposition` filename. Retries HTTP `429` and `503` up to 3 times honoring
-/// `Retry-After` without falling back from `HEAD 429`/`503` to `GET Range: bytes=0-0`.
 pub async fn probe_url(
     client: &Client,
     raw_url: &str,
@@ -345,10 +351,8 @@ pub async fn probe_url(
         }
         if status.is_success() {
             let result = extract_from_headers(resp.url().as_str(), status.as_u16(), resp.headers());
-            // Return immediately when HEAD already yielded Content-Length or explicitly rejected ranges.
-            if result.content_length.is_some()
-                || header_explicitly_forbids_ranges(resp.headers())
-            {
+
+            if result.content_length.is_some() || header_explicitly_forbids_ranges(resp.headers()) {
                 return Ok(result);
             }
             head_partial = Some(result);
@@ -356,7 +360,6 @@ pub async fn probe_url(
         break;
     }
 
-    // Fallback to GET with Range: bytes=0-0 (for servers rejecting HEAD or omitting Content-Length on HEAD).
     let resp = {
         let mut attempt = 0usize;
         loop {
@@ -393,7 +396,7 @@ pub async fn probe_url(
 
     if status.is_success() {
         let mut result = extract_from_headers(final_url, status.as_u16(), headers);
-        // Server ignored `Range: bytes=0-0` and responded with 200 OK.
+
         result.accept_ranges = false;
         return Ok(merge_probe_results(result, head_partial));
     }
@@ -483,8 +486,6 @@ fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-/// Parses total entity size from an HTTP `Content-Range` header (e.g., `bytes 0-0/10485760`
-/// or `bytes */0`).
 pub fn parse_content_range_total(header_value: &str) -> Option<u64> {
     let (_, total_part) = header_value.rsplit_once('/')?;
     let trimmed = total_part.trim();
@@ -494,14 +495,14 @@ pub fn parse_content_range_total(header_value: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-/// Extracts and sanitizes a filename from an HTTP `Content-Disposition` header.
-///
-/// Prefers RFC 5987 `filename*=` over legacy `filename=` when both are present.
 pub fn parse_content_disposition(header_value: &str) -> Option<String> {
     let mut legacy_filename: Option<String> = None;
     let mut ext_filename: Option<String> = None;
 
-    for raw_part in split_content_disposition_params(header_value).into_iter().skip(1) {
+    for raw_part in split_content_disposition_params(header_value)
+        .into_iter()
+        .skip(1)
+    {
         let part = raw_part.trim();
         let Some((key, raw_val)) = part.split_once('=') else {
             continue;
@@ -511,10 +512,13 @@ pub fn parse_content_disposition(header_value: &str) -> Option<String> {
 
         if key.eq_ignore_ascii_case("filename*") {
             let unquoted = strip_quotes(val);
-            // Format: charset'language'encoded_value (e.g., UTF-8''hello%20world.bin)
+
             let encoded = match unquoted.split_once("''") {
                 Some((_, rest)) => rest,
-                None => unquoted.rsplit_once('\'').map(|(_, rest)| rest).unwrap_or(unquoted),
+                None => unquoted
+                    .rsplit_once('\'')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(unquoted),
             };
             let decoded = percent_decode(encoded);
             if let Some(sanitized) = sanitize_filename(&decoded) {
@@ -531,7 +535,6 @@ pub fn parse_content_disposition(header_value: &str) -> Option<String> {
     ext_filename.or(legacy_filename)
 }
 
-/// Splits `Content-Disposition` parameters on `;`, ignoring semicolons inside quoted strings.
 fn split_content_disposition_params(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -638,14 +641,8 @@ fn cap_filename_bytes(name: &str) -> String {
         .to_string()
 }
 
-/// Removes directory components, unsafe control characters, leading dots, and enforces
-/// the 255-byte Linux `NAME_MAX` limit on a proposed filename.
 pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
-    let candidate = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(raw)
-        .trim();
+    let candidate = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
     let cleaned: String = candidate
         .chars()

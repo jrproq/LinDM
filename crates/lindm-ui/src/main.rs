@@ -50,17 +50,15 @@ fn parse_cli_options() -> anyhow::Result<CliOptions> {
         _ => None,
     };
 
-    let mut custom_target = std::env::var("LINDM_PORT").is_ok()
-        || std::env::var("LINDM_CONFIG_DIR").is_ok();
+    let mut custom_target =
+        std::env::var("LINDM_PORT").is_ok() || std::env::var("LINDM_CONFIG_DIR").is_ok();
     let mut check_only = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" | "-p" => {
-                let value = args
-                    .next()
-                    .context("expected port number after --port")?;
+                let value = args.next().context("expected port number after --port")?;
                 port = value
                     .parse::<u16>()
                     .with_context(|| format!("invalid --port value `{value}`"))?;

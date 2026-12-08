@@ -8,13 +8,10 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::HeaderMap;
 use subtle::ConstantTimeEq;
 
-/// Default filename for the Bearer auth token under `~/.config/lindm/`.
 pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 
-/// Default filename for the scoped browser extension Bearer token under `~/.config/lindm/`.
 pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
 
-/// Returns the user's configuration base directory (`$XDG_CONFIG_HOME` or `$HOME/.config`).
 pub fn xdg_config_home() -> anyhow::Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
@@ -31,17 +28,14 @@ pub fn xdg_config_home() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(trimmed).join(".config"))
 }
 
-/// Returns the default daemon configuration directory (`~/.config/lindm`).
 pub fn default_config_dir() -> anyhow::Result<PathBuf> {
     Ok(xdg_config_home()?.join("lindm"))
 }
 
-/// Returns the default auth token file path (`~/.config/lindm/auth.token`).
 pub fn default_token_path() -> anyhow::Result<PathBuf> {
     Ok(default_config_dir()?.join(AUTH_TOKEN_FILENAME))
 }
 
-/// Generates a cryptographically random 32-byte lowercase hex token (64 hex chars).
 pub fn generate_hex_token() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes)
@@ -55,7 +49,6 @@ pub fn generate_hex_token() -> anyhow::Result<String> {
     Ok(hex)
 }
 
-/// Creates `path` (recursively) and enforces `0700` permissions on Unix.
 pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -76,8 +69,6 @@ pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Loads an existing Bearer token from `token_path`, or generates and persists a new 32-byte
-/// hex token atomically with `0600` permissions on first launch.
 pub fn load_or_create_token(token_path: &Path) -> anyhow::Result<String> {
     match fs::read_to_string(token_path) {
         Ok(existing) => {
@@ -86,7 +77,7 @@ pub fn load_or_create_token(token_path: &Path) -> anyhow::Result<String> {
                 enforce_private_permissions(token_path)?;
                 return Ok(trimmed.to_string());
             }
-            // File may be mid-write by a concurrent first-launch creator; wait briefly before replacing.
+
             if let Some(tok) = read_non_empty_token_with_retry(token_path)? {
                 return Ok(tok);
             }
@@ -150,20 +141,15 @@ pub fn load_or_create_token(token_path: &Path) -> anyhow::Result<String> {
                 token_path.display()
             );
         }
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "failed to create auth token file {}",
-                token_path.display()
-            )
-        }),
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to create auth token file {}", token_path.display())),
     }
 }
 
 fn read_non_empty_token_with_retry(token_path: &Path) -> anyhow::Result<Option<String>> {
     for attempt in 0..20 {
-        let existing = fs::read_to_string(token_path).with_context(|| {
-            format!("failed to read auth token from {}", token_path.display())
-        })?;
+        let existing = fs::read_to_string(token_path)
+            .with_context(|| format!("failed to read auth token from {}", token_path.display()))?;
         let trimmed = existing.trim();
         if !trimmed.is_empty() {
             enforce_private_permissions(token_path)?;
@@ -176,7 +162,6 @@ fn read_non_empty_token_with_retry(token_path: &Path) -> anyhow::Result<Option<S
     Ok(None)
 }
 
-/// Atomically writes `contents` to `path` via a `0600` sibling temp file and rename.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -213,9 +198,12 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         options.mode(0o600);
     }
 
-    let mut file = options
-        .open(&tmp_path)
-        .with_context(|| format!("failed to open temp file {} for writing", tmp_path.display()))?;
+    let mut file = options.open(&tmp_path).with_context(|| {
+        format!(
+            "failed to open temp file {} for writing",
+            tmp_path.display()
+        )
+    })?;
 
     let write_res = (|| -> anyhow::Result<()> {
         file.write_all(contents)
@@ -266,12 +254,10 @@ pub(crate) fn enforce_private_permissions(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Constant-time equality comparison for secret tokens.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-/// Extracts `<token>` from an `Authorization: Bearer <token>` header.
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;

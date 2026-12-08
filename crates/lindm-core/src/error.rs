@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-/// Structured errors produced by `lindm-core`.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("invalid download URL: {0}")]

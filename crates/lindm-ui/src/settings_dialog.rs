@@ -18,8 +18,6 @@ use lindm_core::{
 
 use crate::client::DaemonClient;
 
-/// Opens the exact 3-tab (`General`, `Proxy/Socks`, `Passwords`) Settings dialog
-/// bound to `GET/PUT /api/v1/settings`.
 pub fn open_settings_dialog<F>(
     parent: &Window,
     client: DaemonClient,
@@ -47,15 +45,12 @@ pub fn open_settings_dialog<F>(
     let notebook = Notebook::new();
     notebook.set_vexpand(true);
 
-    // --- Tab 1: General ---
     let general_ui = build_general_tab(&dialog, &initial.general, client.token().to_string());
     notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
 
-    // --- Tab 2: Proxy/Socks ---
     let proxy_ui = build_proxy_tab(&initial.proxy);
     notebook.append_page(&proxy_ui.container, Some(&Label::new(Some("Proxy/Socks"))));
 
-    // --- Tab 3: Passwords ---
     let passwords_ui = build_passwords_tab(&initial.passwords);
     notebook.append_page(
         &passwords_ui.container,
@@ -64,7 +59,6 @@ pub fn open_settings_dialog<F>(
 
     root.append(&notebook);
 
-    // Footer: status/error label + Cancel + Save
     let status_label = Label::new(Some("Loading current settings…"));
     status_label.set_halign(Align::Start);
     status_label.set_wrap(true);
@@ -86,7 +80,6 @@ pub fn open_settings_dialog<F>(
     let cancel_dialog = dialog.clone();
     cancel_btn.connect_clicked(move |_| cancel_dialog.close());
 
-    // Fetch authoritative settings via GET /api/v1/settings when opening.
     {
         let client_get = client.clone();
         let rt_get = rt.clone();
@@ -116,7 +109,6 @@ pub fn open_settings_dialog<F>(
         });
     }
 
-    // Persist settings via PUT /api/v1/settings on Save.
     let on_saved = Rc::new(on_saved);
     let save_dialog = dialog.clone();
     let save_status = status_label.clone();
@@ -195,7 +187,8 @@ impl GeneralTab {
             SpawnMode::AllAtOnce => 0,
             SpawnMode::OneByOne => 1,
         });
-        self.bandwidth_limit.set_value(g.bandwidth_limit_kbps as f64);
+        self.bandwidth_limit
+            .set_value(g.bandwidth_limit_kbps as f64);
         self.default_ua.set_text(&g.default_ua);
         self.force_default_ua.set_active(g.force_default_ua);
         self.download_dir
@@ -242,11 +235,8 @@ impl GeneralTab {
 fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: String) -> GeneralTab {
     let grid = make_form_grid();
 
-    let max_connections = SpinButton::with_range(
-        f64::from(MIN_CONNECTIONS),
-        f64::from(MAX_CONNECTIONS),
-        1.0,
-    );
+    let max_connections =
+        SpinButton::with_range(f64::from(MIN_CONNECTIONS), f64::from(MAX_CONNECTIONS), 1.0);
     max_connections.set_halign(Align::Start);
 
     let max_concurrent_downloads = SpinButton::with_range(
@@ -560,7 +550,6 @@ fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
         .build();
     container.append(&scroller);
 
-    // Compact add/update row
     let form = GtkBox::new(Orientation::Horizontal, 6);
     let domain_entry = Entry::builder()
         .placeholder_text("Domain (e.g. downloads.example.com)")

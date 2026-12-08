@@ -5,35 +5,24 @@ use url::Url;
 
 use crate::error::CoreError;
 
-/// Default maximum connections per segmented download.
 pub const DEFAULT_MAX_CONNECTIONS: u8 = 8;
 
-/// Minimum allowed connections per download.
 pub const MIN_CONNECTIONS: u8 = 1;
 
-/// Maximum allowed connections per download.
 pub const MAX_CONNECTIONS: u8 = 32;
 
-/// Default maximum concurrent active downloads.
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: u8 = 3;
 
-/// Minimum allowed concurrent active downloads.
 pub const MIN_CONCURRENT_DOWNLOADS: u8 = 1;
 
-/// Maximum allowed concurrent active downloads.
 pub const MAX_CONCURRENT_DOWNLOADS: u8 = 16;
 
 const fn default_max_concurrent_downloads() -> u8 {
     DEFAULT_MAX_CONCURRENT_DOWNLOADS
 }
 
-/// Default HTTP User-Agent used by `lindm`.
 pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
 
-/// TLS backend policy enforced across `lindm`.
-///
-/// Pure-Rust `rustls` is preferred over OpenSSL to preserve static portability
-/// across Kali Linux and Zorin OS without system `libssl` ABI coupling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsBackend {
@@ -41,25 +30,22 @@ pub enum TlsBackend {
     Rustls,
 }
 
-/// Worker connection spawn strategy for multi-connection downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnMode {
-    /// Partition the file upfront and open up to `max_connections` immediately.
     #[default]
     AllAtOnce,
-    /// Start with a single connection and ramp up by splitting active segments one by one.
+
     OneByOne,
 }
 
-/// General download manager settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralSettings {
     pub max_connections: u8,
     #[serde(default = "default_max_concurrent_downloads")]
     pub max_concurrent_downloads: u8,
     pub spawn_mode: SpawnMode,
-    /// Per-download bandwidth limit in KB/s (`0` = unlimited).
+
     pub bandwidth_limit_kbps: u64,
     pub default_ua: String,
     pub force_default_ua: bool,
@@ -91,7 +77,6 @@ impl Default for GeneralSettings {
 }
 
 impl GeneralSettings {
-    /// Validates general settings constraints.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.max_connections < MIN_CONNECTIONS || self.max_connections > MAX_CONNECTIONS {
             return Err(CoreError::InvalidConfig {
@@ -135,7 +120,6 @@ impl GeneralSettings {
         Ok(())
     }
 
-    /// Resolves the effective User-Agent honoring `force_default_ua`.
     pub fn effective_user_agent<'a>(&'a self, override_ua: Option<&'a str>) -> &'a str {
         if self.force_default_ua {
             return self.default_ua.as_str();
@@ -146,7 +130,6 @@ impl GeneralSettings {
         }
     }
 
-    /// Resolves the output directory for a filename, applying category folders when enabled.
     pub fn target_directory_for(&self, filename: &str) -> PathBuf {
         if !self.create_category_folders {
             return self.download_dir.clone();
@@ -155,7 +138,6 @@ impl GeneralSettings {
     }
 }
 
-/// Proxy / SOCKS transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
@@ -165,14 +147,12 @@ pub enum ProxyMode {
     Socks5,
 }
 
-/// Optional credentials for proxy authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyAuth {
     pub username: String,
     pub password: String,
 }
 
-/// Proxy / SOCKS5 configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProxySettings {
     pub mode: ProxyMode,
@@ -183,7 +163,6 @@ pub struct ProxySettings {
 }
 
 impl ProxySettings {
-    /// Validates proxy fields when a proxy mode is active.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.mode == ProxyMode::None {
             return Ok(());
@@ -206,7 +185,6 @@ impl ProxySettings {
         Ok(())
     }
 
-    /// Builds a proxy URL (`http://host:port` or `socks5h://host:port`) when enabled.
     pub fn proxy_url(&self) -> Option<String> {
         let host = self.host.trim();
         match self.mode {
@@ -217,7 +195,6 @@ impl ProxySettings {
     }
 }
 
-/// Stored HTTP Basic Auth credentials bound to a domain or host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainCredential {
     pub domain: String,
@@ -225,7 +202,6 @@ pub struct DomainCredential {
     pub password: String,
 }
 
-/// Domain credential store used to authenticate downloads automatically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PasswordStore {
     #[serde(default)]
@@ -233,7 +209,6 @@ pub struct PasswordStore {
 }
 
 impl PasswordStore {
-    /// Inserts or updates credentials for a domain (normalized to lowercase).
     pub fn upsert(
         &mut self,
         domain: impl Into<String>,
@@ -261,7 +236,6 @@ impl PasswordStore {
         }
     }
 
-    /// Removes credentials matching `domain`, returning `true` if an entry was removed.
     pub fn remove(&mut self, domain: &str) -> bool {
         let normalized = normalize_domain(domain);
         let before = self.entries.len();
@@ -270,7 +244,6 @@ impl PasswordStore {
         self.entries.len() < before
     }
 
-    /// Looks up the most specific credential matching `host` (exact match, or explicit `*.` wildcard).
     pub fn get_for_host(&self, host: &str) -> Option<&DomainCredential> {
         let normalized_host = normalize_domain(host);
         if normalized_host.is_empty() {
@@ -302,7 +275,6 @@ impl PasswordStore {
             .map(|(_, entry)| entry)
     }
 
-    /// Looks up matching domain credentials for an HTTPS URL.
     pub fn get_for_url(&self, raw_url: &str) -> Option<&DomainCredential> {
         let parsed = Url::parse(raw_url).ok()?;
         if parsed.scheme() != "https" {
@@ -312,7 +284,6 @@ impl PasswordStore {
         self.get_for_host(host)
     }
 
-    /// Validates all stored domain credential entries.
     pub fn validate(&self) -> Result<(), CoreError> {
         for entry in &self.entries {
             let norm = normalize_domain(&entry.domain);
@@ -332,7 +303,6 @@ impl PasswordStore {
     }
 }
 
-/// Complete settings structure for `lindm` (General, Proxy/SOCKS, and Passwords).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Settings {
     #[serde(default)]
@@ -346,7 +316,6 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Validates every section of the settings structure.
     pub fn validate(&self) -> Result<(), CoreError> {
         self.general.validate()?;
         self.proxy.validate()?;

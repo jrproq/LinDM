@@ -40,8 +40,6 @@ struct QueuedPairing {
     received_at: Instant,
 }
 
-/// Pure-Rust FIFO queue for incoming pairing prompts so a new prompt never overwrites
-/// the active confirmation banner under the user's cursor.
 #[derive(Debug, Default)]
 pub struct PairingQueue {
     active: Option<QueuedPairing>,
@@ -49,8 +47,6 @@ pub struct PairingQueue {
 }
 
 impl PairingQueue {
-    /// Enqueues a pairing request. Returns `Some(request)` if it became active immediately,
-    /// or `None` if another request is already active and this one was queued behind it.
     pub fn enqueue(&mut self, request: PairingRequest, now: Instant) -> Option<PairingRequest> {
         if self.active.is_none() {
             self.active = Some(QueuedPairing {
@@ -67,13 +63,12 @@ impl PairingQueue {
         }
     }
 
-    /// Returns the currently displayed request ID, if any.
     pub fn active_id(&self) -> Option<&str> {
-        self.active.as_ref().map(|entry| entry.request.request_id.as_str())
+        self.active
+            .as_ref()
+            .map(|entry| entry.request.request_id.as_str())
     }
 
-    /// Marks the active request finished and promotes the next non-expired queued request,
-    /// returning it along with its remaining TTL.
     pub fn finish_active_and_next(
         &mut self,
         now: Instant,
@@ -83,8 +78,6 @@ impl PairingQueue {
         self.promote_next(now, ttl)
     }
 
-    /// Expires the active request if its ID matches `request_id` and promotes the next
-    /// non-expired queued request. Returns `None` if `request_id` is no longer active.
     pub fn expire_active_and_next(
         &mut self,
         request_id: &str,
@@ -98,7 +91,6 @@ impl PairingQueue {
         Some(self.promote_next(now, ttl))
     }
 
-    /// Number of waiting requests behind the active banner.
     pub fn queued_len(&self) -> usize {
         self.queued.len()
     }
@@ -117,7 +109,6 @@ impl PairingQueue {
     }
 }
 
-/// Pure-Rust summary of selected downloads driving toolbar labels and menu state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SelectionSummary {
     pub total: usize,
@@ -145,23 +136,30 @@ impl SelectionSummary {
     }
 }
 
-/// Formats the pairing banner prompt, showing `origin` alongside `client_name` when present.
 pub fn format_pairing_banner_label(req: &PairingRequest) -> String {
-    if req.origin.is_empty() { format!("Pair {} — Code:", req.client_name) }
-    else { format!("Pair {} ({}) — Code:", req.client_name, req.origin) }
+    if req.origin.is_empty() {
+        format!("Pair {} — Code:", req.client_name)
+    } else {
+        format!("Pair {} ({}) — Code:", req.client_name, req.origin)
+    }
 }
 
-/// Snapshots selected IDs that were `Completed` when Safe Delete opened.
 pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
-    views.iter().filter(|v| v.item.status == PersistedStatus::Completed).map(|v| v.item.id.clone()).collect()
+    views
+        .iter()
+        .filter(|v| v.item.status == PersistedStatus::Completed)
+        .map(|v| v.item.id.clone())
+        .collect()
 }
 
-/// Returns `true` only when disk deletion was confirmed and `id` was `Completed` at dialog open.
-pub fn should_delete_file_for(id: &str, delete_disk: bool, completed_snapshot: &HashSet<String>) -> bool {
+pub fn should_delete_file_for(
+    id: &str,
+    delete_disk: bool,
+    completed_snapshot: &HashSet<String>,
+) -> bool {
     delete_disk && completed_snapshot.contains(id)
 }
 
-/// Returns a trimmed HTTP(S) URL if clipboard text passes `validate_download_url`.
 pub fn clipboard_download_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     validate_download_url(trimmed)
@@ -262,7 +260,6 @@ const COMPACT_CSS: &str = r#"
 }
 "#;
 
-/// Launches the GTK4 desktop UI connected to `endpoint` (auto-spawning `lindm-daemon` if needed).
 pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -298,7 +295,6 @@ pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32>
         *state_activate.borrow_mut() = Some(controller);
     });
 
-    // Pass empty argv so GTK does not reject custom CLI flags like --port / --config-dir.
     let exit_code = app.run_with_args::<&str>(&[]);
     Ok(exit_code.into())
 }
@@ -366,7 +362,6 @@ struct UiController {
     settings: RefCell<Settings>,
     selected_ids: RefCell<Vec<String>>,
 
-    // Search & table widgets
     search_revealer: Revealer,
     search_entry: SearchEntry,
     cols: ColumnGroups,
@@ -374,7 +369,6 @@ struct UiController {
     empty_label: Label,
     row_widgets: RefCell<HashMap<String, DownloadRowWidgets>>,
 
-    // Toolbar widgets
     add_btn: Button,
     pause_btn: Button,
     resume_btn: Button,
@@ -382,14 +376,12 @@ struct UiController {
     details_btn: ToggleButton,
     settings_btn: Button,
 
-    // Expandable segment drawer widgets
     drawer_revealer: Revealer,
     drawer_title: Label,
     drawer_subtitle: Label,
     segment_box: GtkBox,
     segment_rows: RefCell<Vec<SegmentRowWidgets>>,
 
-    // Pairing confirmation bar
     pair_revealer: Revealer,
     pair_label: Label,
     pair_code_label: Label,
@@ -400,13 +392,16 @@ struct UiController {
     pairing_delay_source: RefCell<Option<glib::SourceId>>,
     pairing_expiry_source: RefCell<Option<glib::SourceId>>,
 
-    // Footer status bar
     status_label: Label,
     connection_label: Label,
 }
 
 impl UiController {
-    fn new(app: &Application, endpoint: DaemonEndpoint, rt: Arc<tokio::runtime::Runtime>) -> Rc<Self> {
+    fn new(
+        app: &Application,
+        endpoint: DaemonEndpoint,
+        rt: Arc<tokio::runtime::Runtime>,
+    ) -> Rc<Self> {
         let window = ApplicationWindow::builder()
             .application(app)
             .title("lindm")
@@ -446,7 +441,6 @@ impl UiController {
 
         let root = GtkBox::new(Orientation::Vertical, 0);
 
-        // Browser pairing confirmation bar (revealed on PairingRequested WS event)
         let pair_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideDown)
             .transition_duration(150)
@@ -476,7 +470,6 @@ impl UiController {
         pair_revealer.set_child(Some(&pair_bar));
         root.append(&pair_revealer);
 
-        // Inline search filter bar (revealed on Ctrl+F)
         let search_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideDown)
             .transition_duration(120)
@@ -492,12 +485,10 @@ impl UiController {
         search_revealer.set_child(Some(&search_bar));
         root.append(&search_revealer);
 
-        // Compact table header
         let cols = ColumnGroups::new();
         let table_header = build_table_header(&cols);
         root.append(&table_header);
 
-        // Download rows list
         let list_box = ListBox::new();
         list_box.set_selection_mode(SelectionMode::Multiple);
         list_box.set_activate_on_single_click(false);
@@ -518,7 +509,6 @@ impl UiController {
             .build();
         root.append(&table_scroller);
 
-        // Expandable live byte-range segment detail drawer
         let drawer_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideUp)
             .transition_duration(150)
@@ -558,7 +548,6 @@ impl UiController {
         drawer_revealer.set_child(Some(&drawer_box));
         root.append(&drawer_revealer);
 
-        // Compact footer status bar
         let status_bar = GtkBox::new(Orientation::Horizontal, 8);
         status_bar.add_css_class("lindm-status-bar");
         let status_label = Label::new(Some("Connecting to lindm-daemon…"));
@@ -567,10 +556,7 @@ impl UiController {
         status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         status_label.add_css_class("dim-label");
 
-        let connection_label = Label::new(Some(&format!(
-            "127.0.0.1:{}",
-            endpoint.port
-        )));
+        let connection_label = Label::new(Some(&format!("127.0.0.1:{}", endpoint.port)));
         connection_label.add_css_class("dim-label");
         connection_label.add_css_class("lindm-numeric");
 
@@ -626,8 +612,6 @@ impl UiController {
     }
 
     fn wire_signals(self: &Rc<Self>, drawer_close: &Button) {
-        // Closing main window hides to system tray only when a tray is active;
-        // otherwise release hold_guard and exit cleanly so the user is never trapped.
         {
             let ctrl = self.clone();
             self.window.connect_close_request(move |win| {
@@ -641,7 +625,6 @@ impl UiController {
             });
         }
 
-        // Selection change updates toolbar sensitivity and detail drawer.
         {
             let ctrl = self.clone();
             self.list_box.connect_selected_rows_changed(move |lb| {
@@ -659,7 +642,6 @@ impl UiController {
             });
         }
 
-        // Enter / double-click: open completed single file, inspect non-completed single, no-op on multi.
         {
             let ctrl = self.clone();
             self.list_box.connect_row_activated(move |_, _| {
@@ -689,7 +671,6 @@ impl UiController {
                 .connect_search_changed(move |_| ctrl.apply_search_filter());
         }
 
-        // Segments drawer toggle
         {
             let ctrl = self.clone();
             self.details_btn.connect_toggled(move |btn| {
@@ -706,7 +687,6 @@ impl UiController {
             });
         }
 
-        // Toolbar buttons
         {
             let ctrl = self.clone();
             self.add_btn
@@ -791,13 +771,16 @@ impl UiController {
         popover.set_parent(&self.list_box);
         popover.set_has_arrow(false);
         let pop_destroy = popover.clone();
-        self.list_box.connect_destroy(move |_| pop_destroy.unparent());
+        self.list_box
+            .connect_destroy(move |_| pop_destroy.unparent());
 
         let click = GestureClick::new();
         click.set_button(3);
         let ctrl = self.clone();
         click.connect_pressed(move |_, _, x, y| {
-            let Some(row) = ctrl.list_box.row_at_y(y as i32) else { return };
+            let Some(row) = ctrl.list_box.row_at_y(y as i32) else {
+                return;
+            };
             if !row.is_selected() {
                 ctrl.list_box.unselect_all();
                 ctrl.list_box.select_row(Some(&row));
@@ -882,7 +865,6 @@ impl UiController {
         ));
         self.window.add_controller(sc);
 
-        // Plain Space on list_box in Capture phase so ListBox's activate-cursor-row doesn't swallow it.
         let key_ctrl = EventControllerKey::new();
         key_ctrl.set_propagation_phase(PropagationPhase::Capture);
         let c = self.clone();
@@ -1001,7 +983,6 @@ impl UiController {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<DaemonEvent>();
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayCommand>();
 
-        // Connect or auto-spawn lindm-daemon + start WebSocket subscriber + start ksni tray.
         let ctrl_init = self.clone();
         let endpoint = self.endpoint.clone();
         let rt_init = self.rt.clone();
@@ -1051,7 +1032,6 @@ impl UiController {
             });
         });
 
-        // Receive daemon events on GTK main thread (zero polling: tokio mpsc uses AtomicWaker).
         let ctrl_events = self.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Some(ev) = event_rx.recv().await {
@@ -1059,7 +1039,6 @@ impl UiController {
             }
         });
 
-        // Receive ksni system tray commands on GTK main thread.
         let ctrl_tray = self.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Some(cmd) = tray_rx.recv().await {
@@ -1092,10 +1071,8 @@ impl UiController {
     fn handle_daemon_event(self: &Rc<Self>, ev: DaemonEvent) {
         match ev {
             DaemonEvent::Connected => {
-                self.connection_label.set_text(&format!(
-                    "Connected • 127.0.0.1:{}",
-                    self.endpoint.port
-                ));
+                self.connection_label
+                    .set_text(&format!("Connected • 127.0.0.1:{}", self.endpoint.port));
                 self.status_label.set_text("Connected to lindm-daemon");
             }
             DaemonEvent::ClientUpdated(client) => {
@@ -1162,12 +1139,17 @@ impl UiController {
         self.pair_deny_btn.set_sensitive(true);
         self.pair_revealer.set_reveal_child(true);
         self.status_label.set_text(&if req.origin.is_empty() {
-            format!("Pairing requested by {} (code {})", req.client_name, req.code)
+            format!(
+                "Pairing requested by {} (code {})",
+                req.client_name, req.code
+            )
         } else {
-            format!("Pairing requested by {} ({}, code {})", req.client_name, req.origin, req.code)
+            format!(
+                "Pairing requested by {} ({}, code {})",
+                req.client_name, req.origin, req.code
+            )
         });
 
-        // Delay Approve sensitivity for 500 ms so a sudden banner cannot hijack an in-flight click.
         let ctrl_delay = self.clone();
         let expected_id = req.request_id.clone();
         let delay_id = glib::timeout_add_local_once(PAIRING_APPROVE_DELAY, move || {
@@ -1291,7 +1273,6 @@ impl UiController {
         let views: Vec<DownloadView> = self.model.borrow().iter().cloned().collect();
         let valid_ids: HashMap<&str, ()> = views.iter().map(|v| (v.item.id.as_str(), ())).collect();
 
-        // Remove stale row widgets.
         let stale: Vec<String> = self
             .row_widgets
             .borrow()
@@ -1623,14 +1604,21 @@ impl UiController {
         let root = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(10)
-            .margin_top(14).margin_bottom(14).margin_start(14).margin_end(14)
+            .margin_top(14)
+            .margin_bottom(14)
+            .margin_start(14)
+            .margin_end(14)
             .build();
 
         let heading_text = single_name.map_or_else(
             || format!("Remove {} downloads?", summary.total),
             |name| format!("Remove \"{name}\"?"),
         );
-        let heading = Label::builder().label(&heading_text).halign(Align::Start).wrap(true).build();
+        let heading = Label::builder()
+            .label(&heading_text)
+            .halign(Align::Start)
+            .wrap(true)
+            .build();
         root.append(&heading);
 
         if summary.total > 1 {
@@ -1643,7 +1631,10 @@ impl UiController {
             .filter(|(n, _)| *n > 0)
             .map(|(n, label)| format!("{n} {label}"))
             .collect();
-            let detail = Label::builder().label(parts.join(" • ")).halign(Align::Start).build();
+            let detail = Label::builder()
+                .label(parts.join(" • "))
+                .halign(Align::Start)
+                .build();
             detail.add_css_class("dim-label");
             root.append(&detail);
         }
@@ -1664,9 +1655,17 @@ impl UiController {
         warn_lbl.add_css_class("error");
         root.append(&warn_lbl);
 
-        let buttons = GtkBox::builder().orientation(Orientation::Horizontal).spacing(8).halign(Align::End).build();
+        let buttons = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .halign(Align::End)
+            .build();
         let cancel_btn = Button::with_label("Cancel");
-        let confirm_btn = Button::with_label(if delete_disk_cb.is_active() { "Delete from Disk" } else { "Remove" });
+        let confirm_btn = Button::with_label(if delete_disk_cb.is_active() {
+            "Delete from Disk"
+        } else {
+            "Remove"
+        });
         confirm_btn.add_css_class("destructive-action");
         buttons.append(&cancel_btn);
         buttons.append(&confirm_btn);
@@ -1681,13 +1680,19 @@ impl UiController {
         });
         let dlg_cancel = dialog.clone();
         cancel_btn.connect_clicked(move |_| dlg_cancel.close());
-        let (ctrl, dlg_confirm, cb_confirm) = (self.clone(), dialog.clone(), delete_disk_cb.clone());
+        let (ctrl, dlg_confirm, cb_confirm) =
+            (self.clone(), dialog.clone(), delete_disk_cb.clone());
         confirm_btn.connect_clicked(move |_| {
             let delete_file = cb_confirm.is_sensitive() && cb_confirm.is_active();
             dlg_confirm.close();
             let targets: Vec<(String, bool)> = ids
                 .iter()
-                .map(|id| (id.clone(), should_delete_file_for(id, delete_file, &completed_ids)))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        should_delete_file_for(id, delete_file, &completed_ids),
+                    )
+                })
                 .collect();
             ctrl.execute_delete_selected(targets);
         });
@@ -1715,54 +1720,85 @@ impl UiController {
                 .cloned()
                 .collect()
         };
-        let Some(client) = self.client.borrow().clone() else { return };
-        if ids.is_empty() { return; }
-        let (ctrl, rt, verb) = (self.clone(), self.rt.clone(), if pause { "Paused" } else { "Resumed" });
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let (ctrl, rt, verb) = (
+            self.clone(),
+            self.rt.clone(),
+            if pause { "Paused" } else { "Resumed" },
+        );
         glib::MainContext::default().spawn_local(async move {
-            let res = rt.spawn(async move {
-                futures_util::stream::iter(ids)
-                    .map(|id| {
-                        let c = client.clone();
-                        async move {
-                            if pause { c.pause_download(&id).await } else { c.resume_download(&id).await }
-                        }
-                    })
-                    .buffer_unordered(4)
-                    .collect::<Vec<_>>()
-                    .await
-            }).await;
+            let res = rt
+                .spawn(async move {
+                    futures_util::stream::iter(ids)
+                        .map(|id| {
+                            let c = client.clone();
+                            async move {
+                                if pause {
+                                    c.pause_download(&id).await
+                                } else {
+                                    c.resume_download(&id).await
+                                }
+                            }
+                        })
+                        .buffer_unordered(4)
+                        .collect::<Vec<_>>()
+                        .await
+                })
+                .await;
             match res {
                 Ok(outcomes) => {
                     let (mut ok, mut failed) = (0, 0);
                     for outcome in outcomes {
                         match outcome {
-                            Ok(item) => { ctrl.model.borrow_mut().upsert_item(item); ok += 1; }
+                            Ok(item) => {
+                                ctrl.model.borrow_mut().upsert_item(item);
+                                ok += 1;
+                            }
                             Err(_) => failed += 1,
                         }
                     }
                     ctrl.rebuild_or_update_table();
-                    ctrl.status_label.set_text(&format_batch_status(verb, ok, failed, ""));
+                    ctrl.status_label
+                        .set_text(&format_batch_status(verb, ok, failed, ""));
                 }
-                Err(err) => ctrl.status_label.set_text(&format!("{verb} task failed: {err}")),
+                Err(err) => ctrl
+                    .status_label
+                    .set_text(&format!("{verb} task failed: {err}")),
             }
         });
     }
 
     fn execute_delete_selected(self: &Rc<Self>, targets: Vec<(String, bool)>) {
-        let Some(client) = self.client.borrow().clone() else { return };
-        if targets.is_empty() { return; }
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
         let (ctrl, rt) = (self.clone(), self.rt.clone());
         glib::MainContext::default().spawn_local(async move {
-            let res = rt.spawn(async move {
-                futures_util::stream::iter(targets)
-                    .map(|(id, delete_file)| {
-                        let c = client.clone();
-                        async move { (id.clone(), c.cancel_download_with_options(&id, delete_file).await) }
-                    })
-                    .buffer_unordered(4)
-                    .collect::<Vec<_>>()
-                    .await
-            }).await;
+            let res = rt
+                .spawn(async move {
+                    futures_util::stream::iter(targets)
+                        .map(|(id, delete_file)| {
+                            let c = client.clone();
+                            async move {
+                                (
+                                    id.clone(),
+                                    c.cancel_download_with_options(&id, delete_file).await,
+                                )
+                            }
+                        })
+                        .buffer_unordered(4)
+                        .collect::<Vec<_>>()
+                        .await
+                })
+                .await;
             match res {
                 Ok(outcomes) => {
                     let (mut ok, mut failed, mut deleted_files) = (0, 0, 0);
@@ -1785,9 +1821,12 @@ impl UiController {
                     } else {
                         String::new()
                     };
-                    ctrl.status_label.set_text(&format_batch_status("Removed", ok, failed, &suffix));
+                    ctrl.status_label
+                        .set_text(&format_batch_status("Removed", ok, failed, &suffix));
                 }
-                Err(err) => ctrl.status_label.set_text(&format!("Delete task failed: {err}")),
+                Err(err) => ctrl
+                    .status_label
+                    .set_text(&format!("Delete task failed: {err}")),
             }
         });
     }
@@ -1822,11 +1861,7 @@ impl UiController {
             .set_text(&format!("Completed: {}", item.filename));
 
         if self.settings.borrow().general.show_completion_dialog {
-            show_completion_dialog(
-                self.window.upcast_ref::<Window>(),
-                item,
-                self.rt.clone(),
-            );
+            show_completion_dialog(self.window.upcast_ref::<Window>(), item, self.rt.clone());
         }
     }
 }
@@ -2029,7 +2064,8 @@ fn create_segment_row() -> SegmentRowWidgets {
 }
 
 fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
-    w.id_label.set_text(&format!("Conn #{}", seg.segment_id + 1));
+    w.id_label
+        .set_text(&format!("Conn #{}", seg.segment_id + 1));
 
     let range_text = if seg.end_byte > seg.start_byte {
         format!(
@@ -2056,11 +2092,7 @@ fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
     w.detail_label.set_text(&detail);
 }
 
-fn show_completion_dialog(
-    parent: &Window,
-    item: &DownloadItem,
-    rt: Arc<tokio::runtime::Runtime>,
-) {
+fn show_completion_dialog(parent: &Window, item: &DownloadItem, rt: Arc<tokio::runtime::Runtime>) {
     let dialog = Window::builder()
         .title("Download Complete")
         .transient_for(parent)

@@ -14,19 +14,16 @@ use lindm_core::{
     ErrorBody, PairDecisionResponse, PairingRequestedEvent, PersistedStatus, SegmentSnapshot,
     Settings,
 };
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-/// Default loopback host for `lindm-daemon`.
 pub const DAEMON_HOST: &str = "127.0.0.1";
 
-/// Default loopback port for `lindm-daemon`.
 pub const DEFAULT_DAEMON_PORT: u16 = 47291;
 
-/// Filename for the daemon Bearer token inside the config directory.
 pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 
 const SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -35,7 +32,6 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const WS_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-/// Connection target and auto-spawn parameters for `lindm-daemon`.
 #[derive(Debug, Clone)]
 pub struct DaemonEndpoint {
     pub port: u16,
@@ -44,7 +40,6 @@ pub struct DaemonEndpoint {
 }
 
 impl DaemonEndpoint {
-    /// Builds an endpoint from default XDG config paths and `DEFAULT_DAEMON_PORT`.
     pub fn default_local() -> anyhow::Result<Self> {
         Ok(Self {
             port: DEFAULT_DAEMON_PORT,
@@ -53,23 +48,19 @@ impl DaemonEndpoint {
         })
     }
 
-    /// Base HTTP URL (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
         format!("http://{DAEMON_HOST}:{}", self.port)
     }
 
-    /// WebSocket events URL (`ws://127.0.0.1:<port>/api/v1/events`).
     pub fn events_ws_url(&self) -> String {
         format!("ws://{DAEMON_HOST}:{}/api/v1/events", self.port)
     }
 
-    /// Path to `auth.token` inside `config_dir`.
     pub fn token_path(&self) -> PathBuf {
         self.config_dir.join(AUTH_TOKEN_FILENAME)
     }
 }
 
-/// Returns the default `lindm` configuration directory (`$XDG_CONFIG_HOME/lindm` or `~/.config/lindm`).
 pub fn default_config_dir() -> anyhow::Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
@@ -85,7 +76,6 @@ pub fn default_config_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(trimmed).join(".config").join("lindm"))
 }
 
-/// Incoming browser pairing request pushed over `WS /api/v1/events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequest {
     pub request_id: String,
@@ -101,7 +91,6 @@ struct WsTypeEnvelope {
     kind: String,
 }
 
-/// Events forwarded from background daemon/WebSocket tasks to the GTK main thread.
 #[derive(Debug, Clone)]
 pub enum DaemonEvent {
     Connected,
@@ -113,7 +102,6 @@ pub enum DaemonEvent {
     PairingRequested(PairingRequest),
 }
 
-/// Authenticated HTTP + WebSocket client for `lindm-daemon`.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     endpoint: DaemonEndpoint,
@@ -122,7 +110,6 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    /// Connects to a running `lindm-daemon`, auto-spawning it first if `/health` fails.
     pub async fn connect_or_spawn(endpoint: DaemonEndpoint) -> anyhow::Result<Self> {
         let probe_http = build_http_client(HEALTH_TIMEOUT)?;
         let health_url = format!("{}/health", endpoint.base_url());
@@ -136,7 +123,6 @@ impl DaemonClient {
         Self::with_token(endpoint, token)
     }
 
-    /// Constructs a client for an already-running daemon with a known Bearer token.
     pub fn with_token(endpoint: DaemonEndpoint, token: String) -> anyhow::Result<Self> {
         let http = build_http_client(HTTP_TIMEOUT)?;
         Ok(Self {
@@ -146,17 +132,14 @@ impl DaemonClient {
         })
     }
 
-    /// Returns the configured daemon endpoint.
     pub fn endpoint(&self) -> &DaemonEndpoint {
         &self.endpoint
     }
 
-    /// Returns the daemon Bearer token currently held by this client.
     pub fn token(&self) -> &str {
         &self.token
     }
 
-    /// Queries `GET /health`.
     pub async fn health(&self) -> anyhow::Result<HealthResponse> {
         let url = format!("{}/health", self.endpoint.base_url());
         let resp = self
@@ -168,7 +151,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Queries `GET /api/v1/downloads`.
     pub async fn list_downloads(&self) -> anyhow::Result<Vec<DownloadItem>> {
         let url = format!("{}/api/v1/downloads", self.endpoint.base_url());
         let resp = self
@@ -181,7 +163,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `POST /api/v1/downloads`.
     pub async fn create_download(
         &self,
         req: &CreateDownloadRequest,
@@ -198,7 +179,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `POST /api/v1/downloads/:id/pause`.
     pub async fn pause_download(&self, id: &str) -> anyhow::Result<DownloadItem> {
         let url = format!("{}/api/v1/downloads/{id}/pause", self.endpoint.base_url());
         let resp = self
@@ -211,7 +191,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `POST /api/v1/downloads/:id/resume`.
     pub async fn resume_download(&self, id: &str) -> anyhow::Result<DownloadItem> {
         let url = format!("{}/api/v1/downloads/{id}/resume", self.endpoint.base_url());
         let resp = self
@@ -224,12 +203,10 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `POST /api/v1/downloads/:id/cancel` (pauses if active, deletes partial file & record).
     pub async fn cancel_download(&self, id: &str) -> anyhow::Result<CancelResponse> {
         self.cancel_download_with_options(id, false).await
     }
 
-    /// Calls `POST /api/v1/downloads/:id/cancel`, optionally deleting a completed file from disk.
     pub async fn cancel_download_with_options(
         &self,
         id: &str,
@@ -247,7 +224,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `GET /api/v1/settings`.
     pub async fn get_settings(&self) -> anyhow::Result<Settings> {
         let url = format!("{}/api/v1/settings", self.endpoint.base_url());
         let resp = self
@@ -260,7 +236,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `PUT /api/v1/settings`.
     pub async fn update_settings(&self, settings: &Settings) -> anyhow::Result<Settings> {
         let url = format!("{}/api/v1/settings", self.endpoint.base_url());
         let resp = self
@@ -274,7 +249,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    /// Calls `POST /api/v1/pair/approve/:request_id`.
     pub async fn approve_pairing(&self, request_id: &str) -> anyhow::Result<()> {
         let url = format!(
             "{}/api/v1/pair/approve/{request_id}",
@@ -291,7 +265,6 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// Calls `POST /api/v1/pair/deny/:request_id`.
     pub async fn deny_pairing(&self, request_id: &str) -> anyhow::Result<()> {
         let url = format!("{}/api/v1/pair/deny/{request_id}", self.endpoint.base_url());
         let resp = self
@@ -305,14 +278,11 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// Runs a reconnecting WebSocket subscriber for `WS /api/v1/events`.
     pub async fn run_events_loop(self, tx: mpsc::UnboundedSender<DaemonEvent>) {
         let endpoint = self.endpoint.clone();
         Self::run_events_loop_from_endpoint(endpoint, Some(self), tx).await;
     }
 
-    /// Runs a reconnecting WebSocket subscriber starting from an endpoint (connecting or
-    /// auto-spawning `lindm-daemon` if `initial` is `None` or after any disconnect).
     pub async fn run_events_loop_from_endpoint(
         endpoint: DaemonEndpoint,
         mut client: Option<DaemonClient>,
@@ -327,7 +297,10 @@ impl DaemonClient {
                 Some(existing) => existing,
                 None => match DaemonClient::connect_or_spawn(endpoint.clone()).await {
                     Ok(reconnected) => {
-                        if tx.send(DaemonEvent::ClientUpdated(reconnected.clone())).is_err() {
+                        if tx
+                            .send(DaemonEvent::ClientUpdated(reconnected.clone()))
+                            .is_err()
+                        {
                             return;
                         }
                         reconnected
@@ -357,10 +330,7 @@ impl DaemonClient {
         }
     }
 
-    async fn connect_ws_once(
-        &self,
-        tx: &mpsc::UnboundedSender<DaemonEvent>,
-    ) -> anyhow::Result<()> {
+    async fn connect_ws_once(&self, tx: &mpsc::UnboundedSender<DaemonEvent>) -> anyhow::Result<()> {
         let ws_url = self.endpoint.events_ws_url();
         let mut req = ws_url
             .into_client_request()
@@ -432,7 +402,6 @@ impl DaemonClient {
     }
 }
 
-/// Live UI view model for a single download row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadView {
     pub item: DownloadItem,
@@ -442,7 +411,6 @@ pub struct DownloadView {
 }
 
 impl DownloadView {
-    /// Creates a view row from a REST `DownloadItem`.
     pub fn from_item(item: DownloadItem) -> Self {
         let speed_bps = if item.status == PersistedStatus::Downloading {
             item.speed_bps
@@ -457,7 +425,6 @@ impl DownloadView {
         }
     }
 
-    /// Progress fraction in `[0.0, 1.0]`, or `None` when total size is unknown and not completed.
     pub fn progress_fraction(&self) -> Option<f64> {
         if self.item.status == PersistedStatus::Completed {
             return Some(1.0);
@@ -469,7 +436,6 @@ impl DownloadView {
         Some((self.item.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0))
     }
 
-    /// Number of active (incomplete) connections/segments while downloading.
     pub fn active_connections(&self) -> usize {
         if self.item.status != PersistedStatus::Downloading {
             return 0;
@@ -483,7 +449,6 @@ impl DownloadView {
     }
 }
 
-/// Pure-Rust table model tracking live downloads and detecting completion transitions.
 #[derive(Debug, Default)]
 pub struct DownloadTableModel {
     order: Vec<String>,
@@ -492,9 +457,6 @@ pub struct DownloadTableModel {
 }
 
 impl DownloadTableModel {
-    /// Replaces the tracked set from a full `GET /api/v1/downloads` snapshot.
-    ///
-    /// Returns items that transitioned into `Completed` after initial load.
     pub fn sync_downloads(&mut self, incoming: Vec<DownloadItem>) -> Vec<DownloadItem> {
         let mut newly_completed = Vec::new();
         let mut next_order = Vec::with_capacity(incoming.len());
@@ -523,8 +485,8 @@ impl DownloadTableModel {
                 _ => (0, None),
             };
 
-            let verifying =
-                prev.is_some_and(|old| old.verifying && item.status == PersistedStatus::Downloading);
+            let verifying = prev
+                .is_some_and(|old| old.verifying && item.status == PersistedStatus::Downloading);
             next_order.push(item.id.clone());
             next_items.insert(
                 item.id.clone(),
@@ -543,7 +505,6 @@ impl DownloadTableModel {
         newly_completed
     }
 
-    /// Upserts a single `DownloadItem` (e.g. after `Add`, `Pause`, or `Resume`).
     pub fn upsert_item(&mut self, item: DownloadItem) -> Option<DownloadItem> {
         let mut newly_completed = None;
         if let Some(existing) = self.items.get_mut(&item.id) {
@@ -567,15 +528,11 @@ impl DownloadTableModel {
         newly_completed
     }
 
-    /// Removes a download by ID (e.g. after cancel/delete).
     pub fn remove(&mut self, id: &str) -> bool {
         self.order.retain(|existing| existing != id);
         self.items.remove(id).is_some()
     }
 
-    /// Applies a live WebSocket `ProgressFrame`.
-    ///
-    /// Returns `(needs_full_refresh, newly_completed_item)`.
     pub fn apply_progress(&mut self, frame: &ProgressFrame) -> (bool, Option<DownloadItem>) {
         if frame.status == "cancelled" {
             self.remove(&frame.download_id);
@@ -583,7 +540,6 @@ impl DownloadTableModel {
         }
 
         let Some(view) = self.items.get_mut(&frame.download_id) else {
-            // Download was added externally (e.g. from browser extension); trigger a REST sync.
             return (true, None);
         };
 
@@ -628,17 +584,14 @@ impl DownloadTableModel {
         (false, completed)
     }
 
-    /// Returns a tracked download view by ID.
     pub fn get(&self, id: &str) -> Option<&DownloadView> {
         self.items.get(id)
     }
 
-    /// Iterates tracked downloads in display order.
     pub fn iter(&self) -> impl Iterator<Item = &DownloadView> {
         self.order.iter().filter_map(|id| self.items.get(id))
     }
 
-    /// Number of currently active (downloading) entries.
     pub fn active_count(&self) -> usize {
         self.items
             .values()
@@ -646,18 +599,15 @@ impl DownloadTableModel {
             .count()
     }
 
-    /// Total number of tracked downloads.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
-    /// Whether no downloads are currently tracked.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 }
 
-/// Computes the completion fraction `[0.0, 1.0]` of an individual byte-range segment.
 pub fn segment_fraction(seg: &SegmentSnapshot) -> f64 {
     if seg.completed {
         return 1.0;
@@ -670,7 +620,6 @@ pub fn segment_fraction(seg: &SegmentSnapshot) -> f64 {
     (done as f64 / span as f64).clamp(0.0, 1.0)
 }
 
-/// Formats a byte count into a compact human-readable string (`B`, `KB`, `MB`, `GB`).
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -687,7 +636,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Formats transfer speed in bytes/sec (`—` when idle).
 pub fn format_speed(bps: u64) -> String {
     if bps == 0 {
         "—".to_string()
@@ -696,13 +644,17 @@ pub fn format_speed(bps: u64) -> String {
     }
 }
 
-/// Formats ETA seconds into `HH:MM:SS` / `MM:SS` / `Xs` (`—` when unknown).
 pub fn format_eta(eta_seconds: Option<u64>) -> String {
     let Some(secs) = eta_seconds else {
         return "—".to_string();
     };
     if secs >= 3600 {
-        format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
     } else if secs >= 60 {
         format!("{:02}:{:02}", secs / 60, secs % 60)
     } else {
@@ -710,7 +662,6 @@ pub fn format_eta(eta_seconds: Option<u64>) -> String {
     }
 }
 
-/// Formats download status and progress percentage for the table column.
 pub fn format_status_label(view: &DownloadView) -> String {
     if view.verifying {
         return "Verifying…".to_string();
@@ -785,12 +736,9 @@ fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let mut child = cmd.spawn().with_context(|| {
-        format!(
-            "failed to auto-spawn lindm-daemon from `{}`",
-            bin.display()
-        )
-    })?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to auto-spawn lindm-daemon from `{}`", bin.display()))?;
     tokio::spawn(async move {
         let _ = child.wait().await;
     });

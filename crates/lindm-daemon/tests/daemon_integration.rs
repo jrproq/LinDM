@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG,
-    LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED,
+    RANGE, REFERER, USER_AGENT,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -19,9 +19,7 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use lindm_core::{
-    CheckpointStore, PersistedDownload, PersistedStatus, SegmentSnapshot, Settings,
-};
+use lindm_core::{CheckpointStore, PersistedDownload, PersistedStatus, SegmentSnapshot, Settings};
 use lindm_daemon::{
     is_autostart_enabled_at, load_or_create_token, set_autostart_at, start_server,
     start_server_with_pairing_ttl, CancelResponse, CreateDownloadRequest, DownloadItem,
@@ -99,7 +97,10 @@ fn record_headers(state: &MockFileState, req_headers: &HeaderMap) {
     if let Some(val) = req_headers.get(USER_AGENT).and_then(|v| v.to_str().ok()) {
         guard.user_agent = Some(val.to_string());
     }
-    if let Some(val) = req_headers.get("x-custom-test").and_then(|v| v.to_str().ok()) {
+    if let Some(val) = req_headers
+        .get("x-custom-test")
+        .and_then(|v| v.to_str().ok())
+    {
         guard.custom_x_token = Some(val.to_string());
     }
 }
@@ -303,7 +304,7 @@ fn autostart_helper_writes_and_removes_desktop_entry() -> anyhow::Result<()> {
 
     set_autostart_at(&desktop_path, false, "/usr/bin/lindm-daemon")?;
     assert!(!is_autostart_enabled_at(&desktop_path));
-    // Removing twice must be idempotent.
+
     set_autostart_at(&desktop_path, false, "/usr/bin/lindm-daemon")?;
 
     Ok(())
@@ -314,29 +315,24 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
     let temp = TempDir::new()?;
     let daemon = start_server(test_server_config(&temp, 0)).await?;
 
-    // Bound exclusively to 127.0.0.1.
     assert_eq!(daemon.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    // Token is 32-byte hex (64 lowercase hex chars) saved with 0600 permissions.
     assert_eq!(daemon.token.len(), 64);
     assert!(daemon.token.chars().all(|c| c.is_ascii_hexdigit()));
     let mode = std::fs::metadata(&daemon.token_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "auth.token must have 0600 permissions");
 
-    // Re-loading the token file returns the exact same token.
     assert_eq!(load_or_create_token(&daemon.token_path)?, daemon.token);
 
     let client = reqwest::Client::new();
     let base = format!("http://{}", daemon.addr);
 
-    // Unauthenticated GET /health is allowed.
     let health_resp = client.get(format!("{base}/health")).send().await?;
     assert_eq!(health_resp.status(), StatusCode::OK);
     let health: HealthResponse = health_resp.json().await?;
     assert_eq!(health.status, "ok");
     assert_eq!(health.version, "0.1.1");
 
-    // Missing Authorization header -> 401.
     let no_auth_post = client
         .post(format!("{base}/api/v1/downloads"))
         .json(&CreateDownloadRequest {
@@ -347,7 +343,6 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
         .await?;
     assert_eq!(no_auth_post.status(), StatusCode::UNAUTHORIZED);
 
-    // Wrong Bearer token -> 401 on mutations and reads.
     let wrong_post = client
         .post(format!("{base}/api/v1/downloads"))
         .bearer_auth("deadbeef")
@@ -381,7 +376,6 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
         .await?;
     assert_eq!(wrong_ws.status(), StatusCode::UNAUTHORIZED);
 
-    // Query-string ?token= fallback must not authenticate /api/v1/events (header auth only).
     let query_token_ws = client
         .get(format!("{base}/api/v1/events?token={}", daemon.token))
         .send()
@@ -398,7 +392,6 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
 
 #[tokio::test]
 async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> anyhow::Result<()> {
-    // 1.5 MiB payload throttled at 1500 KB/s (~1.0s) guarantees live 250ms WS frames + completion.
     let payload = make_payload(1536 * 1024);
     let mock = start_mock_file_server(payload.clone()).await?;
 
@@ -433,7 +426,6 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
     assert_eq!(created.category.as_deref(), Some("ISOs"));
     assert_eq!(created.total_bytes, Some(payload.len() as u64));
 
-    // Collect WebSocket progress frames until completed (with timeout).
     let mut frames: Vec<ProgressFrame> = Vec::new();
     let mut downloading_timestamps: Vec<Instant> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -462,7 +454,6 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
         "expected at least one live downloading WebSocket progress frame"
     );
 
-    // Verify 250ms throttling between consecutive downloading frames.
     for pair in downloading_timestamps.windows(2) {
         let gap = pair[1].duration_since(pair[0]);
         assert!(
@@ -471,7 +462,6 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
         );
     }
 
-    // Verify per-segment byte ranges, speed, ETA, and terminal status on frames.
     assert!(
         frames.iter().any(|f| !f.segments.is_empty()),
         "expected per-segment byte ranges in progress frames"
@@ -519,7 +509,6 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
 
 #[tokio::test]
 async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<()> {
-    // 2 MiB payload throttled at 500 KB/s (~4s) so we can pause and cancel mid-flight.
     let payload = make_payload(2 * 1024 * 1024);
     let mock = start_mock_file_server(payload.clone()).await?;
 
@@ -542,7 +531,11 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
 
     let mut bad_settings = settings.clone();
     bad_settings.general.max_connections = 0;
-    let bad_resp = api.put("/api/v1/settings").json(&bad_settings).send().await?;
+    let bad_resp = api
+        .put("/api/v1/settings")
+        .json(&bad_settings)
+        .send()
+        .await?;
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
     settings.general.autostart = false;
@@ -672,7 +665,8 @@ async fn daemon_binary_starts_and_serves_health_endpoint() -> anyhow::Result<()>
     let _ = child.kill();
     let _ = child.wait();
 
-    let health = health.ok_or_else(|| anyhow::anyhow!("lindm-daemon binary did not answer /health"))?;
+    let health =
+        health.ok_or_else(|| anyhow::anyhow!("lindm-daemon binary did not answer /health"))?;
     assert_eq!(health.status, "ok");
     assert_eq!(health.version, "0.1.1");
     assert!(config_dir.join(AUTH_TOKEN_FILENAME).exists());
@@ -688,7 +682,6 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
     let base = format!("http://{}", daemon.addr);
     let client = reqwest::Client::new();
 
-    // Missing Origin and non-extension web origins must be rejected with 403.
     let no_origin = client
         .post(format!("{base}/api/v1/pair/request"))
         .send()
@@ -731,7 +724,6 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
     assert_eq!(created.code.len(), 6);
     assert!(created.code.chars().all(|c| c.is_ascii_digit()));
 
-    // Verify PairingRequested broadcast over /api/v1/events.
     let ws_msg = tokio::time::timeout(Duration::from_secs(3), ws_stream.next()).await?;
     let Some(Ok(WsMessage::Text(text))) = ws_msg else {
         anyhow::bail!("expected PairingRequested WS text message");
@@ -743,7 +735,6 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
     assert_eq!(event.client_name, "Chrome Extension");
     assert_eq!(event.origin, ext_origin);
 
-    // Polling from a web origin or a different extension origin must fail with 403.
     let web_poll = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .header("Origin", "https://evil.example.com")
@@ -758,7 +749,6 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .await?;
     assert_eq!(other_ext_poll.status(), StatusCode::FORBIDDEN);
 
-    // Same origin poll returns pending before approval.
     let pending: PairStatusResponse = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .header("Origin", ext_origin)
@@ -769,7 +759,6 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
     assert_eq!(pending.status, "pending");
     assert!(pending.token.is_none());
 
-    // Approve endpoint requires valid Bearer auth.
     let unauth_approve = client
         .post(format!("{base}/api/v1/pair/approve/{}", created.request_id))
         .send()
@@ -783,7 +772,6 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .await?;
     assert_eq!(approve_resp.status(), StatusCode::OK);
 
-    // First poll after approval returns token exactly once.
     let approved: PairStatusResponse = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .header("Origin", ext_origin)
@@ -792,12 +780,20 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .json()
         .await?;
     assert_eq!(approved.status, "approved");
-    assert_eq!(approved.token.as_deref(), Some(daemon.extension_token.as_str()));
+    assert_eq!(
+        approved.token.as_deref(),
+        Some(daemon.extension_token.as_str())
+    );
     assert_ne!(approved.token.as_deref(), Some(daemon.token.as_str()));
-    let ext_mode = std::fs::metadata(&daemon.extension_token_path)?.permissions().mode() & 0o777;
-    assert_eq!(ext_mode, 0o600, "extension.token must have 0600 permissions");
+    let ext_mode = std::fs::metadata(&daemon.extension_token_path)?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        ext_mode, 0o600,
+        "extension.token must have 0600 permissions"
+    );
 
-    // Second poll must not re-deliver the token (once-only consumption).
     let second: PairStatusResponse = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .header("Origin", ext_origin)
@@ -822,7 +818,6 @@ async fn daemon_pairing_denies_and_expires_cleanly() -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     let ext_origin = "moz-extension://12345678-1234-1234-1234-123456789abc";
 
-    // Flow 1: Authenticated deny
     let denied_req: PairRequestResponse = client
         .post(format!("{base}/api/v1/pair/request"))
         .header("Origin", ext_origin)
@@ -857,7 +852,6 @@ async fn daemon_pairing_denies_and_expires_cleanly() -> anyhow::Result<()> {
     assert_eq!(denied_status.status, "denied");
     assert!(denied_status.token.is_none());
 
-    // Flow 2: TTL expiry
     let expiring_req: PairRequestResponse = client
         .post(format!("{base}/api/v1/pair/request"))
         .header("Origin", ext_origin)
@@ -908,11 +902,7 @@ async fn daemon_pairing_sanitizes_client_name_and_enforces_per_origin_cap() -> a
     let origin_a = "chrome-extension://aaaaaaaaaaaaaaaa";
     let origin_b = "moz-extension://bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 
-    // Request 1: dirty control/bidi chars and >64 chars must be sanitized and capped to <=64 chars.
-    let dirty_name = format!(
-        "  \x00Chrome\r\n\t\u{202E} Spoof {}  ",
-        "é".repeat(80)
-    );
+    let dirty_name = format!("  \x00Chrome\r\n\t\u{202E} Spoof {}  ", "é".repeat(80));
     let req1_resp = client
         .post(format!("{base}/api/v1/pair/request"))
         .header("Origin", origin_a)
@@ -935,7 +925,6 @@ async fn daemon_pairing_sanitizes_client_name_and_enforces_per_origin_cap() -> a
     assert!(!ev1.client_name.contains('\u{202E}'));
     assert!(ev1.client_name.starts_with("Chrome Spoof "));
 
-    // Request 2 from same origin: control-only name falls back to default browser label.
     let req2_resp = client
         .post(format!("{base}/api/v1/pair/request"))
         .header("Origin", origin_a)
@@ -955,7 +944,6 @@ async fn daemon_pairing_sanitizes_client_name_and_enforces_per_origin_cap() -> a
     assert_eq!(ev2.request_id, req2.request_id);
     assert_eq!(ev2.client_name, "Chrome Extension");
 
-    // Request 3 from same origin while 2 are pending must return 429 Too Many Requests.
     let req3_resp = client
         .post(format!("{base}/api/v1/pair/request"))
         .header("Origin", origin_a)
@@ -966,7 +954,6 @@ async fn daemon_pairing_sanitizes_client_name_and_enforces_per_origin_cap() -> a
         .await?;
     assert_eq!(req3_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // Different origin still has its own 2-request allowance.
     let other_resp = client
         .post(format!("{base}/api/v1/pair/request"))
         .header("Origin", origin_b)
@@ -977,7 +964,6 @@ async fn daemon_pairing_sanitizes_client_name_and_enforces_per_origin_cap() -> a
         .await?;
     assert_eq!(other_resp.status(), StatusCode::OK);
 
-    // Denying one pending request from origin_a frees a slot for origin_a.
     let deny_resp = client
         .post(format!("{base}/api/v1/pair/deny/{}", req1.request_id))
         .bearer_auth(&daemon.token)
@@ -1084,7 +1070,10 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
             rec.cookie.as_deref(),
             Some("session=persisted_across_restart")
         );
-        assert_eq!(rec.referer.as_deref(), Some(format!("http://{}/dl", mock.addr).as_str()));
+        assert_eq!(
+            rec.referer.as_deref(),
+            Some(format!("http://{}/dl", mock.addr).as_str())
+        );
         assert_eq!(rec.user_agent.as_deref(), Some("PersistedAgent/2.0"));
     }
 
@@ -1092,11 +1081,12 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
         let store = CheckpointStore::open(&db_path)?;
         let rec = store.load_download("dl-stale")?;
         assert_eq!(rec.status, PersistedStatus::Completed);
-        assert!(rec.cookies.is_none(), "cookies must be cleared on completion");
+        assert!(
+            rec.cookies.is_none(),
+            "cookies must be cleared on completion"
+        );
     }
 
-    // Start a throttled download and shut down: pause_all_active must await done_rx so SQLite
-    // already reflects `paused` by the time shutdown() returns.
     let mut settings: Settings = api.get("/api/v1/settings").send().await?.json().await?;
     settings.general.bandwidth_limit_kbps = 128;
     let _ = api.put("/api/v1/settings").json(&settings).send().await?;
@@ -1152,7 +1142,6 @@ async fn daemon_double_resume_returns_409_conflict() -> anyhow::Result<()> {
         .await?;
     assert_eq!(paused.status, PersistedStatus::Paused);
 
-    // Delay HEAD on resume so both concurrent resume requests overlap inside engine.resume_download.
     mock.head_delay.store(true, Ordering::SeqCst);
 
     let resume_path = format!("/api/v1/downloads/{}/resume", created.id);
@@ -1210,7 +1199,6 @@ fn atomic_auth_token_creation_converges_under_concurrency() -> anyhow::Result<()
     let file_mode = std::fs::metadata(&token_path)?.permissions().mode() & 0o777;
     assert_eq!(file_mode, 0o600);
 
-    // Also verify atomic write_private_file replaces contents cleanly with 0600 and no leftover tmp files.
     let settings_path = config_dir.join("settings.json");
     lindm_daemon::auth::write_private_file(&settings_path, b"{\"v\":1}\n")?;
     lindm_daemon::auth::write_private_file(&settings_path, b"{\"v\":2}\n")?;
@@ -1231,8 +1219,8 @@ fn atomic_auth_token_creation_converges_under_concurrency() -> anyhow::Result<()
 }
 
 #[test]
-fn legacy_settings_json_defaults_max_concurrent_downloads_and_validates_bounds() -> anyhow::Result<()>
-{
+fn legacy_settings_json_defaults_max_concurrent_downloads_and_validates_bounds(
+) -> anyhow::Result<()> {
     let mut val = serde_json::to_value(Settings::default())?;
     if let Some(general) = val.get_mut("general").and_then(|v| v.as_object_mut()) {
         general.remove("max_concurrent_downloads");
@@ -1282,9 +1270,12 @@ async fn bounded_fifo_queue_enforces_cap_promotes_and_skips_failed_promotion() -
     assert_eq!(d2.status, PersistedStatus::Downloading);
     assert_eq!(d3.status, PersistedStatus::Queued);
     assert_eq!(d4.status, PersistedStatus::Queued);
-    assert!(!temp.path().join("tmp").join(format!("{}.part", d3.id)).exists());
+    assert!(!temp
+        .path()
+        .join("tmp")
+        .join(format!("{}.part", d3.id))
+        .exists());
 
-    // Pause queued d3 so it leaves the queue; enqueue a dead URL ahead of re-queued d3.
     let d3_paused: DownloadItem = api
         .post(&format!("/api/v1/downloads/{}/pause", d3.id))
         .send()
@@ -1296,7 +1287,6 @@ async fn bounded_fifo_queue_enforces_cap_promotes_and_skips_failed_promotion() -
     let d_bad = post_dl(format!("http://{}/missing.bin", mock.addr), "bad.bin").await?;
     assert_eq!(d_bad.status, PersistedStatus::Queued);
 
-    // Resuming paused d3 while at capacity re-queues it (and second resume is deduplicated).
     for _ in 0..2 {
         let resp: DownloadItem = api
             .post(&format!("/api/v1/downloads/{}/resume", d3.id))
@@ -1307,18 +1297,19 @@ async fn bounded_fifo_queue_enforces_cap_promotes_and_skips_failed_promotion() -
         assert_eq!(resp.status, PersistedStatus::Queued);
     }
 
-    // Lowering max_concurrent_downloads live must NOT pause already-running d1/d2.
     let mut settings: Settings = api.get("/api/v1/settings").send().await?.json().await?;
     settings.general.max_concurrent_downloads = 1;
     let put_lower = api.put("/api/v1/settings").json(&settings).send().await?;
     assert_eq!(put_lower.status(), StatusCode::OK);
     let listed = api.list_downloads().await?;
     assert_eq!(
-        listed.iter().filter(|i| i.status == PersistedStatus::Downloading).count(),
+        listed
+            .iter()
+            .filter(|i| i.status == PersistedStatus::Downloading)
+            .count(),
         2
     );
 
-    // Cancel d1 (still at cap=1 because d2 is running), then raise cap=2 + unthrottle to promote FIFO.
     let cancel_resp = api
         .post(&format!("/api/v1/downloads/{}/cancel", d1.id))
         .send()
@@ -1330,7 +1321,6 @@ async fn bounded_fifo_queue_enforces_cap_promotes_and_skips_failed_promotion() -
     let put_raise = api.put("/api/v1/settings").json(&settings).send().await?;
     assert_eq!(put_raise.status(), StatusCode::OK);
 
-    // Wait for d2, d4, d3 to complete and d_bad to fail without stalling d3 behind it.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let items = api.list_downloads().await?;
@@ -1342,7 +1332,10 @@ async fn bounded_fifo_queue_enforces_cap_promotes_and_skips_failed_promotion() -
         {
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for queue drain: {items:?}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for queue drain: {items:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -1413,7 +1406,10 @@ async fn startup_recovers_queued_rows_in_fifo_order_without_starting_paused() ->
             assert_eq!(status_of("dl-paused"), Some(PersistedStatus::Paused));
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for startup recovery: {items:?}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for startup recovery: {items:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -1423,8 +1419,8 @@ async fn startup_recovers_queued_rows_in_fifo_order_without_starting_paused() ->
 }
 
 #[tokio::test]
-async fn daemon_rejects_malformed_checksum_before_probing_and_persists_mismatch_last_error()
--> anyhow::Result<()> {
+async fn daemon_rejects_malformed_checksum_before_probing_and_persists_mismatch_last_error(
+) -> anyhow::Result<()> {
     let payload = make_payload(64 * 1024);
     let mock = start_mock_file_server(payload).await?;
 
@@ -1432,7 +1428,6 @@ async fn daemon_rejects_malformed_checksum_before_probing_and_persists_mismatch_
     let daemon = start_server(test_server_config(&temp, 0)).await?;
     let api = TestApi::new(&daemon);
 
-    // Malformed checksum fails with 400 Bad Request before probing (unreachable port 1).
     let bad_resp = api
         .post("/api/v1/downloads")
         .json(&CreateDownloadRequest {
@@ -1464,14 +1459,19 @@ async fn daemon_rejects_malformed_checksum_before_probing_and_persists_mismatch_
             if item.status == PersistedStatus::Failed {
                 assert!(!item.dest_path.exists());
                 assert!(
-                    item.last_error.as_deref().is_some_and(|e| e.contains("checksum mismatch")),
+                    item.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("checksum mismatch")),
                     "expected checksum mismatch last_error, got {:?}",
                     item.last_error
                 );
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "timed out waiting for checksum failure");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for checksum failure"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -1553,7 +1553,9 @@ async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::R
     assert!(!cancel("dl-missing", Some(true)).await?.deleted_from_disk);
 
     assert!(!cancel("dl-symlink", Some(true)).await?.deleted_from_disk);
-    assert!(std::fs::symlink_metadata(&f_symlink)?.file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(&f_symlink)?
+        .file_type()
+        .is_symlink());
     assert!(f_sym_target.exists());
 
     assert!(!cancel("dl-paused", Some(true)).await?.deleted_from_disk);
@@ -1564,8 +1566,8 @@ async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::R
 }
 
 #[tokio::test]
-async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_and_pair_rate_limit()
--> anyhow::Result<()> {
+async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_and_pair_rate_limit(
+) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let temp = TempDir::new()?;
@@ -1594,35 +1596,77 @@ async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_a
     let base = format!("http://{}", daemon.addr);
     let client = reqwest::Client::new();
 
-    // Fix #6: Missing Host header over raw HTTP/1.1 -> 403 Forbidden.
     let mut raw = tokio::net::TcpStream::connect(daemon.addr).await?;
-    raw.write_all(b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n").await?;
+    raw.write_all(b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .await?;
     let mut resp_buf = Vec::new();
     raw.read_to_end(&mut resp_buf).await?;
     let raw_resp = String::from_utf8_lossy(&resp_buf);
-    assert!(raw_resp.starts_with("HTTP/1.1 403 "), "expected 403 for missing Host, got {raw_resp}");
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 403 "),
+        "expected 403 for missing Host, got {raw_resp}"
+    );
 
-    // Spoofed/invalid Host headers -> 403; valid loopback Host headers -> 200.
     for bad_host in ["evil.com", "localhost.evil.com", "127.0.0.1:bad", "::1"] {
-        let r = client.get(format!("{base}/health")).header("Host", bad_host).send().await?;
-        assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 for Host={bad_host}");
+        let r = client
+            .get(format!("{base}/health"))
+            .header("Host", bad_host)
+            .send()
+            .await?;
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for Host={bad_host}"
+        );
     }
-    for good_host in [format!("127.0.0.1:{}", daemon.addr.port()), "localhost".to_string(), "[::1]:47291".to_string()] {
-        let r = client.get(format!("{base}/health")).header("Host", &good_host).send().await?;
-        assert_eq!(r.status(), StatusCode::OK, "expected 200 for Host={good_host}");
+    for good_host in [
+        format!("127.0.0.1:{}", daemon.addr.port()),
+        "localhost".to_string(),
+        "[::1]:47291".to_string(),
+    ] {
+        let r = client
+            .get(format!("{base}/health"))
+            .header("Host", &good_host)
+            .send()
+            .await?;
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "expected 200 for Host={good_host}"
+        );
     }
 
-    // Fix #7: Extension token can list downloads, is denied settings/pair-approve/deny/delete_file:true (403).
-    let ext_list = client.get(format!("{base}/api/v1/downloads")).bearer_auth(&daemon.extension_token).send().await?;
+    let ext_list = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
     assert_eq!(ext_list.status(), StatusCode::OK);
 
-    let ext_get_settings = client.get(format!("{base}/api/v1/settings")).bearer_auth(&daemon.extension_token).send().await?;
+    let ext_get_settings = client
+        .get(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
     assert_eq!(ext_get_settings.status(), StatusCode::FORBIDDEN);
-    let ext_put_settings = client.put(format!("{base}/api/v1/settings")).bearer_auth(&daemon.extension_token).json(&Settings::default()).send().await?;
+    let ext_put_settings = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.extension_token)
+        .json(&Settings::default())
+        .send()
+        .await?;
     assert_eq!(ext_put_settings.status(), StatusCode::FORBIDDEN);
-    let ext_approve = client.post(format!("{base}/api/v1/pair/approve/any")).bearer_auth(&daemon.extension_token).send().await?;
+    let ext_approve = client
+        .post(format!("{base}/api/v1/pair/approve/any"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
     assert_eq!(ext_approve.status(), StatusCode::FORBIDDEN);
-    let ext_deny = client.post(format!("{base}/api/v1/pair/deny/any")).bearer_auth(&daemon.extension_token).send().await?;
+    let ext_deny = client
+        .post(format!("{base}/api/v1/pair/deny/any"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
     assert_eq!(ext_deny.status(), StatusCode::FORBIDDEN);
     let ext_del_disk = client
         .post(format!("{base}/api/v1/downloads/dl-done/cancel"))
@@ -1631,9 +1675,11 @@ async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_a
         .send()
         .await?;
     assert_eq!(ext_del_disk.status(), StatusCode::FORBIDDEN);
-    assert!(completed_file.exists(), "extension token must not delete completed file from disk");
+    assert!(
+        completed_file.exists(),
+        "extension token must not delete completed file from disk"
+    );
 
-    // Extension token CAN cancel with delete_file: false (list removal only).
     let ext_cancel = client
         .post(format!("{base}/api/v1/downloads/dl-done/cancel"))
         .bearer_auth(&daemon.extension_token)
@@ -1643,7 +1689,6 @@ async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_a
     assert_eq!(ext_cancel.status(), StatusCode::OK);
     assert!(completed_file.exists());
 
-    // Fix #7: Global unauthenticated rate limit on /api/v1/pair/request (10 per 60s across distinct origins).
     for i in 0..10 {
         let r = client
             .post(format!("{base}/api/v1/pair/request"))
@@ -1692,16 +1737,23 @@ async fn mid_probe_cancel_does_not_resurrect_download_or_part_file() -> anyhow::
     let resume_req = api.post("/api/v1/downloads/dl-midprobe/resume").send();
     let cancel_task = async {
         tokio::time::sleep(Duration::from_millis(60)).await;
-        api.post("/api/v1/downloads/dl-midprobe/cancel").send().await
+        api.post("/api/v1/downloads/dl-midprobe/cancel")
+            .send()
+            .await
     };
     let (resume_res, cancel_res) = tokio::join!(resume_req, cancel_task);
     assert_eq!(cancel_res?.status(), StatusCode::OK);
     assert_eq!(resume_res?.status(), StatusCode::NOT_FOUND);
 
-    // Wait past the 250ms HEAD delay to ensure nothing resurrects in SQLite or on disk.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(api.list_downloads().await?.is_empty(), "cancelled download resurrected");
-    assert!(!part_path.exists(), "cancelled download left .part file behind");
+    assert!(
+        api.list_downloads().await?.is_empty(),
+        "cancelled download resurrected"
+    );
+    assert!(
+        !part_path.exists(),
+        "cancelled download left .part file behind"
+    );
 
     daemon.shutdown().await?;
     let _ = mock.stop.send(());

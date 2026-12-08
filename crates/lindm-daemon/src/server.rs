@@ -40,13 +40,10 @@ use crate::autostart::{
     default_autostart_path, set_autostart_at, set_autostart_for_session, DEFAULT_DAEMON_EXEC,
 };
 
-/// Default loopback port for `lindm-daemon`.
 pub const DEFAULT_PORT: u16 = 47291;
 
-/// Throttle interval for live WebSocket progress frames.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Default expiration window for in-memory browser pairing requests.
 pub const PAIRING_TTL: Duration = Duration::from_secs(120);
 
 const SETTINGS_FILENAME: &str = "settings.json";
@@ -62,7 +59,6 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const EWMA_TAU_SECS: f64 = 2.0;
 const EWMA_MIN_DT_SECS: f64 = 0.05;
 
-/// Configuration for starting the `lindm-daemon` HTTP + WebSocket server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub port: u16,
@@ -73,7 +69,6 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Builds a configuration using default `~/.config/lindm` and `~/.config/autostart` paths.
     pub fn with_default_paths(port: u16) -> anyhow::Result<Self> {
         let exec_path = std::env::current_exe()
             .ok()
@@ -89,7 +84,6 @@ impl ServerConfig {
     }
 }
 
-/// Handle to a running `lindm-daemon` server instance.
 pub struct RunningDaemon {
     pub addr: SocketAddr,
     pub token: String,
@@ -101,7 +95,6 @@ pub struct RunningDaemon {
 }
 
 impl RunningDaemon {
-    /// Gracefully stops the HTTP/WS server and background progress ticker.
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -111,7 +104,6 @@ impl RunningDaemon {
             .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
     }
 
-    /// Waits for the server to stop on its own (or until an external shutdown signal).
     pub async fn wait(self) -> anyhow::Result<()> {
         self.join_handle
             .await
@@ -163,7 +155,7 @@ struct DaemonInner {
     starting: HashSet<String>,
     cancelled_starting: HashSet<String>,
     queue: VecDeque<String>,
-    // shortcut: arbitrary extra headers live in memory; category/referer/user_agent/cookies persist in SQLite
+
     extra_headers: HashMap<String, BTreeMap<String, String>>,
     pairings: HashMap<String, PairingRequest>,
     pair_request_times: VecDeque<Instant>,
@@ -228,12 +220,10 @@ async fn load_item_response(
     }
 }
 
-/// Starts the `lindm-daemon` HTTP + WebSocket server bound exclusively to `127.0.0.1:<port>`.
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon> {
     start_server_with_pairing_ttl(config, PAIRING_TTL).await
 }
 
-/// Starts `lindm-daemon` with a custom pairing request TTL (used by integration tests).
 pub async fn start_server_with_pairing_ttl(
     config: ServerConfig,
     pairing_ttl: Duration,
@@ -295,7 +285,6 @@ pub async fn start_server_with_pairing_ttl(
         events_tx,
     };
 
-    // Always bind exclusively to IPv4 loopback.
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.port));
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -353,19 +342,25 @@ pub async fn start_server_with_pairing_ttl(
 }
 
 fn build_router(state: AppState) -> Router {
-        let master_only = Router::new()
-            .route("/api/v1/settings", get(get_settings).put(update_settings))
-            .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
-            .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
-            .route_layer(middleware::from_fn(require_master_scope));
-        let protected = Router::new()
-            .route("/api/v1/downloads", post(create_download).get(list_downloads))
-            .route("/api/v1/downloads/:id/pause", post(pause_download))
-            .route("/api/v1/downloads/:id/resume", post(resume_download))
-            .route("/api/v1/downloads/:id/cancel", post(cancel_download))
-            .route("/api/v1/events", get(events_ws))
-            .merge(master_only)
-            .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer_auth));
+    let master_only = Router::new()
+        .route("/api/v1/settings", get(get_settings).put(update_settings))
+        .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
+        .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
+        .route_layer(middleware::from_fn(require_master_scope));
+    let protected = Router::new()
+        .route(
+            "/api/v1/downloads",
+            post(create_download).get(list_downloads),
+        )
+        .route("/api/v1/downloads/:id/pause", post(pause_download))
+        .route("/api/v1/downloads/:id/resume", post(resume_download))
+        .route("/api/v1/downloads/:id/cancel", post(cancel_download))
+        .route("/api/v1/events", get(events_ws))
+        .merge(master_only)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
 
     Router::new()
         .route("/health", get(health))
@@ -384,10 +379,18 @@ fn build_router(state: AppState) -> Router {
 
 fn is_valid_loopback_host(raw: &str) -> bool {
     let (host, port) = if let Some(rest) = raw.strip_prefix("[::1]") {
-        if !rest.is_empty() && !rest.starts_with(':') { return false; }
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return false;
+        }
         ("[::1]", rest.strip_prefix(':'))
-    } else if let Some((h, p)) = raw.split_once(':') { (h, Some(p)) } else { (raw, None) };
-    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()) {
+    } else if let Some((h, p)) = raw.split_once(':') {
+        (h, Some(p))
+    } else {
+        (raw, None)
+    };
+    if port.is_some_and(|p| {
+        p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()
+    }) {
         return false;
     }
     host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost")
@@ -408,7 +411,11 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn require_bearer_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+async fn require_bearer_auth(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let Some(token) = extract_bearer_token(req.headers()) else {
         return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
@@ -438,7 +445,12 @@ async fn create_download(
     if let Err(err) = validate_download_url(&req.url) {
         return api_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    let checksum = match req.checksum.as_deref().map(ExpectedChecksum::parse).transpose() {
+    let checksum = match req
+        .checksum
+        .as_deref()
+        .map(ExpectedChecksum::parse)
+        .transpose()
+    {
         Ok(parsed) => parsed.map(|c| c.to_canonical()),
         Err(err) => return core_error_response(err),
     };
@@ -453,7 +465,10 @@ async fn create_download(
         let cap = usize::from(guard.settings.general.max_concurrent_downloads);
         let start_guard = (guard.active.len() + guard.starting.len() < cap).then(|| {
             guard.starting.insert(download_id.clone());
-            StartGuard { inner: state.inner.clone(), id: download_id.clone() }
+            StartGuard {
+                inner: state.inner.clone(),
+                id: download_id.clone(),
+            }
         });
         (guard.engine.clone(), start_guard)
     };
@@ -488,7 +503,11 @@ async fn create_download(
         }
         emit_status_frame(&state, &record, PersistedStatus::Queued);
         promote_queued(&state);
-        return (StatusCode::CREATED, Json(build_download_item(&state, record, None))).into_response();
+        return (
+            StatusCode::CREATED,
+            Json(build_download_item(&state, record, None)),
+        )
+            .into_response();
     };
 
     let (handle, join_handle) = match engine.start_download(spec).await {
@@ -501,12 +520,21 @@ async fn create_download(
     };
 
     if !extra_headers.is_empty() {
-        state.lock_inner().extra_headers.insert(download_id.clone(), extra_headers);
+        state
+            .lock_inner()
+            .extra_headers
+            .insert(download_id.clone(), extra_headers);
     }
 
     let _ = register_active_or_abort(&state, handle.clone(), join_handle).await;
     drop(start_guard);
-    load_item_response(&state, &download_id, StatusCode::CREATED, Some(handle.progress())).await
+    load_item_response(
+        &state,
+        &download_id,
+        StatusCode::CREATED,
+        Some(handle.progress()),
+    )
+    .await
 }
 
 async fn list_downloads(State(state): State<AppState>) -> Response {
@@ -539,13 +567,13 @@ async fn list_downloads(State(state): State<AppState>) -> Response {
     Json(items).into_response()
 }
 
-async fn pause_download(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn pause_download(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
     let (active_pair, was_queued) = {
         let mut guard = state.lock_inner();
-        let active = guard.active.get(&id).map(|a| (a.handle.clone(), a.done_rx.clone()));
+        let active = guard
+            .active
+            .get(&id)
+            .map(|a| (a.handle.clone(), a.done_rx.clone()));
         let before = guard.queue.len();
         guard.queue.retain(|q| q != &id);
         (active, guard.queue.len() < before)
@@ -609,7 +637,10 @@ async fn resume_download(
                 Some((
                     guard.engine.clone(),
                     spec,
-                    StartGuard { inner: state.inner.clone(), id: id.clone() },
+                    StartGuard {
+                        inner: state.inner.clone(),
+                        id: id.clone(),
+                    },
                 )),
             )
         } else {
@@ -651,7 +682,11 @@ async fn resume_download(
             emit_status_frame(&state, &record, PersistedStatus::Queued);
             promote_queued(&state);
         }
-        return (StatusCode::OK, Json(build_download_item(&state, record, None))).into_response();
+        return (
+            StatusCode::OK,
+            Json(build_download_item(&state, record, None)),
+        )
+            .into_response();
     };
 
     let (state_chk, id_chk) = (state.clone(), id.clone());
@@ -662,8 +697,16 @@ async fn resume_download(
         .await
     {
         Ok(Some(pair)) => pair,
-        Ok(None) => { drop(start_guard); promote_queued(&state); return api_error(StatusCode::NOT_FOUND, "download was cancelled"); }
-        Err(err) => { drop(start_guard); promote_queued(&state); return core_error_response(err); }
+        Ok(None) => {
+            drop(start_guard);
+            promote_queued(&state);
+            return api_error(StatusCode::NOT_FOUND, "download was cancelled");
+        }
+        Err(err) => {
+            drop(start_guard);
+            promote_queued(&state);
+            return core_error_response(err);
+        }
     };
     if !register_active_or_abort(&state, handle.clone(), join_handle).await {
         drop(start_guard);
@@ -682,7 +725,10 @@ async fn cancel_download(
 ) -> Response {
     let delete_file = body.is_some_and(|Json(req)| req.delete_file);
     if delete_file && scope != AuthScope::Master {
-        return api_error(StatusCode::FORBIDDEN, "master token required to delete files from disk");
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "master token required to delete files from disk",
+        );
     }
     let active_pair = {
         let mut guard = state.lock_inner();
@@ -690,7 +736,10 @@ async fn cancel_download(
         if guard.starting.contains(&id) {
             guard.cancelled_starting.insert(id.clone());
         }
-        guard.active.get(&id).map(|a| (a.handle.clone(), a.done_rx.clone()))
+        guard
+            .active
+            .get(&id)
+            .map(|a| (a.handle.clone(), a.done_rx.clone()))
     };
 
     if let Some((handle, mut done_rx)) = active_pair {
@@ -890,8 +939,7 @@ fn extract_extension_origin(headers: &HeaderMap) -> Option<String> {
 
 fn with_extension_cors(mut resp: Response, origin: &str) -> Response {
     if let Ok(val) = HeaderValue::from_str(origin) {
-        resp.headers_mut()
-            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
     }
     resp.headers_mut().insert(
         ACCESS_CONTROL_ALLOW_METHODS,
@@ -990,11 +1038,18 @@ async fn request_pairing(
     let expires_at = now + state.pairing_ttl;
     {
         let mut guard = state.lock_inner();
-        while guard.pair_request_times.front().is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_RATE_LIMIT_WINDOW) {
+        while guard
+            .pair_request_times
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_RATE_LIMIT_WINDOW)
+        {
             guard.pair_request_times.pop_front();
         }
         if guard.pair_request_times.len() >= PAIR_RATE_LIMIT_MAX {
-            return with_extension_cors(api_error(StatusCode::TOO_MANY_REQUESTS, "pairing rate limit exceeded"), &origin);
+            return with_extension_cors(
+                api_error(StatusCode::TOO_MANY_REQUESTS, "pairing rate limit exceeded"),
+                &origin,
+            );
         }
         guard.pair_request_times.push_back(now);
         prune_expired_pairings(&mut guard.pairings, now);
@@ -1024,18 +1079,22 @@ async fn request_pairing(
         );
     }
 
-    let _ = state.events_tx.send(WsEvent::PairingRequested(
-        PairingRequestedEvent {
+    let _ = state
+        .events_tx
+        .send(WsEvent::PairingRequested(PairingRequestedEvent {
             kind: "pairing_requested".to_string(),
             request_id: request_id.clone(),
             code: code.clone(),
             client_name,
             origin: origin.clone(),
-        },
-    ));
+        }));
 
     with_extension_cors(
-        (StatusCode::OK, Json(PairRequestResponse { request_id, code })).into_response(),
+        (
+            StatusCode::OK,
+            Json(PairRequestResponse { request_id, code }),
+        )
+            .into_response(),
         &origin,
     )
 }
@@ -1072,7 +1131,6 @@ async fn pairing_status(
                     })
                 }
                 PairingState::Approved => {
-                    // Once-only token delivery: consume immediately.
                     guard.pairings.remove(&request_id);
                     Ok(PairStatusResponse {
                         status: "approved".to_string(),
@@ -1161,7 +1219,9 @@ fn promote_queued(state: &AppState) {
         let cap = usize::from(guard.settings.general.max_concurrent_downloads);
         let mut batch = Vec::new();
         while guard.active.len() + guard.starting.len() < cap {
-            let Some(next_id) = guard.queue.pop_front() else { break };
+            let Some(next_id) = guard.queue.pop_front() else {
+                break;
+            };
             if guard.active.contains_key(&next_id) || !guard.starting.insert(next_id.clone()) {
                 continue;
             }
@@ -1170,7 +1230,10 @@ fn promote_queued(state: &AppState) {
                 next_id.clone(),
                 guard.engine.clone(),
                 spec,
-                StartGuard { inner: state.inner.clone(), id: next_id },
+                StartGuard {
+                    inner: state.inner.clone(),
+                    id: next_id,
+                },
             ));
         }
         batch
@@ -1180,25 +1243,38 @@ fn promote_queued(state: &AppState) {
         let state_clone = state.clone();
         tokio::spawn(async move {
             let (state_chk, id_chk) = (state_clone.clone(), id.clone());
-            match engine.start_persisted_with_cancel(&id, override_spec, move || {
-                state_chk.lock_inner().cancelled_starting.contains(&id_chk)
-            }).await {
+            match engine
+                .start_persisted_with_cancel(&id, override_spec, move || {
+                    state_chk.lock_inner().cancelled_starting.contains(&id_chk)
+                })
+                .await
+            {
                 Ok(Some((handle, join_handle))) => {
-                    let registered = register_active_or_abort(&state_clone, handle, join_handle).await;
+                    let registered =
+                        register_active_or_abort(&state_clone, handle, join_handle).await;
                     drop(start_guard);
-                    if !registered { promote_queued(&state_clone); }
+                    if !registered {
+                        promote_queued(&state_clone);
+                    }
                 }
-                Ok(None) => { drop(start_guard); promote_queued(&state_clone); }
+                Ok(None) => {
+                    drop(start_guard);
+                    promote_queued(&state_clone);
+                }
                 Err(err) => {
                     if !state_clone.lock_inner().cancelled_starting.remove(&id) {
-                        let (store, id_fail, err_msg) = (state_clone.store.clone(), id.clone(), err.to_string());
+                        let (store, id_fail, err_msg) =
+                            (state_clone.store.clone(), id.clone(), err.to_string());
                         let failed = tokio::task::spawn_blocking(move || {
                             let mut rec = store.load_download(&id_fail)?;
                             store.save_failed_download(&id_fail, &[], &err_msg)?;
                             rec.last_error = Some(err_msg);
                             Ok::<PersistedDownload, CoreError>(rec)
-                        }).await;
-                        if let Ok(Ok(rec)) = failed { emit_status_frame(&state_clone, &rec, PersistedStatus::Failed); }
+                        })
+                        .await;
+                        if let Ok(Ok(rec)) = failed {
+                            emit_status_frame(&state_clone, &rec, PersistedStatus::Failed);
+                        }
                     }
                     drop(start_guard);
                     promote_queued(&state_clone);
@@ -1246,9 +1322,12 @@ async fn register_active_or_abort(
         let _ = join_handle.await;
         let store = state.store.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(rec) = store.load_download(&id) { let _ = remove_file_if_exists(&rec.part_path); }
+            if let Ok(rec) = store.load_download(&id) {
+                let _ = remove_file_if_exists(&rec.part_path);
+            }
             let _ = store.delete_download(&id);
-        }).await;
+        })
+        .await;
         return false;
     }
 
@@ -1287,16 +1366,18 @@ async fn register_active_or_abort(
             None
         };
 
-        let _ = watcher_state.events_tx.send(WsEvent::Progress(ProgressFrame {
-            download_id: id,
-            status: status.as_str().to_string(),
-            downloaded_bytes: progress.downloaded_bytes,
-            total_bytes: progress.total_bytes,
-            total_speed_bps,
-            eta_seconds,
-            segments: progress.segments,
-            last_error,
-        }));
+        let _ = watcher_state
+            .events_tx
+            .send(WsEvent::Progress(ProgressFrame {
+                download_id: id,
+                status: status.as_str().to_string(),
+                downloaded_bytes: progress.downloaded_bytes,
+                total_bytes: progress.total_bytes,
+                total_speed_bps,
+                eta_seconds,
+                segments: progress.segments,
+                last_error,
+            }));
 
         promote_queued(&watcher_state);
         let _ = done_tx.send(true);
@@ -1417,7 +1498,7 @@ fn compute_eta(downloaded: u64, total: Option<u64>, speed_bps: u64) -> Option<u6
 async fn pause_all_active(state: &AppState) {
     let receivers: Vec<watch::Receiver<bool>> = {
         let mut guard = state.lock_inner();
-        // Stop in-memory promotions during shutdown while leaving persisted `queued` rows intact.
+
         guard.queue.clear();
         guard
             .active
@@ -1593,21 +1674,21 @@ mod tests {
 
     #[test]
     fn ewma_speed_smooths_bursts_decays_to_zero_and_fixes_resume_fallback() {
-        // Sub-50ms ticks are skipped; leading zero ticks preserve warm-start on first positive delta.
         assert_eq!(update_ewma_speed(None, 0, 0.25), (None, 0));
         assert_eq!(update_ewma_speed(None, 500, 0.01), (None, 0));
         let (mut ewma, bps) = update_ewma_speed(None, 262_144, 0.25);
         assert_eq!(bps, 1_048_576);
         assert_eq!(update_ewma_speed(ewma, 999_999, 0.04).1, bps);
 
-        // Alternating 256 KiB bursts and 0-byte ticks stay smooth and never drop to 0.
         for &(delta, dt) in &[(0u64, 0.25), (262_144, 0.25), (0, 0.25), (262_144, 0.25)] {
             let (next, speed) = update_ewma_speed(ewma, delta, dt);
             ewma = next;
-            assert!(speed > 500_000, "burst/zero tick should stay smooth, got {speed}");
+            assert!(
+                speed > 500_000,
+                "burst/zero tick should stay smooth, got {speed}"
+            );
         }
 
-        // Sustained stall decays exponentially and clamps < 1 B/s to 0 with ETA = None.
         let mut stalled = Some(100.0);
         for _ in 0..40 {
             stalled = update_ewma_speed(stalled, 0, 0.25).0;
@@ -1616,9 +1697,14 @@ mod tests {
         assert_eq!((clamped, speed), (Some(0.0), 0));
         assert_eq!(compute_eta(500, Some(1000), speed), None);
 
-        // Completion fallback subtracts initial_bytes so resumed downloads don't count prior bytes.
-        assert_eq!(completion_speed_bps(0, 10_100_000, 10_000_000, 0.1), 1_000_000);
+        assert_eq!(
+            completion_speed_bps(0, 10_100_000, 10_000_000, 0.1),
+            1_000_000
+        );
         assert_eq!(completion_speed_bps(0, 10_000_000, 10_000_000, 0.1), 0);
-        assert_eq!(completion_speed_bps(42_000, 10_100_000, 10_000_000, 0.1), 42_000);
+        assert_eq!(
+            completion_speed_bps(42_000, 10_100_000, 10_000_000, 0.1),
+            42_000
+        );
     }
 }

@@ -258,7 +258,6 @@ describe("MV3 download interception", () => {
     assert.equal(extraHeaders?.["Cookie"], undefined);
     assert.equal(extraHeaders?.["Referer"], undefined);
 
-    // Verify handoff state survives a fresh service worker restart.
     const swRestart = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
     const snapshot = (await handleExtensionMessage(swRestart.deps, {
       kind: "get_popup_state",
@@ -410,7 +409,6 @@ describe("MV3 download interception", () => {
       minSizeBytes: 0,
     });
 
-    // 1. Firefox container download uses explicit cookieStoreId.
     await handleDownloadCreated(rt.deps, {
       id: 401,
       url: targetUrl,
@@ -420,7 +418,6 @@ describe("MV3 download interception", () => {
     assert.deepEqual(rt.cookieQueries[0], { url: targetUrl, storeId: "firefox-container-2" });
     assert.equal(postedBodies[0]?.["cookies"], "work=container-cookie");
 
-    // 2. Incognito download without cookieStoreId resolves incognito store via getAllCookieStores().
     await handleDownloadCreated(rt.deps, {
       id: 402,
       url: targetUrl,
@@ -430,7 +427,6 @@ describe("MV3 download interception", () => {
     assert.deepEqual(rt.cookieQueries[1], { url: targetUrl, storeId: "1" });
     assert.equal(postedBodies[1]?.["cookies"], "priv=incognito-cookie");
 
-    // 3. Context menu passes tab.cookieStoreId.
     await handleContextMenuClick(rt.deps, {
       menuItemId: CONTEXT_MENU_ID,
       linkUrl: targetUrl,
@@ -439,7 +435,6 @@ describe("MV3 download interception", () => {
     assert.deepEqual(rt.cookieQueries[2], { url: targetUrl, storeId: "firefox-container-2" });
     assert.equal(postedBodies[2]?.["cookies"], "work=container-cookie");
 
-    // 4. Media download passes tab cookieStoreId.
     await handleExtensionMessage(rt.deps, {
       kind: "download_media",
       url: targetUrl,
@@ -448,7 +443,6 @@ describe("MV3 download interception", () => {
     assert.deepEqual(rt.cookieQueries[3], { url: targetUrl, storeId: "1" });
     assert.equal(postedBodies[3]?.["cookies"], "priv=incognito-cookie");
 
-    // 4b. Regular download without cookieStoreId prioritizes default store over non-incognito container stores.
     await handleDownloadCreated(rt.deps, {
       id: 404,
       url: targetUrl,
@@ -458,7 +452,6 @@ describe("MV3 download interception", () => {
     assert.deepEqual(rt.cookieQueries[4], { url: targetUrl, storeId: "0" });
     assert.equal(postedBodies[4]?.["cookies"], "regular=default-cookie");
 
-    // 5. Incognito download when no incognito store is visible must NOT leak regular cookies.
     const noPrivBodies: Array<Record<string, unknown>> = [];
     const noPrivRt = createMockRuntime(
       storage,
@@ -546,7 +539,6 @@ describe("Passive media sniffer and popup actions", () => {
     });
     await handleInstalled(rt.deps);
 
-    // Non-media request ignored without reading storage.local
     let localGets = 0;
     const origGet = storage.local.get.bind(storage.local);
     storage.local.get = async (keys) => {
@@ -561,7 +553,6 @@ describe("Passive media sniffer and popup actions", () => {
     assert.equal(htmlIgnored, null);
     assert.equal(localGets, 0);
 
-    // Loopback daemon URL with media header is still ignored
     const loopbackIgnored = await handleHeadersReceived(rt.deps, {
       tabId: 7,
       url: `http://127.0.0.1:${DEFAULT_DAEMON_PORT}/stream.mp4`,
@@ -571,7 +562,6 @@ describe("Passive media sniffer and popup actions", () => {
     assert.equal(localGets, 1);
     storage.local.get = origGet;
 
-    // Video MIME detected
     await handleHeadersReceived(rt.deps, {
       tabId: 7,
       url: "https://cdn.example.net/clip.mp4",
@@ -581,7 +571,6 @@ describe("Passive media sniffer and popup actions", () => {
       ],
     });
 
-    // .m3u8 URL detected even with text/plain header
     const afterM3u8 = await handleHeadersReceived(rt.deps, {
       tabId: 7,
       url: "https://cdn.example.net/master.m3u8?token=xyz",
@@ -594,7 +583,6 @@ describe("Passive media sniffer and popup actions", () => {
       { tabId: 7, count: 2 },
     ]);
 
-    // Simulated restart: popup queries detected media and triggers one-click download
     const fresh = createMockRuntime(storage, rt.deps.fetchFn);
     const popup = (await handleExtensionMessage(fresh.deps, {
       kind: "get_popup_state",
@@ -610,7 +598,6 @@ describe("Passive media sniffer and popup actions", () => {
     });
     assert.deepEqual(downloadRes, { ok: true, downloadId: "dl-hls" });
 
-    // Tab navigation clears media and badge
     await handleTabCleared(fresh.deps, 7);
     const afterClear = (await handleExtensionMessage(fresh.deps, {
       kind: "get_popup_state",
@@ -667,7 +654,6 @@ describe("Pairing, context menu, and active downloads", () => {
     const firstPoll = await handlePollPairing(rt.deps);
     assert.deepEqual(firstPoll, { ok: true, status: "pending", code: "482910", requestId: "req-1" });
 
-    // Worker startup resume polls pending pairing and clears the fallback alarm once approved.
     const resumed = await resumePendingPairingIfPresent(rt.deps);
     assert.deepEqual(resumed, { ok: true, status: "approved" });
     assert.deepEqual(rt.clearedAlarms, [PAIRING_POLL_ALARM]);
@@ -698,7 +684,7 @@ describe("Pairing, context menu, and active downloads", () => {
 
     await handleInstalled(rt.deps);
     await saveSettings(storage, {
-      enabled: false, // Context menu must work even when automatic interception is paused.
+      enabled: false,
       daemonPort: DEFAULT_DAEMON_PORT,
       authToken: "paired-token-xyz",
       extensions: ["zip"],
@@ -853,15 +839,14 @@ describe("Pairing, context menu, and active downloads", () => {
       minSizeBytes: 0,
     });
 
-    // Missing referer -> omit strict, keep lax + no_restriction.
     await handleDownloadCreated(rt.deps, { id: 501, url: targetUrl, fileSize: 2 * 1024 * 1024 });
-    // Cross-site referer -> omit strict, keep lax + no_restriction.
+
     await handleDownloadCreated(rt.deps, { id: 502, url: targetUrl, referrer: "https://evil.net/page", fileSize: 2 * 1024 * 1024 });
-    // Scheme mismatch (http -> https) -> omit strict.
+
     await handleDownloadCreated(rt.deps, { id: 503, url: targetUrl, referrer: "http://cdn.example.org/page", fileSize: 2 * 1024 * 1024 });
-    // Two-label ccTLD cross-site (evil.co.uk -> bank.co.uk) -> omit strict.
+
     await handleDownloadCreated(rt.deps, { id: 504, url: ukUrl, referrer: "https://evil.co.uk/page", fileSize: 2 * 1024 * 1024 });
-    // Same-site subdomain referer -> keep strict + lax + no_restriction.
+
     await handleDownloadCreated(rt.deps, { id: 505, url: targetUrl, referrer: "https://www.example.org/dl", fileSize: 2 * 1024 * 1024 });
 
     assert.deepEqual(postedCookies, [

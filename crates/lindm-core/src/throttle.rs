@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{watch, Notify};
 
-/// Number of bytes per kilobyte for KB/s bandwidth limits.
 pub const BYTES_PER_KB: u64 = 1024;
 
 #[derive(Debug)]
@@ -22,8 +21,7 @@ impl BucketState {
             limit_kbps,
             rate_bytes_per_sec: rate,
             capacity_bytes: capacity,
-            // Start with zero burst tokens so steady-state rate measurements are not
-            // inflated by an upfront full-bucket spike.
+
             tokens: 0.0,
             last_refill: Instant::now(),
         }
@@ -34,7 +32,9 @@ impl BucketState {
             self.last_refill = now;
             return;
         }
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         if elapsed > 0.0 {
             self.tokens =
                 (self.tokens + elapsed * self.rate_bytes_per_sec).min(self.capacity_bytes);
@@ -48,8 +48,7 @@ fn rate_and_capacity(limit_kbps: u64) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let rate = (limit_kbps.saturating_mul(BYTES_PER_KB)) as f64;
-    // Keep burst capacity small (50ms of traffic, clamped to 8KB..64KB) so concurrent
-    // workers stay smoothly paced without long pauses or big bursts.
+
     let capacity = (rate * 0.05).clamp(8_192.0, 65_536.0);
     (rate, capacity)
 }
@@ -60,16 +59,12 @@ struct ThrottleInner {
     config_notify: Notify,
 }
 
-/// Async token-bucket bandwidth limiter configurable in KB/s (`0` = unlimited).
-///
-/// Designed to be cloned and shared across all concurrent worker tasks of a download.
 #[derive(Clone, Debug)]
 pub struct BandwidthThrottle {
     inner: Arc<ThrottleInner>,
 }
 
 impl BandwidthThrottle {
-    /// Creates a new bandwidth limiter with the given rate in KB/s (`0` disables throttling).
     pub fn new(limit_kbps: u64) -> Self {
         Self {
             inner: Arc::new(ThrottleInner {
@@ -79,7 +74,6 @@ impl BandwidthThrottle {
         }
     }
 
-    /// Creates an unlimited throttle (`0` KB/s).
     pub fn unlimited() -> Self {
         Self::new(0)
     }
@@ -91,12 +85,10 @@ impl BandwidthThrottle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Returns the current configured limit in KB/s (`0` = unlimited).
     pub fn limit_kbps(&self) -> u64 {
         self.lock_state().limit_kbps
     }
 
-    /// Dynamically updates the bandwidth limit in KB/s (`0` = unlimited).
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
         let mut guard = self.lock_state();
         let now = Instant::now();
@@ -115,7 +107,6 @@ impl BandwidthThrottle {
         self.inner.config_notify.notify_waiters();
     }
 
-    /// Waits until `bytes` tokens are available under the configured rate limit.
     pub async fn acquire(&self, bytes: usize) {
         let notified = self.inner.config_notify.notified();
         tokio::pin!(notified);
@@ -134,8 +125,6 @@ impl BandwidthThrottle {
         }
     }
 
-    /// Waits until `bytes` tokens are available, returning `false` immediately if `cancel`
-    /// transitions to `true`.
     pub async fn acquire_or_cancel(&self, bytes: usize, cancel: &watch::Receiver<bool>) -> bool {
         if *cancel.borrow() {
             return false;
@@ -241,7 +230,8 @@ mod tests {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let start = Instant::now();
 
-        let waiter = tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
+        let waiter =
+            tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
 
         tokio::time::sleep(Duration::from_millis(15)).await;
         throttle.set_limit_kbps(200);
@@ -262,7 +252,8 @@ mod tests {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let start = Instant::now();
 
-        let waiter = tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
+        let waiter =
+            tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         throttle.set_limit_kbps(0);
@@ -282,7 +273,8 @@ mod tests {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let start = Instant::now();
 
-        let waiter = tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
+        let waiter =
+            tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
 
         tokio::time::sleep(Duration::from_millis(10)).await;
         throttle.set_limit_kbps(50);

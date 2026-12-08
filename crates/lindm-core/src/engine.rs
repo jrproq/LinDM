@@ -26,11 +26,10 @@ use crate::probe::{
 use crate::throttle::BandwidthThrottle;
 use crate::validate_download_url;
 
-/// Minimum size per initial segment when partitioning a range-capable download.
 pub const MIN_INITIAL_SEGMENT_BYTES: u64 = 512 * 1024;
-/// Minimum remaining bytes an active segment must have before another worker can steal from it.
+
 pub const MIN_STEAL_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
-/// Compatibility alias for [`MIN_INITIAL_SEGMENT_BYTES`].
+
 pub const MIN_SPLIT_REMAINING_BYTES: u64 = MIN_INITIAL_SEGMENT_BYTES;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
@@ -46,30 +45,27 @@ const AIMD_MD_DEBOUNCE: Duration = Duration::from_secs(1);
 const AIMD_AI_HOLDOFF: Duration = Duration::from_secs(5);
 const AIMD_AI_CLEAN_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Specification for starting a new download task.
 #[derive(Debug, Clone, Default)]
 pub struct DownloadTaskSpec {
-    /// Optional caller-provided identifier (UUID v4 is generated when `None`).
     pub id: Option<String>,
     pub url: String,
-    /// Optional explicit destination filename overriding `Content-Disposition` / URL.
+
     pub filename: Option<String>,
-    /// Optional per-request User-Agent (ignored when `settings.general.force_default_ua` is true).
+
     pub user_agent: Option<String>,
     pub referer: Option<String>,
-    /// Optional HTTP `Cookie` header value.
+
     pub cookies: Option<String>,
-    /// Optional extra HTTP request headers.
+
     pub headers: BTreeMap<String, String>,
-    /// Optional category subfolder name under `settings.general.download_dir`.
+
     pub category: Option<String>,
-    /// Optional per-download bandwidth limit in KB/s (`None` uses `settings.general.bandwidth_limit_kbps`).
+
     pub bandwidth_limit_kbps: Option<u64>,
-    /// Optional expected checksum (`"sha256:<64-hex>"`, `"sha512:<128-hex>"`, or bare 64/128 hex).
+
     pub checksum: Option<String>,
 }
 
-/// Validated post-download digest expectation (SHA-256 or SHA-512).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpectedChecksum {
     Sha256([u8; 32]),
@@ -77,7 +73,6 @@ pub enum ExpectedChecksum {
 }
 
 impl ExpectedChecksum {
-    /// Parses `"sha256:<64-hex>"`, `"sha512:<128-hex>"`, or bare 64/128 hex (case-insensitive).
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let trimmed = raw.trim();
         let err = |reason: &str| CoreError::InvalidConfig {
@@ -89,18 +84,17 @@ impl ExpectedChecksum {
             None => (None, trimmed),
         };
         match alg.as_deref() {
-            Some("sha256") | None if alg.is_some() || hex.len() == 64 => {
-                decode_hex::<32>(hex).map(Self::Sha256).ok_or_else(|| err("expected 64 hex chars for sha256"))
-            }
-            Some("sha512") | None if alg.is_some() || hex.len() == 128 => {
-                decode_hex::<64>(hex).map(Self::Sha512).ok_or_else(|| err("expected 128 hex chars for sha512"))
-            }
+            Some("sha256") | None if alg.is_some() || hex.len() == 64 => decode_hex::<32>(hex)
+                .map(Self::Sha256)
+                .ok_or_else(|| err("expected 64 hex chars for sha256")),
+            Some("sha512") | None if alg.is_some() || hex.len() == 128 => decode_hex::<64>(hex)
+                .map(Self::Sha512)
+                .ok_or_else(|| err("expected 128 hex chars for sha512")),
             Some(_) => Err(err("unsupported algorithm; use sha256 or sha512")),
             None => Err(err("expected sha256 (64 hex) or sha512 (128 hex) checksum")),
         }
     }
 
-    /// Returns canonical lowercase `"<alg>:<hex>"` representation.
     pub fn to_canonical(&self) -> String {
         match self {
             Self::Sha256(b) => format!("sha256:{}", encode_hex(b)),
@@ -130,7 +124,6 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Persisted lifecycle state stored in SQLite for a download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistedStatus {
@@ -142,7 +135,6 @@ pub enum PersistedStatus {
 }
 
 impl PersistedStatus {
-    /// Returns the canonical lowercase wire/database label for this status.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -167,7 +159,6 @@ impl PersistedStatus {
     }
 }
 
-/// Serializable snapshot of a byte range `[start_byte, end_byte)` and its durable progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentSnapshot {
     pub segment_id: u32,
@@ -177,7 +168,6 @@ pub struct SegmentSnapshot {
     pub completed: bool,
 }
 
-/// Full checkpoint record persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedDownload {
     pub id: String,
@@ -206,7 +196,6 @@ pub struct PersistedDownload {
     pub segments: Vec<SegmentSnapshot>,
 }
 
-/// Live progress snapshot broadcast via `tokio::sync::watch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
     pub download_id: Arc<str>,
@@ -219,7 +208,6 @@ pub struct DownloadProgress {
     pub verifying: bool,
 }
 
-/// Summary returned when a download finishes and is finalized to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedDownload {
     pub download_id: String,
@@ -230,14 +218,12 @@ pub struct CompletedDownload {
     pub work_steals: usize,
 }
 
-/// Terminal result of a download run (either completed or gracefully paused).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadOutcome {
     Completed(CompletedDownload),
     Paused(DownloadProgress),
 }
 
-/// Control handle for an in-flight download task.
 #[derive(Clone, Debug)]
 pub struct DownloadHandle {
     download_id: Arc<str>,
@@ -247,40 +233,33 @@ pub struct DownloadHandle {
 }
 
 impl DownloadHandle {
-    /// Returns the unique download identifier.
     pub fn download_id(&self) -> &str {
         &self.download_id
     }
 
-    /// Signals the download workers to pause cleanly and persist exact SQLite checkpoints.
     pub fn pause(&self) {
         let _ = self.cancel_tx.send(true);
     }
 
-    /// Returns the latest observed progress snapshot.
     pub fn progress(&self) -> DownloadProgress {
         self.progress_rx.borrow().clone()
     }
 
-    /// Returns a cloned watch receiver to await progress updates asynchronously.
     pub fn subscribe_progress(&self) -> watch::Receiver<DownloadProgress> {
         self.progress_rx.clone()
     }
 
-    /// Dynamically updates the bandwidth limit in KB/s (`0` = unlimited).
     pub fn set_bandwidth_limit_kbps(&self, limit_kbps: u64) {
         self.throttle.set_limit_kbps(limit_kbps);
     }
 }
 
-/// SQLite-backed checkpoint store for download metadata and exact segment byte ranges.
 #[derive(Clone, Debug)]
 pub struct CheckpointStore {
     conn: Arc<Mutex<Connection>>,
 }
 
 impl CheckpointStore {
-    /// Opens (or initializes) a SQLite checkpoint database at `db_path`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = db_path.as_ref();
         if let Some(parent) = path.parent() {
@@ -292,7 +271,6 @@ impl CheckpointStore {
         Self::init_connection(conn)
     }
 
-    /// Opens an in-memory SQLite checkpoint database (useful for tests).
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()?;
         Self::init_connection(conn)
@@ -340,7 +318,6 @@ impl CheckpointStore {
             ",
         )?;
 
-        // Migrate pre-existing databases that predate metadata columns.
         let existing_cols: HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -372,7 +349,6 @@ impl CheckpointStore {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Persists or updates a complete download record and all its segments atomically.
     pub fn save_download(&self, record: &PersistedDownload) -> Result<(), CoreError> {
         let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
@@ -381,8 +357,6 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Atomically reserves a unique destination path (checking both disk and non-completed
-    /// SQLite rows) and persists the new download record in a single transaction.
     fn save_new_download_with_unique_dest(
         &self,
         record: &mut PersistedDownload,
@@ -402,13 +376,11 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Returns destination paths currently reserved by non-completed downloads.
     fn reserved_dest_paths(&self, exclude_id: &str) -> Result<HashSet<String>, CoreError> {
         let guard = self.lock_conn();
         query_reserved_dest_paths(&guard, exclude_id)
     }
 
-    /// Resets stale `downloading` rows left behind by an unclean shutdown to `paused`.
     pub fn reset_stale_downloading(&self) -> Result<usize, CoreError> {
         let now = unix_timestamp_secs();
         let guard = self.lock_conn();
@@ -419,9 +391,6 @@ impl CheckpointStore {
         Ok(updated)
     }
 
-    /// Atomically updates status and segment byte ranges for an existing download.
-    ///
-    /// Clears stored `cookies` when transitioning to `PersistedStatus::Completed`.
     pub fn save_segments_and_status(
         &self,
         download_id: &str,
@@ -450,7 +419,6 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Atomically marks a download failed, persists `last_error`, and saves segment progress.
     pub fn save_failed_download(
         &self,
         download_id: &str,
@@ -468,8 +436,6 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Atomically marks a download completed, persists its final path/filename, clears stored
-    /// cookies and `last_error`, and writes final segment checkpoints.
     fn save_completed_download(
         &self,
         download_id: &str,
@@ -495,7 +461,6 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Loads a persisted download and its segments from SQLite.
     pub fn load_download(&self, download_id: &str) -> Result<PersistedDownload, CoreError> {
         let guard = self.lock_conn();
 
@@ -550,8 +515,6 @@ impl CheckpointStore {
         rec.into_persisted(segments)
     }
 
-    /// Lists all persisted downloads ordered by most recently created first using 2 bulk queries
-    /// under a single SQLite lock.
     pub fn list_downloads(&self) -> Result<Vec<PersistedDownload>, CoreError> {
         let guard = self.lock_conn();
 
@@ -611,7 +574,6 @@ impl CheckpointStore {
         Ok(downloads)
     }
 
-    /// Lists persisted `queued` download IDs in FIFO order (`created_at ASC, id ASC`).
     pub fn list_queued_ids(&self) -> Result<Vec<String>, CoreError> {
         let guard = self.lock_conn();
         let mut stmt = guard.prepare(
@@ -623,7 +585,6 @@ impl CheckpointStore {
         Ok(ids)
     }
 
-    /// Deletes a persisted download and its segments from SQLite, returning `true` if removed.
     pub fn delete_download(&self, download_id: &str) -> Result<bool, CoreError> {
         let guard = self.lock_conn();
         let deleted = guard.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
@@ -674,7 +635,10 @@ impl DownloadRowRecord {
         })
     }
 
-    fn into_persisted(self, segments: Vec<SegmentSnapshot>) -> Result<PersistedDownload, CoreError> {
+    fn into_persisted(
+        self,
+        segments: Vec<SegmentSnapshot>,
+    ) -> Result<PersistedDownload, CoreError> {
         Ok(PersistedDownload {
             id: self.id,
             url: self.url,
@@ -810,8 +774,6 @@ fn query_reserved_dest_paths(
     Ok(reserved)
 }
 
-/// Multi-connection HTTP/HTTPS download engine with dynamic work-stealing, `pwrite` I/O,
-/// token-bucket throttling, per-host AIMD rate-limit resilience, and SQLite pause/resume persistence.
 #[derive(Clone, Debug)]
 pub struct DownloadEngine {
     settings: Settings,
@@ -821,7 +783,6 @@ pub struct DownloadEngine {
 }
 
 impl DownloadEngine {
-    /// Constructs a new `DownloadEngine` backed by the SQLite database at `db_path`.
     pub fn new(settings: Settings, db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let client = build_http_client(&settings)?;
         let store = CheckpointStore::open(db_path)?;
@@ -833,7 +794,6 @@ impl DownloadEngine {
         })
     }
 
-    /// Constructs a new `DownloadEngine` using an already opened `CheckpointStore`.
     pub fn with_store(settings: Settings, store: CheckpointStore) -> Result<Self, CoreError> {
         let client = build_http_client(&settings)?;
         Ok(Self {
@@ -844,12 +804,10 @@ impl DownloadEngine {
         })
     }
 
-    /// Returns the engine settings.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    /// Returns a reference to the SQLite checkpoint store.
     pub fn store(&self) -> &CheckpointStore {
         &self.store
     }
@@ -895,7 +853,11 @@ impl DownloadEngine {
         });
         let record = PersistedDownload {
             dest_path: target_dir.join(&filename),
-            part_path: self.settings.general.temp_dir.join(format!("{download_id}.part")),
+            part_path: self
+                .settings
+                .general
+                .temp_dir
+                .join(format!("{download_id}.part")),
             id: download_id,
             url: spec.url.clone(),
             final_url: p.final_url.clone(),
@@ -930,8 +892,6 @@ impl DownloadEngine {
         .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
     }
 
-    /// Probes `spec.url`, initializes the `.part` file and SQLite state, and starts the
-    /// download in the background, returning a `DownloadHandle` and completion task handle.
     pub async fn start_download(
         &self,
         spec: DownloadTaskSpec,
@@ -978,8 +938,10 @@ impl DownloadEngine {
         Ok(self.spawn_run(record, options, limit_kbps))
     }
 
-    /// Persists a `Queued` download record without probing the remote URL or creating a `.part` file.
-    pub async fn enqueue_record(&self, spec: DownloadTaskSpec) -> Result<PersistedDownload, CoreError> {
+    pub async fn enqueue_record(
+        &self,
+        spec: DownloadTaskSpec,
+    ) -> Result<PersistedDownload, CoreError> {
         validate_download_url(&spec.url)?;
         let expected_checksum = spec
             .checksum
@@ -992,36 +954,47 @@ impl DownloadEngine {
         self.persist_new_record(record, target_dir).await
     }
 
-    /// Starts a persisted download by ID: probes and initializes `.part` if it has no segments
-    /// or total size yet, otherwise delegates to `resume_download`.
     pub async fn start_persisted(
         &self,
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
-    ) -> Result<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>), CoreError> {
-        self.start_persisted_with_cancel(download_id, override_spec, || false).await?
+    ) -> Result<
+        (
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        ),
+        CoreError,
+    > {
+        self.start_persisted_with_cancel(download_id, override_spec, || false)
+            .await?
             .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))
     }
 
-    /// Starts a persisted download, aborting without persisting or spawning if `is_cancelled()` fires mid-probe.
     pub async fn start_persisted_with_cancel<F: Fn() -> bool + Send + Sync>(
         &self,
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
         is_cancelled: F,
-    ) -> Result<Option<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>)>, CoreError> {
+    ) -> Result<
+        Option<(
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        )>,
+        CoreError,
+    > {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
-        let mut record =
-            tokio::task::spawn_blocking(move || store_clone.load_download(&id_owned))
-                .await
-                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let mut record = tokio::task::spawn_blocking(move || store_clone.load_download(&id_owned))
+            .await
+            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
         if record.status == PersistedStatus::Completed
             || !record.segments.is_empty()
             || record.total_size.is_some()
         {
-            return self.resume_download_with_cancel(download_id, override_spec, is_cancelled).await;
+            return self
+                .resume_download_with_cancel(download_id, override_spec, is_cancelled)
+                .await;
         }
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
@@ -1076,7 +1049,6 @@ impl DownloadEngine {
         Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
 
-    /// Convenience helper that starts a download and awaits its completion or pause.
     pub async fn download(&self, spec: DownloadTaskSpec) -> Result<DownloadOutcome, CoreError> {
         let (_handle, join_handle) = self.start_download(spec).await?;
         join_handle
@@ -1084,13 +1056,17 @@ impl DownloadEngine {
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
     }
 
-    /// Resumes a previously persisted download by ID from SQLite state, validating `ETag`
-    /// and `Last-Modified` before continuing incomplete byte ranges.
     pub async fn resume_download(
         &self,
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
-    ) -> Result<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>), CoreError> {
+    ) -> Result<
+        (
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        ),
+        CoreError,
+    > {
         self.resume_download_with_cancel(download_id, override_spec, || false)
             .await?
             .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))
@@ -1101,13 +1077,18 @@ impl DownloadEngine {
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
         is_cancelled: F,
-    ) -> Result<Option<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>)>, CoreError> {
+    ) -> Result<
+        Option<(
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        )>,
+        CoreError,
+    > {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
-        let mut record =
-            tokio::task::spawn_blocking(move || store_clone.load_download(&id_owned))
-                .await
-                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let mut record = tokio::task::spawn_blocking(move || store_clone.load_download(&id_owned))
+            .await
+            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
 
@@ -1153,7 +1134,6 @@ impl DownloadEngine {
             return Ok(Some((handle, join)));
         }
 
-        // Re-probe the original URL so expiring redirect targets are refreshed and validators are verified.
         let fresh_probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
         if is_cancelled() {
             let _ = tokio::fs::remove_file(&record.part_path).await;
@@ -1163,7 +1143,6 @@ impl DownloadEngine {
         record.final_url = fresh_probe.final_url;
 
         if !record.accept_ranges {
-            // Non-range server: restart cleanly from byte 0.
             let part_path = record.part_path.clone();
             let total_size = fresh_probe.content_length;
             tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
@@ -1189,7 +1168,6 @@ impl DownloadEngine {
                 self.settings.general.spawn_mode,
             );
         } else {
-            // Ensure existing .part file is still present (without following symlinks) and matches total_size.
             let part_path = record.part_path.clone();
             let expected_size = record.total_size;
             tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
@@ -1235,7 +1213,6 @@ impl DownloadEngine {
         Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
 
-    /// Convenience helper that resumes a download by ID and awaits completion or pause.
     pub async fn resume(&self, download_id: &str) -> Result<DownloadOutcome, CoreError> {
         let (_handle, join_handle) = self.resume_download(download_id, None).await?;
         join_handle
@@ -1295,10 +1272,26 @@ impl DownloadEngine {
         progress_tx: &watch::Sender<DownloadProgress>,
         err: CoreError,
     ) -> CoreError {
-        let (store, id, segs, msg) = (self.store.clone(), record.id.clone(), segments.clone(), err.to_string());
-        let _ = tokio::task::spawn_blocking(move || store.save_failed_download(&id, &segs, &msg)).await;
-        let downloaded: u64 = segments.iter().map(|s| s.written_byte.saturating_sub(s.start_byte)).sum();
-        progress_tx.send_replace(make_progress(&record.id, downloaded, record.total_size, segments, PersistedStatus::Failed, false));
+        let (store, id, segs, msg) = (
+            self.store.clone(),
+            record.id.clone(),
+            segments.clone(),
+            err.to_string(),
+        );
+        let _ =
+            tokio::task::spawn_blocking(move || store.save_failed_download(&id, &segs, &msg)).await;
+        let downloaded: u64 = segments
+            .iter()
+            .map(|s| s.written_byte.saturating_sub(s.start_byte))
+            .sum();
+        progress_tx.send_replace(make_progress(
+            &record.id,
+            downloaded,
+            record.total_size,
+            segments,
+            PersistedStatus::Failed,
+            false,
+        ));
         err
     }
 
@@ -1310,10 +1303,19 @@ impl DownloadEngine {
         progress_tx: &watch::Sender<DownloadProgress>,
     ) -> Result<DownloadOutcome, CoreError> {
         let (store, id, segs) = (self.store.clone(), record.id.clone(), segments.clone());
-        tokio::task::spawn_blocking(move || store.save_segments_and_status(&id, PersistedStatus::Paused, &segs))
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
-        let progress = make_progress(&record.id, downloaded_bytes, record.total_size, segments, PersistedStatus::Paused, false);
+        tokio::task::spawn_blocking(move || {
+            store.save_segments_and_status(&id, PersistedStatus::Paused, &segs)
+        })
+        .await
+        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let progress = make_progress(
+            &record.id,
+            downloaded_bytes,
+            record.total_size,
+            segments,
+            PersistedStatus::Paused,
+            false,
+        );
         progress_tx.send_replace(progress.clone());
         Ok(DownloadOutcome::Paused(progress))
     }
@@ -1326,9 +1328,14 @@ impl DownloadEngine {
         progress_tx: &watch::Sender<DownloadProgress>,
     ) -> Result<DownloadOutcome, CoreError> {
         let segs_backup = done.segments.clone();
-        match self.verify_and_finalize_inner(record, done, cancel_rx, progress_tx).await {
+        match self
+            .verify_and_finalize_inner(record, done, cancel_rx, progress_tx)
+            .await
+        {
             Ok(outcome) => Ok(outcome),
-            Err(err) => Err(self.persist_failure(record, segs_backup, progress_tx, err).await),
+            Err(err) => Err(self
+                .persist_failure(record, segs_backup, progress_tx, err)
+                .await),
         }
     }
 
@@ -1341,18 +1348,45 @@ impl DownloadEngine {
     ) -> Result<DownloadOutcome, CoreError> {
         if let Some(raw) = record.expected_checksum.as_deref() {
             let expected = ExpectedChecksum::parse(raw)?;
-            progress_tx.send_replace(make_progress(&record.id, done.total_bytes, Some(done.total_bytes), done.segments.clone(), PersistedStatus::Downloading, true));
+            progress_tx.send_replace(make_progress(
+                &record.id,
+                done.total_bytes,
+                Some(done.total_bytes),
+                done.segments.clone(),
+                PersistedStatus::Downloading,
+                true,
+            ));
             if !verify_part_checksum(record.part_path.clone(), expected, cancel_rx).await? {
-                return self.persist_paused(record, done.total_bytes, done.segments, progress_tx).await;
+                return self
+                    .persist_paused(record, done.total_bytes, done.segments, progress_tx)
+                    .await;
             }
         }
-        let (final_name, final_path) =
-            finalize_part_file(&self.store, record, self.settings.general.preserve_server_mtime).await?;
-        let (store, id, segs, path_db) = (self.store.clone(), record.id.clone(), done.segments.clone(), final_path.clone());
-        tokio::task::spawn_blocking(move || store.save_completed_download(&id, &final_name, &path_db, &segs))
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
-        progress_tx.send_replace(make_progress(&record.id, done.total_bytes, Some(done.total_bytes), done.segments, PersistedStatus::Completed, false));
+        let (final_name, final_path) = finalize_part_file(
+            &self.store,
+            record,
+            self.settings.general.preserve_server_mtime,
+        )
+        .await?;
+        let (store, id, segs, path_db) = (
+            self.store.clone(),
+            record.id.clone(),
+            done.segments.clone(),
+            final_path.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            store.save_completed_download(&id, &final_name, &path_db, &segs)
+        })
+        .await
+        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        progress_tx.send_replace(make_progress(
+            &record.id,
+            done.total_bytes,
+            Some(done.total_bytes),
+            done.segments,
+            PersistedStatus::Completed,
+            false,
+        ));
         Ok(DownloadOutcome::Completed(CompletedDownload {
             download_id: record.id.clone(),
             final_path,
@@ -1450,9 +1484,9 @@ impl DownloadEngine {
                 self.persist_paused(&record, downloaded_bytes, segments, &progress_tx)
                     .await
             }
-            Err((err, segments)) => {
-                Err(self.persist_failure(&record, segments, &progress_tx, err).await)
-            }
+            Err((err, segments)) => Err(self
+                .persist_failure(&record, segments, &progress_tx, err)
+                .await),
         }
     }
 
@@ -1483,16 +1517,12 @@ impl DownloadEngine {
             progress_tx.clone(),
         ));
 
-        let if_range = record
-            .etag
-            .clone()
-            .or_else(|| record.last_modified.clone());
+        let if_range = record.etag.clone().or_else(|| record.last_modified.clone());
 
         let max_workers = usize::from(self.settings.general.max_connections).max(1);
         let spawn_mode = self.settings.general.spawn_mode;
         let host_gate = self.host_limiter.gate_for(&record.final_url, max_workers);
 
-        // Periodic background SQLite checkpointer while download is running (dirty-tracked).
         let (ckpt_stop_tx, mut ckpt_stop_rx) = watch::channel(false);
         let ckpt_coord = coordinator.clone();
         let ckpt_store = self.store.clone();
@@ -1523,8 +1553,6 @@ impl DownloadEngine {
             }
         });
 
-        // Internal abort channel cancels sibling workers immediately on the first worker error
-        // as well as forwarding external pause signals.
         let (abort_tx, abort_rx) = watch::channel(*cancel_rx.borrow());
         let mut cancel_forward_rx = cancel_rx.clone();
         let abort_tx_for_cancel = abort_tx.clone();
@@ -1679,7 +1707,7 @@ impl DownloadEngine {
                     Err(err) => return Err((err, record.segments.clone())),
                 };
                 host_gate.record_rate_limit(retry_after);
-                // Release the host permit immediately before waiting out cooldown.
+
                 drop(permit);
                 rate_limit_retries += 1;
                 if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
@@ -1779,15 +1807,17 @@ impl DownloadEngine {
                 continue;
             }
 
-        if let Some(expected) = record.total_size {
-            let projected = offset.saturating_add(write_buf.len() as u64).saturating_add(chunk.len() as u64);
-            if projected > expected {
-                return Err((
+            if let Some(expected) = record.total_size {
+                let projected = offset
+                    .saturating_add(write_buf.len() as u64)
+                    .saturating_add(chunk.len() as u64);
+                if projected > expected {
+                    return Err((
                     CoreError::InvalidState(format!("single-stream response exceeded Content-Length ({projected} > {expected} bytes)")),
                     vec![single_segment_snapshot(offset, Some(expected), false)],
                 ));
+                }
             }
-        }
 
             if !throttle.acquire_or_cancel(chunk.len(), &cancel_rx).await {
                 match flush_write_buf(&file, &mut write_buf, offset).await {
@@ -1937,7 +1967,11 @@ fn make_progress(
     }
 }
 
-fn hash_file_stream<D: Digest>(file: &mut File, buf: &mut [u8], cancel: &AtomicBool) -> std::io::Result<Option<Vec<u8>>> {
+fn hash_file_stream<D: Digest>(
+    file: &mut File,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut hasher = D::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1969,10 +2003,20 @@ async fn verify_part_checksum(
         let mut file = open_part_file_existing(&part_path, true, false)?;
         let mut buf = vec![0u8; WRITE_BUFFER_BYTES];
         let (alg, want, got) = match &expected {
-            ExpectedChecksum::Sha256(w) => ("sha256", w.as_slice(), hash_file_stream::<Sha256>(&mut file, &mut buf, &flag_worker)?),
-            ExpectedChecksum::Sha512(w) => ("sha512", w.as_slice(), hash_file_stream::<Sha512>(&mut file, &mut buf, &flag_worker)?),
+            ExpectedChecksum::Sha256(w) => (
+                "sha256",
+                w.as_slice(),
+                hash_file_stream::<Sha256>(&mut file, &mut buf, &flag_worker)?,
+            ),
+            ExpectedChecksum::Sha512(w) => (
+                "sha512",
+                w.as_slice(),
+                hash_file_stream::<Sha512>(&mut file, &mut buf, &flag_worker)?,
+            ),
         };
-        let Some(actual) = got else { return Ok(false); };
+        let Some(actual) = got else {
+            return Ok(false);
+        };
         if actual.as_slice() != want {
             return Err(CoreError::ChecksumMismatch {
                 expected: expected.to_canonical(),
@@ -1987,7 +2031,11 @@ async fn verify_part_checksum(
     res
 }
 
-fn single_segment_snapshot(offset: u64, total_size: Option<u64>, completed: bool) -> SegmentSnapshot {
+fn single_segment_snapshot(
+    offset: u64,
+    total_size: Option<u64>,
+    completed: bool,
+) -> SegmentSnapshot {
     SegmentSnapshot {
         segment_id: 0,
         start_byte: 0,
@@ -2131,7 +2179,6 @@ impl Coordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
 
-        // 1. Prefer any Pending incomplete segment.
         if let Some(seg) = guard
             .segments
             .iter_mut()
@@ -2147,7 +2194,6 @@ impl Coordinator {
             return Some(assignment);
         }
 
-        // 2. Dynamic work-stealing: prioritize longest-idle stalled segments, then largest remaining.
         let (idx, midpoint) = guard
             .segments
             .iter()
@@ -2244,7 +2290,6 @@ impl Coordinator {
         }
     }
 
-    /// Commits a completed `pwrite` and returns `true` if the segment is now finished.
     fn commit_chunk_write(&self, segment_id: u32, written_len: usize) -> bool {
         let mut guard = self
             .state
@@ -2267,8 +2312,6 @@ impl Coordinator {
         finished
     }
 
-    /// Releases a worker's active hold on `segment_id` (rewinding `cursor` to durable `written`
-    /// and returning incomplete segments to `Pending`).
     fn release_segment(&self, segment_id: u32) {
         let mut guard = self
             .state
@@ -2434,11 +2477,13 @@ impl HostKey {
     fn from_url(raw_url: &str) -> Self {
         if let Ok(parsed) = url::Url::parse(raw_url) {
             if let Some(host) = parsed.host_str() {
-                let port = parsed.port_or_known_default().unwrap_or(match parsed.scheme() {
-                    "http" => 80,
-                    "https" => 443,
-                    _ => 0,
-                });
+                let port = parsed
+                    .port_or_known_default()
+                    .unwrap_or(match parsed.scheme() {
+                        "http" => 80,
+                        "https" => 443,
+                        _ => 0,
+                    });
                 return Self {
                     host: host.to_ascii_lowercase(),
                     port,
@@ -2518,7 +2563,7 @@ impl Drop for HostPermit {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.in_flight = guard.in_flight.saturating_sub(1);
         }
-        // Broadcast so concurrent cancellation of one waiter never loses a wakeup.
+
         self.gate.notify.notify_waiters();
     }
 }
@@ -2571,14 +2616,17 @@ impl HostGate {
         }
     }
 
-    async fn acquire(self: &Arc<Self>, cancel_rx: &mut watch::Receiver<bool>) -> Option<HostPermit> {
+    async fn acquire(
+        self: &Arc<Self>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Option<HostPermit> {
         loop {
             if *cancel_rx.borrow() {
                 return None;
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            // Register waiter before locking so a concurrent Drop::notify_waiters cannot be missed.
+
             notified.as_mut().enable();
 
             let wait_until = {
@@ -2775,8 +2823,6 @@ fn spawn_segment_worker(
                 return Ok(());
             }
 
-            // Acquire HostPermit BEFORE coordinator.acquire_work() so throttled workers
-            // do not split active segments prematurely.
             let Some(permit) = ctx.host_gate.acquire(&mut ctx.cancel_rx).await else {
                 return Ok(());
             };
@@ -2795,22 +2841,18 @@ fn spawn_segment_worker(
                     ctx.host_gate.record_clean_completion();
                     drop(permit);
                     if ctx.coordinator.is_all_complete() {
-                        // Wake sibling workers that may still be parked in HostGate cooldown.
                         let _ = abort_tx.send(true);
                         return Ok(());
                     }
                 }
                 Ok(SegmentOutcome::RateLimited { retry_after }) => {
-                    // Release HostPermit immediately so no slot is held across backoff sleep.
                     drop(permit);
                     rate_limit_retries += 1;
                     if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
                         return Err(CoreError::RateLimited {
                             url: ctx.url.clone(),
                             retry_after,
-                            reason: format!(
-                                "exceeded {MAX_RATE_LIMIT_RETRIES} rate-limit retries"
-                            ),
+                            reason: format!("exceeded {MAX_RATE_LIMIT_RETRIES} rate-limit retries"),
                         });
                     }
                 }
@@ -2888,7 +2930,7 @@ fn is_retryable_http_error(err: &reqwest::Error) -> bool {
     if err.is_timeout() || err.is_connect() || err.is_body() {
         return true;
     }
-    // reqwest 0.12 wraps mid-body EOF/reset errors inside Kind::Decode { source: Kind::Body }.
+
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
         if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
@@ -2967,15 +3009,14 @@ async fn download_segment_loop(
         let status = resp.status();
         if is_rate_limit_status(status) {
             let mut no_offset = None;
-            let _ = flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut no_offset).await?;
+            let _ =
+                flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut no_offset).await?;
             let retry_after = retry_after_from_headers(resp.headers(), &ctx.url)?;
             ctx.host_gate.record_rate_limit(retry_after);
             return Ok(SegmentOutcome::RateLimited { retry_after });
         }
 
         if status == StatusCode::OK {
-            // Per RFC 9110, 200 OK in response to Range + If-Range signals validator mismatch
-            // or that the server stopped supporting byte ranges.
             let actual = resp
                 .headers()
                 .get(ETAG)
@@ -3122,7 +3163,9 @@ async fn download_segment_loop(
                         .await
                         .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
-                        let finished = ctx.coordinator.commit_chunk_write(assignment.segment_id, len);
+                        let finished = ctx
+                            .coordinator
+                            .commit_chunk_write(assignment.segment_id, len);
                         ctx.host_gate.record_clean_bytes(len as u64);
                         if finished {
                             break ChunkLoopStop::Completed;
@@ -3148,7 +3191,6 @@ async fn download_segment_loop(
             }
         };
 
-        // Always flush buffered bytes before finishing, retrying, or returning an error.
         let flushed_complete =
             flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
 
@@ -3298,10 +3340,7 @@ fn parse_content_range(header_value: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((start, end, total))
 }
 
-fn validate_resume_probe(
-    record: &PersistedDownload,
-    probe: &ProbeResult,
-) -> Result<(), CoreError> {
+fn validate_resume_probe(record: &PersistedDownload, probe: &ProbeResult) -> Result<(), CoreError> {
     if record.accept_ranges && !probe.accept_ranges {
         return Err(CoreError::ValidatorMismatch {
             expected: "Accept-Ranges: bytes".to_string(),
@@ -3439,8 +3478,6 @@ async fn finalize_part_file(
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) if err.kind() == ErrorKind::NotFound => return Err(CoreError::Io(err)),
                 Err(_) => {
-                    // Cross-device or filesystem without hard-link support: create destination
-                    // exclusively with O_CREAT|O_EXCL so we never overwrite an existing file.
                     let mut dest_file = match OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -3677,7 +3714,10 @@ mod tests {
 
     #[test]
     fn sanitize_download_id_restricts_to_safe_charset() {
-        assert_eq!(sanitize_download_id("dl-123_ABC").as_deref(), Some("dl-123_ABC"));
+        assert_eq!(
+            sanitize_download_id("dl-123_ABC").as_deref(),
+            Some("dl-123_ABC")
+        );
         assert_eq!(
             sanitize_download_id("../../etc/passwd").as_deref(),
             Some("etcpasswd")
@@ -3691,13 +3731,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn preallocate_part_file_preserves_existing_prefix_and_handles_errors() {
+        use rustix::io::Errno;
         use std::io::Write;
         use std::os::unix::fs::MetadataExt;
-        use rustix::io::Errno;
 
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Extending an existing .part file preserves written bytes and allocates blocks.
         let existing_path = dir.path().join("existing.part");
         {
             let mut f = open_part_file_create(&existing_path).unwrap();
@@ -3710,16 +3749,16 @@ mod tests {
         let data = std::fs::read(&existing_path).unwrap();
         assert_eq!(&data[..19], b"header-bytes-intact");
 
-        // 2. OPNOTSUPP / NOSYS / INVAL fall back cleanly to file.set_len(size).
         for errno in [Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL] {
-            let p = dir.path().join(format!("fallback-{}.part", errno.raw_os_error()));
+            let p = dir
+                .path()
+                .join(format!("fallback-{}.part", errno.raw_os_error()));
             let f = open_part_file_create(&p).unwrap();
             handle_fallocate_result(Err(errno), &f, &p, 64 * 1024, true).unwrap();
             assert_eq!(f.metadata().unwrap().len(), 64 * 1024);
             assert!(p.exists());
         }
 
-        // 3. ENOSPC removes newly created 0-byte .part file when remove_on_enospc = true.
         let new_path = dir.path().join("enospc-new.part");
         {
             let f = open_part_file_create(&new_path).unwrap();
@@ -3732,7 +3771,6 @@ mod tests {
             "newly created 0-byte .part file must be removed on ENOSPC"
         );
 
-        // 4. ENOSPC preserves existing .part file when remove_on_enospc = false.
         let keep_path = dir.path().join("enospc-existing.part");
         {
             let mut f = open_part_file_create(&keep_path).unwrap();
@@ -3765,19 +3803,16 @@ mod tests {
         });
         let coord = Coordinator::new("dl-throttle-pub".into(), Some(1024 * 1024), &initial, tx);
 
-        // State transition (Pending -> Active) publishes immediately.
         let work = coord.acquire_work().unwrap();
         assert!(rx.has_changed().unwrap());
         let _ = rx.borrow_and_update();
 
-        // Immediate routine commit within < 50ms must be throttled.
         assert!(!coord.commit_chunk_write(work.segment_id, 4096));
         assert!(
             !rx.has_changed().unwrap(),
             "routine commit within 50ms of previous publish should be throttled"
         );
 
-        // Completion state transition must publish immediately even within < 50ms.
         assert!(coord.commit_chunk_write(work.segment_id, 1024 * 1024 - 4096));
         assert!(
             rx.has_changed().unwrap(),
@@ -3809,11 +3844,13 @@ mod tests {
         let work = coord.acquire_work().unwrap();
 
         match coord.claim_chunk_write(work.segment_id, 64 * 1024) {
-            ChunkPlan::Write { offset: 0, len: 65536 } => {}
+            ChunkPlan::Write {
+                offset: 0,
+                len: 65536,
+            } => {}
             _ => panic!("expected full write plan"),
         }
-        // Calling claim_chunk_write once cursor == end returns Done,
-        // but segment must NOT be marked Completed before commit_chunk_write!
+
         assert!(matches!(
             coord.claim_chunk_write(work.segment_id, 1024),
             ChunkPlan::Done
@@ -3831,7 +3868,6 @@ mod tests {
 
     #[test]
     fn work_stealing_uses_2mb_threshold_and_page_aligns_midpoint() {
-        // 1.5 MiB active segment must NOT be stolen under default 2 MiB threshold.
         let small = vec![SegmentSnapshot {
             segment_id: 0,
             start_byte: 0,
@@ -3856,7 +3892,6 @@ mod tests {
             "segment with 1.5 MiB remaining must not be stolen when threshold is 2 MiB"
         );
 
-        // 5 MiB active segment with unaligned cursor (1234 bytes) must steal at page-aligned midpoint > cursor.
         let large = vec![SegmentSnapshot {
             segment_id: 0,
             start_byte: 0,
@@ -3878,9 +3913,14 @@ mod tests {
         let w0 = coord2.acquire_work().unwrap();
         let _ = coord2.claim_chunk_write(w0.segment_id, 1234);
 
-        let stolen = coord2.acquire_work().expect("expected 5 MiB segment to be stolen");
+        let stolen = coord2
+            .acquire_work()
+            .expect("expected 5 MiB segment to be stolen");
         let snaps = coord2.snapshot_segments();
-        let stolen_seg = snaps.iter().find(|s| s.segment_id == stolen.segment_id).unwrap();
+        let stolen_seg = snaps
+            .iter()
+            .find(|s| s.segment_id == stolen.segment_id)
+            .unwrap();
         assert_eq!(
             stolen_seg.start_byte % 4096,
             0,
@@ -3918,21 +3958,17 @@ mod tests {
             Duration::from_secs(2),
         );
 
-        // Fresh coordinator has gen 0 -> skipped when last_persisted_gen == 0.
         assert!(coord.snapshot_if_dirty(0).is_none());
 
-        // Claiming initial Pending segment does not mutate durable byte ranges.
         let w0 = coord.acquire_work().unwrap();
         assert!(coord.snapshot_if_dirty(0).is_none());
 
-        // Committing a chunk bumps dirty_gen.
         let _ = coord.claim_chunk_write(w0.segment_id, 4096);
         assert!(!coord.commit_chunk_write(w0.segment_id, 4096));
         let (gen1, snaps1) = coord.snapshot_if_dirty(0).expect("commit must dirty state");
         assert_eq!(snaps1[0].written_byte, 4096);
         assert!(coord.snapshot_if_dirty(gen1).is_none());
 
-        // Work-stealing mutates victim.end and adds a segment -> must dirty state.
         let _w1 = coord.acquire_work().expect("steal should succeed");
         let (gen2, snaps2) = coord
             .snapshot_if_dirty(gen1)
@@ -3974,7 +4010,6 @@ mod tests {
         };
         store.save_download(&rec).unwrap();
 
-        // Update seg 0 (shrunk + advanced) and insert newly stolen seg 1 via UPSERT.
         let updated = vec![
             SegmentSnapshot {
                 segment_id: 0,
@@ -4001,12 +4036,16 @@ mod tests {
 
     #[test]
     fn build_initial_segments_decoupled_from_steal_threshold() {
-        // 1 MiB with 4 connections produces two 512 KiB segments (MIN_INITIAL_SEGMENT_BYTES),
-        // even though MIN_STEAL_REMAINING_BYTES is 2 MiB.
         let segs = build_initial_segments(Some(1024 * 1024), true, 4, SpawnMode::AllAtOnce);
         assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].end_byte - segs[0].start_byte, MIN_INITIAL_SEGMENT_BYTES);
-        assert_eq!(segs[1].end_byte - segs[1].start_byte, MIN_INITIAL_SEGMENT_BYTES);
+        assert_eq!(
+            segs[0].end_byte - segs[0].start_byte,
+            MIN_INITIAL_SEGMENT_BYTES
+        );
+        assert_eq!(
+            segs[1].end_byte - segs[1].start_byte,
+            MIN_INITIAL_SEGMENT_BYTES
+        );
     }
 
     #[test]
@@ -4058,7 +4097,6 @@ mod tests {
         let w2 = coord.acquire_work().unwrap();
         assert_eq!((w0.segment_id, w1.segment_id, w2.segment_id), (0, 1, 2));
 
-        // Age seg 1 by 3s and seg 2 by 6s while seg 0 stays fresh (even though seg 0 is largest).
         {
             let mut guard = coord.state.lock().unwrap();
             let now = Instant::now();
@@ -4067,26 +4105,28 @@ mod tests {
             guard.segments[2].last_activity = now - Duration::from_secs(6);
         }
 
-        // Longest-idle stalled segment (seg 2, 6s idle, 1.5 MiB) must be stolen first,
-        // leaving seg 2 with ~768 KiB (< 1 MiB threshold).
         let steal1 = coord.acquire_work().unwrap();
         let snaps = coord.snapshot_segments();
-        let s1 = snaps.iter().find(|s| s.segment_id == steal1.segment_id).unwrap();
+        let s1 = snaps
+            .iter()
+            .find(|s| s.segment_id == steal1.segment_id)
+            .unwrap();
         assert!(
             s1.start_byte > 12 * 1024 * 1024 && s1.end_byte == 13 * 1024 * 1024 + 512 * 1024,
             "expected steal from longest-idle seg 2, got {s1:?}"
         );
 
-        // Next steal must pick second longest-idle stalled segment (seg 1, 3s idle) over fresh seg 0.
         let steal2 = coord.acquire_work().unwrap();
         let snaps = coord.snapshot_segments();
-        let s2 = snaps.iter().find(|s| s.segment_id == steal2.segment_id).unwrap();
+        let s2 = snaps
+            .iter()
+            .find(|s| s.segment_id == steal2.segment_id)
+            .unwrap();
         assert!(
             s2.start_byte > 8 * 1024 * 1024 && s2.end_byte == 12 * 1024 * 1024,
             "expected steal from second longest-idle seg 1, got {s2:?}"
         );
 
-        // Concurrent shrink clamping: advance seg 2 cursor near its new end, verify claim clamps.
         let seg2_end = snaps.iter().find(|s| s.segment_id == 2).unwrap().end_byte;
         let near_end_len = (seg2_end - 12 * 1024 * 1024 - 100) as usize;
         assert!(matches!(
@@ -4181,7 +4221,6 @@ mod tests {
                     let _ = stream.write_all(hdr.as_bytes()).await;
 
                     if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                        // Send 16 KiB (< 256 KiB buffer) then stall well past 150ms timeout.
                         let _ = stream.write_all(&payload[start..start + 16 * 1024]).await;
                         let _ = stream.flush().await;
                         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -4279,13 +4318,13 @@ mod tests {
     #[test]
     fn host_rate_limiter_prunes_idle_entries_above_128_hosts() {
         let limiter = HostRateLimiter::new();
-        // Keep one pinned gate (strong_count > 1) and one with an active cooldown.
+
         let pinned = limiter.gate_for("https://pinned.example.test/file", 4);
         {
             let cooling = limiter.gate_for("https://cooling.example.test/file", 4);
             cooling.record_rate_limit(Some(Duration::from_secs(60)));
         }
-        // Insert 127 idle hosts (total reaches 129 > 128 on i == 126, pruning idle-0..=125).
+
         for i in 0..127 {
             let _ = limiter.gate_for(&format!("https://idle-{i}.example.test/file"), 4);
         }
@@ -4307,7 +4346,6 @@ mod tests {
         let gate = HostGate::new(8);
         let t0 = Instant::now();
 
-        // First 429 halves cwnd 8 -> 4 and sets cooldown to t0 + 1s.
         gate.record_rate_limit_at(Some(Duration::from_secs(1)), t0);
         {
             let g = gate.state.lock().unwrap();
@@ -4316,9 +4354,14 @@ mod tests {
             assert_eq!(g.cooldown_until, Some(t0 + Duration::from_secs(1)));
         }
 
-        // Sibling 429s within 1s debounce do NOT collapse cwnd again, but DO extend cooldown_until = max.
-        gate.record_rate_limit_at(Some(Duration::from_secs(3)), t0 + Duration::from_millis(100));
-        gate.record_rate_limit_at(Some(Duration::from_secs(1)), t0 + Duration::from_millis(200));
+        gate.record_rate_limit_at(
+            Some(Duration::from_secs(3)),
+            t0 + Duration::from_millis(100),
+        );
+        gate.record_rate_limit_at(
+            Some(Duration::from_secs(1)),
+            t0 + Duration::from_millis(200),
+        );
         {
             let g = gate.state.lock().unwrap();
             assert_eq!(g.cwnd, 4, "1s debounce must suppress sibling cwnd collapse");
@@ -4330,7 +4373,6 @@ mod tests {
             );
         }
 
-        // After >= 1s, next 429 halves cwnd 4 -> 2.
         gate.record_rate_limit_at(Some(Duration::from_secs(1)), t0 + Duration::from_secs(2));
         {
             let g = gate.state.lock().unwrap();
@@ -4344,11 +4386,9 @@ mod tests {
         let gate = HostGate::new(4);
         let t0 = Instant::now();
 
-        // Drop cwnd 4 -> 2 with 2s cooldown.
         gate.record_rate_limit_at(Some(Duration::from_secs(2)), t0);
         assert_eq!(gate.state.lock().unwrap().cwnd, 2);
 
-        // During cooldown (t0 + 1s) and before 5s holdoff (t0 + 4s): no AI increase.
         gate.record_clean_completion_at(t0 + Duration::from_secs(1));
         gate.record_clean_completion_at(t0 + Duration::from_secs(1));
         assert_eq!(gate.state.lock().unwrap().cwnd, 2);
@@ -4356,15 +4396,12 @@ mod tests {
         gate.record_clean_completion_at(t0 + Duration::from_secs(4));
         assert_eq!(gate.state.lock().unwrap().cwnd, 2);
 
-        // At t0 + 5s: cooldown elapsed & >= 5s since last_decrease_at.
-        // cwnd == 2 requires 2 clean completions to reach cwnd == 3.
         let t_ok = t0 + Duration::from_secs(5);
         gate.record_clean_completion_at(t_ok);
         assert_eq!(gate.state.lock().unwrap().cwnd, 2);
         gate.record_clean_completion_at(t_ok);
         assert_eq!(gate.state.lock().unwrap().cwnd, 3);
 
-        // 3 * 4 MiB clean bytes advances cwnd 3 -> 4 (capped at max_cap = 4).
         gate.record_clean_bytes_at(12 * 1024 * 1024, t_ok);
         assert_eq!(gate.state.lock().unwrap().cwnd, 4);
         gate.record_clean_completion_at(t_ok);
@@ -4385,10 +4422,8 @@ mod tests {
         let g2 = Arc::clone(&gate);
         let t2 = tokio::spawn(async move { g2.acquire(&mut c2_rx).await.is_some() });
 
-        // Give both waiters a moment to park on Notify.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // Cancel waiter 1 concurrently with dropping p0; waiter 2 MUST wake and acquire.
         let _ = c1_tx.send(true);
         drop(p0);
 
@@ -4400,7 +4435,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!got1 || got2, "remaining non-cancelled waiter must not deadlock");
-        assert!(got2, "waiter 2 must acquire permit after drop + notify_waiters");
+        assert!(
+            !got1 || got2,
+            "remaining non-cancelled waiter must not deadlock"
+        );
+        assert!(
+            got2,
+            "waiter 2 must acquire permit after drop + notify_waiters"
+        );
     }
 }
