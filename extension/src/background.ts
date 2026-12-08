@@ -46,6 +46,8 @@ export interface DownloadCreatedItem {
   referrer?: string;
   fileSize?: number;
   totalBytes?: number;
+  incognito?: boolean;
+  cookieStoreId?: string;
 }
 
 export interface HeadersReceivedDetails {
@@ -54,13 +56,22 @@ export interface HeadersReceivedDetails {
   responseHeaders?: HttpHeader[];
 }
 
+export interface CookieStoreInfo {
+  id: string;
+  tabIds: number[];
+  incognito?: boolean;
+}
+
 export interface BackgroundDependencies {
   storage: ExtensionStorageBackend;
   fetchFn: FetchLike;
   cookies: {
-    getAll(url: string): Promise<BrowserCookie[]>;
+    getAll(url: string, storeId?: string): Promise<BrowserCookie[]>;
+    getAllCookieStores?(): Promise<CookieStoreInfo[]>;
   };
   downloads: {
+    pause(downloadId: number): Promise<void>;
+    resume(downloadId: number): Promise<void>;
     cancel(downloadId: number): Promise<void>;
     erase?(downloadId: number): Promise<void>;
   };
@@ -69,6 +80,10 @@ export interface BackgroundDependencies {
   };
   tabs?: {
     getActiveTabId(): Promise<number | null>;
+  };
+  alarms?: {
+    create(name: string, delayInMinutes: number): Promise<void> | void;
+    clear(name: string): Promise<void> | void;
   };
   userAgent?: string;
   now?: () => Date;
@@ -89,6 +104,9 @@ export interface ContextMenuClickInfo {
   srcUrl?: string;
   pageUrl?: string;
   frameUrl?: string;
+  tabId?: number;
+  cookieStoreId?: string;
+  incognito?: boolean;
 }
 
 export type PairingPollOutcome =
@@ -97,7 +115,16 @@ export type PairingPollOutcome =
   | { ok: false; error: string };
 
 export type InterceptionResult =
-  | { intercepted: false; reason: "disabled" | "unsupported_url" | "below_min_size" | "extension_filtered" | "daemon_offline" }
+  | {
+      intercepted: false;
+      reason:
+        | "disabled"
+        | "unpaired"
+        | "unsupported_url"
+        | "below_min_size"
+        | "extension_filtered"
+        | "daemon_offline";
+    }
   | { intercepted: true; result: DaemonPostResult };
 
 export type ExtensionMessageResponse =
@@ -109,9 +136,11 @@ export type ExtensionMessageResponse =
   | { ok: false; error: string };
 
 export const CONTEXT_MENU_ID = "lindm-download-target";
+export const PAIRING_POLL_ALARM = "lindm-pairing-poll";
 const BADGE_BG_COLOR = "#1D4ED8";
 const PAIRING_TTL_MS = 120_000;
 const PAIRING_POLL_INTERVAL_MS = 1_000;
+const PAIRING_ALARM_DELAY_MINUTES = 0.5;
 const MAX_POPUP_DOWNLOADS = 5;
 
 let activePairingPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -140,26 +169,83 @@ export async function handlePingDaemon(deps: BackgroundDependencies): Promise<Se
   return next;
 }
 
+async function resolveCookieStore(
+  deps: BackgroundDependencies,
+  hint: { cookieStoreId?: string; tabId?: number; incognito?: boolean }
+): Promise<{ skip: boolean; storeId?: string }> {
+  if (hint.cookieStoreId && hint.cookieStoreId.length > 0) {
+    return { skip: false, storeId: hint.cookieStoreId };
+  }
+
+  if (hint.tabId === undefined && hint.incognito === undefined) {
+    return { skip: false };
+  }
+
+  let stores: CookieStoreInfo[] = [];
+  if (deps.cookies.getAllCookieStores) {
+    try {
+      stores = await deps.cookies.getAllCookieStores();
+    } catch {
+      stores = [];
+    }
+  }
+
+  if (hint.tabId !== undefined) {
+    const byTab = stores.find((store) => store.tabIds.includes(hint.tabId!));
+    if (byTab) {
+      return { skip: false, storeId: byTab.id };
+    }
+  }
+
+  if (hint.incognito === true) {
+    const privateStore = stores.find(
+      (store) =>
+        store.incognito === true ||
+        store.id === "firefox-private" ||
+        (store.incognito === undefined && store.id !== "0" && store.id !== "firefox-default")
+    );
+    // Never fall back to the default profile store when an incognito/private store is unavailable.
+    return privateStore ? { skip: false, storeId: privateStore.id } : { skip: true };
+  }
+
+  if (hint.incognito === false) {
+    const regularStore =
+      stores.find((store) => store.id === "0" || store.id === "firefox-default") ??
+      stores.find((store) => store.incognito === false);
+    return regularStore ? { skip: false, storeId: regularStore.id } : { skip: false };
+  }
+
+  return { skip: false };
+}
+
 async function submitToDaemon(
   deps: BackgroundDependencies,
   settings: PersistedSettings,
-  input: { url: string; filename?: string; referer?: string }
+  input: {
+    url: string;
+    filename?: string;
+    referer?: string;
+    cookieStoreId?: string;
+    tabId?: number;
+    incognito?: boolean;
+  }
 ): Promise<DaemonPostResult> {
   let cookieHeader: string | undefined;
   try {
-    const cookies = await deps.cookies.getAll(input.url);
-    cookieHeader = formatCookieHeader(cookies);
+    const store = await resolveCookieStore(deps, {
+      ...(input.cookieStoreId !== undefined ? { cookieStoreId: input.cookieStoreId } : {}),
+      ...(input.tabId !== undefined ? { tabId: input.tabId } : {}),
+      ...(input.incognito !== undefined ? { incognito: input.incognito } : {}),
+    });
+    if (!store.skip) {
+      const cookies = await deps.cookies.getAll(input.url, store.storeId);
+      cookieHeader = formatCookieHeader(cookies);
+    }
   } catch {
     cookieHeader = undefined;
   }
 
   const extraHeaders: Record<string, string> = {};
-  if (cookieHeader) {
-    extraHeaders["Cookie"] = cookieHeader;
-  }
-  if (input.referer) {
-    extraHeaders["Referer"] = input.referer;
-  }
   if (deps.userAgent) {
     extraHeaders["User-Agent"] = deps.userAgent;
   }
@@ -227,6 +313,9 @@ export async function handleContextMenuClick(
   return submitToDaemon(deps, settings, {
     url: targetUrl,
     ...(referer ? { referer } : {}),
+    ...(info.cookieStoreId ? { cookieStoreId: info.cookieStoreId } : {}),
+    ...(info.tabId !== undefined ? { tabId: info.tabId } : {}),
+    ...(info.incognito !== undefined ? { incognito: info.incognito } : {}),
   });
 }
 
@@ -258,6 +347,7 @@ export async function handleStartPairing(deps: BackgroundDependencies): Promise<
       expiresAtMs: nowMs + PAIRING_TTL_MS,
     },
   });
+  await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
 
   return { ok: true, status: "pending", code: res.code, requestId: res.request_id };
 }
@@ -269,12 +359,14 @@ export async function handlePollPairing(deps: BackgroundDependencies): Promise<P
   ]);
   const pending = session.pendingPairing;
   if (!pending) {
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
     return { ok: true, status: "expired" };
   }
 
   const nowMs = (deps.now ? deps.now() : new Date()).getTime();
   if (nowMs >= pending.expiresAtMs) {
     await saveSessionState(deps.storage, { ...session, pendingPairing: null });
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
     return { ok: true, status: "expired" };
   }
 
@@ -282,6 +374,9 @@ export async function handlePollPairing(deps: BackgroundDependencies): Promise<P
   if (!res.ok) {
     if (res.status === 403 || res.status === 404) {
       await saveSessionState(deps.storage, { ...session, pendingPairing: null });
+      await deps.alarms?.clear(PAIRING_POLL_ALARM);
+    } else {
+      await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
     }
     return { ok: false, error: res.error };
   }
@@ -293,15 +388,28 @@ export async function handlePollPairing(deps: BackgroundDependencies): Promise<P
       lastError: null,
       pendingPairing: null,
     });
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
     return { ok: true, status: "approved" };
   }
 
   if (res.status === "denied" || res.status === "expired") {
     await saveSessionState(deps.storage, { ...session, pendingPairing: null });
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
     return { ok: true, status: res.status };
   }
 
+  await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
   return { ok: true, status: "pending", code: pending.code, requestId: pending.requestId };
+}
+
+export async function resumePendingPairingIfPresent(
+  deps: BackgroundDependencies
+): Promise<PairingPollOutcome | null> {
+  const session = await loadSessionState(deps.storage);
+  if (!session.pendingPairing) {
+    return null;
+  }
+  return handlePollPairing(deps);
 }
 
 function selectActiveDownloads(items: readonly DownloadItemResponse[]): DownloadItemResponse[] {
@@ -360,6 +468,9 @@ export async function handleDownloadCreated(
   if (!settings.enabled) {
     return { intercepted: false, reason: "disabled" };
   }
+  if (settings.authToken.trim().length === 0) {
+    return { intercepted: false, reason: "unpaired" };
+  }
 
   const targetUrl = item.finalUrl && isSupportedDownloadUrl(item.finalUrl) ? item.finalUrl : item.url;
   if (!isSupportedDownloadUrl(targetUrl)) {
@@ -385,21 +496,38 @@ export async function handleDownloadCreated(
     return { intercepted: false, reason: "daemon_offline" };
   }
 
-  // Cancel before POST so the browser does not run a duplicate transfer alongside LinDM.
+  // Pause before POST so browser transfer waits without being lost if the daemon rejects or times out.
   try {
-    await deps.downloads.cancel(item.id);
-    if (deps.downloads.erase) {
-      await deps.downloads.erase(item.id);
-    }
+    await deps.downloads.pause(item.id);
   } catch {
-    // Download may have already finished or been cancelled by the browser.
+    // Download may have already finished or cannot be paused.
   }
 
   const result = await submitToDaemon(deps, settings, {
     url: targetUrl,
     ...(item.filename ? { filename: item.filename } : {}),
     ...(item.referrer ? { referer: item.referrer } : {}),
+    ...(item.cookieStoreId ? { cookieStoreId: item.cookieStoreId } : {}),
+    ...(item.incognito !== undefined ? { incognito: item.incognito } : {}),
   });
+
+  if (result.ok) {
+    try {
+      await deps.downloads.cancel(item.id);
+      if (deps.downloads.erase) {
+        await deps.downloads.erase(item.id);
+      }
+    } catch {
+      // Download may have already finished or been cancelled by the browser.
+    }
+  } else {
+    try {
+      await deps.downloads.resume(item.id);
+    } catch {
+      // Download may no longer be resumable.
+    }
+  }
+
   return { intercepted: true, result };
 }
 
@@ -411,13 +539,13 @@ export async function handleHeadersReceived(
     return null;
   }
 
-  const settings = await loadSettings(deps.storage);
-  if (isLoopbackDaemonUrl(details.url, settings.daemonPort)) {
+  const detected = detectMediaFromResponse(details.url, details.responseHeaders);
+  if (!detected) {
     return null;
   }
 
-  const detected = detectMediaFromResponse(details.url, details.responseHeaders);
-  if (!detected) {
+  const settings = await loadSettings(deps.storage);
+  if (isLoopbackDaemonUrl(details.url, settings.daemonPort)) {
     return null;
   }
 
@@ -495,10 +623,19 @@ export async function handleExtensionMessage(
           error: `LinDM daemon offline on 127.0.0.1:${settings.daemonPort}.`,
         };
       }
+      const resolvedTabId =
+        message.tabId !== undefined
+          ? message.tabId
+          : deps.tabs
+            ? (await deps.tabs.getActiveTabId()) ?? undefined
+            : undefined;
       const result = await submitToDaemon(deps, settings, {
         url: message.url,
         ...(message.filename ? { filename: message.filename } : {}),
         ...(message.referer ? { referer: message.referer } : {}),
+        ...(message.cookieStoreId ? { cookieStoreId: message.cookieStoreId } : {}),
+        ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
+        ...(message.incognito !== undefined ? { incognito: message.incognito } : {}),
       });
       if (!result.ok) {
         return {
@@ -534,15 +671,37 @@ function getRuntimeDependencies(): BackgroundDependencies {
     },
     fetchFn: (input, init) => fetch(input, init),
     cookies: {
-      async getAll(url: string): Promise<BrowserCookie[]> {
+      async getAll(url: string, storeId?: string): Promise<BrowserCookie[]> {
         if (!api.cookies?.getAll) {
           return [];
         }
-        const raw = await api.cookies.getAll({ url });
+        const details: chrome.cookies.GetAllDetails =
+          storeId !== undefined ? { url, storeId } : { url };
+        const raw = await api.cookies.getAll(details);
         return raw.map((c) => ({ name: c.name, value: c.value }));
+      },
+      async getAllCookieStores(): Promise<CookieStoreInfo[]> {
+        if (!api.cookies?.getAllCookieStores) {
+          return [];
+        }
+        const stores = await api.cookies.getAllCookieStores();
+        return stores.map((store) => {
+          const maybeIncognito = (store as { incognito?: unknown }).incognito;
+          return {
+            id: store.id,
+            tabIds: Array.isArray(store.tabIds) ? store.tabIds : [],
+            ...(typeof maybeIncognito === "boolean" ? { incognito: maybeIncognito } : {}),
+          };
+        });
       },
     },
     downloads: {
+      async pause(downloadId: number): Promise<void> {
+        await api.downloads.pause(downloadId);
+      },
+      async resume(downloadId: number): Promise<void> {
+        await api.downloads.resume(downloadId);
+      },
       async cancel(downloadId: number): Promise<void> {
         await api.downloads.cancel(downloadId);
       },
@@ -570,6 +729,20 @@ function getRuntimeDependencies(): BackgroundDependencies {
         const activeTabs = await api.tabs.query({ active: true, currentWindow: true });
         const id = activeTabs[0]?.id;
         return typeof id === "number" ? id : null;
+      },
+    },
+    alarms: {
+      async create(name: string, delayInMinutes: number): Promise<void> {
+        if (!api.alarms?.create) {
+          return;
+        }
+        await Promise.resolve(api.alarms.create(name, { delayInMinutes })).catch(() => undefined);
+      },
+      async clear(name: string): Promise<void> {
+        if (!api.alarms?.clear) {
+          return;
+        }
+        await Promise.resolve(api.alarms.clear(name)).catch(() => undefined);
       },
     },
     ...(typeof navigator !== "undefined" && navigator.userAgent
@@ -602,10 +775,9 @@ function registerContextMenu(api: typeof chrome): void {
 
   if (api.contextMenus.removeAll) {
     try {
-      void api.contextMenus.removeAll(() => {
-        void api.runtime?.lastError;
-        createItem();
-      });
+      void Promise.resolve(api.contextMenus.removeAll())
+        .catch(() => undefined)
+        .finally(createItem);
     } catch {
       createItem();
     }
@@ -629,6 +801,14 @@ function scheduleBackgroundPairingPoll(): void {
   }, PAIRING_POLL_INTERVAL_MS);
 }
 
+function resumeBackgroundPairingPoll(): void {
+  void resumePendingPairingIfPresent(getRuntimeDependencies()).then((outcome) => {
+    if (outcome && outcome.ok && outcome.status === "pending") {
+      scheduleBackgroundPairingPoll();
+    }
+  });
+}
+
 // Register MV3 listeners only inside a browser extension runtime, never during Node tests.
 const runtimeApi = getExtensionApi();
 if (runtimeApi?.runtime && runtimeApi.storage) {
@@ -639,9 +819,19 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
 
   runtimeApi.runtime.onStartup?.addListener(() => {
     registerContextMenu(runtimeApi);
+    resumeBackgroundPairingPoll();
   });
 
+  runtimeApi.alarms?.onAlarm.addListener((alarm) => {
+    if (alarm.name === PAIRING_POLL_ALARM) {
+      resumeBackgroundPairingPoll();
+    }
+  });
+
+  resumeBackgroundPairingPoll();
+
   runtimeApi.contextMenus?.onClicked.addListener((info, tab) => {
+    const cookieStoreId = (tab as { cookieStoreId?: unknown } | undefined)?.cookieStoreId;
     const clickInfo: ContextMenuClickInfo = {
       menuItemId: info.menuItemId,
       ...(typeof info.linkUrl === "string" ? { linkUrl: info.linkUrl } : {}),
@@ -652,11 +842,15 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
           ? { pageUrl: tab.url }
           : {}),
       ...(typeof info.frameUrl === "string" ? { frameUrl: info.frameUrl } : {}),
+      ...(typeof tab?.id === "number" ? { tabId: tab.id } : {}),
+      ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
+      ...(typeof tab?.incognito === "boolean" ? { incognito: tab.incognito } : {}),
     };
     void handleContextMenuClick(getRuntimeDependencies(), clickInfo);
   });
 
   runtimeApi.downloads?.onCreated.addListener((downloadItem) => {
+    const cookieStoreId = (downloadItem as { cookieStoreId?: unknown }).cookieStoreId;
     const item: DownloadCreatedItem = {
       id: downloadItem.id,
       url: downloadItem.url,
@@ -665,6 +859,8 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
       ...(downloadItem.referrer !== undefined ? { referrer: downloadItem.referrer } : {}),
       ...(downloadItem.fileSize !== undefined ? { fileSize: downloadItem.fileSize } : {}),
       ...(downloadItem.totalBytes !== undefined ? { totalBytes: downloadItem.totalBytes } : {}),
+      ...(typeof downloadItem.incognito === "boolean" ? { incognito: downloadItem.incognito } : {}),
+      ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
     };
     void handleDownloadCreated(getRuntimeDependencies(), item);
   });

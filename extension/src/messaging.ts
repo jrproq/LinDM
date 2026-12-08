@@ -59,7 +59,15 @@ export type ExtensionMessage =
   | { kind: "get_popup_state"; tabId?: number }
   | { kind: "set_enabled"; enabled: boolean }
   | { kind: "ping_daemon" }
-  | { kind: "download_media"; url: string; filename?: string; referer?: string }
+  | {
+      kind: "download_media";
+      url: string;
+      filename?: string;
+      referer?: string;
+      tabId?: number;
+      cookieStoreId?: string;
+      incognito?: boolean;
+    }
   | { kind: "start_pairing" }
   | { kind: "poll_pairing" }
   | { kind: "control_download"; id: string; action: "pause" | "resume" }

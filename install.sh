@@ -3,7 +3,6 @@ set -euo pipefail
 
 REPO="jrproq/LinDM"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-INSTALL_DIR="/tmp/lindm-install"
 
 require_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -15,18 +14,19 @@ require_cmd() {
 require_cmd curl
 require_cmd grep
 require_cmd sed
+require_cmd awk
+require_cmd dpkg
+require_cmd mktemp
 require_cmd sha256sum
 require_cmd sudo
 require_cmd apt-get
 
+INSTALL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lindm-install.XXXXXX")"
 cleanup() {
     rm -rf "$INSTALL_DIR"
 }
 trap cleanup EXIT
-
-rm -rf "$INSTALL_DIR"
-mkdir -p "$INSTALL_DIR"
-chmod 755 "$INSTALL_DIR"
+chmod 0755 "$INSTALL_DIR"
 
 curl_args=(-sS -L -H "Accept: application/vnd.github+json" -H "User-Agent: LinDM-Installer")
 if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -50,11 +50,12 @@ fi
 asset_urls="$(grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' "${INSTALL_DIR}/release.json" \
     | sed -E 's/.*"([^"]+)"$/\1/' || true)"
 
-deb_url="$(printf '%s\n' "$asset_urls" | grep -E '_amd64\.deb$' | head -n 1 || true)"
+arch="$(dpkg --print-architecture)"
+deb_url="$(printf '%s\n' "$asset_urls" | grep -E "_${arch}\.deb$" | head -n 1 || true)"
 sums_url="$(printf '%s\n' "$asset_urls" | grep -E '/SHA256SUMS\.txt$' | head -n 1 || true)"
 
 if [ -z "$deb_url" ]; then
-    echo "error: latest release for ${REPO} has no *_amd64.deb asset." >&2
+    echo "error: latest release for ${REPO} has no *_${arch}.deb asset for architecture '${arch}'." >&2
     echo "Maintainer: ensure a v* tag release completed successfully." >&2
     exit 1
 fi
@@ -73,7 +74,7 @@ curl -fsSL -o "$deb_path" "$deb_url"
 curl -fsSL -o "$sums_path" "$sums_url"
 
 echo "Verifying SHA-256 checksum..."
-expected_line="$(grep -F "$deb_file" "$sums_path" | head -n 1 || true)"
+expected_line="$(awk -v f="$deb_file" '$2 == f || $2 == ("*" f) { print; exit }' "$sums_path")"
 if [ -z "$expected_line" ]; then
     echo "error: ${deb_file} not found in SHA256SUMS.txt." >&2
     exit 1

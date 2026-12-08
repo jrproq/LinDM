@@ -51,16 +51,26 @@ async function sendBackgroundMessage(message: ExtensionMessage): Promise<Extensi
   return (await api.runtime.sendMessage(message)) as ExtensionMessageResponse;
 }
 
-async function getActiveTabInfo(): Promise<{ id?: number; url?: string }> {
+interface ActiveTabInfo {
+  id?: number;
+  url?: string;
+  cookieStoreId?: string;
+  incognito?: boolean;
+}
+
+async function getActiveTabInfo(): Promise<ActiveTabInfo> {
   const api = getExtensionApi();
   if (!api?.tabs?.query) {
     return {};
   }
   const tabs = await api.tabs.query({ active: true, currentWindow: true });
   const active = tabs[0];
+  const cookieStoreId = (active as { cookieStoreId?: unknown } | undefined)?.cookieStoreId;
   return {
     ...(typeof active?.id === "number" ? { id: active.id } : {}),
     ...(typeof active?.url === "string" ? { url: active.url } : {}),
+    ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
+    ...(typeof active?.incognito === "boolean" ? { incognito: active.incognito } : {}),
   };
 }
 
@@ -162,7 +172,7 @@ function renderMediaList(
   countEl: HTMLElement,
   errorBannerEl: HTMLElement,
   media: DetectedMediaItem[],
-  pageUrl: string | undefined,
+  activeTab: ActiveTabInfo,
   canSend: boolean
 ): void {
   countEl.textContent = `${media.length} ${media.length === 1 ? "link" : "links"}`;
@@ -224,7 +234,10 @@ function renderMediaList(
           kind: "download_media",
           url: item.url,
           filename: item.filename,
-          ...(pageUrl ? { referer: pageUrl } : {}),
+          ...(activeTab.url ? { referer: activeTab.url } : {}),
+          ...(activeTab.id !== undefined ? { tabId: activeTab.id } : {}),
+          ...(activeTab.cookieStoreId ? { cookieStoreId: activeTab.cookieStoreId } : {}),
+          ...(activeTab.incognito !== undefined ? { incognito: activeTab.incognito } : {}),
         });
         if ("ok" in res && res.ok) {
           actionBtn.textContent = "Sent to LinDM";
@@ -303,7 +316,7 @@ export async function initPopup(): Promise<void> {
     return;
   }
 
-  let currentPageUrl: string | undefined;
+  let currentTab: ActiveTabInfo = {};
   let pairPollTimer: ReturnType<typeof setInterval> | null = null;
   let downloadsRefreshTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -447,7 +460,7 @@ export async function initPopup(): Promise<void> {
       mediaCountEl,
       errorBannerEl,
       snapshot.media,
-      currentPageUrl,
+      currentTab,
       connected
     );
   };
@@ -465,7 +478,7 @@ export async function initPopup(): Promise<void> {
 
     try {
       const tab = await getActiveTabInfo();
-      currentPageUrl = tab.url;
+      currentTab = tab;
       const response = (await sendBackgroundMessage({
         kind: "get_popup_state",
         ...(tab.id !== undefined ? { tabId: tab.id } : {}),

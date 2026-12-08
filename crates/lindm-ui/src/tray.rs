@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
@@ -116,10 +116,10 @@ pub async fn spawn_tray(tx: mpsc::UnboundedSender<TrayCommand>) -> Option<ksni::
 }
 
 /// Sends a best-effort desktop notification on download completion via `notify-send`.
-pub fn send_completion_notification(filename: &str, dest_path: &Path) {
+pub async fn send_completion_notification(filename: &str, dest_path: &Path) {
     let body = format!("{filename}\nSaved to {}", dest_path.display());
     // shortcut: uses notify-send CLI for broad Kali Xfce/GNOME/Zorin support without requiring a registered desktop-id portal; switch to zbus org.freedesktop.Notifications if interactive notification actions are needed.
-    let _ = Command::new("notify-send")
+    let _ = tokio::process::Command::new("notify-send")
         .args([
             "--app-name=lindm",
             "--icon=folder-download",
@@ -129,15 +129,17 @@ pub fn send_completion_notification(filename: &str, dest_path: &Path) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .status()
+        .await;
 }
 
 /// Opens a file or directory using the desktop's default handler (`xdg-open`).
-pub fn open_with_default_app(path: &Path) {
-    let _ = Command::new("xdg-open")
+pub async fn open_with_default_app(path: &Path) {
+    let _ = tokio::process::Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .status()
+        .await;
 }

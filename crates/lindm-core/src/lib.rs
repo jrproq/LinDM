@@ -1,14 +1,19 @@
+pub mod api;
 pub mod config;
 pub mod engine;
 pub mod error;
 pub mod probe;
-pub mod protocol;
 pub mod throttle;
 
+pub use api::{
+    CancelResponse, CreateDownloadRequest, DownloadItem, ErrorBody, HealthResponse,
+    PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
+    PairingRequestedEvent, ProgressFrame,
+};
 pub use config::{
-    DomainCredential, DownloadConfig, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode,
-    ProxySettings, Settings, SpawnMode, TlsBackend, DEFAULT_MAX_CONNECTIONS, DEFAULT_USER_AGENT,
-    MAX_CONNECTIONS, MIN_CONNECTIONS,
+    DomainCredential, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings,
+    Settings, SpawnMode, TlsBackend, DEFAULT_MAX_CONNECTIONS, DEFAULT_USER_AGENT, MAX_CONNECTIONS,
+    MIN_CONNECTIONS,
 };
 pub use engine::{
     CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle, DownloadOutcome,
@@ -19,10 +24,6 @@ pub use error::CoreError;
 pub use probe::{
     build_http_client, parse_content_disposition, parse_content_range_total, probe_url,
     ProbeOptions, ProbeResult,
-};
-pub use protocol::{
-    decode_command, decode_response, encode_command, encode_response, DaemonCommand,
-    DaemonResponse, DownloadRequest, DownloadStatus, PROTOCOL_VERSION,
 };
 pub use throttle::{BandwidthThrottle, BYTES_PER_KB};
 

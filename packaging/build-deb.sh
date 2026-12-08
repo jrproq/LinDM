@@ -17,13 +17,10 @@ require_cmd() {
 
 require_cmd cargo
 require_cmd dpkg-deb
+require_cmd npm
 
 cargo build --release --bin lindm-daemon --bin lindm-ui
-
-if [ ! -f extension/dist/chrome/manifest.json ] || [ ! -f extension/dist/firefox/manifest.json ]; then
-    require_cmd npm
-    npm --prefix extension run build
-fi
+npm --prefix extension run build:all
 
 chmod 0755 packaging/debian/postinst
 

@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use reqwest::header::{ETAG, IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,14 @@ pub struct PersistedDownload {
     pub accept_ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookies: Option<String>,
     pub status: PersistedStatus,
     pub segments: Vec<SegmentSnapshot>,
 }
@@ -219,6 +228,10 @@ impl CheckpointStore {
                 accept_ranges INTEGER NOT NULL,
                 etag TEXT,
                 last_modified TEXT,
+                category TEXT,
+                referer TEXT,
+                user_agent TEXT,
+                cookies TEXT,
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -236,6 +249,23 @@ impl CheckpointStore {
             );
             ",
         )?;
+
+        // Migrate pre-existing databases that predate metadata columns.
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut cols = HashSet::new();
+            for item in rows {
+                cols.insert(item?);
+            }
+            cols
+        };
+        for col in ["category", "referer", "user_agent", "cookies"] {
+            if !existing_cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE downloads ADD COLUMN {col} TEXT"), [])?;
+            }
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -243,80 +273,66 @@ impl CheckpointStore {
 
     /// Persists or updates a complete download record and all its segments atomically.
     pub fn save_download(&self, record: &PersistedDownload) -> Result<(), CoreError> {
-        let now = unix_timestamp_secs();
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = guard.transaction()?;
+        upsert_download_tx(&tx, record, unix_timestamp_secs())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically reserves a unique destination path (checking both disk and non-completed
+    /// SQLite rows) and persists the new download record in a single transaction.
+    fn save_new_download_with_unique_dest(
+        &self,
+        record: &mut PersistedDownload,
+        target_dir: &Path,
+    ) -> Result<(), CoreError> {
         let mut guard = self
             .conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = guard.transaction()?;
 
-        tx.execute(
-            "
-            INSERT INTO downloads (
-                id, url, final_url, filename, dest_path, part_path,
-                total_size, accept_ranges, etag, last_modified, status,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-            ON CONFLICT(id) DO UPDATE SET
-                url = excluded.url,
-                final_url = excluded.final_url,
-                filename = excluded.filename,
-                dest_path = excluded.dest_path,
-                part_path = excluded.part_path,
-                total_size = excluded.total_size,
-                accept_ranges = excluded.accept_ranges,
-                etag = excluded.etag,
-                last_modified = excluded.last_modified,
-                status = excluded.status,
-                updated_at = excluded.updated_at
-            ",
-            params![
-                record.id,
-                record.url,
-                record.final_url,
-                record.filename,
-                record.dest_path.to_string_lossy().as_ref(),
-                record.part_path.to_string_lossy().as_ref(),
-                record.total_size.map(|v| v as i64),
-                i64::from(record.accept_ranges),
-                record.etag,
-                record.last_modified,
-                record.status.as_str(),
-                now,
-                now,
-            ],
-        )?;
+        let reserved = query_reserved_dest_paths(&tx, &record.id)?;
+        let (unique_name, unique_path) =
+            pick_unique_dest_path(target_dir, &record.filename, &reserved)?;
+        record.filename = unique_name;
+        record.dest_path = unique_path;
 
-        tx.execute(
-            "DELETE FROM segments WHERE download_id = ?1",
-            params![record.id],
-        )?;
-
-        {
-            let mut stmt = tx.prepare(
-                "
-                INSERT INTO segments (
-                    download_id, segment_id, start_byte, written_byte, end_byte, completed
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ",
-            )?;
-            for seg in &record.segments {
-                stmt.execute(params![
-                    record.id,
-                    i64::from(seg.segment_id),
-                    seg.start_byte as i64,
-                    seg.written_byte as i64,
-                    seg.end_byte as i64,
-                    i64::from(seg.completed),
-                ])?;
-            }
-        }
-
+        upsert_download_tx(&tx, record, unix_timestamp_secs())?;
         tx.commit()?;
         Ok(())
     }
 
+    /// Returns destination paths currently reserved by non-completed downloads.
+    fn reserved_dest_paths(&self, exclude_id: &str) -> Result<HashSet<String>, CoreError> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        query_reserved_dest_paths(&guard, exclude_id)
+    }
+
+    /// Resets stale `downloading` rows left behind by an unclean shutdown to `paused`.
+    pub fn reset_stale_downloading(&self) -> Result<usize, CoreError> {
+        let now = unix_timestamp_secs();
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let updated = guard.execute(
+            "UPDATE downloads SET status = 'paused', updated_at = ?1 WHERE status = 'downloading'",
+            params![now],
+        )?;
+        Ok(updated)
+    }
+
     /// Atomically updates status and segment byte ranges for an existing download.
+    ///
+    /// Clears stored `cookies` when transitioning to `PersistedStatus::Completed`.
     pub fn save_segments_and_status(
         &self,
         download_id: &str,
@@ -330,36 +346,49 @@ impl CheckpointStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tx = guard.transaction()?;
 
-        tx.execute(
-            "UPDATE downloads SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now, download_id],
-        )?;
-
-        tx.execute(
-            "DELETE FROM segments WHERE download_id = ?1",
-            params![download_id],
-        )?;
-
-        {
-            let mut stmt = tx.prepare(
-                "
-                INSERT INTO segments (
-                    download_id, segment_id, start_byte, written_byte, end_byte, completed
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ",
+        if status == PersistedStatus::Completed {
+            tx.execute(
+                "UPDATE downloads SET status = ?1, cookies = NULL, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now, download_id],
             )?;
-            for seg in segments {
-                stmt.execute(params![
-                    download_id,
-                    i64::from(seg.segment_id),
-                    seg.start_byte as i64,
-                    seg.written_byte as i64,
-                    seg.end_byte as i64,
-                    i64::from(seg.completed),
-                ])?;
-            }
+        } else {
+            tx.execute(
+                "UPDATE downloads SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now, download_id],
+            )?;
         }
 
+        replace_segments_tx(&tx, download_id, segments)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically marks a download completed, persists its final path/filename, clears stored
+    /// cookies, and writes final segment checkpoints.
+    fn save_completed_download(
+        &self,
+        download_id: &str,
+        filename: &str,
+        dest_path: &Path,
+        segments: &[SegmentSnapshot],
+    ) -> Result<(), CoreError> {
+        let now = unix_timestamp_secs();
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = guard.transaction()?;
+
+        tx.execute(
+            "
+            UPDATE downloads
+            SET filename = ?1, dest_path = ?2, status = 'completed', cookies = NULL, updated_at = ?3
+            WHERE id = ?4
+            ",
+            params![filename, dest_path.to_string_lossy().as_ref(), now, download_id],
+        )?;
+
+        replace_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
     }
@@ -371,44 +400,17 @@ impl CheckpointStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        struct DownloadRowRecord {
-            id: String,
-            url: String,
-            final_url: String,
-            filename: String,
-            dest_path: String,
-            part_path: String,
-            total_size: Option<i64>,
-            accept_ranges: i64,
-            etag: Option<String>,
-            last_modified: Option<String>,
-            status_raw: String,
-        }
-
         let row_opt = guard
             .query_row(
                 "
                 SELECT id, url, final_url, filename, dest_path, part_path,
-                       total_size, accept_ranges, etag, last_modified, status
+                       total_size, accept_ranges, etag, last_modified,
+                       category, referer, user_agent, cookies, status
                 FROM downloads
                 WHERE id = ?1
                 ",
                 params![download_id],
-                |row| {
-                    Ok(DownloadRowRecord {
-                        id: row.get(0)?,
-                        url: row.get(1)?,
-                        final_url: row.get(2)?,
-                        filename: row.get(3)?,
-                        dest_path: row.get(4)?,
-                        part_path: row.get(5)?,
-                        total_size: row.get(6)?,
-                        accept_ranges: row.get(7)?,
-                        etag: row.get(8)?,
-                        last_modified: row.get(9)?,
-                        status_raw: row.get(10)?,
-                    })
-                },
+                DownloadRowRecord::from_row,
             )
             .optional()?;
 
@@ -445,42 +447,68 @@ impl CheckpointStore {
             segments.push(item?);
         }
 
-        Ok(PersistedDownload {
-            id: rec.id,
-            url: rec.url,
-            final_url: rec.final_url,
-            filename: rec.filename,
-            dest_path: PathBuf::from(rec.dest_path),
-            part_path: PathBuf::from(rec.part_path),
-            total_size: rec.total_size.map(|v| v.max(0) as u64),
-            accept_ranges: rec.accept_ranges != 0,
-            etag: rec.etag,
-            last_modified: rec.last_modified,
-            status: PersistedStatus::parse(&rec.status_raw)?,
-            segments,
-        })
+        rec.into_persisted(segments)
     }
 
-    /// Lists all persisted downloads ordered by most recently updated first.
+    /// Lists all persisted downloads ordered by most recently created first using 2 bulk queries
+    /// under a single SQLite lock.
     pub fn list_downloads(&self) -> Result<Vec<PersistedDownload>, CoreError> {
-        let ids: Vec<String> = {
-            let guard = self
-                .conn
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut stmt =
-                guard.prepare("SELECT id FROM downloads ORDER BY created_at DESC, id ASC")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            out
-        };
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let mut downloads = Vec::with_capacity(ids.len());
-        for id in ids {
-            downloads.push(self.load_download(&id)?);
+        let mut dl_stmt = guard.prepare(
+            "
+            SELECT id, url, final_url, filename, dest_path, part_path,
+                   total_size, accept_ranges, etag, last_modified,
+                   category, referer, user_agent, cookies, status
+            FROM downloads
+            ORDER BY created_at DESC, id ASC
+            ",
+        )?;
+        let dl_rows = dl_stmt.query_map([], DownloadRowRecord::from_row)?;
+        let mut records = Vec::new();
+        for item in dl_rows {
+            records.push(item?);
+        }
+
+        let mut seg_stmt = guard.prepare(
+            "
+            SELECT download_id, segment_id, start_byte, written_byte, end_byte, completed
+            FROM segments
+            ORDER BY download_id ASC, segment_id ASC
+            ",
+        )?;
+        let seg_rows = seg_stmt.query_map([], |row| {
+            let download_id: String = row.get(0)?;
+            let segment_id: i64 = row.get(1)?;
+            let start_byte: i64 = row.get(2)?;
+            let written_byte: i64 = row.get(3)?;
+            let end_byte: i64 = row.get(4)?;
+            let completed: i64 = row.get(5)?;
+            Ok((
+                download_id,
+                SegmentSnapshot {
+                    segment_id: segment_id.max(0) as u32,
+                    start_byte: start_byte.max(0) as u64,
+                    written_byte: written_byte.max(0) as u64,
+                    end_byte: end_byte.max(0) as u64,
+                    completed: completed != 0,
+                },
+            ))
+        })?;
+
+        let mut segments_by_id: HashMap<String, Vec<SegmentSnapshot>> = HashMap::new();
+        for item in seg_rows {
+            let (download_id, seg) = item?;
+            segments_by_id.entry(download_id).or_default().push(seg);
+        }
+
+        let mut downloads = Vec::with_capacity(records.len());
+        for rec in records {
+            let segments = segments_by_id.remove(&rec.id).unwrap_or_default();
+            downloads.push(rec.into_persisted(segments)?);
         }
         Ok(downloads)
     }
@@ -494,6 +522,169 @@ impl CheckpointStore {
         let deleted = guard.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
         Ok(deleted > 0)
     }
+}
+
+struct DownloadRowRecord {
+    id: String,
+    url: String,
+    final_url: String,
+    filename: String,
+    dest_path: String,
+    part_path: String,
+    total_size: Option<i64>,
+    accept_ranges: i64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    category: Option<String>,
+    referer: Option<String>,
+    user_agent: Option<String>,
+    cookies: Option<String>,
+    status_raw: String,
+}
+
+impl DownloadRowRecord {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            final_url: row.get(2)?,
+            filename: row.get(3)?,
+            dest_path: row.get(4)?,
+            part_path: row.get(5)?,
+            total_size: row.get(6)?,
+            accept_ranges: row.get(7)?,
+            etag: row.get(8)?,
+            last_modified: row.get(9)?,
+            category: row.get(10)?,
+            referer: row.get(11)?,
+            user_agent: row.get(12)?,
+            cookies: row.get(13)?,
+            status_raw: row.get(14)?,
+        })
+    }
+
+    fn into_persisted(self, segments: Vec<SegmentSnapshot>) -> Result<PersistedDownload, CoreError> {
+        Ok(PersistedDownload {
+            id: self.id,
+            url: self.url,
+            final_url: self.final_url,
+            filename: self.filename,
+            dest_path: PathBuf::from(self.dest_path),
+            part_path: PathBuf::from(self.part_path),
+            total_size: self.total_size.map(|v| v.max(0) as u64),
+            accept_ranges: self.accept_ranges != 0,
+            etag: self.etag,
+            last_modified: self.last_modified,
+            category: self.category,
+            referer: self.referer,
+            user_agent: self.user_agent,
+            cookies: self.cookies,
+            status: PersistedStatus::parse(&self.status_raw)?,
+            segments,
+        })
+    }
+}
+
+fn upsert_download_tx(
+    tx: &rusqlite::Transaction<'_>,
+    record: &PersistedDownload,
+    now: i64,
+) -> Result<(), CoreError> {
+    let cookies = if record.status == PersistedStatus::Completed {
+        None
+    } else {
+        record.cookies.as_deref()
+    };
+    tx.execute(
+        "
+        INSERT INTO downloads (
+            id, url, final_url, filename, dest_path, part_path,
+            total_size, accept_ranges, etag, last_modified,
+            category, referer, user_agent, cookies, status,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ON CONFLICT(id) DO UPDATE SET
+            url = excluded.url,
+            final_url = excluded.final_url,
+            filename = excluded.filename,
+            dest_path = excluded.dest_path,
+            part_path = excluded.part_path,
+            total_size = excluded.total_size,
+            accept_ranges = excluded.accept_ranges,
+            etag = excluded.etag,
+            last_modified = excluded.last_modified,
+            category = excluded.category,
+            referer = excluded.referer,
+            user_agent = excluded.user_agent,
+            cookies = excluded.cookies,
+            status = excluded.status,
+            updated_at = excluded.updated_at
+        ",
+        params![
+            record.id,
+            record.url,
+            record.final_url,
+            record.filename,
+            record.dest_path.to_string_lossy().as_ref(),
+            record.part_path.to_string_lossy().as_ref(),
+            record.total_size.map(|v| v as i64),
+            i64::from(record.accept_ranges),
+            record.etag,
+            record.last_modified,
+            record.category,
+            record.referer,
+            record.user_agent,
+            cookies,
+            record.status.as_str(),
+            now,
+            now,
+        ],
+    )?;
+    replace_segments_tx(tx, &record.id, &record.segments)
+}
+
+fn replace_segments_tx(
+    tx: &rusqlite::Transaction<'_>,
+    download_id: &str,
+    segments: &[SegmentSnapshot],
+) -> Result<(), CoreError> {
+    tx.execute(
+        "DELETE FROM segments WHERE download_id = ?1",
+        params![download_id],
+    )?;
+
+    let mut stmt = tx.prepare(
+        "
+        INSERT INTO segments (
+            download_id, segment_id, start_byte, written_byte, end_byte, completed
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ",
+    )?;
+    for seg in segments {
+        stmt.execute(params![
+            download_id,
+            i64::from(seg.segment_id),
+            seg.start_byte as i64,
+            seg.written_byte as i64,
+            seg.end_byte as i64,
+            i64::from(seg.completed),
+        ])?;
+    }
+    Ok(())
+}
+
+fn query_reserved_dest_paths(
+    conn: &Connection,
+    exclude_id: &str,
+) -> Result<HashSet<String>, CoreError> {
+    let mut stmt =
+        conn.prepare("SELECT dest_path FROM downloads WHERE status != 'completed' AND id != ?1")?;
+    let rows = stmt.query_map(params![exclude_id], |row| row.get::<_, String>(0))?;
+    let mut reserved = HashSet::new();
+    for item in rows {
+        reserved.insert(item?);
+    }
+    Ok(reserved)
 }
 
 /// Multi-connection HTTP/HTTPS download engine with dynamic work-stealing, `pwrite` I/O,
@@ -562,8 +753,8 @@ impl DownloadEngine {
 
         let download_id = spec
             .id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
+            .as_deref()
+            .and_then(sanitize_download_id)
             .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4()));
 
         let filename = spec
@@ -589,14 +780,9 @@ impl DownloadEngine {
         let total_size = probe.content_length;
 
         tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
-            std::fs::create_dir_all(&temp_dir)?;
+            ensure_private_dir(&temp_dir)?;
             std::fs::create_dir_all(&target_dir_clone)?;
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .read(true)
-                .truncate(true)
-                .open(&part_path_clone)?;
+            let file = open_part_file_create(&part_path_clone)?;
             if let Some(size) = total_size {
                 file.set_len(size)?;
             }
@@ -623,15 +809,23 @@ impl DownloadEngine {
             accept_ranges: probe.accept_ranges,
             etag: probe.etag.clone(),
             last_modified: probe.last_modified.clone(),
+            category: spec.category.clone(),
+            referer: spec.referer.clone(),
+            user_agent: spec.user_agent.clone(),
+            cookies: spec.cookies.clone(),
             status: PersistedStatus::Downloading,
             segments,
         };
 
         let store_clone = self.store.clone();
-        let record_for_save = record.clone();
-        tokio::task::spawn_blocking(move || store_clone.save_download(&record_for_save))
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let target_dir_for_save = target_dir.clone();
+        let record = tokio::task::spawn_blocking(move || -> Result<PersistedDownload, CoreError> {
+            let mut rec = record;
+            store_clone.save_new_download_with_unique_dest(&mut rec, &target_dir_for_save)?;
+            Ok(rec)
+        })
+        .await
+        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
         let limit_kbps = spec
             .bandwidth_limit_kbps
@@ -669,9 +863,18 @@ impl DownloadEngine {
                 .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
         let options = ProbeOptions {
-            user_agent: override_spec.as_ref().and_then(|s| s.user_agent.clone()),
-            referer: override_spec.as_ref().and_then(|s| s.referer.clone()),
-            cookies: override_spec.as_ref().and_then(|s| s.cookies.clone()),
+            user_agent: override_spec
+                .as_ref()
+                .and_then(|s| s.user_agent.clone())
+                .or_else(|| record.user_agent.clone()),
+            referer: override_spec
+                .as_ref()
+                .and_then(|s| s.referer.clone())
+                .or_else(|| record.referer.clone()),
+            cookies: override_spec
+                .as_ref()
+                .and_then(|s| s.cookies.clone())
+                .or_else(|| record.cookies.clone()),
             headers: override_spec
                 .as_ref()
                 .map(|s| s.headers.clone())
@@ -720,22 +923,22 @@ impl DownloadEngine {
             return Ok((handle, join));
         }
 
-        // Re-probe to verify remote ETag / Last-Modified / Content-Length before resuming.
-        let fresh_probe =
-            probe_url(&self.client, &record.final_url, &self.settings, &options).await?;
+        // Re-probe the original URL so expiring redirect targets are refreshed and validators are verified.
+        let fresh_probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
         validate_resume_probe(&record, &fresh_probe)?;
+        record.final_url = fresh_probe.final_url.clone();
 
         if !record.accept_ranges {
             // Non-range server: restart cleanly from byte 0.
             let part_path = record.part_path.clone();
             let total_size = fresh_probe.content_length;
             tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .read(true)
-                    .truncate(true)
-                    .open(&part_path)?;
+                if let Some(parent) = part_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        ensure_private_dir(parent)?;
+                    }
+                }
+                let file = open_part_file_create(&part_path)?;
                 if let Some(size) = total_size {
                     file.set_len(size)?;
                 }
@@ -752,20 +955,27 @@ impl DownloadEngine {
                 self.settings.general.spawn_mode,
             );
         } else {
-            // Ensure existing .part file is still present and matches total_size.
+            // Ensure existing .part file is still present (without following symlinks) and matches total_size.
             let part_path = record.part_path.clone();
             let expected_size = record.total_size;
             tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
-                if !part_path.exists() {
-                    return Err(CoreError::InvalidState(format!(
-                        "missing partial file at {}",
-                        part_path.display()
-                    )));
+                let file = match open_part_file_existing(&part_path, false, true) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        return Err(CoreError::InvalidState(format!(
+                            "missing partial file at {}",
+                            part_path.display()
+                        )));
+                    }
+                    Err(err) => return Err(CoreError::Io(err)),
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                 }
                 if let Some(size) = expected_size {
-                    let meta = std::fs::metadata(&part_path)?;
-                    if meta.len() < size {
-                        let file = OpenOptions::new().write(true).open(&part_path)?;
+                    if file.metadata()?.len() < size {
                         file.set_len(size)?;
                     }
                 }
@@ -848,19 +1058,25 @@ impl DownloadEngine {
     ) -> Result<DownloadOutcome, CoreError> {
         // Fast path for empty 0-byte files.
         if record.total_size == Some(0) {
-            finalize_part_file(&record, self.settings.general.preserve_server_mtime).await?;
+            let (final_name, final_path) = finalize_part_file(
+                &self.store,
+                &record,
+                self.settings.general.preserve_server_mtime,
+            )
+            .await?;
             let store = self.store.clone();
             let id = record.id.clone();
             let segments = record.segments.clone();
+            let final_path_for_db = final_path.clone();
             tokio::task::spawn_blocking(move || {
-                store.save_segments_and_status(&id, PersistedStatus::Completed, &segments)
+                store.save_completed_download(&id, &final_name, &final_path_for_db, &segments)
             })
             .await
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
             let done = CompletedDownload {
                 download_id: record.id.clone(),
-                final_path: record.dest_path.clone(),
+                final_path,
                 total_bytes: 0,
                 segmented: false,
                 peak_connections: 0,
@@ -879,11 +1095,10 @@ impl DownloadEngine {
         }
 
         let part_path = record.part_path.clone();
-        let file = tokio::task::spawn_blocking(move || {
-            OpenOptions::new().read(true).write(true).open(&part_path)
-        })
-        .await
-        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let file =
+            tokio::task::spawn_blocking(move || open_part_file_existing(&part_path, true, true))
+                .await
+                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
         let shared_file = Arc::new(file);
 
         let result = if record.accept_ranges && record.total_size.is_some() {
@@ -924,13 +1139,24 @@ impl DownloadEngine {
                 segments,
             }) => {
                 sync_res?;
-                finalize_part_file(&record, self.settings.general.preserve_server_mtime).await?;
+                let (final_name, final_path) = finalize_part_file(
+                    &self.store,
+                    &record,
+                    self.settings.general.preserve_server_mtime,
+                )
+                .await?;
 
                 let store = self.store.clone();
                 let id = record.id.clone();
                 let segs_for_db = segments.clone();
+                let final_path_for_db = final_path.clone();
                 tokio::task::spawn_blocking(move || {
-                    store.save_segments_and_status(&id, PersistedStatus::Completed, &segs_for_db)
+                    store.save_completed_download(
+                        &id,
+                        &final_name,
+                        &final_path_for_db,
+                        &segs_for_db,
+                    )
                 })
                 .await
                 .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
@@ -947,7 +1173,7 @@ impl DownloadEngine {
 
                 Ok(DownloadOutcome::Completed(CompletedDownload {
                     download_id: record.id,
-                    final_path: record.dest_path,
+                    final_path,
                     total_bytes,
                     segmented,
                     peak_connections,
@@ -1069,6 +1295,18 @@ impl DownloadEngine {
             }
         });
 
+        // Internal abort channel cancels sibling workers immediately on the first worker error
+        // as well as forwarding external pause signals.
+        let (abort_tx, abort_rx) = watch::channel(*cancel_rx.borrow());
+        let mut cancel_forward_rx = cancel_rx.clone();
+        let abort_tx_for_cancel = abort_tx.clone();
+        let cancel_bridge = tokio::spawn(async move {
+            wait_for_cancel(&mut cancel_forward_rx).await;
+            if *cancel_forward_rx.borrow() {
+                let _ = abort_tx_for_cancel.send(true);
+            }
+        });
+
         let mut workers = JoinSet::new();
         let initial_workers = match spawn_mode {
             SpawnMode::AllAtOnce => max_workers,
@@ -1085,13 +1323,15 @@ impl DownloadEngine {
                     client: self.client.clone(),
                     settings: self.settings.clone(),
                     options: options.clone(),
+                    origin_url: record.url.clone(),
                     url: record.final_url.clone(),
+                    expected_total_size: Some(total_size),
                     expected_etag: record.etag.clone(),
                     if_range: if_range.clone(),
                     file: file.clone(),
                     coordinator: coordinator.clone(),
                     throttle: throttle.clone(),
-                    cancel_rx: cancel_rx.clone(),
+                    cancel_rx: abort_rx.clone(),
                 },
                 assignment,
             );
@@ -1104,7 +1344,7 @@ impl DownloadEngine {
             ramp_interval.tick().await;
 
             while !workers.is_empty() {
-                if workers.len() < max_workers && !*cancel_rx.borrow() && first_error.is_none() {
+                if workers.len() < max_workers && !*abort_rx.borrow() && first_error.is_none() {
                     tokio::select! {
                         _ = ramp_interval.tick() => {
                             if let Some(assignment) = coordinator.acquire_work() {
@@ -1114,32 +1354,35 @@ impl DownloadEngine {
                                         client: self.client.clone(),
                                         settings: self.settings.clone(),
                                         options: options.clone(),
+                                        origin_url: record.url.clone(),
                                         url: record.final_url.clone(),
+                                        expected_total_size: Some(total_size),
                                         expected_etag: record.etag.clone(),
                                         if_range: if_range.clone(),
                                         file: file.clone(),
                                         coordinator: coordinator.clone(),
                                         throttle: throttle.clone(),
-                                        cancel_rx: cancel_rx.clone(),
+                                        cancel_rx: abort_rx.clone(),
                                     },
                                     assignment,
                                 );
                             }
                         }
                         Some(joined) = workers.join_next() => {
-                            handle_worker_join(joined, &mut first_error);
+                            handle_worker_join(joined, &mut first_error, &abort_tx);
                         }
                     }
                 } else if let Some(joined) = workers.join_next().await {
-                    handle_worker_join(joined, &mut first_error);
+                    handle_worker_join(joined, &mut first_error, &abort_tx);
                 }
             }
         } else {
             while let Some(joined) = workers.join_next().await {
-                handle_worker_join(joined, &mut first_error);
+                handle_worker_join(joined, &mut first_error, &abort_tx);
             }
         }
 
+        cancel_bridge.abort();
         let _ = ckpt_stop_tx.send(true);
         let _ = checkpoint_task.await;
 
@@ -1187,6 +1430,7 @@ impl DownloadEngine {
     ) -> Result<RunResult, (CoreError, Vec<SegmentSnapshot>)> {
         let req = apply_request_settings(
             self.client.get(&record.final_url),
+            &record.url,
             &record.final_url,
             &self.settings,
             options,
@@ -1672,7 +1916,9 @@ struct WorkerContext {
     client: Client,
     settings: Settings,
     options: ProbeOptions,
+    origin_url: String,
     url: String,
+    expected_total_size: Option<u64>,
     expected_etag: Option<String>,
     if_range: Option<String>,
     file: Arc<File>,
@@ -1742,6 +1988,7 @@ async fn download_segment_loop(
         let range_header = format!("bytes={written}-{}", end - 1);
         let mut req = apply_request_settings(
             ctx.client.get(&ctx.url).header(RANGE, range_header),
+            &ctx.origin_url,
             &ctx.url,
             &ctx.settings,
             &ctx.options,
@@ -1778,6 +2025,35 @@ async fn download_segment_loop(
                 url: ctx.url.clone(),
                 status: status.as_u16(),
             });
+        }
+
+        let content_range_raw = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                CoreError::InvalidState(
+                    "206 Partial Content response missing Content-Range header".to_string(),
+                )
+            })?;
+        let (cr_start, _cr_end, cr_total) =
+            parse_content_range(content_range_raw).ok_or_else(|| {
+                CoreError::InvalidState(format!(
+                    "malformed Content-Range header on 206 response: `{content_range_raw}`"
+                ))
+            })?;
+        if cr_start != written {
+            return Err(CoreError::InvalidState(format!(
+                "Content-Range start {cr_start} does not match expected offset {written}"
+            )));
+        }
+        if let (Some(expected_total), Some(actual_total)) = (ctx.expected_total_size, cr_total) {
+            if actual_total != expected_total {
+                return Err(CoreError::ValidatorMismatch {
+                    expected: format!("Content-Range total {expected_total}"),
+                    actual: Some(format!("Content-Range total {actual_total}")),
+                });
+            }
         }
 
         if let Some(ref expected) = ctx.expected_etag {
@@ -1885,6 +2161,7 @@ async fn download_segment_loop(
 fn handle_worker_join(
     joined: Result<Result<(), CoreError>, tokio::task::JoinError>,
     first_error: &mut Option<CoreError>,
+    abort_tx: &watch::Sender<bool>,
 ) {
     match joined {
         Ok(Ok(())) => {}
@@ -1898,6 +2175,9 @@ fn handle_worker_join(
                 *first_error = Some(CoreError::WorkerJoin(join_err.to_string()));
             }
         }
+    }
+    if first_error.is_some() {
+        let _ = abort_tx.send(true);
     }
 }
 
@@ -1954,84 +2234,256 @@ fn build_initial_segments(
     segments
 }
 
+fn parse_content_range(header_value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header_value.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim_start().split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_trimmed = total_part.trim();
+    let total = if total_trimmed == "*" {
+        None
+    } else {
+        let parsed = total_trimmed.parse::<u64>().ok()?;
+        if end >= parsed {
+            return None;
+        }
+        Some(parsed)
+    };
+    Some((start, end, total))
+}
+
 fn validate_resume_probe(
     record: &PersistedDownload,
     probe: &ProbeResult,
 ) -> Result<(), CoreError> {
-    if let (Some(saved_size), Some(new_size)) = (record.total_size, probe.content_length) {
-        if saved_size != new_size {
+    if record.accept_ranges && !probe.accept_ranges {
+        return Err(CoreError::ValidatorMismatch {
+            expected: "Accept-Ranges: bytes".to_string(),
+            actual: Some("none".to_string()),
+        });
+    }
+
+    if let Some(saved_size) = record.total_size {
+        if probe.content_length != Some(saved_size) {
             return Err(CoreError::ValidatorMismatch {
                 expected: format!("Content-Length {saved_size}"),
-                actual: Some(format!("Content-Length {new_size}")),
+                actual: probe
+                    .content_length
+                    .map(|new_size| format!("Content-Length {new_size}")),
             });
         }
     }
 
     if let Some(ref saved_etag) = record.etag {
-        if let Some(ref new_etag) = probe.etag {
-            if saved_etag != new_etag {
-                return Err(CoreError::ValidatorMismatch {
-                    expected: saved_etag.clone(),
-                    actual: Some(new_etag.clone()),
-                });
-            }
+        if probe.etag.as_deref() != Some(saved_etag.as_str()) {
+            return Err(CoreError::ValidatorMismatch {
+                expected: saved_etag.clone(),
+                actual: probe.etag.clone(),
+            });
         }
-    } else if let Some(ref saved_lm) = record.last_modified {
-        if let Some(ref new_lm) = probe.last_modified {
-            if saved_lm != new_lm {
-                return Err(CoreError::ValidatorMismatch {
-                    expected: saved_lm.clone(),
-                    actual: Some(new_lm.clone()),
-                });
-            }
+    }
+
+    if let Some(ref saved_lm) = record.last_modified {
+        if probe.last_modified.as_deref() != Some(saved_lm.as_str()) {
+            return Err(CoreError::ValidatorMismatch {
+                expected: saved_lm.clone(),
+                actual: probe.last_modified.clone(),
+            });
         }
     }
 
     Ok(())
 }
 
+fn numbered_filename(filename: &str, n: usize) -> String {
+    let path = Path::new(filename);
+    match (
+        path.file_stem().and_then(|s| s.to_str()),
+        path.extension().and_then(|e| e.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem} ({n}).{ext}")
+        }
+        _ => format!("{filename} ({n})"),
+    }
+}
+
+fn path_occupied_on_disk(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn pick_unique_dest_path(
+    dir: &Path,
+    base_filename: &str,
+    reserved: &HashSet<String>,
+) -> Result<(String, PathBuf), CoreError> {
+    const MAX_COLLISION_ATTEMPTS: usize = 10_000;
+    for n in 0..MAX_COLLISION_ATTEMPTS {
+        let name = if n == 0 {
+            base_filename.to_string()
+        } else {
+            numbered_filename(base_filename, n)
+        };
+        let candidate = dir.join(&name);
+        let candidate_key = candidate.to_string_lossy();
+        if !path_occupied_on_disk(&candidate) && !reserved.contains(candidate_key.as_ref()) {
+            return Ok((name, candidate));
+        }
+    }
+    Err(CoreError::InvalidState(format!(
+        "exhausted unique filename candidates for `{base_filename}` in {}",
+        dir.display()
+    )))
+}
+
 async fn finalize_part_file(
+    store: &CheckpointStore,
     record: &PersistedDownload,
     preserve_server_mtime: bool,
-) -> Result<(), CoreError> {
+) -> Result<(String, PathBuf), CoreError> {
+    let store = store.clone();
+    let download_id = record.id.clone();
     let part_path = record.part_path.clone();
     let dest_path = record.dest_path.clone();
+    let base_filename = record.filename.clone();
     let last_modified = if preserve_server_mtime {
         record.last_modified.clone()
     } else {
         None
     };
 
-    tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    tokio::task::spawn_blocking(move || -> Result<(String, PathBuf), CoreError> {
+        let target_dir = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        std::fs::create_dir_all(&target_dir)?;
 
-        if let Some(ref lm) = last_modified {
-            if let Ok(mtime) = httpdate::parse_http_date(lm) {
-                if let Ok(file) = OpenOptions::new().write(true).open(&part_path) {
-                    let _ = file.set_modified(mtime);
-                }
+        let mtime = last_modified
+            .as_deref()
+            .and_then(|lm| httpdate::parse_http_date(lm).ok());
+
+        if let Some(ts) = mtime {
+            if let Ok(file) = open_part_file_existing(&part_path, false, true) {
+                let _ = file.set_modified(ts);
             }
         }
 
-        if std::fs::rename(&part_path, &dest_path).is_err() {
-            // Cross-device fallback (e.g. /tmp tmpfs -> /home ext4).
-            std::fs::copy(&part_path, &dest_path)?;
-            std::fs::remove_file(&part_path)?;
-            if let Some(ref lm) = last_modified {
-                if let Ok(mtime) = httpdate::parse_http_date(lm) {
-                    if let Ok(file) = OpenOptions::new().write(true).open(&dest_path) {
-                        let _ = file.set_modified(mtime);
+        let reserved = store.reserved_dest_paths(&download_id)?;
+
+        const MAX_COLLISION_ATTEMPTS: usize = 10_000;
+        for n in 0..MAX_COLLISION_ATTEMPTS {
+            let candidate_name = if n == 0 {
+                base_filename.clone()
+            } else {
+                numbered_filename(&base_filename, n)
+            };
+            let candidate_path = target_dir.join(&candidate_name);
+            let candidate_key = candidate_path.to_string_lossy();
+            if path_occupied_on_disk(&candidate_path) || reserved.contains(candidate_key.as_ref()) {
+                continue;
+            }
+
+            match std::fs::hard_link(&part_path, &candidate_path) {
+                Ok(()) => {
+                    std::fs::remove_file(&part_path)?;
+                    return Ok((candidate_name, candidate_path));
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Err(CoreError::Io(err)),
+                Err(_) => {
+                    // Cross-device or filesystem without hard-link support: create destination
+                    // exclusively with O_CREAT|O_EXCL so we never overwrite an existing file.
+                    let mut dest_file = match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate_path)
+                    {
+                        Ok(f) => f,
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(CoreError::Io(err)),
+                    };
+
+                    let copy_res = (|| -> std::io::Result<()> {
+                        let mut src = open_part_file_existing(&part_path, true, false)?;
+                        std::io::copy(&mut src, &mut dest_file)?;
+                        dest_file.sync_data()?;
+                        if let Some(ts) = mtime {
+                            let _ = dest_file.set_modified(ts);
+                        }
+                        Ok(())
+                    })();
+                    drop(dest_file);
+
+                    if let Err(err) = copy_res {
+                        let _ = std::fs::remove_file(&candidate_path);
+                        return Err(CoreError::Io(err));
                     }
+                    std::fs::remove_file(&part_path)?;
+                    return Ok((candidate_name, candidate_path));
                 }
             }
         }
 
-        Ok(())
+        Err(CoreError::InvalidState(format!(
+            "exhausted unique destination paths while finalizing `{base_filename}`"
+        )))
     })
     .await
     .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
+}
+
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn open_part_file_create(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).read(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn open_part_file_existing(path: &Path, read: bool, write: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(read).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
@@ -2059,9 +2511,40 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     cloned.write_all(buf)
 }
 
+fn sanitize_download_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn unix_timestamp_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_download_id;
+
+    #[test]
+    fn sanitize_download_id_restricts_to_safe_charset() {
+        assert_eq!(sanitize_download_id("dl-123_ABC").as_deref(), Some("dl-123_ABC"));
+        assert_eq!(
+            sanitize_download_id("../../etc/passwd").as_deref(),
+            Some("etcpasswd")
+        );
+        assert_eq!(sanitize_download_id("../.."), None);
+        assert_eq!(sanitize_download_id("   "), None);
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_download_id(&long).map(|s| s.len()), Some(128));
+    }
 }

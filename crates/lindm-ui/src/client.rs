@@ -1,12 +1,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use futures_util::StreamExt;
-use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
+pub use lindm_core::{
+    CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
+};
+use lindm_core::{
+    ErrorBody, PairDecisionResponse, PairingRequestedEvent, PersistedStatus, SegmentSnapshot,
+    Settings,
+};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -78,66 +84,6 @@ pub fn default_config_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(trimmed).join(".config").join("lindm"))
 }
 
-/// Response from `GET /health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
-    pub status: String,
-    pub version: String,
-}
-
-/// Request payload for `POST /api/v1/downloads`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CreateDownloadRequest {
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filename: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cookies: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub referer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-}
-
-/// Download item returned by `lindm-daemon` REST endpoints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DownloadItem {
-    pub id: String,
-    pub url: String,
-    pub filename: String,
-    pub dest_path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    pub status: PersistedStatus,
-    pub downloaded_bytes: u64,
-    pub total_bytes: Option<u64>,
-    pub active_workers: usize,
-    pub segments: Vec<SegmentSnapshot>,
-}
-
-/// Response from `POST /api/v1/downloads/:id/cancel`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelResponse {
-    pub id: String,
-    pub status: String,
-}
-
-/// Live progress frame pushed over `WS /api/v1/events`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProgressFrame {
-    pub download_id: String,
-    pub status: String,
-    pub downloaded_bytes: u64,
-    pub total_bytes: Option<u64>,
-    pub total_speed_bps: u64,
-    pub eta_seconds: Option<u64>,
-    pub segments: Vec<SegmentSnapshot>,
-}
-
 /// Incoming browser pairing request pushed over `WS /api/v1/events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequest {
@@ -147,23 +93,16 @@ pub struct PairingRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct WsPairingEnvelope {
+struct WsTypeEnvelope {
     #[serde(rename = "type")]
     kind: String,
-    request_id: String,
-    code: String,
-    client_name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ErrorBody {
-    error: String,
 }
 
 /// Events forwarded from background daemon/WebSocket tasks to the GTK main thread.
 #[derive(Debug, Clone)]
 pub enum DaemonEvent {
     Connected,
+    ClientUpdated(DaemonClient),
     Disconnected(String),
     DownloadsLoaded(Vec<DownloadItem>),
     Progress(ProgressFrame),
@@ -335,7 +274,7 @@ impl DaemonClient {
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
-        let _: serde_json::Value = parse_json_response(resp).await?;
+        let _: PairDecisionResponse = parse_json_response(resp).await?;
         Ok(())
     }
 
@@ -349,19 +288,48 @@ impl DaemonClient {
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
-        let _: serde_json::Value = parse_json_response(resp).await?;
+        let _: PairDecisionResponse = parse_json_response(resp).await?;
         Ok(())
     }
 
     /// Runs a reconnecting WebSocket subscriber for `WS /api/v1/events`.
     pub async fn run_events_loop(self, tx: mpsc::UnboundedSender<DaemonEvent>) {
-        let mut client = self;
+        let endpoint = self.endpoint.clone();
+        Self::run_events_loop_from_endpoint(endpoint, Some(self), tx).await;
+    }
+
+    /// Runs a reconnecting WebSocket subscriber starting from an endpoint (connecting or
+    /// auto-spawning `lindm-daemon` if `initial` is `None` or after any disconnect).
+    pub async fn run_events_loop_from_endpoint(
+        endpoint: DaemonEndpoint,
+        mut client: Option<DaemonClient>,
+        tx: mpsc::UnboundedSender<DaemonEvent>,
+    ) {
         loop {
             if tx.is_closed() {
                 return;
             }
 
-            match client.connect_ws_once(&tx).await {
+            let active = match client.take() {
+                Some(existing) => existing,
+                None => match DaemonClient::connect_or_spawn(endpoint.clone()).await {
+                    Ok(reconnected) => {
+                        if tx.send(DaemonEvent::ClientUpdated(reconnected.clone())).is_err() {
+                            return;
+                        }
+                        reconnected
+                    }
+                    Err(err) => {
+                        if tx.send(DaemonEvent::Disconnected(err.to_string())).is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(WS_RECONNECT_DELAY).await;
+                        continue;
+                    }
+                },
+            };
+
+            match active.connect_ws_once(&tx).await {
                 Ok(()) => {
                     let _ = tx.send(DaemonEvent::Disconnected(
                         "daemon event stream closed".to_string(),
@@ -373,13 +341,6 @@ impl DaemonClient {
             }
 
             tokio::time::sleep(WS_RECONNECT_DELAY).await;
-            if tx.is_closed() {
-                return;
-            }
-
-            if let Ok(reconnected) = DaemonClient::connect_or_spawn(client.endpoint.clone()).await {
-                client = reconnected;
-            }
         }
     }
 
@@ -417,7 +378,7 @@ impl DaemonClient {
                         if tx.send(DaemonEvent::Progress(frame)).is_err() {
                             break;
                         }
-                    } else if let Ok(ev) = serde_json::from_str::<WsPairingEnvelope>(&text) {
+                    } else if let Ok(ev) = serde_json::from_str::<PairingRequestedEvent>(&text) {
                         if ev.kind == "pairing_requested"
                             && tx
                                 .send(DaemonEvent::PairingRequested(PairingRequest {
@@ -428,6 +389,14 @@ impl DaemonClient {
                                 .is_err()
                         {
                             break;
+                        }
+                    } else if let Ok(ev) = serde_json::from_str::<WsTypeEnvelope>(&text) {
+                        if ev.kind == "resync" {
+                            if let Ok(downloads) = self.list_downloads().await {
+                                if tx.send(DaemonEvent::DownloadsLoaded(downloads)).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -460,9 +429,14 @@ pub struct DownloadView {
 impl DownloadView {
     /// Creates a view row from a REST `DownloadItem`.
     pub fn from_item(item: DownloadItem) -> Self {
+        let speed_bps = if item.status == PersistedStatus::Downloading {
+            item.speed_bps
+        } else {
+            0
+        };
         Self {
             item,
-            speed_bps: 0,
+            speed_bps,
             eta_seconds: None,
         }
     }
@@ -521,9 +495,15 @@ impl DownloadTableModel {
             }
 
             let (speed_bps, eta_seconds) = match prev {
-                Some(old) if item.status == PersistedStatus::Downloading => {
-                    (old.speed_bps, old.eta_seconds)
-                }
+                Some(old) if item.status == PersistedStatus::Downloading => (
+                    if item.speed_bps > 0 {
+                        item.speed_bps
+                    } else {
+                        old.speed_bps
+                    },
+                    old.eta_seconds,
+                ),
+                None if item.status == PersistedStatus::Downloading => (item.speed_bps, None),
                 _ => (0, None),
             };
 
@@ -763,7 +743,7 @@ fn resolve_daemon_binary(override_path: Option<&Path>) -> PathBuf {
 
 fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
     let bin = resolve_daemon_binary(endpoint.daemon_bin.as_deref());
-    let mut cmd = Command::new(&bin);
+    let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--port")
         .arg(endpoint.port.to_string())
         .arg("--config-dir")
@@ -772,12 +752,15 @@ fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    cmd.spawn().with_context(|| {
+    let mut child = cmd.spawn().with_context(|| {
         format!(
             "failed to auto-spawn lindm-daemon from `{}`",
             bin.display()
         )
     })?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
     Ok(())
 }
 

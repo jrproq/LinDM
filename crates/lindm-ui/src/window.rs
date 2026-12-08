@@ -1,7 +1,8 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gtk4::gdk;
 use gtk4::gio::{ApplicationFlags, ApplicationHoldGuard};
@@ -27,6 +28,91 @@ use crate::tray::{
 };
 
 const APP_ID: &str = "io.github.lindm.ui";
+const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
+const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone)]
+struct QueuedPairing {
+    request: PairingRequest,
+    received_at: Instant,
+}
+
+/// Pure-Rust FIFO queue for incoming pairing prompts so a new prompt never overwrites
+/// the active confirmation banner under the user's cursor.
+#[derive(Debug, Default)]
+pub struct PairingQueue {
+    active: Option<QueuedPairing>,
+    queued: VecDeque<QueuedPairing>,
+}
+
+impl PairingQueue {
+    /// Enqueues a pairing request. Returns `Some(request)` if it became active immediately,
+    /// or `None` if another request is already active and this one was queued behind it.
+    pub fn enqueue(&mut self, request: PairingRequest, now: Instant) -> Option<PairingRequest> {
+        if self.active.is_none() {
+            self.active = Some(QueuedPairing {
+                request: request.clone(),
+                received_at: now,
+            });
+            Some(request)
+        } else {
+            self.queued.push_back(QueuedPairing {
+                request,
+                received_at: now,
+            });
+            None
+        }
+    }
+
+    /// Returns the currently displayed request ID, if any.
+    pub fn active_id(&self) -> Option<&str> {
+        self.active.as_ref().map(|entry| entry.request.request_id.as_str())
+    }
+
+    /// Marks the active request finished and promotes the next non-expired queued request,
+    /// returning it along with its remaining TTL.
+    pub fn finish_active_and_next(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<(PairingRequest, Duration)> {
+        self.active = None;
+        self.promote_next(now, ttl)
+    }
+
+    /// Expires the active request if its ID matches `request_id` and promotes the next
+    /// non-expired queued request. Returns `None` if `request_id` is no longer active.
+    pub fn expire_active_and_next(
+        &mut self,
+        request_id: &str,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<Option<(PairingRequest, Duration)>> {
+        if self.active_id() != Some(request_id) {
+            return None;
+        }
+        self.active = None;
+        Some(self.promote_next(now, ttl))
+    }
+
+    /// Number of waiting requests behind the active banner.
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn promote_next(&mut self, now: Instant, ttl: Duration) -> Option<(PairingRequest, Duration)> {
+        while let Some(entry) = self.queued.pop_front() {
+            let elapsed = now.saturating_duration_since(entry.received_at);
+            if elapsed < ttl {
+                let remaining = ttl.saturating_sub(elapsed);
+                let req = entry.request.clone();
+                self.active = Some(entry);
+                return Some((req, remaining));
+            }
+        }
+        None
+    }
+}
 
 const COMPACT_CSS: &str = r#"
 .lindm-table-header {
@@ -207,7 +293,10 @@ struct UiController {
     pair_code_label: Label,
     pair_approve_btn: Button,
     pair_deny_btn: Button,
-    pending_pairing_id: RefCell<Option<String>>,
+    pairing_queue: RefCell<PairingQueue>,
+    pairing_in_flight: Cell<bool>,
+    pairing_delay_source: RefCell<Option<glib::SourceId>>,
+    pairing_expiry_source: RefCell<Option<glib::SourceId>>,
 
     // Footer status bar
     status_label: Label,
@@ -404,7 +493,10 @@ impl UiController {
             pair_code_label,
             pair_approve_btn,
             pair_deny_btn,
-            pending_pairing_id: RefCell::new(None),
+            pairing_queue: RefCell::new(PairingQueue::default()),
+            pairing_in_flight: Cell::new(false),
+            pairing_delay_source: RefCell::new(None),
+            pairing_expiry_source: RefCell::new(None),
             status_label,
             connection_label,
         });
@@ -414,12 +506,20 @@ impl UiController {
     }
 
     fn wire_signals(self: &Rc<Self>, drawer_close: &Button) {
-        // Closing main window hides to system tray; daemon keeps running in background.
-        let win_hide = self.window.clone();
-        self.window.connect_close_request(move |_| {
-            win_hide.set_visible(false);
-            glib::Propagation::Stop
-        });
+        // Closing main window hides to system tray only when a tray is active;
+        // otherwise release hold_guard and exit cleanly so the user is never trapped.
+        {
+            let ctrl = self.clone();
+            self.window.connect_close_request(move |win| {
+                if ctrl.tray_handle.borrow().is_some() {
+                    win.set_visible(false);
+                    glib::Propagation::Stop
+                } else {
+                    let _ = ctrl.hold_guard.borrow_mut().take();
+                    glib::Propagation::Proceed
+                }
+            });
+        }
 
         // Selection change updates toolbar sensitivity and detail drawer.
         {
@@ -516,11 +616,12 @@ impl UiController {
                 .flatten();
             *ctrl_init.tray_handle.borrow_mut() = tray_handle;
 
+            let connect_endpoint = endpoint.clone();
             let connect_res = rt_init
-                .spawn(async move { DaemonClient::connect_or_spawn(endpoint).await })
+                .spawn(async move { DaemonClient::connect_or_spawn(connect_endpoint).await })
                 .await;
 
-            match connect_res {
+            let initial_client = match connect_res {
                 Ok(Ok(client)) => {
                     *ctrl_init.client.borrow_mut() = Some(client.clone());
                     ctrl_init.status_label.set_text("Connected to lindm-daemon");
@@ -528,24 +629,28 @@ impl UiController {
                         "Connected • 127.0.0.1:{}",
                         ctrl_init.endpoint.port
                     ));
-
-                    let ws_client = client.clone();
-                    let ws_tx = event_tx.clone();
-                    ctrl_init.rt.spawn(async move {
-                        ws_client.run_events_loop(ws_tx).await;
-                    });
+                    Some(client)
                 }
                 Ok(Err(err)) => {
+                    ctrl_init.connection_label.set_text("Reconnecting…");
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Daemon connection failed: {err}"));
+                        .set_text(&format!("Daemon connection failed: {err}; retrying…"));
+                    None
                 }
                 Err(err) => {
+                    ctrl_init.connection_label.set_text("Reconnecting…");
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Startup task error: {err}"));
+                        .set_text(&format!("Startup task error: {err}; retrying…"));
+                    None
                 }
-            }
+            };
+
+            ctrl_init.rt.spawn(async move {
+                DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, event_tx)
+                    .await;
+            });
         });
 
         // Receive daemon events on GTK main thread (zero polling: tokio mpsc uses AtomicWaker).
@@ -603,6 +708,9 @@ impl UiController {
                 ));
                 self.status_label.set_text("Connected to lindm-daemon");
             }
+            DaemonEvent::ClientUpdated(client) => {
+                *self.client.borrow_mut() = Some(client);
+            }
             DaemonEvent::Disconnected(reason) => {
                 self.connection_label.set_text("Reconnecting…");
                 self.status_label
@@ -639,29 +747,108 @@ impl UiController {
         }
     }
 
-    fn show_pairing_request(&self, req: PairingRequest) {
-        *self.pending_pairing_id.borrow_mut() = Some(req.request_id);
+    fn show_pairing_request(self: &Rc<Self>, req: PairingRequest) {
+        let now = Instant::now();
+        let immediate = self.pairing_queue.borrow_mut().enqueue(req, now);
+        if let Some(active_req) = immediate {
+            self.present_pairing_banner(active_req, PAIRING_BANNER_TTL);
+        }
+    }
+
+    fn cancel_pairing_timers(&self) {
+        if let Some(id) = self.pairing_delay_source.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.pairing_expiry_source.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn present_pairing_banner(self: &Rc<Self>, req: PairingRequest, ttl: Duration) {
+        self.cancel_pairing_timers();
         self.pair_label
             .set_text(&format!("Pair {} — Code:", req.client_name));
         self.pair_code_label.set_text(&req.code);
-        self.pair_approve_btn.set_sensitive(true);
+        self.pair_approve_btn.set_sensitive(false);
         self.pair_deny_btn.set_sensitive(true);
         self.pair_revealer.set_reveal_child(true);
-        self.status_label
-            .set_text(&format!("Pairing requested by {} (code {})", req.client_name, req.code));
+        self.status_label.set_text(&format!(
+            "Pairing requested by {} (code {})",
+            req.client_name, req.code
+        ));
         self.window.present();
+
+        // Delay Approve sensitivity for 500 ms so a sudden banner cannot hijack an in-flight click.
+        let ctrl_delay = self.clone();
+        let expected_id = req.request_id.clone();
+        let delay_id = glib::timeout_add_local_once(PAIRING_APPROVE_DELAY, move || {
+            *ctrl_delay.pairing_delay_source.borrow_mut() = None;
+            if !ctrl_delay.pairing_in_flight.get()
+                && ctrl_delay.pairing_queue.borrow().active_id() == Some(expected_id.as_str())
+            {
+                ctrl_delay.pair_approve_btn.set_sensitive(true);
+            }
+        });
+        *self.pairing_delay_source.borrow_mut() = Some(delay_id);
+
+        let ctrl_exp = self.clone();
+        let exp_req_id = req.request_id;
+        let expiry_id = glib::timeout_add_local_once(ttl, move || {
+            *ctrl_exp.pairing_expiry_source.borrow_mut() = None;
+            if ctrl_exp.pairing_in_flight.get() {
+                return;
+            }
+            let next = ctrl_exp.pairing_queue.borrow_mut().expire_active_and_next(
+                &exp_req_id,
+                Instant::now(),
+                PAIRING_BANNER_TTL,
+            );
+            if let Some(next_opt) = next {
+                ctrl_exp.cancel_pairing_timers();
+                if let Some((next_req, remaining)) = next_opt {
+                    ctrl_exp.present_pairing_banner(next_req, remaining);
+                } else {
+                    ctrl_exp.pair_revealer.set_reveal_child(false);
+                    ctrl_exp.status_label.set_text("Pairing request expired");
+                }
+            }
+        });
+        *self.pairing_expiry_source.borrow_mut() = Some(expiry_id);
+    }
+
+    fn advance_pairing_queue(self: &Rc<Self>) {
+        self.cancel_pairing_timers();
+        let next = self
+            .pairing_queue
+            .borrow_mut()
+            .finish_active_and_next(Instant::now(), PAIRING_BANNER_TTL);
+        if let Some((next_req, remaining)) = next {
+            self.present_pairing_banner(next_req, remaining);
+        } else {
+            self.pair_revealer.set_reveal_child(false);
+        }
     }
 
     fn respond_to_pairing(self: &Rc<Self>, approve: bool) {
-        let Some(request_id) = self.pending_pairing_id.borrow_mut().take() else {
+        if self.pairing_in_flight.get() {
+            return;
+        }
+        let Some(request_id) = self
+            .pairing_queue
+            .borrow()
+            .active_id()
+            .map(ToOwned::to_owned)
+        else {
             self.pair_revealer.set_reveal_child(false);
             return;
         };
         let Some(client) = self.client.borrow().clone() else {
-            self.pair_revealer.set_reveal_child(false);
+            self.advance_pairing_queue();
             return;
         };
 
+        self.pairing_in_flight.set(true);
+        self.cancel_pairing_timers();
         self.pair_approve_btn.set_sensitive(false);
         self.pair_deny_btn.set_sensitive(false);
 
@@ -678,7 +865,7 @@ impl UiController {
                 })
                 .await;
 
-            ctrl.pair_revealer.set_reveal_child(false);
+            ctrl.pairing_in_flight.set(false);
             match res {
                 Ok(Ok(())) => {
                     ctrl.status_label.set_text(if approve {
@@ -694,6 +881,7 @@ impl UiController {
                     .status_label
                     .set_text(&format!("Pairing task failed: {err}")),
             }
+            ctrl.advance_pairing_queue();
         });
     }
 
@@ -1111,12 +1299,20 @@ impl UiController {
     }
 
     fn on_download_completed(&self, item: &DownloadItem) {
-        send_completion_notification(&item.filename, &item.dest_path);
+        let filename = item.filename.clone();
+        let dest_path = item.dest_path.clone();
+        self.rt.spawn(async move {
+            send_completion_notification(&filename, &dest_path).await;
+        });
         self.status_label
             .set_text(&format!("Completed: {}", item.filename));
 
         if self.settings.borrow().general.show_completion_dialog {
-            show_completion_dialog(self.window.upcast_ref::<Window>(), item);
+            show_completion_dialog(
+                self.window.upcast_ref::<Window>(),
+                item,
+                self.rt.clone(),
+            );
         }
     }
 }
@@ -1341,7 +1537,11 @@ fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
     w.detail_label.set_text(&detail);
 }
 
-fn show_completion_dialog(parent: &Window, item: &DownloadItem) {
+fn show_completion_dialog(
+    parent: &Window,
+    item: &DownloadItem,
+    rt: Arc<tokio::runtime::Runtime>,
+) {
     let dialog = Window::builder()
         .title("Download Complete")
         .transient_for(parent)
@@ -1394,8 +1594,12 @@ fn show_completion_dialog(parent: &Window, item: &DownloadItem) {
 
     let file_path = item.dest_path.clone();
     let dlg_open_file = dialog.clone();
+    let rt_file = rt.clone();
     open_file_btn.connect_clicked(move |_| {
-        open_with_default_app(&file_path);
+        let path = file_path.clone();
+        rt_file.spawn(async move {
+            open_with_default_app(&path).await;
+        });
         dlg_open_file.close();
     });
 
@@ -1406,7 +1610,10 @@ fn show_completion_dialog(parent: &Window, item: &DownloadItem) {
         .unwrap_or_else(|| item.dest_path.clone());
     let dlg_open_folder = dialog.clone();
     open_folder_btn.connect_clicked(move |_| {
-        open_with_default_app(&folder_path);
+        let path = folder_path.clone();
+        rt.spawn(async move {
+            open_with_default_app(&path).await;
+        });
         dlg_open_folder.close();
     });
 

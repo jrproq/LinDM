@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,19 +19,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lindm_core::{
-    validate_download_url, CheckpointStore, CoreError, DownloadEngine, DownloadHandle,
-    DownloadOutcome, DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus,
-    SegmentSnapshot, Settings,
+    validate_download_url, CancelResponse, CheckpointStore, CoreError, CreateDownloadRequest,
+    DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome, DownloadProgress,
+    DownloadTaskSpec, ErrorBody, HealthResponse, PairDecisionResponse, PairRequestBody,
+    PairRequestResponse, PairStatusResponse, PairingRequestedEvent, PersistedDownload,
+    PersistedStatus, ProgressFrame, SegmentSnapshot, Settings,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::auth::{
-    constant_time_eq, default_config_dir, extract_bearer_token, load_or_create_token,
-    write_private_file, AUTH_TOKEN_FILENAME,
+    constant_time_eq, default_config_dir, enforce_private_permissions, ensure_private_dir,
+    extract_bearer_token, load_or_create_token, write_private_file, AUTH_TOKEN_FILENAME,
 };
-use crate::autostart::{default_autostart_path, set_autostart_at, DEFAULT_DAEMON_EXEC};
+use crate::autostart::{
+    default_autostart_path, set_autostart_at, set_autostart_for_session, DEFAULT_DAEMON_EXEC,
+};
 
 /// Default loopback port for `lindm-daemon`.
 pub const DEFAULT_PORT: u16 = 47291;
@@ -47,6 +51,9 @@ const DATABASE_FILENAME: &str = "state.sqlite";
 const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENTS_CHANNEL_CAPACITY: usize = 256;
 const MAX_PENDING_PAIRINGS: usize = 32;
+const MAX_PENDING_PAIRINGS_PER_ORIGIN: usize = 2;
+const MAX_CLIENT_NAME_CHARS: usize = 64;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for starting the `lindm-daemon` HTTP + WebSocket server.
 #[derive(Debug, Clone)]
@@ -103,118 +110,11 @@ impl RunningDaemon {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HealthResponse {
-    pub status: String,
-    pub version: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CreateDownloadRequest {
-    pub url: String,
-    #[serde(default)]
-    pub filename: Option<String>,
-    #[serde(default)]
-    pub cookies: Option<String>,
-    #[serde(default)]
-    pub referer: Option<String>,
-    #[serde(default)]
-    pub user_agent: Option<String>,
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default)]
-    pub category: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DownloadItem {
-    pub id: String,
-    pub url: String,
-    pub filename: String,
-    pub dest_path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    pub status: PersistedStatus,
-    pub downloaded_bytes: u64,
-    pub total_bytes: Option<u64>,
-    #[serde(default)]
-    pub speed_bps: u64,
-    pub active_workers: usize,
-    pub segments: Vec<SegmentSnapshot>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PairRequestBody {
-    #[serde(default)]
-    pub client_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairRequestResponse {
-    pub request_id: String,
-    pub code: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairStatusResponse {
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairDecisionResponse {
-    pub request_id: String,
-    pub status: String,
-}
-
-/// WebSocket event emitted when an extension initiates browser pairing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingRequestedEvent {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub request_id: String,
-    pub code: String,
-    pub client_name: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum WsEvent {
     Progress(ProgressFrame),
     PairingRequested(PairingRequestedEvent),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CancelResponse {
-    pub id: String,
-    pub status: String,
-}
-
-/// Progress frame pushed over `WS /api/v1/events` at most once every 250ms per active download.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProgressFrame {
-    pub download_id: String,
-    pub status: String,
-    pub downloaded_bytes: u64,
-    pub total_bytes: Option<u64>,
-    pub total_speed_bps: u64,
-    pub eta_seconds: Option<u64>,
-    pub segments: Vec<SegmentSnapshot>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ErrorBody {
-    error: String,
-}
-
-#[derive(Debug, Clone)]
-struct DownloadMeta {
-    category: Option<String>,
-    cookies: Option<String>,
-    referer: Option<String>,
-    user_agent: Option<String>,
-    headers: BTreeMap<String, String>,
 }
 
 struct ActiveDownload {
@@ -243,9 +143,25 @@ struct DaemonInner {
     engine: DownloadEngine,
     settings: Settings,
     active: HashMap<String, ActiveDownload>,
-    // shortcut: per-request headers/cookies/category live in memory, persist to SQLite if cross-restart authenticated resume is needed
-    meta: HashMap<String, DownloadMeta>,
+    resuming: HashSet<String>,
+    // shortcut: arbitrary extra headers live in memory; category/referer/user_agent/cookies persist in SQLite
+    extra_headers: HashMap<String, BTreeMap<String, String>>,
     pairings: HashMap<String, PairingRequest>,
+}
+
+struct ResumeGuard {
+    inner: Arc<Mutex<DaemonInner>>,
+    id: String,
+}
+
+impl Drop for ResumeGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.resuming.remove(&self.id);
+    }
 }
 
 #[derive(Clone)]
@@ -270,7 +186,7 @@ pub async fn start_server_with_pairing_ttl(
     config: ServerConfig,
     pairing_ttl: Duration,
 ) -> anyhow::Result<RunningDaemon> {
-    fs::create_dir_all(&config.config_dir).with_context(|| {
+    ensure_private_dir(&config.config_dir).with_context(|| {
         format!(
             "failed to create daemon config directory {}",
             config.config_dir.display()
@@ -287,8 +203,13 @@ pub async fn start_server_with_pairing_ttl(
         .context("invalid lindm-daemon settings")?;
 
     let db_path = config.config_dir.join(DATABASE_FILENAME);
+    create_private_file_if_missing(&db_path)?;
     let store = CheckpointStore::open(&db_path)
         .with_context(|| format!("failed to open SQLite state at {}", db_path.display()))?;
+    enforce_private_permissions(&db_path)?;
+    store
+        .reset_stale_downloading()
+        .context("failed to reset stale downloading rows on startup")?;
     let engine = DownloadEngine::with_store(settings.clone(), store.clone())
         .context("failed to initialize download engine")?;
 
@@ -306,7 +227,8 @@ pub async fn start_server_with_pairing_ttl(
             engine,
             settings,
             active: HashMap::new(),
-            meta: HashMap::new(),
+            resuming: HashSet::new(),
+            extra_headers: HashMap::new(),
             pairings: HashMap::new(),
         })),
         events_tx,
@@ -351,7 +273,7 @@ pub async fn start_server_with_pairing_ttl(
 
         let _ = ticker_stop_tx.send(true);
         let _ = ticker_task.await;
-        pause_all_active(&state);
+        pause_all_active(&state).await;
 
         serve_res.context("axum server exited with error")
     });
@@ -412,33 +334,12 @@ async fn require_bearer_auth(
     req: Request,
     next: Next,
 ) -> Response {
-    let has_auth_header = req.headers().contains_key(axum::http::header::AUTHORIZATION);
-    let candidate = if has_auth_header {
-        extract_bearer_token(req.headers()).map(ToOwned::to_owned)
-    } else if req.uri().path() == "/api/v1/events" {
-        extract_query_token(req.uri().query())
-    } else {
-        None
-    };
-
-    match candidate {
+    match extract_bearer_token(req.headers()) {
         Some(token) if constant_time_eq(token.as_bytes(), state.token.as_bytes()) => {
             next.run(req).await
         }
         _ => api_error(StatusCode::UNAUTHORIZED, "unauthorized"),
     }
-}
-
-fn extract_query_token(query: Option<&str>) -> Option<String> {
-    let query = query?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "token" && !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
 }
 
 async fn create_download(
@@ -457,13 +358,7 @@ async fn create_download(
         guard.engine.clone()
     };
 
-    let meta = DownloadMeta {
-        category: req.category.clone(),
-        cookies: req.cookies.clone(),
-        referer: req.referer.clone(),
-        user_agent: req.user_agent.clone(),
-        headers: req.headers.clone(),
-    };
+    let extra_headers = req.headers.clone();
 
     let spec = DownloadTaskSpec {
         id: None,
@@ -483,12 +378,12 @@ async fn create_download(
     };
 
     let download_id = handle.download_id().to_string();
-    {
+    if !extra_headers.is_empty() {
         let mut guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.meta.insert(download_id.clone(), meta);
+        guard.extra_headers.insert(download_id.clone(), extra_headers);
     }
 
     register_active_download(&state, handle.clone(), join_handle);
@@ -534,8 +429,7 @@ async fn list_downloads(State(state): State<AppState>) -> Response {
                     Some(a) => (Some(a.handle.progress()), a.last_speed_bps),
                     None => (None, 0),
                 };
-                let category = guard.meta.get(&rec.id).and_then(|m| m.category.clone());
-                merge_download_item(rec, live, category, speed_bps)
+                merge_download_item(rec, live, speed_bps)
             })
             .collect()
     };
@@ -582,21 +476,27 @@ async fn resume_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let (already_active, engine, override_spec) = {
-        let guard = state
+    let (already_active, engine, override_spec, _resume_guard) = {
+        let mut guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let live = guard.active.get(&id).map(|a| a.handle.progress());
-        let spec = guard.meta.get(&id).map(|m| DownloadTaskSpec {
-            user_agent: m.user_agent.clone(),
-            referer: m.referer.clone(),
-            cookies: m.cookies.clone(),
-            headers: m.headers.clone(),
-            category: m.category.clone(),
-            ..Default::default()
-        });
-        (live, guard.engine.clone(), spec)
+        if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
+            (Some(live), guard.engine.clone(), None, None)
+        } else {
+            if !guard.resuming.insert(id.clone()) {
+                return api_error(StatusCode::CONFLICT, "download is already resuming");
+            }
+            let resume_guard = ResumeGuard {
+                inner: state.inner.clone(),
+                id: id.clone(),
+            };
+            let spec = guard.extra_headers.get(&id).map(|headers| DownloadTaskSpec {
+                headers: headers.clone(),
+                ..Default::default()
+            });
+            (None, guard.engine.clone(), spec, Some(resume_guard))
+        }
     };
 
     if let Some(progress) = already_active {
@@ -683,7 +583,7 @@ async fn cancel_download(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.active.remove(&id);
-        guard.meta.remove(&id);
+        guard.extra_headers.remove(&id);
     }
 
     let downloaded = sum_segment_bytes(&record.segments);
@@ -745,11 +645,27 @@ async fn update_settings(
     let autostart_path = state.autostart_path.clone();
     let exec_path = state.exec_path.clone();
     let autostart_enabled = new_settings.general.autostart;
+    let prev_autostart = {
+        let guard = state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.settings.general.autostart
+    };
 
     let persist_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         write_private_file(&settings_path, &serialized)?;
-        if let Some(desktop_path) = autostart_path {
-            set_autostart_at(&desktop_path, autostart_enabled, &exec_path)?;
+        if autostart_enabled != prev_autostart {
+            if let Some(desktop_path) = autostart_path {
+                let is_default = default_autostart_path()
+                    .ok()
+                    .is_some_and(|p| p == desktop_path);
+                if is_default {
+                    set_autostart_for_session(&desktop_path, autostart_enabled, &exec_path)?;
+                } else {
+                    set_autostart_at(&desktop_path, autostart_enabled, &exec_path)?;
+                }
+            }
         }
         Ok(())
     })
@@ -792,6 +708,13 @@ async fn events_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respo
     ws.on_upgrade(move |socket| serve_ws(socket, rx))
 }
 
+async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<WsEvent>) {
     loop {
         tokio::select! {
@@ -801,11 +724,15 @@ async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<WsEvent>) {
                         let Ok(payload) = serde_json::to_string(&frame) else {
                             continue;
                         };
-                        if socket.send(Message::Text(payload)).await.is_err() {
+                        if !send_ws_message(&mut socket, Message::Text(payload)).await {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !send_ws_message(&mut socket, Message::Text("{\"type\":\"resync\"}".to_string())).await {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -813,7 +740,7 @@ async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<WsEvent>) {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(data))) => {
-                        if socket.send(Message::Pong(data)).await.is_err() {
+                        if !send_ws_message(&mut socket, Message::Pong(data)).await {
                             break;
                         }
                     }
@@ -882,6 +809,38 @@ async fn pair_preflight(headers: HeaderMap) -> Response {
     with_extension_cors(StatusCode::NO_CONTENT.into_response(), &origin)
 }
 
+fn sanitize_client_name(raw: Option<String>, origin: &str) -> String {
+    let cleaned: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_CLIENT_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        if origin.starts_with("moz-extension://") {
+            "Firefox Extension".to_string()
+        } else {
+            "Chrome Extension".to_string()
+        }
+    } else {
+        cleaned
+    }
+}
+
 async fn request_pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -891,17 +850,7 @@ async fn request_pairing(
         return api_error(StatusCode::FORBIDDEN, "extension Origin required");
     };
 
-    let client_name = body
-        .and_then(|Json(b)| b.client_name)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if origin.starts_with("moz-extension://") {
-                "Firefox Extension".to_string()
-            } else {
-                "Chrome Extension".to_string()
-            }
-        });
+    let client_name = sanitize_client_name(body.and_then(|Json(b)| b.client_name), &origin);
 
     let (request_id, code) = match generate_pairing_id_and_code() {
         Ok(pair) => pair,
@@ -916,7 +865,14 @@ async fn request_pairing(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         prune_expired_pairings(&mut guard.pairings, now);
-        if guard.pairings.len() >= MAX_PENDING_PAIRINGS {
+        let origin_pending = guard
+            .pairings
+            .values()
+            .filter(|entry| entry.origin == origin && entry.status == PairingState::Pending)
+            .count();
+        if origin_pending >= MAX_PENDING_PAIRINGS_PER_ORIGIN
+            || guard.pairings.len() >= MAX_PENDING_PAIRINGS
+        {
             return with_extension_cors(
                 api_error(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1081,19 +1037,22 @@ fn register_active_download(
     let watcher_state = state.clone();
     tokio::spawn(async move {
         let outcome = join_handle.await;
-        let removed = {
-            let mut guard = watcher_state
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.active.remove(&id)
-        };
-
         let progress = handle.progress();
         let status = match outcome {
             Ok(Ok(DownloadOutcome::Completed(_))) => PersistedStatus::Completed,
             Ok(Ok(DownloadOutcome::Paused(_))) => PersistedStatus::Paused,
             Ok(Err(_)) | Err(_) => PersistedStatus::Failed,
+        };
+
+        let removed = {
+            let mut guard = watcher_state
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status == PersistedStatus::Completed {
+                guard.extra_headers.remove(&id);
+            }
+            guard.active.remove(&id)
         };
 
         let total_speed_bps = match removed {
@@ -1195,13 +1154,43 @@ fn compute_eta(downloaded: u64, total: Option<u64>, speed_bps: u64) -> Option<u6
     Some((total - downloaded).div_ceil(speed_bps))
 }
 
-fn pause_all_active(state: &AppState) {
-    let guard = state
-        .inner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for entry in guard.active.values() {
-        entry.handle.pause();
+async fn pause_all_active(state: &AppState) {
+    let receivers: Vec<watch::Receiver<bool>> = {
+        let guard = state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .active
+            .values()
+            .map(|entry| {
+                entry.handle.pause();
+                entry.done_rx.clone()
+            })
+            .collect()
+    };
+
+    let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, async move {
+        for mut done_rx in receivers {
+            let _ = done_rx.wait_for(|done| *done).await;
+        }
+    })
+    .await;
+}
+
+fn create_private_file_if_missing(path: &Path) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to pre-create private file {}", path.display())),
     }
 }
 
@@ -1210,26 +1199,23 @@ fn build_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
 ) -> DownloadItem {
-    let (category, speed_bps) = {
+    let speed_bps = {
         let guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let category = guard.meta.get(&record.id).and_then(|m| m.category.clone());
-        let speed_bps = guard
+        guard
             .active
             .get(&record.id)
             .map(|a| a.last_speed_bps)
-            .unwrap_or(0);
-        (category, speed_bps)
+            .unwrap_or(0)
     };
-    merge_download_item(record, live, category, speed_bps)
+    merge_download_item(record, live, speed_bps)
 }
 
 fn merge_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
-    category: Option<String>,
     speed_bps: u64,
 ) -> DownloadItem {
     match live {
@@ -1238,7 +1224,7 @@ fn merge_download_item(
             url: record.url,
             filename: record.filename,
             dest_path: record.dest_path,
-            category,
+            category: record.category,
             status: progress.status,
             downloaded_bytes: progress.downloaded_bytes,
             total_bytes: progress.total_bytes.or(record.total_size),
@@ -1263,7 +1249,7 @@ fn merge_download_item(
                 url: record.url,
                 filename: record.filename,
                 dest_path: record.dest_path,
-                category,
+                category: record.category,
                 status: record.status,
                 downloaded_bytes,
                 total_bytes: record.total_size,
@@ -1322,9 +1308,7 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
 
 fn core_error_response(err: CoreError) -> Response {
     let status = match &err {
-        CoreError::InvalidUrl(_) | CoreError::InvalidConfig { .. } | CoreError::Serialization(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        CoreError::InvalidUrl(_) | CoreError::InvalidConfig { .. } => StatusCode::BAD_REQUEST,
         CoreError::DownloadNotFound(_) => StatusCode::NOT_FOUND,
         CoreError::ValidatorMismatch { .. } | CoreError::InvalidState(_) => StatusCode::CONFLICT,
         CoreError::Http(_) | CoreError::HttpStatus { .. } => StatusCode::BAD_GATEWAY,

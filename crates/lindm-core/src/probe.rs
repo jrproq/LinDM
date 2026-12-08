@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER,
+    USER_AGENT,
 };
 use reqwest::{Client, Proxy, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -67,7 +69,10 @@ impl ProbeResult {
 pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     settings.validate()?;
 
-    let mut builder = Client::builder().user_agent(settings.general.default_ua.clone());
+    let mut builder = Client::builder()
+        .user_agent(settings.general.default_ua.clone())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30));
 
     if settings.proxy.mode != ProxyMode::None {
         if let Some(proxy_url) = settings.proxy.proxy_url() {
@@ -82,19 +87,42 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     builder.build().map_err(CoreError::from)
 }
 
+/// Returns `true` only when `target_url` has the exact same `(scheme, host, port)` origin as
+/// `origin_url` (which also prevents HTTPS -> HTTP credential downgrades).
+pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
+    let (Ok(origin), Ok(target)) = (Url::parse(origin_url), Url::parse(target_url)) else {
+        return false;
+    };
+    origin.host().is_some()
+        && origin.scheme() == target.scheme()
+        && origin.host() == target.host()
+        && origin.port_or_known_default() == target.port_or_known_default()
+}
+
 /// Applies User-Agent, Referer, Cookies, custom headers, and domain credentials from `Settings`.
 pub(crate) fn apply_request_settings(
     mut req: RequestBuilder,
-    raw_url: &str,
+    origin_url: &str,
+    target_url: &str,
     settings: &Settings,
     options: &ProbeOptions,
 ) -> RequestBuilder {
+    let allow_credentials = same_origin(origin_url, target_url);
+
     for (raw_name, raw_value) in &options.headers {
         let Ok(name) = HeaderName::from_bytes(raw_name.trim().as_bytes()) else {
             continue;
         };
-        // Never allow caller headers to clobber segment range framing or forced UA.
-        if name == RANGE || name == IF_RANGE || name == USER_AGENT {
+        // Never allow caller headers to clobber range framing, forced UA, or dedicated fields.
+        if name == RANGE
+            || name == IF_RANGE
+            || name == USER_AGENT
+            || name == COOKIE
+            || name == REFERER
+        {
+            continue;
+        }
+        if name == AUTHORIZATION && !allow_credentials {
             continue;
         }
         if let Ok(value) = HeaderValue::from_str(raw_value.trim()) {
@@ -102,14 +130,16 @@ pub(crate) fn apply_request_settings(
         }
     }
 
-    if let Some(cookies) = options
-        .cookies
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        if let Ok(value) = HeaderValue::from_str(cookies) {
-            req = req.header(COOKIE, value);
+    if allow_credentials {
+        if let Some(cookies) = options
+            .cookies
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            if let Ok(value) = HeaderValue::from_str(cookies) {
+                req = req.header(COOKIE, value);
+            }
         }
     }
 
@@ -127,8 +157,10 @@ pub(crate) fn apply_request_settings(
         req = req.header(REFERER, referer);
     }
 
-    if let Some(cred) = settings.passwords.get_for_url(raw_url) {
-        req = req.basic_auth(&cred.username, Some(&cred.password));
+    if allow_credentials {
+        if let Some(cred) = settings.passwords.get_for_url(target_url) {
+            req = req.basic_auth(&cred.username, Some(&cred.password));
+        }
     }
 
     req
@@ -146,7 +178,8 @@ pub async fn probe_url(
 ) -> Result<ProbeResult, CoreError> {
     validate_download_url(raw_url)?;
 
-    let head_req = apply_request_settings(client.head(raw_url), raw_url, settings, options);
+    let head_req =
+        apply_request_settings(client.head(raw_url), raw_url, raw_url, settings, options);
     let head_attempt = head_req.send().await;
 
     let mut head_partial: Option<ProbeResult> = None;
@@ -168,6 +201,7 @@ pub async fn probe_url(
     // Fallback to GET with Range: bytes=0-0 (for servers rejecting HEAD or omitting Content-Length on HEAD).
     let get_req = apply_request_settings(
         client.get(raw_url).header(RANGE, "bytes=0-0"),
+        raw_url,
         raw_url,
         settings,
         options,
@@ -329,7 +363,7 @@ pub fn parse_content_disposition(header_value: &str) -> Option<String> {
     let mut legacy_filename: Option<String> = None;
     let mut ext_filename: Option<String> = None;
 
-    for raw_part in header_value.split(';').skip(1) {
+    for raw_part in split_content_disposition_params(header_value).into_iter().skip(1) {
         let part = raw_part.trim();
         let Some((key, raw_val)) = part.split_once('=') else {
             continue;
@@ -357,6 +391,33 @@ pub fn parse_content_disposition(header_value: &str) -> Option<String> {
     }
 
     ext_filename.or(legacy_filename)
+}
+
+/// Splits `Content-Disposition` parameters on `;`, ignoring semicolons inside quoted strings.
+fn split_content_disposition_params(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ';' {
+            parts.push(&input[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&input[start..]);
+    parts
 }
 
 fn strip_quotes(input: &str) -> &str {
@@ -408,7 +469,39 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-/// Removes directory components and unsafe control characters from a proposed filename.
+const MAX_FILENAME_BYTES: usize = 255;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn cap_filename_bytes(name: &str) -> String {
+    if name.len() <= MAX_FILENAME_BYTES {
+        return name.to_string();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 {
+            let max_stem = MAX_FILENAME_BYTES - 1 - ext.len();
+            let cut_stem = truncate_utf8_bytes(stem, max_stem).trim_end();
+            if !cut_stem.is_empty() {
+                return format!("{cut_stem}.{ext}");
+            }
+        }
+    }
+    truncate_utf8_bytes(name, MAX_FILENAME_BYTES)
+        .trim_end()
+        .to_string()
+}
+
+/// Removes directory components, unsafe control characters, leading dots, and enforces
+/// the 255-byte Linux `NAME_MAX` limit on a proposed filename.
 pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
     let candidate = raw
         .rsplit(['/', '\\'])
@@ -421,9 +514,17 @@ pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
         .filter(|c| !c.is_control() && *c != '\0')
         .collect();
 
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
+    if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.to_string())
+
+    let capped = cap_filename_bytes(trimmed);
+    if capped.is_empty() {
+        return None;
+    }
+    Some(capped)
 }

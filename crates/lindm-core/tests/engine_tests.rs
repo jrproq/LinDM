@@ -1,14 +1,16 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
-    LAST_MODIFIED, RANGE,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE,
+    ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, REFERER,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -16,7 +18,7 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use lindm_core::{
-    build_http_client, probe_url, CheckpointStore, DownloadEngine, DownloadOutcome,
+    build_http_client, probe_url, CheckpointStore, CoreError, DownloadEngine, DownloadOutcome,
     DownloadTaskSpec, PersistedStatus, ProbeOptions, Settings, SpawnMode, BYTES_PER_KB,
 };
 use sha2::{Digest, Sha256};
@@ -646,4 +648,631 @@ async fn dynamic_work_stealing_splits_slow_segment_and_matches_sha256() {
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
 
     let _ = shutdown.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_headers() {
+    #[derive(Default)]
+    struct SeenHeaders {
+        cookies: Vec<String>,
+        referers: Vec<String>,
+        authorizations: Vec<String>,
+    }
+
+    let payload = generate_deterministic_payload(1024 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+
+    let origin_seen = Arc::new(Mutex::new(SeenHeaders::default()));
+    let cdn_seen = Arc::new(Mutex::new(SeenHeaders::default()));
+
+    // Spawn CDN server on its own port (distinct origin).
+    let cdn_payload = payload.clone();
+    let cdn_seen_clone = cdn_seen.clone();
+    let cdn_head_seen = cdn_seen.clone();
+    let cdn_head_len = payload.len();
+    let cdn_app = Router::new().route(
+        "/cdn.bin",
+        get(move |req_headers: HeaderMap| {
+            let cdn_payload = cdn_payload.clone();
+            let cdn_seen_clone = cdn_seen_clone.clone();
+            async move {
+                {
+                    let mut guard = cdn_seen_clone
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for v in req_headers.get_all(COOKIE) {
+                        if let Ok(s) = v.to_str() {
+                            guard.cookies.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(AUTHORIZATION) {
+                        if let Ok(s) = v.to_str() {
+                            guard.authorizations.push(s.to_string());
+                        }
+                    }
+                }
+                let total = cdn_payload.len();
+                if let Some(raw_range) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some((start, end)) = parse_single_range(raw_range, total) {
+                        let slice = cdn_payload.slice(start..=end);
+                        let mut resp = Response::new(Body::from(slice.clone()));
+                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        let headers = resp.headers_mut();
+                        insert_header(headers, CONTENT_LENGTH, &slice.len().to_string());
+                        insert_header(
+                            headers,
+                            CONTENT_RANGE,
+                            &format!("bytes {start}-{end}/{total}"),
+                        );
+                        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                        headers.insert(ETAG, HeaderValue::from_static("\"cdn-v1\""));
+                        return resp;
+                    }
+                }
+                let mut resp = Response::new(Body::from(cdn_payload));
+                *resp.status_mut() = StatusCode::OK;
+                insert_header(resp.headers_mut(), CONTENT_LENGTH, &total.to_string());
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                resp.headers_mut()
+                    .insert(ETAG, HeaderValue::from_static("\"cdn-v1\""));
+                resp
+            }
+        })
+        .head(move |req_headers: HeaderMap| {
+            let cdn_head_seen = cdn_head_seen.clone();
+            async move {
+                {
+                    let mut guard = cdn_head_seen
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for v in req_headers.get_all(COOKIE) {
+                        if let Ok(s) = v.to_str() {
+                            guard.cookies.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(AUTHORIZATION) {
+                        if let Ok(s) = v.to_str() {
+                            guard.authorizations.push(s.to_string());
+                        }
+                    }
+                }
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                insert_header(resp.headers_mut(), CONTENT_LENGTH, &cdn_head_len.to_string());
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                resp.headers_mut()
+                    .insert(ETAG, HeaderValue::from_static("\"cdn-v1\""));
+                resp
+            }
+        }),
+    );
+
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let (cdn_stop_tx, cdn_stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(cdn_listener, cdn_app)
+            .with_graceful_shutdown(async move {
+                let _ = cdn_stop_rx.await;
+            })
+            .await;
+    });
+
+    // Spawn Origin server on a different port that redirects to CDN server.
+    let redirect_target = format!("http://{cdn_addr}/cdn.bin");
+    let origin_seen_head = origin_seen.clone();
+    let target_head = redirect_target.clone();
+    let origin_app = Router::new().route(
+        "/redirect.bin",
+        get(move || {
+            let redirect_target = redirect_target.clone();
+            async move {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::FOUND;
+                insert_header(resp.headers_mut(), LOCATION, &redirect_target);
+                resp
+            }
+        })
+        .head(move |req_headers: HeaderMap| {
+            let origin_seen_head = origin_seen_head.clone();
+            let target_head = target_head.clone();
+            async move {
+                {
+                    let mut guard = origin_seen_head
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for v in req_headers.get_all(COOKIE) {
+                        if let Ok(s) = v.to_str() {
+                            guard.cookies.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(REFERER) {
+                        if let Ok(s) = v.to_str() {
+                            guard.referers.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(AUTHORIZATION) {
+                        if let Ok(s) = v.to_str() {
+                            guard.authorizations.push(s.to_string());
+                        }
+                    }
+                }
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::FOUND;
+                insert_header(resp.headers_mut(), LOCATION, &target_head);
+                resp
+            }
+        }),
+    );
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let (origin_stop_tx, origin_stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(origin_listener, origin_app)
+            .with_graceful_shutdown(async move {
+                let _ = origin_stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 4, 0);
+    let db_path = temp.path().join("redirect.sqlite");
+    let engine = DownloadEngine::new(settings.clone(), &db_path).unwrap();
+
+    let mut headers = BTreeMap::new();
+    headers.insert("Cookie".to_string(), "dup=should_be_stripped".to_string());
+    headers.insert(
+        "Referer".to_string(),
+        "https://dup.example/should_be_stripped".to_string(),
+    );
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer origin-secret".to_string(),
+    );
+
+    let outcome = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{origin_addr}/redirect.bin"),
+            cookies: Some("session=real_cookie".to_string()),
+            referer: Some("https://real.example/page".to_string()),
+            headers,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+
+    // Temp dir must be created with 0700 permissions.
+    let temp_mode = std::fs::metadata(&settings.general.temp_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(temp_mode, 0o700);
+
+    // Origin server must see exact non-duplicated Cookie, Referer, and Authorization.
+    {
+        let origin = origin_seen.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(origin.cookies, vec!["session=real_cookie".to_string()]);
+        assert_eq!(origin.referers, vec!["https://real.example/page".to_string()]);
+        assert_eq!(
+            origin.authorizations,
+            vec!["Bearer origin-secret".to_string()]
+        );
+    }
+
+    // Cross-origin CDN server must NEVER receive Cookie or Authorization.
+    {
+        let cdn = cdn_seen.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            cdn.cookies.is_empty(),
+            "cross-origin redirect leaked Cookie: {:?}",
+            cdn.cookies
+        );
+        assert!(
+            cdn.authorizations.is_empty(),
+            "cross-origin redirect leaked Authorization: {:?}",
+            cdn.authorizations
+        );
+    }
+
+    let _ = origin_stop_tx.send(());
+    let _ = cdn_stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
+    let payload = generate_deterministic_payload(512 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 2, 0);
+    let db_path = temp.path().join("collisions.sqlite");
+    let engine = DownloadEngine::new(settings.clone(), &db_path).unwrap();
+
+    // 1. Pre-create "report.bin" on disk.
+    std::fs::create_dir_all(&settings.general.download_dir).unwrap();
+    let existing_disk = settings.general.download_dir.join("report.bin");
+    std::fs::write(&existing_disk, b"existing-disk-file").unwrap();
+
+    // 2. Start a throttled download for "report.bin" and pause it so SQLite reserves "report (1).bin".
+    let slow_settings = make_settings(&temp, 2, 128);
+    let slow_engine = DownloadEngine::new(slow_settings, &db_path).unwrap();
+    let (handle1, join1) = slow_engine
+        .start_download(DownloadTaskSpec {
+            url: format!("http://{addr}/payload.bin"),
+            filename: Some("report.bin".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    handle1.pause();
+    let _ = join1.await.unwrap().unwrap();
+
+    let paused_rec = engine
+        .store()
+        .load_download(handle1.download_id())
+        .unwrap();
+    assert_eq!(paused_rec.filename, "report (1).bin");
+    assert_eq!(
+        paused_rec.dest_path,
+        settings.general.download_dir.join("report (1).bin")
+    );
+    // Verify .part file permissions are 0600.
+    let part_mode = std::fs::metadata(&paused_rec.part_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(part_mode, 0o600);
+
+    // 3. Start another download for "report.bin": must skip disk "report.bin" AND SQLite-reserved "report (1).bin".
+    let outcome2 = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/payload.bin"),
+            filename: Some("report.bin".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let completed2 = match outcome2 {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert_eq!(
+        completed2.final_path,
+        settings.general.download_dir.join("report (2).bin")
+    );
+    assert_eq!(sha256_file(&completed2.final_path).unwrap(), expected_sha);
+
+    // 4. Simulate an external file appearing at "report (1).bin" BEFORE download #1 finalizes!
+    let external_path = settings.general.download_dir.join("report (1).bin");
+    std::fs::write(&external_path, b"external-created-while-paused").unwrap();
+
+    let resumed = engine.resume(handle1.download_id()).await.unwrap();
+    let completed1 = match resumed {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion on resume, got paused: {p:?}"),
+    };
+    // External files must NEVER be overwritten.
+    assert_eq!(std::fs::read(&existing_disk).unwrap(), b"existing-disk-file");
+    assert_eq!(
+        std::fs::read(&external_path).unwrap(),
+        b"external-created-while-paused"
+    );
+    assert_ne!(completed1.final_path, external_path);
+    assert_eq!(sha256_file(&completed1.final_path).unwrap(), expected_sha);
+
+    let updated_rec = engine
+        .store()
+        .load_download(handle1.download_id())
+        .unwrap();
+    assert_eq!(updated_rec.dest_path, completed1.final_path);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn content_range_mismatch_rejected_and_aborts_sibling_workers_fast() {
+    let total_size: usize = 2 * 1024 * 1024;
+    let app = Router::new().route(
+        "/bad-range.bin",
+        get(move |req_headers: HeaderMap| async move {
+            if let Some(raw_range) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+                if let Some((start, end)) = parse_single_range(raw_range, total_size) {
+                    if start == 0 {
+                        // First worker gets a mismatched Content-Range start (123 != 0).
+                        let mut resp = Response::new(Body::from(vec![0u8; end - start + 1]));
+                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        insert_header(
+                            resp.headers_mut(),
+                            CONTENT_RANGE,
+                            &format!("bytes 123-{end}/{total_size}"),
+                        );
+                        resp.headers_mut()
+                            .insert(ETAG, HeaderValue::from_static("\"bad-range-v1\""));
+                        return resp;
+                    }
+                    // Sibling workers stall for 10 seconds unless aborted immediately by abort_tx.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+        .head(move || async move {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::OK;
+            insert_header(resp.headers_mut(), CONTENT_LENGTH, &total_size.to_string());
+            resp.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            resp.headers_mut()
+                .insert(ETAG, HeaderValue::from_static("\"bad-range-v1\""));
+            resp
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 4, 0);
+    let db_path = temp.path().join("bad_range.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let started = Instant::now();
+    let res = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/bad-range.bin"),
+            ..Default::default()
+        })
+        .await;
+    let elapsed = started.elapsed();
+
+    match res {
+        Err(CoreError::InvalidState(msg)) => {
+            assert!(
+                msg.contains("Content-Range"),
+                "expected Content-Range error, got: {msg}"
+            );
+        }
+        other => panic!("expected InvalidState Content-Range error, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected sibling workers to abort immediately, took {elapsed:?}"
+    );
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_redirect() {
+    #[derive(Clone)]
+    struct MutatingState {
+        payload: Bytes,
+        drop_etag: Arc<AtomicBool>,
+        change_lm: Arc<AtomicBool>,
+        disable_ranges: Arc<AtomicBool>,
+        use_v2_redirect: Arc<AtomicBool>,
+    }
+
+    let payload = generate_deterministic_payload(1024 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let state = MutatingState {
+        payload: payload.clone(),
+        drop_etag: Arc::new(AtomicBool::new(false)),
+        change_lm: Arc::new(AtomicBool::new(false)),
+        disable_ranges: Arc::new(AtomicBool::new(false)),
+        use_v2_redirect: Arc::new(AtomicBool::new(false)),
+    };
+
+    let serve_blob = |st: MutatingState, req_headers: HeaderMap, is_head: bool| {
+        let total = st.payload.len();
+        let ranges_ok = !st.disable_ranges.load(Ordering::SeqCst);
+        let etag_val = if st.drop_etag.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some("\"stable-etag\"")
+        };
+        let lm_val = if st.change_lm.load(Ordering::SeqCst) {
+            "Thu, 22 Oct 2015 07:28:00 GMT"
+        } else {
+            TEST_LAST_MODIFIED
+        };
+
+        let mut resp = if is_head {
+            Response::new(Body::empty())
+        } else if ranges_ok {
+            if let Some(raw_range) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+                if let Some((start, end)) = parse_single_range(raw_range, total) {
+                    let slice = st.payload.slice(start..=end);
+                    let mut r = Response::new(Body::from(slice.clone()));
+                    *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    insert_header(r.headers_mut(), CONTENT_LENGTH, &slice.len().to_string());
+                    insert_header(
+                        r.headers_mut(),
+                        CONTENT_RANGE,
+                        &format!("bytes {start}-{end}/{total}"),
+                    );
+                    if let Some(et) = etag_val {
+                        r.headers_mut().insert(ETAG, HeaderValue::from_static(et));
+                    }
+                    r.headers_mut()
+                        .insert(LAST_MODIFIED, HeaderValue::from_static(lm_val));
+                    r.headers_mut()
+                        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    return r;
+                }
+            }
+            Response::new(Body::from(st.payload.clone()))
+        } else {
+            Response::new(Body::from(st.payload.clone()))
+        };
+
+        *resp.status_mut() = StatusCode::OK;
+        insert_header(resp.headers_mut(), CONTENT_LENGTH, &total.to_string());
+        if ranges_ok {
+            resp.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        } else {
+            resp.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+        }
+        if let Some(et) = etag_val {
+            resp.headers_mut()
+                .insert(ETAG, HeaderValue::from_static(et));
+        }
+        resp.headers_mut()
+            .insert(LAST_MODIFIED, HeaderValue::from_static(lm_val));
+        resp
+    };
+
+    let app = Router::new()
+        .route(
+            "/entry",
+            get(|State(st): State<MutatingState>| async move {
+                let loc = if st.use_v2_redirect.load(Ordering::SeqCst) {
+                    "/blob-v2"
+                } else {
+                    "/blob-v1"
+                };
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::FOUND;
+                resp.headers_mut()
+                    .insert(LOCATION, HeaderValue::from_static(loc));
+                resp
+            })
+            .head(|State(st): State<MutatingState>| async move {
+                let loc = if st.use_v2_redirect.load(Ordering::SeqCst) {
+                    "/blob-v2"
+                } else {
+                    "/blob-v1"
+                };
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::FOUND;
+                resp.headers_mut()
+                    .insert(LOCATION, HeaderValue::from_static(loc));
+                resp
+            }),
+        )
+        .route(
+            "/blob-v1",
+            get(move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                if st.use_v2_redirect.load(Ordering::SeqCst) {
+                    return StatusCode::GONE.into_response();
+                }
+                serve_blob(st, h, false)
+            })
+            .head(move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                if st.use_v2_redirect.load(Ordering::SeqCst) {
+                    return StatusCode::GONE.into_response();
+                }
+                serve_blob(st, h, true)
+            }),
+        )
+        .route(
+            "/blob-v2",
+            get(move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                serve_blob(st, h, false)
+            })
+            .head(move |State(st): State<MutatingState>, h: HeaderMap| async move {
+                serve_blob(st, h, true)
+            }),
+        )
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let slow_settings = make_settings(&temp, 2, 128);
+    let db_path = temp.path().join("resume_validate.sqlite");
+    let slow_engine = DownloadEngine::new(slow_settings, &db_path).unwrap();
+
+    let (handle, join) = slow_engine
+        .start_download(DownloadTaskSpec {
+            url: format!("http://{addr}/entry"),
+            filename: Some("validated.bin".to_string()),
+            cookies: Some("auth=persist_me".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    handle.pause();
+    let _ = join.await.unwrap().unwrap();
+    let id = handle.download_id().to_string();
+
+    let fast_engine = DownloadEngine::new(make_settings(&temp, 2, 0), &db_path).unwrap();
+
+    // 1. Disappearing ETag must fail validation.
+    state.drop_etag.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fast_engine.resume(&id).await,
+        Err(CoreError::ValidatorMismatch { .. })
+    ));
+    state.drop_etag.store(false, Ordering::SeqCst);
+
+    // 2. Changed Last-Modified (even with identical ETag) must fail validation.
+    state.change_lm.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fast_engine.resume(&id).await,
+        Err(CoreError::ValidatorMismatch { .. })
+    ));
+    state.change_lm.store(false, Ordering::SeqCst);
+
+    // 3. Disappearing Accept-Ranges must fail validation.
+    state.disable_ranges.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fast_engine.resume(&id).await,
+        Err(CoreError::ValidatorMismatch { .. })
+    ));
+    state.disable_ranges.store(false, Ordering::SeqCst);
+
+    // 4. Expire /blob-v1 (410 Gone) and redirect /entry -> /blob-v2: resume re-probes record.url,
+    // refreshes record.final_url, and completes cleanly!
+    state.use_v2_redirect.store(true, Ordering::SeqCst);
+    let outcome = fast_engine.resume(&id).await.unwrap();
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+
+    // Cookies must be cleared on completion, and list_downloads returns the updated record.
+    let listed = fast_engine.store().list_downloads().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, PersistedStatus::Completed);
+    assert!(listed[0].final_url.ends_with("/blob-v2"));
+    assert!(
+        listed[0].cookies.is_none(),
+        "cookies must be cleared upon completion"
+    );
+
+    let _ = stop_tx.send(());
 }

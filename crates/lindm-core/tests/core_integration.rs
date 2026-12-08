@@ -1,44 +1,7 @@
 use lindm_core::{
-    build_http_client, decode_command, decode_response, encode_command, encode_response,
-    parse_content_disposition, validate_download_url, CoreError, DaemonCommand, DaemonResponse,
-    DownloadConfig, DownloadRequest, DownloadStatus, ProxyAuth, ProxyMode, Settings, SpawnMode,
-    TlsBackend, PROTOCOL_VERSION,
+    build_http_client, parse_content_disposition, validate_download_url, CoreError, ProxyAuth,
+    ProxyMode, Settings, SpawnMode, TlsBackend,
 };
-
-#[test]
-fn default_config_uses_rustls_and_is_valid() -> Result<(), CoreError> {
-    let cfg = DownloadConfig::default();
-    assert_eq!(cfg.tls_backend, TlsBackend::Rustls);
-    cfg.validate()?;
-    Ok(())
-}
-
-#[test]
-fn invalid_config_values_are_rejected() {
-    let zero_concurrency = DownloadConfig {
-        max_concurrent_downloads: 0,
-        ..DownloadConfig::default()
-    };
-    assert!(matches!(
-        zero_concurrency.validate(),
-        Err(CoreError::InvalidConfig {
-            field: "max_concurrent_downloads",
-            ..
-        })
-    ));
-
-    let too_many_segments = DownloadConfig {
-        segments_per_download: 64,
-        ..DownloadConfig::default()
-    };
-    assert!(matches!(
-        too_many_segments.validate(),
-        Err(CoreError::InvalidConfig {
-            field: "segments_per_download",
-            ..
-        })
-    ));
-}
 
 #[test]
 fn url_validation_accepts_http_and_https_only() {
@@ -52,38 +15,17 @@ fn url_validation_accepts_http_and_https_only() {
 }
 
 #[test]
-fn protocol_command_and_response_roundtrip() -> Result<(), CoreError> {
-    let command = DaemonCommand::Enqueue(DownloadRequest {
-        url: "https://example.org/archive.tar.zst".to_string(),
-        filename: Some("archive.tar.zst".to_string()),
-        referer: Some("https://example.org/downloads".to_string()),
-    });
-
-    let encoded_cmd = encode_command(&command)?;
-    let decoded_cmd = decode_command(&encoded_cmd)?;
-    assert_eq!(decoded_cmd, command);
-
-    let response = DaemonResponse::Status {
-        id: "dl-1".to_string(),
-        status: DownloadStatus::Queued,
-    };
-    let encoded_resp = encode_response(&response)?;
-    let decoded_resp = decode_response(&encoded_resp)?;
-    assert_eq!(decoded_resp, response);
-
-    let pong = DaemonResponse::Pong {
-        version: PROTOCOL_VERSION,
-    };
-    assert_eq!(decode_response(&encode_response(&pong)?)?, pong);
-    Ok(())
-}
-
-#[test]
 fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     let mut settings = Settings::default();
+    assert_eq!(settings.tls_backend, TlsBackend::Rustls);
     assert_eq!(settings.general.max_connections, 8);
     assert_eq!(settings.general.spawn_mode, SpawnMode::AllAtOnce);
     assert_eq!(settings.general.bandwidth_limit_kbps, 0);
+    assert!(
+        settings.general.temp_dir.ends_with("lindm/parts"),
+        "expected default temp_dir to end with lindm/parts, got {}",
+        settings.general.temp_dir.display()
+    );
     settings.validate()?;
 
     // Proxy validation and SOCKS5 client construction
@@ -154,6 +96,24 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         parse_content_disposition("attachment; filename=\"../../etc/passwd\"").as_deref(),
         Some("passwd")
     );
+    assert_eq!(
+        parse_content_disposition("attachment; filename=\"report;2026;final.pdf\"; size=42")
+            .as_deref(),
+        Some("report;2026;final.pdf")
+    );
+    assert_eq!(
+        parse_content_disposition("attachment; filename=\".bashrc\"").as_deref(),
+        Some("bashrc")
+    );
+    assert_eq!(parse_content_disposition("attachment; filename=\"...\""), None);
+
+    let long_utf8 = format!("attachment; filename=\"{}.iso\"", "é".repeat(200));
+    let capped = parse_content_disposition(&long_utf8);
+    assert!(capped.is_some());
+    if let Some(name) = capped {
+        assert!(name.len() <= 255, "filename exceeded 255 bytes: {}", name.len());
+        assert!(name.ends_with(".iso"));
+    }
 
     Ok(())
 }

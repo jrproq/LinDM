@@ -28,47 +28,6 @@ pub enum TlsBackend {
     Rustls,
 }
 
-/// Core download engine configuration shared by the daemon and UI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DownloadConfig {
-    pub max_concurrent_downloads: usize,
-    pub segments_per_download: u8,
-    pub tls_backend: TlsBackend,
-}
-
-impl Default for DownloadConfig {
-    fn default() -> Self {
-        Self {
-            max_concurrent_downloads: 4,
-            segments_per_download: DEFAULT_MAX_CONNECTIONS,
-            tls_backend: TlsBackend::Rustls,
-        }
-    }
-}
-
-impl DownloadConfig {
-    /// Validates configuration invariants before initializing runtime components.
-    pub fn validate(&self) -> Result<(), CoreError> {
-        if self.max_concurrent_downloads == 0 {
-            return Err(CoreError::InvalidConfig {
-                field: "max_concurrent_downloads",
-                reason: "must be at least 1".to_string(),
-            });
-        }
-
-        if self.segments_per_download < MIN_CONNECTIONS
-            || self.segments_per_download > MAX_CONNECTIONS
-        {
-            return Err(CoreError::InvalidConfig {
-                field: "segments_per_download",
-                reason: format!("must be between {MIN_CONNECTIONS} and {MAX_CONNECTIONS}"),
-            });
-        }
-
-        Ok(())
-    }
-}
-
 /// Worker connection spawn strategy for multi-connection downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +66,7 @@ impl Default for GeneralSettings {
             force_default_ua: false,
             download_dir: default_download_dir(),
             create_category_folders: false,
-            temp_dir: std::env::temp_dir().join("lindm"),
+            temp_dir: default_temp_dir(),
             preserve_server_mtime: true,
             show_completion_dialog: true,
             autostart: false,
@@ -354,16 +313,6 @@ impl Settings {
     }
 }
 
-impl From<&Settings> for DownloadConfig {
-    fn from(settings: &Settings) -> Self {
-        Self {
-            max_concurrent_downloads: 4,
-            segments_per_download: settings.general.max_connections,
-            tls_backend: settings.tls_backend,
-        }
-    }
-}
-
 fn default_download_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
@@ -372,6 +321,25 @@ fn default_download_dir() -> PathBuf {
         }
     }
     PathBuf::from("Downloads")
+}
+
+fn default_temp_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("lindm").join("parts");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".cache")
+                .join("lindm")
+                .join("parts");
+        }
+    }
+    std::env::temp_dir().join("lindm").join("parts")
 }
 
 fn normalize_domain(domain: &str) -> String {

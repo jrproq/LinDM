@@ -33,6 +33,7 @@ release-assets/
 # AI agents & local rules
 .antigravity/
 .agents/
+.agent/
 .claude/
 .cursor/
 .gemini/
@@ -42,6 +43,7 @@ CLAUDE.md
 GEMINI.md
 anti-slop/
 .antislop-pixel/
+skills-lock.json
 
 # Reference binaries / installers
 NeatDM*

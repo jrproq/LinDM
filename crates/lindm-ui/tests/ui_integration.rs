@@ -1,56 +1,15 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use lindm_core::{
-    DaemonResponse, DownloadConfig, DownloadStatus, PersistedStatus, ProxyAuth, ProxyMode,
-    SegmentSnapshot, Settings, SpawnMode, PROTOCOL_VERSION,
-};
+use lindm_core::{PersistedStatus, ProxyAuth, ProxyMode, SegmentSnapshot, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
 use lindm_ui::{
     format_bytes, format_eta, format_speed, format_status_label, segment_fraction, DaemonClient,
-    DaemonEndpoint, DownloadItem, DownloadTableModel, ProgressFrame, UiAppState, UiError,
+    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, PairingQueue, PairingRequest,
+    ProgressFrame,
 };
 use tempfile::TempDir;
-
-#[test]
-fn ui_state_tracks_daemon_responses() -> anyhow::Result<()> {
-    let mut ui = UiAppState::new(DownloadConfig::default())?;
-    assert_eq!(ui.connected_protocol_version(), None);
-    assert!(ui.rows().is_empty());
-
-    ui.apply_response(DaemonResponse::Pong {
-        version: PROTOCOL_VERSION,
-    })?;
-    assert_eq!(ui.connected_protocol_version(), Some(PROTOCOL_VERSION));
-
-    ui.apply_response(DaemonResponse::Accepted {
-        id: "dl-1".to_string(),
-    })?;
-    assert_eq!(ui.rows().len(), 1);
-    assert_eq!(ui.rows()[0].status, DownloadStatus::Queued);
-
-    ui.apply_response(DaemonResponse::Status {
-        id: "dl-1".to_string(),
-        status: DownloadStatus::Downloading,
-    })?;
-    assert_eq!(ui.rows()[0].status, DownloadStatus::Downloading);
-
-    let err = ui.apply_response(DaemonResponse::Error {
-        message: "disk full".to_string(),
-    });
-    assert!(matches!(err, Err(UiError::Daemon(msg)) if msg == "disk full"));
-
-    Ok(())
-}
-
-#[test]
-fn ui_rejects_invalid_config() {
-    let invalid = DownloadConfig {
-        segments_per_download: 0,
-        ..DownloadConfig::default()
-    };
-    assert!(UiAppState::new(invalid).is_err());
-}
 
 #[test]
 fn table_model_tracks_segments_completion_and_cancel() {
@@ -65,6 +24,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         status: PersistedStatus::Completed,
         downloaded_bytes: 1024,
         total_bytes: Some(1024),
+        speed_bps: 0,
         active_workers: 0,
         segments: vec![],
     };
@@ -77,6 +37,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         status: PersistedStatus::Downloading,
         downloaded_bytes: 0,
         total_bytes: Some(2000),
+        speed_bps: 1234,
         active_workers: 2,
         segments: vec![
             SegmentSnapshot {
@@ -100,6 +61,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
     let initial_completed = model.sync_downloads(vec![already_done, active]);
     assert!(initial_completed.is_empty());
     assert_eq!(model.active_count(), 1);
+    assert_eq!(model.get("dl-2").map(|v| v.speed_bps), Some(1234));
 
     // Mid-transfer progress updates speed, ETA, and per-segment ranges.
     let (needs_refresh, completed) = model.apply_progress(&ProgressFrame {
@@ -268,5 +230,136 @@ async fn ui_binary_check_connects_to_running_daemon() -> anyhow::Result<()> {
     );
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("lindm-ui connected to lindm-daemon"));
+    Ok(())
+}
+
+#[test]
+fn pairing_queue_preserves_fifo_order_and_skips_expired() {
+    let mut queue = PairingQueue::default();
+    let t0 = Instant::now();
+    let ttl = Duration::from_secs(120);
+
+    let req_a = PairingRequest {
+        request_id: "req-a".to_string(),
+        code: "111111".to_string(),
+        client_name: "Chrome Extension".to_string(),
+    };
+    let req_b = PairingRequest {
+        request_id: "req-b".to_string(),
+        code: "222222".to_string(),
+        client_name: "Firefox Extension".to_string(),
+    };
+    let req_c = PairingRequest {
+        request_id: "req-c".to_string(),
+        code: "333333".to_string(),
+        client_name: "Brave Extension".to_string(),
+    };
+
+    // First request becomes active immediately; subsequent requests queue without overwriting.
+    assert_eq!(queue.enqueue(req_a, t0).map(|r| r.request_id).as_deref(), Some("req-a"));
+    assert!(queue.enqueue(req_b, t0 + Duration::from_secs(1)).is_none());
+    assert!(queue.enqueue(req_c, t0 + Duration::from_secs(50)).is_none());
+    assert_eq!(queue.active_id(), Some("req-a"));
+    assert_eq!(queue.queued_len(), 2);
+
+    // Stale expiry for a non-active ID is ignored.
+    assert!(queue.expire_active_and_next("req-b", t0 + Duration::from_secs(10), ttl).is_none());
+    assert_eq!(queue.active_id(), Some("req-a"));
+
+    // Finishing active req-a at t=125s skips already-expired req-b (t=1s) and promotes req-c (t=50s).
+    let next = queue.finish_active_and_next(t0 + Duration::from_secs(125), ttl);
+    let Some((promoted, remaining)) = next else {
+        panic!("expected req-c to be promoted");
+    };
+    assert_eq!(promoted.request_id, "req-c");
+    assert_eq!(remaining, Duration::from_secs(45));
+    assert_eq!(queue.active_id(), Some("req-c"));
+    assert_eq!(queue.queued_len(), 0);
+
+    // Expiring req-c leaves no active pairing.
+    let after_expire = queue.expire_active_and_next("req-c", t0 + Duration::from_secs(180), ttl);
+    assert_eq!(after_expire, Some(None));
+    assert_eq!(queue.active_id(), None);
+}
+
+#[tokio::test]
+async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let daemon1 = start_server(ServerConfig {
+        port: 0,
+        config_dir: dir.path().to_path_buf(),
+        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
+        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        initial_settings: None,
+    })
+    .await?;
+
+    let port = daemon1.addr.port();
+    let token1 = daemon1.token.clone();
+    let token_path = daemon1.token_path.clone();
+
+    let endpoint = DaemonEndpoint {
+        port,
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+    let client1 = DaemonClient::connect_or_spawn(endpoint).await?;
+    assert_eq!(client1.token(), token1);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let loop_task = tokio::spawn(async move {
+        client1.run_events_loop(tx).await;
+    });
+
+    // Wait for initial WS connection.
+    let connected = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, DaemonEvent::Connected) {
+                return true;
+            }
+        }
+        false
+    })
+    .await?;
+    assert!(connected, "expected initial Connected event");
+
+    // Shut down daemon1, rotate auth.token, and restart daemon2 on the same port.
+    daemon1.shutdown().await?;
+    std::fs::remove_file(&token_path)?;
+    let daemon2 = start_server(ServerConfig {
+        port,
+        config_dir: dir.path().to_path_buf(),
+        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
+        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        initial_settings: None,
+    })
+    .await?;
+    let token2 = daemon2.token.clone();
+    assert_ne!(token1, token2, "expected rotated daemon token");
+
+    let mut refreshed_token = None;
+    let mut reconnected_ws = false;
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DaemonEvent::ClientUpdated(new_client) => {
+                    refreshed_token = Some(new_client.token().to_string());
+                }
+                DaemonEvent::Connected if refreshed_token.is_some() => {
+                    reconnected_ws = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    drop(rx);
+    loop_task.abort();
+    daemon2.shutdown().await?;
+
+    assert_eq!(refreshed_token.as_deref(), Some(token2.as_str()));
+    assert!(reconnected_ws, "expected WS reconnect after token rotation");
     Ok(())
 }

@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import {
   BackgroundDependencies,
   CONTEXT_MENU_ID,
+  CookieStoreInfo,
   handleContextMenuClick,
   handleDownloadCreated,
   handleExtensionMessage,
@@ -13,7 +14,9 @@ import {
   handlePollPairing,
   handleStartPairing,
   handleTabCleared,
+  PAIRING_POLL_ALARM,
   PopupStateSnapshot,
+  resumePendingPairingIfPresent,
 } from "../src/background.js";
 import type { BrowserCookie, FetchLike } from "../src/messaging.js";
 import {
@@ -71,19 +74,41 @@ class InMemoryStorageArea implements StorageAreaLike {
 
 interface MockRuntime {
   deps: BackgroundDependencies;
+  pausedIds: number[];
+  resumedIds: number[];
   cancelledIds: number[];
   erasedIds: number[];
+  cookieQueries: Array<{ url: string; storeId?: string }>;
+  createdAlarms: Array<{ name: string; delayInMinutes: number }>;
+  clearedAlarms: string[];
   badges: Array<{ tabId: number; count: number }>;
   requests: Array<{ url: string; init?: RequestInit }>;
+}
+
+interface MockCookieOptions {
+  byUrl?: Record<string, BrowserCookie[]>;
+  byStore?: Record<string, Record<string, BrowserCookie[]>>;
+  stores?: CookieStoreInfo[];
 }
 
 function createMockRuntime(
   storage: ExtensionStorageBackend,
   handler: FetchLike,
-  cookiesByUrl: Record<string, BrowserCookie[]> = {}
+  cookiesInput: Record<string, BrowserCookie[]> | MockCookieOptions = {}
 ): MockRuntime {
+  const isOptions =
+    "byUrl" in cookiesInput || "byStore" in cookiesInput || "stores" in cookiesInput;
+  const cookieOpts: MockCookieOptions = isOptions
+    ? (cookiesInput as MockCookieOptions)
+    : { byUrl: cookiesInput as Record<string, BrowserCookie[]> };
+
+  const pausedIds: number[] = [];
+  const resumedIds: number[] = [];
   const cancelledIds: number[] = [];
   const erasedIds: number[] = [];
+  const cookieQueries: Array<{ url: string; storeId?: string }> = [];
+  const createdAlarms: Array<{ name: string; delayInMinutes: number }> = [];
+  const clearedAlarms: string[] = [];
   const badges: Array<{ tabId: number; count: number }> = [];
   const requests: Array<{ url: string; init?: RequestInit }> = [];
 
@@ -94,11 +119,28 @@ function createMockRuntime(
       return handler(input, init);
     },
     cookies: {
-      async getAll(url) {
-        return cookiesByUrl[url] ?? [];
+      async getAll(url, storeId) {
+        cookieQueries.push(storeId !== undefined ? { url, storeId } : { url });
+        if (storeId !== undefined && cookieOpts.byStore?.[storeId]) {
+          return cookieOpts.byStore[storeId]?.[url] ?? [];
+        }
+        return cookieOpts.byUrl?.[url] ?? [];
       },
+      ...(cookieOpts.stores !== undefined
+        ? {
+            async getAllCookieStores() {
+              return cookieOpts.stores ?? [];
+            },
+          }
+        : {}),
     },
     downloads: {
+      async pause(id) {
+        pausedIds.push(id);
+      },
+      async resume(id) {
+        resumedIds.push(id);
+      },
       async cancel(id) {
         cancelledIds.push(id);
       },
@@ -116,11 +158,30 @@ function createMockRuntime(
         return 7;
       },
     },
+    alarms: {
+      create(name, delayInMinutes) {
+        createdAlarms.push({ name, delayInMinutes });
+      },
+      clear(name) {
+        clearedAlarms.push(name);
+      },
+    },
     userAgent: "LinDM-Test-Browser/1.0",
     now: () => new Date("2026-12-08T00:00:00.000Z"),
   };
 
-  return { deps, cancelledIds, erasedIds, badges, requests };
+  return {
+    deps,
+    pausedIds,
+    resumedIds,
+    cancelledIds,
+    erasedIds,
+    cookieQueries,
+    createdAlarms,
+    clearedAlarms,
+    badges,
+    requests,
+  };
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -176,6 +237,8 @@ describe("MV3 download interception", () => {
 
     assert.equal(outcome.intercepted, true);
     assert.equal(outcome.result.ok, true);
+    assert.deepEqual(rt.pausedIds, [99]);
+    assert.deepEqual(rt.resumedIds, []);
     assert.deepEqual(rt.cancelledIds, [99]);
     assert.deepEqual(rt.erasedIds, [99]);
 
@@ -190,6 +253,9 @@ describe("MV3 download interception", () => {
     assert.equal(parsedBody["cookies"], "sid=abc123; region=eu");
     assert.equal(parsedBody["referer"], "https://releases.example.org/");
     assert.equal(parsedBody["user_agent"], "LinDM-Test-Browser/1.0");
+    const extraHeaders = parsedBody["headers"] as Record<string, string> | undefined;
+    assert.equal(extraHeaders?.["Cookie"], undefined);
+    assert.equal(extraHeaders?.["Referer"], undefined);
 
     // Verify handoff state survives a fresh service worker restart.
     const swRestart = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
@@ -215,6 +281,13 @@ describe("MV3 download interception", () => {
     });
 
     await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "paired-token",
+      extensions: ["zip", "iso"],
+      minSizeBytes: 1024 * 1024,
+    });
     const outcome = await handleDownloadCreated(rt.deps, {
       id: 101,
       url: "https://example.org/archive.zip",
@@ -225,7 +298,194 @@ describe("MV3 download interception", () => {
     if (!outcome.intercepted) {
       assert.equal(outcome.reason, "daemon_offline");
     }
+    assert.deepEqual(rt.pausedIds, []);
     assert.deepEqual(rt.cancelledIds, []);
+  });
+
+  test("skips interception immediately when unpaired (empty authToken)", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const rt = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
+    await handleInstalled(rt.deps);
+
+    const outcome = await handleDownloadCreated(rt.deps, {
+      id: 200,
+      url: "https://example.org/archive.iso",
+      fileSize: 10 * 1024 * 1024,
+    });
+    assert.deepEqual(outcome, { intercepted: false, reason: "unpaired" });
+    assert.equal(rt.requests.length, 0);
+    assert.deepEqual(rt.pausedIds, []);
+    assert.deepEqual(rt.cancelledIds, []);
+    assert.deepEqual(rt.resumedIds, []);
+  });
+
+  test("pauses then resumes browser download without cancelling when daemon returns 401 or 502", async () => {
+    for (const rejectStatus of [401, 502]) {
+      const storage: ExtensionStorageBackend = {
+        local: new InMemoryStorageArea(),
+        session: new InMemoryStorageArea(),
+      };
+      const rt = createMockRuntime(storage, async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.1.0" });
+        }
+        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+          return jsonResponse({ error: `HTTP ${rejectStatus}` }, rejectStatus);
+        }
+        return jsonResponse({ error: "unexpected" }, 500);
+      });
+
+      await handleInstalled(rt.deps);
+      await saveSettings(storage, {
+        enabled: true,
+        daemonPort: DEFAULT_DAEMON_PORT,
+        authToken: "stale-token",
+        extensions: ["iso"],
+        minSizeBytes: 0,
+      });
+
+      const outcome = await handleDownloadCreated(rt.deps, {
+        id: 300 + rejectStatus,
+        url: "https://example.org/file.iso",
+        fileSize: 5 * 1024 * 1024,
+      });
+      assert.equal(outcome.intercepted, true);
+      assert.equal(outcome.result.ok, false);
+      if (!outcome.result.ok) {
+        assert.equal(outcome.result.status, rejectStatus);
+      }
+      assert.deepEqual(rt.pausedIds, [300 + rejectStatus]);
+      assert.deepEqual(rt.resumedIds, [300 + rejectStatus]);
+      assert.deepEqual(rt.cancelledIds, []);
+      assert.deepEqual(rt.erasedIds, []);
+    }
+  });
+
+  test("scopes cookie lookups by storeId for Firefox containers, Private/Incognito, context menu, and media", async () => {
+    const targetUrl = "https://private.example.org/archive.iso";
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const rt = createMockRuntime(
+      storage,
+      async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.1.0" });
+        }
+        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+          postedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          return jsonResponse({ id: "dl-scoped", url: targetUrl, filename: "archive.iso", status: "downloading" }, 201);
+        }
+        return jsonResponse({ error: "not found" }, 404);
+      },
+      {
+        stores: [
+          { id: "firefox-container-2", tabIds: [9], incognito: false },
+          { id: "0", tabIds: [1], incognito: false },
+          { id: "1", tabIds: [2], incognito: true },
+        ],
+        byUrl: {
+          [targetUrl]: [{ name: "regular", value: "must-not-leak" }],
+        },
+        byStore: {
+          "0": { [targetUrl]: [{ name: "regular", value: "default-cookie" }] },
+          "1": { [targetUrl]: [{ name: "priv", value: "incognito-cookie" }] },
+          "firefox-container-2": { [targetUrl]: [{ name: "work", value: "container-cookie" }] },
+        },
+      }
+    );
+
+    await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "paired-token",
+      extensions: ["iso"],
+      minSizeBytes: 0,
+    });
+
+    // 1. Firefox container download uses explicit cookieStoreId.
+    await handleDownloadCreated(rt.deps, {
+      id: 401,
+      url: targetUrl,
+      fileSize: 2 * 1024 * 1024,
+      cookieStoreId: "firefox-container-2",
+    });
+    assert.deepEqual(rt.cookieQueries[0], { url: targetUrl, storeId: "firefox-container-2" });
+    assert.equal(postedBodies[0]?.["cookies"], "work=container-cookie");
+
+    // 2. Incognito download without cookieStoreId resolves incognito store via getAllCookieStores().
+    await handleDownloadCreated(rt.deps, {
+      id: 402,
+      url: targetUrl,
+      fileSize: 2 * 1024 * 1024,
+      incognito: true,
+    });
+    assert.deepEqual(rt.cookieQueries[1], { url: targetUrl, storeId: "1" });
+    assert.equal(postedBodies[1]?.["cookies"], "priv=incognito-cookie");
+
+    // 3. Context menu passes tab.cookieStoreId.
+    await handleContextMenuClick(rt.deps, {
+      menuItemId: CONTEXT_MENU_ID,
+      linkUrl: targetUrl,
+      cookieStoreId: "firefox-container-2",
+    });
+    assert.deepEqual(rt.cookieQueries[2], { url: targetUrl, storeId: "firefox-container-2" });
+    assert.equal(postedBodies[2]?.["cookies"], "work=container-cookie");
+
+    // 4. Media download passes tab cookieStoreId.
+    await handleExtensionMessage(rt.deps, {
+      kind: "download_media",
+      url: targetUrl,
+      cookieStoreId: "1",
+    });
+    assert.deepEqual(rt.cookieQueries[3], { url: targetUrl, storeId: "1" });
+    assert.equal(postedBodies[3]?.["cookies"], "priv=incognito-cookie");
+
+    // 4b. Regular download without cookieStoreId prioritizes default store over non-incognito container stores.
+    await handleDownloadCreated(rt.deps, {
+      id: 404,
+      url: targetUrl,
+      fileSize: 2 * 1024 * 1024,
+      incognito: false,
+    });
+    assert.deepEqual(rt.cookieQueries[4], { url: targetUrl, storeId: "0" });
+    assert.equal(postedBodies[4]?.["cookies"], "regular=default-cookie");
+
+    // 5. Incognito download when no incognito store is visible must NOT leak regular cookies.
+    const noPrivBodies: Array<Record<string, unknown>> = [];
+    const noPrivRt = createMockRuntime(
+      storage,
+      async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.1.0" });
+        }
+        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+          noPrivBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          return jsonResponse({ id: "dl-nopriv", url: targetUrl, filename: "archive.iso", status: "downloading" }, 201);
+        }
+        return jsonResponse({ error: "not found" }, 404);
+      },
+      {
+        stores: [{ id: "0", tabIds: [1], incognito: false }],
+        byUrl: { [targetUrl]: [{ name: "regular", value: "must-not-leak" }] },
+        byStore: { "0": { [targetUrl]: [{ name: "regular", value: "must-not-leak" }] } },
+      }
+    );
+
+    await handleDownloadCreated(noPrivRt.deps, {
+      id: 403,
+      url: targetUrl,
+      fileSize: 2 * 1024 * 1024,
+      incognito: true,
+    });
+    assert.equal(noPrivRt.cookieQueries.length, 0);
+    assert.equal(noPrivBodies[0]?.["cookies"], undefined);
   });
 
   test("respects enabled flag, minSizeBytes threshold, and extension whitelist", async () => {
@@ -235,6 +495,13 @@ describe("MV3 download interception", () => {
     };
     const rt = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
     await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "paired-token",
+      extensions: ["zip", "iso"],
+      minSizeBytes: 1024 * 1024,
+    });
 
     const tooSmall = await handleDownloadCreated(rt.deps, {
       id: 1,
@@ -278,13 +545,30 @@ describe("Passive media sniffer and popup actions", () => {
     });
     await handleInstalled(rt.deps);
 
-    // Non-media request ignored
+    // Non-media request ignored without reading storage.local
+    let localGets = 0;
+    const origGet = storage.local.get.bind(storage.local);
+    storage.local.get = async (keys) => {
+      localGets += 1;
+      return origGet(keys);
+    };
     const htmlIgnored = await handleHeadersReceived(rt.deps, {
       tabId: 7,
       url: "https://cdn.example.net/watch",
       responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
     });
     assert.equal(htmlIgnored, null);
+    assert.equal(localGets, 0);
+
+    // Loopback daemon URL with media header is still ignored
+    const loopbackIgnored = await handleHeadersReceived(rt.deps, {
+      tabId: 7,
+      url: `http://127.0.0.1:${DEFAULT_DAEMON_PORT}/stream.mp4`,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    });
+    assert.equal(loopbackIgnored, null);
+    assert.equal(localGets, 1);
+    storage.local.get = origGet;
 
     // Video MIME detected
     await handleHeadersReceived(rt.deps, {
@@ -377,12 +661,15 @@ describe("Pairing, context menu, and active downloads", () => {
     await handleInstalled(rt.deps);
     const started = await handleStartPairing(rt.deps);
     assert.deepEqual(started, { ok: true, status: "pending", code: "482910", requestId: "req-1" });
+    assert.deepEqual(rt.createdAlarms, [{ name: PAIRING_POLL_ALARM, delayInMinutes: 0.5 }]);
 
     const firstPoll = await handlePollPairing(rt.deps);
     assert.deepEqual(firstPoll, { ok: true, status: "pending", code: "482910", requestId: "req-1" });
 
-    const secondPoll = await handlePollPairing(rt.deps);
-    assert.deepEqual(secondPoll, { ok: true, status: "approved" });
+    // Worker startup resume polls pending pairing and clears the fallback alarm once approved.
+    const resumed = await resumePendingPairingIfPresent(rt.deps);
+    assert.deepEqual(resumed, { ok: true, status: "approved" });
+    assert.deepEqual(rt.clearedAlarms, [PAIRING_POLL_ALARM]);
 
     const saved = await loadSettings(storage);
     assert.equal(saved.authToken, "paired-token-xyz");

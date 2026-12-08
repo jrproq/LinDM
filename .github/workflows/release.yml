@@ -51,9 +51,11 @@ jobs:
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+        run: cargo install cargo-deb --version 3.8.0 --locked
 
       - name: Build and verify browser extensions
         working-directory: extension
@@ -68,6 +70,11 @@ jobs:
           mkdir -p release-assets
           (cd extension/dist/chrome && zip -r ../../../release-assets/lindm-chrome.zip .)
           (cd extension/dist/firefox && zip -r ../../../release-assets/lindm-firefox.zip .)
+
+      - name: Lint and test Rust workspace
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build release binaries and Debian package
         run: |

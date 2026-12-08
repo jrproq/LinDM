@@ -1,7 +1,5 @@
 [Unit]
 Description=lindm pure-Rust download manager daemon
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple

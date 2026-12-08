@@ -1102,15 +1102,15 @@ dependencies = [
 
 [[package]]
 name = "lindm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bytes",
  "httpdate",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",
- "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "lindm-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1132,15 +1132,15 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
 ]
 
 [[package]]
 name = "lindm-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1152,7 +1152,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
 ]

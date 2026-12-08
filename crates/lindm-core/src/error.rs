@@ -9,9 +9,6 @@ pub enum CoreError {
     #[error("invalid configuration for `{field}`: {reason}")]
     InvalidConfig { field: &'static str, reason: String },
 
-    #[error("protocol serialization failure: {0}")]
-    Serialization(#[from] serde_json::Error),
-
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
 
