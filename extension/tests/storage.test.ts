@@ -13,6 +13,7 @@ import {
   handleInstalled,
   handlePingDaemon,
   handlePollPairing,
+  handleRuntimeMessage,
   handleStartPairing,
   handleTabCleared,
   PAIRING_POLL_ALARM,
@@ -21,10 +22,17 @@ import {
 } from "../src/background.js";
 import type { FetchLike } from "../src/messaging.js";
 import {
+  addTabMedia,
+  clearTabMedia,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_SESSION_STATE,
+  DEFAULT_SETTINGS,
   ExtensionStorageBackend,
+  loadSessionState,
   loadSettings,
+  loadTabMedia,
   normalizeExtensions,
+  saveSessionState,
   saveSettings,
   StorageAreaLike,
 } from "../src/storage.js";
@@ -856,5 +864,146 @@ describe("Pairing, context menu, and active downloads", () => {
       "lax_tok=l1; none_tok=n1",
       "strict_tok=s1; lax_tok=l1; none_tok=n1",
     ]);
+  });
+});
+
+describe("Storage error resilience and runtime.onMessage rejection handling", () => {
+  test("falls back to safe defaults on storage read errors and survives storage write errors", async () => {
+    const failingArea: StorageAreaLike = {
+      async get() {
+        throw new Error("storage read failed");
+      },
+      async set() {
+        throw new Error("QuotaExceededError");
+      },
+      async remove() {
+        throw new Error("storage remove failed");
+      },
+    };
+    const failingStorage: ExtensionStorageBackend = {
+      local: failingArea,
+      session: failingArea,
+    };
+
+    assert.deepEqual(await loadSettings(failingStorage), DEFAULT_SETTINGS);
+    assert.deepEqual(await loadSessionState(failingStorage), DEFAULT_SESSION_STATE);
+    assert.deepEqual(await loadTabMedia(failingStorage, 7), []);
+
+    const saved = await saveSettings(failingStorage, DEFAULT_SETTINGS);
+    assert.deepEqual(saved, DEFAULT_SETTINGS);
+    let strictSaveFailed = false;
+    try {
+      await saveSettings(failingStorage, DEFAULT_SETTINGS, true);
+    } catch (err) {
+      strictSaveFailed = err instanceof Error && /QuotaExceededError/.test(err.message);
+    }
+    assert.equal(strictSaveFailed, true);
+    await saveSessionState(failingStorage, DEFAULT_SESSION_STATE);
+    assert.deepEqual(
+      await addTabMedia(failingStorage, 7, {
+        url: "https://cdn.example.net/clip.mp4",
+        mimeType: "video/mp4",
+        kind: "video",
+        filename: "clip.mp4",
+        sizeBytes: 1024,
+        detectedAtIso: "2026-12-08T00:00:00.000Z",
+      }),
+      []
+    );
+    await clearTabMedia(failingStorage, 7);
+
+    const readOkWriteFailStorage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: {
+        async get() {
+          return {};
+        },
+        async set() {
+          throw new Error("QuotaExceededError");
+        },
+        async remove() {
+          throw new Error("storage remove failed");
+        },
+      },
+    };
+    await saveSettings(readOkWriteFailStorage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "paired-token",
+      extensions: ["iso"],
+      minSizeBytes: 0,
+    });
+    const rt = createMockRuntime(readOkWriteFailStorage, async (url, init) => {
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.2.0" });
+      }
+      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+        return jsonResponse({ id: "dl-99", url: "https://example.org/a.iso", filename: "a.iso", status: "downloading" }, 201);
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+
+    const dlOutcome = await handleDownloadCreated(rt.deps, {
+      id: 601,
+      url: "https://example.org/a.iso",
+      fileSize: 2 * 1024 * 1024,
+    });
+    assert.equal(dlOutcome.intercepted, true);
+
+    const mediaOutcome = await handleHeadersReceived(rt.deps, {
+      tabId: 7,
+      url: "https://cdn.example.net/clip.mp4",
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    });
+    assert.deepEqual(mediaOutcome, []);
+  });
+
+  test("handleRuntimeMessage responds with { ok: false, error } when message handling throws", async () => {
+    const failingStorage: ExtensionStorageBackend = {
+      local: {
+        async get() {
+          return {};
+        },
+        async set() {
+          throw new Error("QuotaExceededError");
+        },
+        async remove() {
+          return;
+        },
+      },
+      session: new InMemoryStorageArea(),
+    };
+    const rt = createMockRuntime(failingStorage, async () => jsonResponse({ status: "ok", version: "0.2.0" }));
+
+    assert.equal(handleRuntimeMessage(rt.deps, null, () => {}), false);
+
+    const response = await new Promise<unknown>((resolve) => {
+      const keepOpen = handleRuntimeMessage(
+        rt.deps,
+        { kind: "save_settings", settings: DEFAULT_SETTINGS },
+        (res) => resolve(res)
+      );
+      assert.equal(keepOpen, true);
+    });
+    assert.deepEqual(response, { ok: false, error: "QuotaExceededError" });
+
+    const nonErrorRt = createMockRuntime(
+      { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() },
+      async () => jsonResponse({ status: "ok", version: "0.2.0" })
+    );
+    nonErrorRt.deps.tabs = {
+      async getActiveTabId() {
+        throw "raw-failure";
+      },
+    };
+    const fallbackResponse = await new Promise<unknown>((resolve) => {
+      const keepOpen = handleRuntimeMessage(
+        nonErrorRt.deps,
+        { kind: "get_popup_state" },
+        (res) => resolve(res)
+      );
+      assert.equal(keepOpen, true);
+    });
+    assert.deepEqual(fallbackResponse, { ok: false, error: "Internal error" });
   });
 });

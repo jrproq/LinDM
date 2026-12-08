@@ -29,7 +29,7 @@ async function buildTarget(target) {
     bundle: true,
     format: "iife",
     platform: "browser",
-    target: target === "firefox" ? ["firefox121"] : ["chrome116"],
+    target: target === "firefox" ? ["firefox140"] : ["chrome116"],
     sourcemap: false,
     logLevel: "info",
     define: {

@@ -617,7 +617,7 @@ export async function handleExtensionMessage(
     }
     case "set_enabled": {
       const current = await loadSettings(deps.storage);
-      const updated = await saveSettings(deps.storage, { ...current, enabled: message.enabled });
+      const updated = await saveSettings(deps.storage, { ...current, enabled: message.enabled }, true);
       const session = await loadSessionState(deps.storage);
       return buildPopupSnapshot(deps, updated, session);
     }
@@ -689,7 +689,7 @@ export async function handleExtensionMessage(
       return loadSettings(deps.storage);
     }
     case "save_settings": {
-      return saveSettings(deps.storage, message.settings);
+      return saveSettings(deps.storage, message.settings, true);
     }
   }
 }
@@ -827,6 +827,35 @@ function registerContextMenu(api: typeof chrome): void {
   }
 }
 
+export function handleRuntimeMessage(
+  deps: BackgroundDependencies,
+  rawMessage: unknown,
+  sendResponse: (response: ExtensionMessageResponse) => void,
+  onPairingStarted?: () => void
+): boolean {
+  if (typeof rawMessage !== "object" || rawMessage === null || !("kind" in rawMessage)) {
+    return false;
+  }
+
+  void handleExtensionMessage(deps, rawMessage as ExtensionMessage)
+    .then((response) => {
+      if (
+        (rawMessage as ExtensionMessage).kind === "start_pairing" &&
+        "ok" in response &&
+        response.ok &&
+        "status" in response &&
+        response.status === "pending"
+      ) {
+        onPairingStarted?.();
+      }
+      sendResponse(response);
+    })
+    .catch((err: unknown) => {
+      sendResponse({ ok: false, error: err instanceof Error ? err.message : "Internal error" });
+    });
+  return true;
+}
+
 function scheduleBackgroundPairingPoll(): void {
   if (activePairingPollTimer !== null) {
     clearTimeout(activePairingPollTimer);
@@ -834,27 +863,31 @@ function scheduleBackgroundPairingPoll(): void {
   }
   activePairingPollTimer = setTimeout(() => {
     activePairingPollTimer = null;
-    void handlePollPairing(getRuntimeDependencies()).then((outcome) => {
-      if (outcome.ok && outcome.status === "pending") {
-        scheduleBackgroundPairingPoll();
-      }
-    });
+    void handlePollPairing(getRuntimeDependencies())
+      .then((outcome) => {
+        if (outcome.ok && outcome.status === "pending") {
+          scheduleBackgroundPairingPoll();
+        }
+      })
+      .catch(() => {});
   }, PAIRING_POLL_INTERVAL_MS);
 }
 
 function resumeBackgroundPairingPoll(): void {
-  void resumePendingPairingIfPresent(getRuntimeDependencies()).then((outcome) => {
-    if (outcome && outcome.ok && outcome.status === "pending") {
-      scheduleBackgroundPairingPoll();
-    }
-  });
+  void resumePendingPairingIfPresent(getRuntimeDependencies())
+    .then((outcome) => {
+      if (outcome && outcome.ok && outcome.status === "pending") {
+        scheduleBackgroundPairingPoll();
+      }
+    })
+    .catch(() => {});
 }
 
 const runtimeApi = getExtensionApi();
 if (runtimeApi?.runtime && runtimeApi.storage) {
   runtimeApi.runtime.onInstalled.addListener(() => {
     registerContextMenu(runtimeApi);
-    void handleInstalled(getRuntimeDependencies());
+    void handleInstalled(getRuntimeDependencies()).catch(() => {});
   });
 
   runtimeApi.runtime.onStartup?.addListener(() => {
@@ -886,7 +919,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
       ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
       ...(typeof tab?.incognito === "boolean" ? { incognito: tab.incognito } : {}),
     };
-    void handleContextMenuClick(getRuntimeDependencies(), clickInfo);
+    void handleContextMenuClick(getRuntimeDependencies(), clickInfo).catch(() => {});
   });
 
   runtimeApi.downloads?.onCreated.addListener((downloadItem) => {
@@ -902,7 +935,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
       ...(typeof downloadItem.incognito === "boolean" ? { incognito: downloadItem.incognito } : {}),
       ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
     };
-    void handleDownloadCreated(getRuntimeDependencies(), item);
+    void handleDownloadCreated(getRuntimeDependencies(), item).catch(() => {});
   });
 
   runtimeApi.webRequest?.onHeadersReceived.addListener(
@@ -919,41 +952,28 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
             }
           : {}),
       };
-      void handleHeadersReceived(getRuntimeDependencies(), payload);
+      void handleHeadersReceived(getRuntimeDependencies(), payload).catch(() => {});
     },
-    { urls: ["<all_urls>"] },
+    { urls: ["http://*/*", "https://*/*"] },
     ["responseHeaders"]
   );
 
   runtimeApi.tabs?.onRemoved.addListener((tabId) => {
-    void handleTabCleared(getRuntimeDependencies(), tabId);
+    void handleTabCleared(getRuntimeDependencies(), tabId).catch(() => {});
   });
 
   runtimeApi.tabs?.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo.status === "loading" && changeInfo.url) {
-      void handleTabCleared(getRuntimeDependencies(), tabId);
+      void handleTabCleared(getRuntimeDependencies(), tabId).catch(() => {});
     }
   });
 
-  runtimeApi.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
-    if (typeof rawMessage !== "object" || rawMessage === null || !("kind" in rawMessage)) {
-      return false;
-    }
-
-    void handleExtensionMessage(getRuntimeDependencies(), rawMessage as ExtensionMessage).then(
-      (response) => {
-        if (
-          (rawMessage as ExtensionMessage).kind === "start_pairing" &&
-          "ok" in response &&
-          response.ok &&
-          "status" in response &&
-          response.status === "pending"
-        ) {
-          scheduleBackgroundPairingPoll();
-        }
-        sendResponse(response);
-      }
-    );
-    return true;
-  });
+  runtimeApi.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) =>
+    handleRuntimeMessage(
+      getRuntimeDependencies(),
+      rawMessage,
+      sendResponse,
+      scheduleBackgroundPairingPoll
+    )
+  );
 }

@@ -153,66 +153,84 @@ export function sanitizeSettings(candidate: Partial<PersistedSettings> | null | 
 }
 
 export async function loadSettings(storage: ExtensionStorageBackend): Promise<PersistedSettings> {
-  const result = await storage.local.get(SETTINGS_KEY);
-  const raw = result[SETTINGS_KEY];
-  return sanitizeSettings(typeof raw === "object" && raw !== null ? (raw as Partial<PersistedSettings>) : null);
+  try {
+    const result = await storage.local.get(SETTINGS_KEY);
+    const raw = result[SETTINGS_KEY];
+    return sanitizeSettings(typeof raw === "object" && raw !== null ? (raw as Partial<PersistedSettings>) : null);
+  } catch {
+    return { ...DEFAULT_SETTINGS, extensions: [...DEFAULT_SETTINGS.extensions] };
+  }
 }
 
 export async function saveSettings(
   storage: ExtensionStorageBackend,
-  settings: PersistedSettings
+  settings: PersistedSettings,
+  throwOnError = false
 ): Promise<PersistedSettings> {
   const clean = sanitizeSettings(settings);
-  await storage.local.set({ [SETTINGS_KEY]: clean });
+  try {
+    await storage.local.set({ [SETTINGS_KEY]: clean });
+  } catch (err) {
+    if (throwOnError) {
+      throw err;
+    }
+  }
   return clean;
 }
 
 export async function loadSessionState(storage: ExtensionStorageBackend): Promise<SessionState> {
-  const result = await storage.session.get(SESSION_KEY);
-  const raw = result[SESSION_KEY];
-  if (typeof raw !== "object" || raw === null) {
+  try {
+    const result = await storage.session.get(SESSION_KEY);
+    const raw = result[SESSION_KEY];
+    if (typeof raw !== "object" || raw === null) {
+      return { ...DEFAULT_SESSION_STATE, activeHandoffs: [] };
+    }
+
+    const candidate = raw as Partial<SessionState>;
+    return {
+      daemonReachable:
+        typeof candidate.daemonReachable === "boolean"
+          ? candidate.daemonReachable
+          : DEFAULT_SESSION_STATE.daemonReachable,
+      daemonVersion:
+        typeof candidate.daemonVersion === "string" || candidate.daemonVersion === null
+          ? candidate.daemonVersion
+          : DEFAULT_SESSION_STATE.daemonVersion,
+      lastCheckedAtIso:
+        typeof candidate.lastCheckedAtIso === "string" || candidate.lastCheckedAtIso === null
+          ? candidate.lastCheckedAtIso
+          : DEFAULT_SESSION_STATE.lastCheckedAtIso,
+      lastError:
+        typeof candidate.lastError === "string" || candidate.lastError === null
+          ? candidate.lastError
+          : DEFAULT_SESSION_STATE.lastError,
+      activeHandoffs: Array.isArray(candidate.activeHandoffs) ? [...candidate.activeHandoffs] : [],
+      pendingPairing:
+        candidate.pendingPairing &&
+        typeof candidate.pendingPairing === "object" &&
+        typeof candidate.pendingPairing.requestId === "string" &&
+        typeof candidate.pendingPairing.code === "string" &&
+        typeof candidate.pendingPairing.expiresAtMs === "number"
+          ? {
+              requestId: candidate.pendingPairing.requestId,
+              code: candidate.pendingPairing.code,
+              expiresAtMs: candidate.pendingPairing.expiresAtMs,
+            }
+          : null,
+    };
+  } catch {
     return { ...DEFAULT_SESSION_STATE, activeHandoffs: [] };
   }
-
-  const candidate = raw as Partial<SessionState>;
-  return {
-    daemonReachable:
-      typeof candidate.daemonReachable === "boolean"
-        ? candidate.daemonReachable
-        : DEFAULT_SESSION_STATE.daemonReachable,
-    daemonVersion:
-      typeof candidate.daemonVersion === "string" || candidate.daemonVersion === null
-        ? candidate.daemonVersion
-        : DEFAULT_SESSION_STATE.daemonVersion,
-    lastCheckedAtIso:
-      typeof candidate.lastCheckedAtIso === "string" || candidate.lastCheckedAtIso === null
-        ? candidate.lastCheckedAtIso
-        : DEFAULT_SESSION_STATE.lastCheckedAtIso,
-    lastError:
-      typeof candidate.lastError === "string" || candidate.lastError === null
-        ? candidate.lastError
-        : DEFAULT_SESSION_STATE.lastError,
-    activeHandoffs: Array.isArray(candidate.activeHandoffs) ? [...candidate.activeHandoffs] : [],
-    pendingPairing:
-      candidate.pendingPairing &&
-      typeof candidate.pendingPairing === "object" &&
-      typeof candidate.pendingPairing.requestId === "string" &&
-      typeof candidate.pendingPairing.code === "string" &&
-      typeof candidate.pendingPairing.expiresAtMs === "number"
-        ? {
-            requestId: candidate.pendingPairing.requestId,
-            code: candidate.pendingPairing.code,
-            expiresAtMs: candidate.pendingPairing.expiresAtMs,
-          }
-        : null,
-  };
 }
 
 export async function saveSessionState(
   storage: ExtensionStorageBackend,
   session: SessionState
 ): Promise<void> {
-  await storage.session.set({ [SESSION_KEY]: session });
+  try {
+    await storage.session.set({ [SESSION_KEY]: session });
+  } catch {
+  }
 }
 
 export async function recordHandoff(
@@ -240,10 +258,14 @@ export async function loadTabMedia(
   if (tabId < 0) {
     return [];
   }
-  const key = tabMediaKey(tabId);
-  const result = await storage.session.get(key);
-  const raw = result[key];
-  return Array.isArray(raw) ? [...(raw as DetectedMediaItem[])] : [];
+  try {
+    const key = tabMediaKey(tabId);
+    const result = await storage.session.get(key);
+    const raw = result[key];
+    return Array.isArray(raw) ? [...(raw as DetectedMediaItem[])] : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function addTabMedia(
@@ -257,8 +279,12 @@ export async function addTabMedia(
   const existing = await loadTabMedia(storage, tabId);
   const deduped = existing.filter((entry) => entry.url !== item.url);
   const next = [item, ...deduped].slice(0, MAX_MEDIA_PER_TAB);
-  await storage.session.set({ [tabMediaKey(tabId)]: next });
-  return next;
+  try {
+    await storage.session.set({ [tabMediaKey(tabId)]: next });
+    return next;
+  } catch {
+    return existing;
+  }
 }
 
 export async function clearTabMedia(
@@ -268,5 +294,8 @@ export async function clearTabMedia(
   if (tabId < 0) {
     return;
   }
-  await storage.session.remove(tabMediaKey(tabId));
+  try {
+    await storage.session.remove(tabMediaKey(tabId));
+  } catch {
+  }
 }
