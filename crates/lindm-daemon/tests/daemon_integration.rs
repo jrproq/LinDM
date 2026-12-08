@@ -1643,15 +1643,15 @@ async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::R
 
     {
         let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
-        let mut seeded = vec![
+        let seeded = [
             ("dl-empty", PersistedStatus::Completed, &f_empty),
             ("dl-false", PersistedStatus::Completed, &f_false),
             ("dl-true", PersistedStatus::Completed, &f_true),
             ("dl-missing", PersistedStatus::Completed, &f_missing),
             ("dl-paused", PersistedStatus::Paused, &f_paused),
+            #[cfg(unix)]
+            ("dl-symlink", PersistedStatus::Completed, &f_symlink),
         ];
-        #[cfg(unix)]
-        seeded.push(("dl-symlink", PersistedStatus::Completed, &f_symlink));
         for (id, status, dest) in seeded {
             let mut rec = seed_download(
                 id,

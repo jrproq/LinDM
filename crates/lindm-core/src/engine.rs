@@ -3777,8 +3777,12 @@ fn preallocate_part_file(
             if remove_on_enospc && err.raw_os_error() == Some(libc::ENOSPC) {
                 let _ = std::fs::remove_file(part_path);
             }
-            #[cfg(not(unix))]
-            let _ = (part_path, remove_on_enospc);
+            #[cfg(windows)]
+            if remove_on_enospc && matches!(err.raw_os_error(), Some(39 | 112)) {
+                let _ = std::fs::remove_file(part_path);
+            }
+            #[cfg(all(not(unix), not(windows)))]
+            let _ = (err, part_path, remove_on_enospc);
         }
         res
     }
