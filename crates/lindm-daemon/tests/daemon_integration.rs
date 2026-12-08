@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -20,11 +21,13 @@ use axum::Router;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use lindm_core::{CheckpointStore, PersistedDownload, PersistedStatus, SegmentSnapshot, Settings};
+#[cfg(unix)]
+use lindm_daemon::{is_autostart_enabled_at, set_autostart_at};
 use lindm_daemon::{
-    is_autostart_enabled_at, load_or_create_token, set_autostart_at, start_server,
-    start_server_with_pairing_ttl, CancelResponse, CreateDownloadRequest, DownloadItem,
-    HealthResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
-    PairingRequestedEvent, ProgressFrame, RunningDaemon, ServerConfig, AUTH_TOKEN_FILENAME,
+    load_or_create_token, start_server, start_server_with_pairing_ttl, CancelResponse,
+    CreateDownloadRequest, DownloadItem, HealthResponse, PairRequestBody, PairRequestResponse,
+    PairStatusResponse, PairingRequestedEvent, ProgressFrame, RunningDaemon, ServerConfig,
+    AUTH_TOKEN_FILENAME,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -279,15 +282,27 @@ fn test_server_config(temp: &TempDir, bandwidth_limit_kbps: u64) -> ServerConfig
     settings.general.max_connections = 4;
     settings.general.bandwidth_limit_kbps = bandwidth_limit_kbps;
 
+    #[cfg(unix)]
+    let (autostart_path, exec_path) = (
+        Some(temp.path().join("autostart").join("lindm.desktop")),
+        Some("/usr/bin/lindm-daemon".to_string()),
+    );
+    #[cfg(not(unix))]
+    let (autostart_path, exec_path) = (
+        None,
+        Some(r"C:\Program Files\LinDM\lindm-daemon.exe".to_string()),
+    );
+
     ServerConfig {
         port: 0,
         config_dir: temp.path().join("config"),
-        autostart_path: Some(temp.path().join("autostart").join("lindm.desktop")),
-        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        autostart_path,
+        exec_path,
         initial_settings: Some(settings),
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn autostart_helper_writes_and_removes_desktop_entry() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
@@ -319,8 +334,11 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
 
     assert_eq!(daemon.token.len(), 64);
     assert!(daemon.token.chars().all(|c| c.is_ascii_hexdigit()));
-    let mode = std::fs::metadata(&daemon.token_path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "auth.token must have 0600 permissions");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&daemon.token_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "auth.token must have 0600 permissions");
+    }
 
     assert_eq!(load_or_create_token(&daemon.token_path)?, daemon.token);
 
@@ -514,6 +532,7 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
 
     let temp = TempDir::new()?;
     let cfg = test_server_config(&temp, 500);
+    #[cfg(unix)]
     let autostart_path = cfg
         .autostart_path
         .clone()
@@ -527,6 +546,7 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
     settings.general.autostart = true;
     let put_resp = api.put("/api/v1/settings").json(&settings).send().await?;
     assert_eq!(put_resp.status(), StatusCode::OK);
+    #[cfg(unix)]
     assert!(is_autostart_enabled_at(&autostart_path));
 
     let mut bad_settings = settings.clone();
@@ -541,6 +561,7 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
     settings.general.autostart = false;
     let put_off = api.put("/api/v1/settings").json(&settings).send().await?;
     assert_eq!(put_off.status(), StatusCode::OK);
+    #[cfg(unix)]
     assert!(!is_autostart_enabled_at(&autostart_path));
 
     let created: DownloadItem = api
@@ -627,13 +648,15 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
     Ok(())
 }
 
-fn run_native_host_binary(
+fn run_framed_host(
+    bin: &str,
+    extra_args: &[&str],
     config_dir: &std::path::Path,
     request: &[u8],
 ) -> anyhow::Result<(bool, serde_json::Value)> {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lindm-daemon"))
-        .arg("--native-host")
+    let mut child = Command::new(bin)
+        .args(extra_args)
         .env("LINDM_CONFIG_DIR", config_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -653,6 +676,18 @@ fn run_native_host_binary(
     Ok((output.status.success(), serde_json::from_slice(payload)?))
 }
 
+fn run_native_host_binary(
+    config_dir: &std::path::Path,
+    request: &[u8],
+) -> anyhow::Result<(bool, serde_json::Value)> {
+    run_framed_host(
+        env!("CARGO_BIN_EXE_lindm-daemon"),
+        &["--native-host"],
+        config_dir,
+        request,
+    )
+}
+
 #[test]
 fn native_host_binary_returns_extension_token_only_on_stdout() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
@@ -670,6 +705,40 @@ fn native_host_binary_returns_extension_token_only_on_stdout() -> anyhow::Result
     assert_ne!(token, master);
 
     let (ok, reply) = run_native_host_binary(&config_dir, br#"{"type":"get_master"}"#)?;
+    assert!(!ok);
+    assert_eq!(reply["ok"], false);
+    assert!(reply.get("token").is_none());
+    Ok(())
+}
+
+#[test]
+fn standalone_native_host_binary_returns_extension_token_only() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let config_dir = temp.path().join("native-standalone");
+    let master = load_or_create_token(&config_dir.join(AUTH_TOKEN_FILENAME))?;
+    let bin = env!("CARGO_BIN_EXE_lindm-native-host");
+
+    let (ok, reply) = run_framed_host(
+        bin,
+        &[
+            "com.lindm.host.firefox.json",
+            "lindm@local.dev",
+            "--parent-window=0",
+        ],
+        &config_dir,
+        br#"{"type":"get_token"}"#,
+    )?;
+    assert!(ok);
+    assert_eq!(reply["ok"], true);
+    let token = reply["token"].as_str().unwrap_or_default();
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        token,
+        std::fs::read_to_string(config_dir.join("extension.token"))?.trim()
+    );
+    assert_ne!(token, master);
+
+    let (ok, reply) = run_framed_host(bin, &[], &config_dir, br#"{"type":"get_master"}"#)?;
     assert!(!ok);
     assert_eq!(reply["ok"], false);
     assert!(reply.get("token").is_none());
@@ -834,14 +903,17 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         Some(daemon.extension_token.as_str())
     );
     assert_ne!(approved.token.as_deref(), Some(daemon.token.as_str()));
-    let ext_mode = std::fs::metadata(&daemon.extension_token_path)?
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        ext_mode, 0o600,
-        "extension.token must have 0600 permissions"
-    );
+    #[cfg(unix)]
+    {
+        let ext_mode = std::fs::metadata(&daemon.extension_token_path)?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            ext_mode, 0o600,
+            "extension.token must have 0600 permissions"
+        );
+    }
 
     let second: PairStatusResponse = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
@@ -1082,10 +1154,15 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
     let daemon = start_server(cfg).await?;
     let api = TestApi::new(&daemon);
 
-    let dir_mode = std::fs::metadata(&config_dir)?.permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700, "config_dir must have 0700 permissions");
-    let db_mode = std::fs::metadata(&db_path)?.permissions().mode() & 0o777;
-    assert_eq!(db_mode, 0o600, "state.sqlite must have 0600 permissions");
+    #[cfg(unix)]
+    {
+        let dir_mode = std::fs::metadata(&config_dir)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "config_dir must have 0700 permissions");
+        let db_mode = std::fs::metadata(&db_path)?.permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, "state.sqlite must have 0600 permissions");
+    }
+    #[cfg(not(unix))]
+    let _ = &db_path;
 
     let items = api.list_downloads().await?;
     assert_eq!(items.len(), 1);
@@ -1243,17 +1320,23 @@ fn atomic_auth_token_creation_converges_under_concurrency() -> anyhow::Result<()
         );
     }
 
-    let dir_mode = std::fs::metadata(&config_dir)?.permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
-    let file_mode = std::fs::metadata(&token_path)?.permissions().mode() & 0o777;
-    assert_eq!(file_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let dir_mode = std::fs::metadata(&config_dir)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&token_path)?.permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
 
     let settings_path = config_dir.join("settings.json");
     lindm_daemon::auth::write_private_file(&settings_path, b"{\"v\":1}\n")?;
     lindm_daemon::auth::write_private_file(&settings_path, b"{\"v\":2}\n")?;
     assert_eq!(std::fs::read_to_string(&settings_path)?, "{\"v\":2}\n");
-    let settings_mode = std::fs::metadata(&settings_path)?.permissions().mode() & 0o777;
-    assert_eq!(settings_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let settings_mode = std::fs::metadata(&settings_path)?.permissions().mode() & 0o777;
+        assert_eq!(settings_mode, 0o600);
+    }
 
     let entries: Vec<String> = std::fs::read_dir(&config_dir)?
         .filter_map(|e| e.ok())
@@ -1544,24 +1627,32 @@ async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::R
     let f_false = dl_dir.join("false-flag.bin");
     let f_true = dl_dir.join("delete-me.bin");
     let f_missing = dl_dir.join("already-gone.bin");
+    #[cfg(unix)]
     let f_sym_target = dl_dir.join("target.bin");
+    #[cfg(unix)]
     let f_symlink = dl_dir.join("link.bin");
     let f_paused = dl_dir.join("paused-external.bin");
-    for p in [&f_empty, &f_false, &f_true, &f_sym_target, &f_paused] {
+    for p in [&f_empty, &f_false, &f_true, &f_paused] {
         std::fs::write(p, b"sample-bytes")?;
     }
-    std::os::unix::fs::symlink(&f_sym_target, &f_symlink)?;
+    #[cfg(unix)]
+    {
+        std::fs::write(&f_sym_target, b"sample-bytes")?;
+        std::os::unix::fs::symlink(&f_sym_target, &f_symlink)?;
+    }
 
     {
         let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
-        for (id, status, dest) in [
+        let mut seeded = vec![
             ("dl-empty", PersistedStatus::Completed, &f_empty),
             ("dl-false", PersistedStatus::Completed, &f_false),
             ("dl-true", PersistedStatus::Completed, &f_true),
             ("dl-missing", PersistedStatus::Completed, &f_missing),
-            ("dl-symlink", PersistedStatus::Completed, &f_symlink),
             ("dl-paused", PersistedStatus::Paused, &f_paused),
-        ] {
+        ];
+        #[cfg(unix)]
+        seeded.push(("dl-symlink", PersistedStatus::Completed, &f_symlink));
+        for (id, status, dest) in seeded {
             let mut rec = seed_download(
                 id,
                 format!("https://example.com/{id}.bin"),
@@ -1601,11 +1692,14 @@ async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::R
 
     assert!(!cancel("dl-missing", Some(true)).await?.deleted_from_disk);
 
-    assert!(!cancel("dl-symlink", Some(true)).await?.deleted_from_disk);
-    assert!(std::fs::symlink_metadata(&f_symlink)?
-        .file_type()
-        .is_symlink());
-    assert!(f_sym_target.exists());
+    #[cfg(unix)]
+    {
+        assert!(!cancel("dl-symlink", Some(true)).await?.deleted_from_disk);
+        assert!(std::fs::symlink_metadata(&f_symlink)?
+            .file_type()
+            .is_symlink());
+        assert!(f_sym_target.exists());
+    }
 
     assert!(!cancel("dl-paused", Some(true)).await?.deleted_from_disk);
     assert!(f_paused.exists());

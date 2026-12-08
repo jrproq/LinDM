@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -848,12 +849,15 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
     let completed = expect_completed(outcome);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
 
-    let temp_mode = std::fs::metadata(&settings.general.temp_dir)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(temp_mode, 0o700);
+    #[cfg(unix)]
+    {
+        let temp_mode = std::fs::metadata(&settings.general.temp_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(temp_mode, 0o700);
+    }
 
     {
         let origin = origin_seen.lock().unwrap_or_else(|p| p.into_inner());
@@ -932,12 +936,15 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
         settings.general.download_dir.join("report (1).bin")
     );
 
-    let part_mode = std::fs::metadata(&paused_rec.part_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(part_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let part_mode = std::fs::metadata(&paused_rec.part_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(part_mode, 0o600);
+    }
 
     let outcome2 = engine
         .download(DownloadTaskSpec {

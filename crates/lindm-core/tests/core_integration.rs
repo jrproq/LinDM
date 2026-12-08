@@ -1,9 +1,10 @@
 use std::time::{Duration, UNIX_EPOCH};
 
+use lindm_core::engine::format_zone_identifier_payload;
 use lindm_core::probe::{parse_retry_after, parse_retry_after_at, RetryAfter};
 use lindm_core::{
-    build_http_client, parse_content_disposition, validate_download_url, CoreError, ProxyAuth,
-    ProxyMode, Settings, SpawnMode, TlsBackend,
+    build_http_client, parse_content_disposition, sanitize_filename, validate_download_url,
+    CoreError, ProxyAuth, ProxyMode, Settings, SpawnMode, TlsBackend,
 };
 
 #[test]
@@ -241,4 +242,79 @@ fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
         parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
         Some(RetryAfter::Delay(Duration::ZERO))
     );
+}
+
+#[test]
+fn windows_filename_sanitization_and_motw_payload() {
+    assert_eq!(
+        sanitize_filename("a<b>c:d\"e|f?g*h.txt").as_deref(),
+        Some("abcdefgh.txt")
+    );
+    assert_eq!(
+        sanitize_filename("safe\x00\x01\x1Fname.bin").as_deref(),
+        Some("safename.bin")
+    );
+    assert_eq!(
+        sanitize_filename("report.txt...   ").as_deref(),
+        Some("report.txt")
+    );
+    assert_eq!(sanitize_filename("name. . ").as_deref(), Some("name"));
+    assert_eq!(sanitize_filename("<>:\"|?*"), None);
+    assert_eq!(sanitize_filename("\x00\x07\x1F"), None);
+
+    for (raw, expected) in [
+        ("CON", "_CON"),
+        ("con", "_con"),
+        ("PRN", "_PRN"),
+        ("AUX", "_AUX"),
+        ("NUL", "_NUL"),
+        ("NUL.txt", "_NUL.txt"),
+        ("con.tar.gz", "_con.tar.gz"),
+        ("COM1.tar.gz", "_COM1.tar.gz"),
+        ("COM9.bin", "_COM9.bin"),
+        ("COM\u{00B9}", "_COM\u{00B9}"),
+        ("com\u{00B2}", "_com\u{00B2}"),
+        ("COM\u{00B3}.txt", "_COM\u{00B3}.txt"),
+        ("LPT1", "_LPT1"),
+        ("lpt9.zip", "_lpt9.zip"),
+        ("LPT\u{00B9}", "_LPT\u{00B9}"),
+        ("LPT\u{00B3}.exe", "_LPT\u{00B3}.exe"),
+        ("CON .txt", "_CON .txt"),
+        (".NUL", "_NUL"),
+    ] {
+        assert_eq!(
+            sanitize_filename(raw).as_deref(),
+            Some(expected),
+            "reserved name mismatch for `{raw}`"
+        );
+    }
+
+    for safe in ["CONSOLE.txt", "NULL.bin", "COM10.txt", "MYNUL.txt"] {
+        assert_eq!(sanitize_filename(safe).as_deref(), Some(safe));
+    }
+
+    let long_ascii = format!("{}.tar.gz", "a".repeat(300));
+    let truncated = sanitize_filename(&long_ascii);
+    assert!(truncated.is_some());
+    if let Some(name) = truncated {
+        assert!(name.len() <= 160, "too long: {}", name.len());
+        assert!(name.ends_with(".gz"));
+        assert!(!name.ends_with('.') && !name.ends_with(' '));
+    }
+
+    let motw = format_zone_identifier_payload(
+        "https://user:pass@cdn.example.org/app.exe\r\nZoneId=0",
+        Some("https://example.org/download\nHostUrl=evil"),
+    );
+    assert!(motw.starts_with("[ZoneTransfer]\r\nZoneId=3\r\n"));
+    assert!(motw.contains("HostUrl=https://cdn.example.org/app.exeZoneId=0\r\n"));
+    assert!(motw.contains("ReferrerUrl=https://example.org/downloadHostUrl=evil\r\n"));
+    assert!(!motw.contains("user:pass"));
+    assert_eq!(
+        motw.lines()
+            .filter(|line| line.starts_with("ZoneId="))
+            .count(),
+        1
+    );
+    assert_eq!(motw.lines().count(), 4);
 }

@@ -610,7 +610,7 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-const MAX_FILENAME_BYTES: usize = 255;
+const MAX_FILENAME_BYTES: usize = 160;
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -623,51 +623,97 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn cap_filename_bytes(name: &str) -> String {
-    if name.len() <= MAX_FILENAME_BYTES {
+fn trim_filename_edges(s: &str) -> &str {
+    s.trim_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
+fn is_windows_forbidden_char(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let mut chars = stem.chars();
+    let (Some(c0), Some(c1), Some(c2)) = (chars.next(), chars.next(), chars.next()) else {
+        return false;
+    };
+    let prefix = [
+        c0.to_ascii_uppercase(),
+        c1.to_ascii_uppercase(),
+        c2.to_ascii_uppercase(),
+    ];
+    match chars.next() {
+        None => matches!(
+            prefix,
+            ['C', 'O', 'N'] | ['P', 'R', 'N'] | ['A', 'U', 'X'] | ['N', 'U', 'L']
+        ),
+        Some(d) if chars.next().is_none() => {
+            matches!(prefix, ['C', 'O', 'M'] | ['L', 'P', 'T'])
+                && matches!(d, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}')
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn cap_filename_bytes_to(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
         return name.to_string();
     }
     if let Some((stem, ext)) = name.rsplit_once('.') {
-        if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 {
-            let max_stem = MAX_FILENAME_BYTES - 1 - ext.len();
-            let cut_stem = truncate_utf8_bytes(stem, max_stem).trim_end();
+        if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 && ext.len() + 2 <= max_bytes {
+            let max_stem = max_bytes - 1 - ext.len();
+            let cut_stem = truncate_utf8_bytes(stem, max_stem)
+                .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
             if !cut_stem.is_empty() {
                 return format!("{cut_stem}.{ext}");
             }
         }
     }
-    truncate_utf8_bytes(name, MAX_FILENAME_BYTES)
-        .trim_end()
+    truncate_utf8_bytes(name, max_bytes)
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_string()
 }
 
-pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
+fn cap_filename_bytes(name: &str) -> String {
+    cap_filename_bytes_to(name, MAX_FILENAME_BYTES)
+}
+
+pub fn sanitize_filename(raw: &str) -> Option<String> {
     let candidate = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
     let cleaned: String = candidate
         .chars()
         .filter(|&c| {
             !c.is_control()
+                && !is_windows_forbidden_char(c)
                 && !matches!(
                     c,
-                    '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
                 )
         })
         .collect();
 
-    let trimmed = cleaned
-        .trim()
-        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
-        .trim_end();
+    let trimmed = trim_filename_edges(&cleaned);
     if trimmed.is_empty() {
         return None;
     }
 
-    let capped = cap_filename_bytes(trimmed);
+    let mut capped = cap_filename_bytes(trimmed);
     if capped.is_empty() {
         return None;
     }
-    Some(capped)
+    if is_windows_reserved_name(&capped) {
+        capped = cap_filename_bytes(&format!("_{capped}"));
+    }
+    let final_name = trim_filename_edges(&capped);
+    if final_name.is_empty() {
+        return None;
+    }
+    Some(final_name.to_string())
 }
 
 #[cfg(test)]

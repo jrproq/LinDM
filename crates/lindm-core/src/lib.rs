@@ -11,9 +11,9 @@ pub use api::{
     PairingRequestedEvent, ProgressFrame,
 };
 pub use config::{
-    DomainCredential, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings,
-    Settings, SpawnMode, TlsBackend, DEFAULT_MAX_CONNECTIONS, DEFAULT_USER_AGENT, MAX_CONNECTIONS,
-    MIN_CONNECTIONS,
+    default_config_dir, DomainCredential, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode,
+    ProxySettings, Settings, SpawnMode, TlsBackend, DEFAULT_MAX_CONNECTIONS, DEFAULT_USER_AGENT,
+    MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 pub use engine::{
     CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle, DownloadOutcome,
@@ -23,7 +23,7 @@ pub use engine::{
 pub use error::CoreError;
 pub use probe::{
     build_http_client, parse_content_disposition, parse_content_range_total, probe_url,
-    ProbeOptions, ProbeResult,
+    sanitize_filename, ProbeOptions, ProbeResult,
 };
 pub use throttle::{BandwidthThrottle, BYTES_PER_KB};
 

@@ -324,33 +324,106 @@ impl Settings {
     }
 }
 
-fn default_download_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("Downloads");
-        }
+#[cfg(any(windows, test))]
+fn resolve_windows_config_dir(
+    local_app_data: Option<&str>,
+    user_profile: Option<&str>,
+    fallback_temp: &Path,
+) -> PathBuf {
+    if let Some(dir) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("lindm");
+    }
+    if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(profile)
+            .join("AppData")
+            .join("Local")
+            .join("lindm");
+    }
+    fallback_temp.join("lindm")
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_download_dir(user_profile: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(profile).join("Downloads");
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join("Downloads");
     }
     PathBuf::from("Downloads")
 }
 
+pub fn default_config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_windows_config_dir(
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+            std::env::var("USERPROFILE").ok().as_deref(),
+            &std::env::temp_dir(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("lindm");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".config").join("lindm");
+            }
+        }
+        std::env::temp_dir().join("lindm")
+    }
+}
+
+fn default_download_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_windows_download_dir(
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("Downloads");
+            }
+        }
+        PathBuf::from("Downloads")
+    }
+}
+
 fn default_temp_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("lindm").join("parts");
-        }
+    #[cfg(windows)]
+    {
+        default_config_dir().join("parts")
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".cache")
-                .join("lindm")
-                .join("parts");
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("lindm").join("parts");
+            }
         }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".cache")
+                    .join("lindm")
+                    .join("parts");
+            }
+        }
+        std::env::temp_dir().join("lindm").join("parts")
     }
-    std::env::temp_dir().join("lindm").join("parts")
 }
 
 fn normalize_domain(domain: &str) -> String {
@@ -377,5 +450,42 @@ fn category_folder_for(filename: &str) -> &'static str {
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp") => "Images",
         Some("deb" | "rpm" | "appimage" | "iso" | "bin" | "exe" | "msi" | "sh") => "Programs",
         _ => "Other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_config_and_download_dir_resolution_and_fallbacks() {
+        let fallback = PathBuf::from("fallback-tmp");
+        assert_eq!(
+            resolve_windows_config_dir(
+                Some(r"C:\Users\alice\AppData\Local"),
+                Some(r"C:\Users\alice"),
+                &fallback
+            ),
+            PathBuf::from(r"C:\Users\alice\AppData\Local").join("lindm")
+        );
+        assert_eq!(
+            resolve_windows_config_dir(Some("  "), Some(r"C:\Users\alice"), &fallback),
+            PathBuf::from(r"C:\Users\alice")
+                .join("AppData")
+                .join("Local")
+                .join("lindm")
+        );
+        assert_eq!(
+            resolve_windows_config_dir(None, None, &fallback),
+            fallback.join("lindm")
+        );
+        assert_eq!(
+            resolve_windows_download_dir(Some(r"C:\Users\alice"), None),
+            PathBuf::from(r"C:\Users\alice").join("Downloads")
+        );
+        assert_eq!(
+            resolve_windows_download_dir(None, None),
+            PathBuf::from("Downloads")
+        );
     }
 }

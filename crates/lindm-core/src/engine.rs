@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 use crate::config::{Settings, SpawnMode, MAX_CONNECTIONS};
 use crate::error::CoreError;
+#[cfg(windows)]
+use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
     apply_request_settings, build_http_client, exponential_backoff_with_jitter,
     is_rate_limit_status, probe_url, retry_after_from_headers, sanitize_filename, ProbeOptions,
@@ -760,6 +762,17 @@ fn upsert_segments_tx(
     Ok(())
 }
 
+fn normalize_reserved_key(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string()
+    }
+}
+
 fn query_reserved_dest_paths(
     conn: &Connection,
     exclude_id: &str,
@@ -769,7 +782,7 @@ fn query_reserved_dest_paths(
     let rows = stmt.query_map(params![exclude_id], |row| row.get::<_, String>(0))?;
     let mut reserved = HashSet::new();
     for item in rows {
-        reserved.insert(item?);
+        reserved.insert(normalize_reserved_key(&item?));
     }
     Ok(reserved)
 }
@@ -3380,6 +3393,105 @@ fn validate_resume_probe(record: &PersistedDownload, probe: &ProbeResult) -> Res
     Ok(())
 }
 
+fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        err.kind() == ErrorKind::PermissionDenied
+    }
+}
+
+fn retry_transient_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const BACKOFF_MS: [u64; 5] = [25, 50, 100, 200, 400];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_fs_lock_error(&err) && attempt < BACKOFF_MS.len() => {
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn sanitize_motw_url(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        return Some(parsed.into());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn format_zone_identifier_payload(host_url: &str, referrer_url: Option<&str>) -> String {
+    let mut body = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+    if let Some(host) = sanitize_motw_url(host_url) {
+        body.push_str("HostUrl=");
+        body.push_str(&host);
+        body.push_str("\r\n");
+    }
+    if let Some(referrer) = referrer_url.and_then(sanitize_motw_url) {
+        body.push_str("ReferrerUrl=");
+        body.push_str(&referrer);
+        body.push_str("\r\n");
+    }
+    body
+}
+
+#[cfg(windows)]
+pub fn apply_zone_identifier(
+    path: &Path,
+    host_url: &str,
+    referrer_url: Option<&str>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let payload = format_zone_identifier_payload(host_url, referrer_url);
+    let mut file = retry_transient_fs(|| {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&ads)
+    })?;
+    file.write_all(payload.as_bytes())
+}
+
+fn fit_filename_to_dir(dir: &Path, filename: &str) -> String {
+    #[cfg(windows)]
+    {
+        const WINDOWS_SAFE_PATH_CHARS: usize = 240;
+        let dir_len = dir.to_string_lossy().len();
+        let budget = WINDOWS_SAFE_PATH_CHARS.saturating_sub(dir_len.saturating_add(1));
+        if budget >= 16 && filename.len() > budget {
+            return cap_filename_bytes_to(filename, budget);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+    filename.to_string()
+}
+
 fn numbered_filename(filename: &str, n: usize) -> String {
     let path = Path::new(filename);
     match (
@@ -3403,15 +3515,16 @@ fn pick_unique_dest_path(
     reserved: &HashSet<String>,
 ) -> Result<(String, PathBuf), CoreError> {
     const MAX_COLLISION_ATTEMPTS: usize = 10_000;
+    let fitted = fit_filename_to_dir(dir, base_filename);
     for n in 0..MAX_COLLISION_ATTEMPTS {
         let name = if n == 0 {
-            base_filename.to_string()
+            fitted.clone()
         } else {
-            numbered_filename(base_filename, n)
+            numbered_filename(&fitted, n)
         };
         let candidate = dir.join(&name);
-        let candidate_key = candidate.to_string_lossy();
-        if !path_occupied_on_disk(&candidate) && !reserved.contains(candidate_key.as_ref()) {
+        let candidate_key = normalize_reserved_key(candidate.to_string_lossy().as_ref());
+        if !path_occupied_on_disk(&candidate) && !reserved.contains(&candidate_key) {
             return Ok((name, candidate));
         }
     }
@@ -3419,6 +3532,14 @@ fn pick_unique_dest_path(
         "exhausted unique filename candidates for `{base_filename}` in {}",
         dir.display()
     )))
+}
+
+fn remove_part_file_with_retry(part_path: &Path) -> std::io::Result<()> {
+    match retry_transient_fs(|| std::fs::remove_file(part_path)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 async fn finalize_part_file(
@@ -3431,6 +3552,12 @@ async fn finalize_part_file(
     let part_path = record.part_path.clone();
     let dest_path = record.dest_path.clone();
     let base_filename = record.filename.clone();
+    let host_url = if record.final_url.trim().is_empty() {
+        record.url.clone()
+    } else {
+        record.final_url.clone()
+    };
+    let referer = record.referer.clone();
     let last_modified = if preserve_server_mtime {
         record.last_modified.clone()
     } else {
@@ -3450,46 +3577,54 @@ async fn finalize_part_file(
             .and_then(|lm| httpdate::parse_http_date(lm).ok());
 
         if let Some(ts) = mtime {
-            if let Ok(file) = open_part_file_existing(&part_path, false, true) {
+            if let Ok(file) =
+                retry_transient_fs(|| open_part_file_existing(&part_path, false, true))
+            {
                 let _ = file.set_modified(ts);
             }
         }
 
         let reserved = store.reserved_dest_paths(&download_id)?;
+        let fitted_base = fit_filename_to_dir(&target_dir, &base_filename);
 
         const MAX_COLLISION_ATTEMPTS: usize = 10_000;
         for n in 0..MAX_COLLISION_ATTEMPTS {
             let candidate_name = if n == 0 {
-                base_filename.clone()
+                fitted_base.clone()
             } else {
-                numbered_filename(&base_filename, n)
+                numbered_filename(&fitted_base, n)
             };
             let candidate_path = target_dir.join(&candidate_name);
-            let candidate_key = candidate_path.to_string_lossy();
-            if path_occupied_on_disk(&candidate_path) || reserved.contains(candidate_key.as_ref()) {
+            let candidate_key = normalize_reserved_key(candidate_path.to_string_lossy().as_ref());
+            if path_occupied_on_disk(&candidate_path) || reserved.contains(&candidate_key) {
                 continue;
             }
 
-            match std::fs::hard_link(&part_path, &candidate_path) {
+            let placed = match retry_transient_fs(|| {
+                std::fs::hard_link(&part_path, &candidate_path)
+            }) {
                 Ok(()) => {
-                    std::fs::remove_file(&part_path)?;
-                    return Ok((candidate_name, candidate_path));
+                    remove_part_file_with_retry(&part_path)?;
+                    true
                 }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => false,
                 Err(err) if err.kind() == ErrorKind::NotFound => return Err(CoreError::Io(err)),
                 Err(_) => {
-                    let mut dest_file = match OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&candidate_path)
-                    {
+                    let mut dest_file = match retry_transient_fs(|| {
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&candidate_path)
+                    }) {
                         Ok(f) => f,
                         Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                         Err(err) => return Err(CoreError::Io(err)),
                     };
 
                     let copy_res = (|| -> std::io::Result<()> {
-                        let mut src = open_part_file_existing(&part_path, true, false)?;
+                        let mut src = retry_transient_fs(|| {
+                            open_part_file_existing(&part_path, true, false)
+                        })?;
                         std::io::copy(&mut src, &mut dest_file)?;
                         dest_file.sync_data()?;
                         if let Some(ts) = mtime {
@@ -3500,12 +3635,29 @@ async fn finalize_part_file(
                     drop(dest_file);
 
                     if let Err(err) = copy_res {
-                        let _ = std::fs::remove_file(&candidate_path);
+                        let _ = retry_transient_fs(|| std::fs::remove_file(&candidate_path));
                         return Err(CoreError::Io(err));
                     }
-                    std::fs::remove_file(&part_path)?;
-                    return Ok((candidate_name, candidate_path));
+                    remove_part_file_with_retry(&part_path)?;
+                    true
                 }
+            };
+
+            if placed {
+                #[cfg(windows)]
+                {
+                    let _ = apply_zone_identifier(&candidate_path, &host_url, referer.as_deref());
+                    if let Some(ts) = mtime {
+                        if let Ok(file) = retry_transient_fs(|| {
+                            open_part_file_existing(&candidate_path, false, true)
+                        }) {
+                            let _ = file.set_modified(ts);
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = (&host_url, &referer);
+                return Ok((candidate_name, candidate_path));
             }
         }
 
@@ -3680,7 +3832,29 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     file.write_all_at(buf, offset)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     let mut cloned = file.try_clone()?;
@@ -4443,5 +4617,46 @@ mod tests {
             got2,
             "waiter 2 must acquire permit after drop + notify_waiters"
         );
+    }
+
+    #[test]
+    fn retry_transient_fs_retries_permission_denied_then_succeeds() {
+        let mut attempts = 0usize;
+        let out = retry_transient_fs(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "scan lock",
+                ))
+            } else {
+                Ok(42usize)
+            }
+        });
+        assert_eq!(out.ok(), Some(42));
+        assert_eq!(attempts, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_identifier_ads_created_on_ntfs_temp_file() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file_path = dir.path().join("downloaded.bin");
+        std::fs::write(&file_path, b"payload")?;
+
+        apply_zone_identifier(
+            &file_path,
+            "https://downloads.example.org/file.bin\r\nZoneId=0",
+            Some("https://ref.example.org/page"),
+        )?;
+
+        let mut ads = file_path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let content = std::fs::read_to_string(PathBuf::from(ads))?;
+        assert_eq!(
+            content,
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://downloads.example.org/file.binZoneId=0\r\nReferrerUrl=https://ref.example.org/page\r\n"
+        );
+        Ok(())
     }
 }

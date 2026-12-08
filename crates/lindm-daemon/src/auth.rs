@@ -12,6 +12,7 @@ pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 
 pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
 
+#[cfg(unix)]
 pub fn xdg_config_home() -> anyhow::Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
@@ -29,7 +30,14 @@ pub fn xdg_config_home() -> anyhow::Result<PathBuf> {
 }
 
 pub fn default_config_dir() -> anyhow::Result<PathBuf> {
-    Ok(xdg_config_home()?.join("lindm"))
+    #[cfg(unix)]
+    {
+        Ok(xdg_config_home()?.join("lindm"))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(lindm_core::default_config_dir())
+    }
 }
 
 pub fn default_token_path() -> anyhow::Result<PathBuf> {
@@ -225,7 +233,7 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = rename_with_retry(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -237,6 +245,32 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn is_transient_rename_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        err.kind() == ErrorKind::PermissionDenied
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    const BACKOFF_MS: [u64; 5] = [25, 50, 100, 200, 400];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_rename_error(&err) && attempt < BACKOFF_MS.len() => {
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 pub(crate) fn enforce_private_permissions(path: &Path) -> anyhow::Result<()> {
