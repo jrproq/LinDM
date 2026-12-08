@@ -11,6 +11,7 @@ import {
   FetchLike,
   filenameFromUrl,
   formatCookieHeader,
+  getExtensionApi,
   HEALTH_TIMEOUT_MS,
   HttpHeader,
   isLoopbackDaemonUrl,
@@ -320,11 +321,6 @@ async function submitToDaemon(
     cookieHeader = undefined;
   }
 
-  const extraHeaders: Record<string, string> = {};
-  if (deps.userAgent) {
-    extraHeaders["User-Agent"] = deps.userAgent;
-  }
-
   const baseFilename = basenameFromPath(input.filename);
   const payload: CreateDownloadRequest = {
     url: input.url,
@@ -332,7 +328,6 @@ async function submitToDaemon(
     ...(cookieHeader ? { cookies: cookieHeader } : {}),
     ...(input.referer ? { referer: input.referer } : {}),
     ...(deps.userAgent ? { user_agent: deps.userAgent } : {}),
-    ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
   };
 
   const result = await postDaemonDownload(
@@ -741,11 +736,6 @@ export async function handleExtensionMessage(
   }
 }
 
-function getExtensionApi(): typeof chrome | undefined {
-  const g = globalThis as typeof globalThis & { browser?: typeof chrome; chrome?: typeof chrome };
-  return g.browser ?? g.chrome;
-}
-
 let cachedRuntimeDeps: BackgroundDependencies | null = null;
 
 function getRuntimeDependencies(): BackgroundDependencies {
@@ -942,6 +932,32 @@ function resumeBackgroundPairingPoll(): void {
     .catch(() => {});
 }
 
+export interface RuntimeMessageSender {
+  id?: string | undefined;
+  tab?: unknown;
+  url?: string | undefined;
+}
+
+export function isTrustedExtensionSender(
+  sender: RuntimeMessageSender | undefined,
+  extensionId: string | undefined,
+  extensionBaseUrl: string | undefined
+): boolean {
+  if (!extensionId || sender?.id !== extensionId) {
+    return false;
+  }
+  if (sender.tab !== undefined || sender.url !== undefined) {
+    if (
+      !extensionBaseUrl ||
+      typeof sender.url !== "string" ||
+      !sender.url.startsWith(extensionBaseUrl)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const runtimeApi = getExtensionApi();
 if (runtimeApi?.runtime && runtimeApi.storage) {
   runtimeApi.runtime.onInstalled.addListener(() => {
@@ -1032,10 +1048,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
   });
 
   runtimeApi.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
-    if (
-      (sender?.id && runtimeApi.runtime.id && sender.id !== runtimeApi.runtime.id) ||
-      sender?.tab !== undefined
-    ) {
+    if (!isTrustedExtensionSender(sender, runtimeApi.runtime.id, runtimeApi.runtime.getURL(""))) {
       return false;
     }
     return handleRuntimeMessage(

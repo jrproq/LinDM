@@ -16,6 +16,7 @@ import {
   handleRuntimeMessage,
   handleStartPairing,
   handleTabCleared,
+  isTrustedExtensionSender,
   PAIRING_POLL_ALARM,
   PopupStateSnapshot,
   resumePendingPairingIfPresent,
@@ -264,6 +265,7 @@ describe("MV3 download interception", () => {
     assert.equal(parsedBody["referer"], "https://releases.example.org/");
     assert.equal(parsedBody["user_agent"], "LinDM-Test-Browser/1.0");
     const extraHeaders = parsedBody["headers"] as Record<string, string> | undefined;
+    assert.equal(extraHeaders, undefined);
     assert.equal(extraHeaders?.["Cookie"], undefined);
     assert.equal(extraHeaders?.["Referer"], undefined);
 
@@ -1142,5 +1144,52 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       assert.equal(keepOpen, true);
     });
     assert.deepEqual(fallbackResponse, { ok: false, error: "Internal error" });
+  });
+
+  test("isTrustedExtensionSender accepts popup and options tab and rejects missing id or web tabs", () => {
+    const extId = "abcdefghijklmnopabcdefghijklmnop";
+    const extOrigin = `chrome-extension://${extId}/`;
+
+    assert.equal(isTrustedExtensionSender({ id: extId }, extId, extOrigin), true);
+    assert.equal(
+      isTrustedExtensionSender({ id: extId, url: `${extOrigin}popup.html` }, extId, extOrigin),
+      true
+    );
+    assert.equal(
+      isTrustedExtensionSender(
+        { id: extId, tab: { id: 1 }, url: `${extOrigin}options.html` },
+        extId,
+        extOrigin
+      ),
+      true
+    );
+
+    assert.equal(isTrustedExtensionSender(undefined, extId, extOrigin), false);
+    assert.equal(isTrustedExtensionSender({}, extId, extOrigin), false);
+    assert.equal(
+      isTrustedExtensionSender(
+        { tab: { id: 1 }, url: `${extOrigin}options.html` },
+        extId,
+        extOrigin
+      ),
+      false
+    );
+    assert.equal(isTrustedExtensionSender({ id: "other-extension-id" }, extId, extOrigin), false);
+    assert.equal(
+      isTrustedExtensionSender(
+        { id: extId, tab: { id: 2 }, url: "https://evil.example/" },
+        extId,
+        extOrigin
+      ),
+      false
+    );
+    assert.equal(
+      isTrustedExtensionSender({ id: extId, tab: { id: 3 } }, extId, extOrigin),
+      false
+    );
+    assert.equal(
+      isTrustedExtensionSender({ id: extId, url: "https://evil.example/" }, extId, extOrigin),
+      false
+    );
   });
 });

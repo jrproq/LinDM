@@ -4,7 +4,7 @@ use lindm_core::engine::format_zone_identifier_payload;
 use lindm_core::probe::{parse_retry_after, parse_retry_after_at, RetryAfter};
 use lindm_core::{
     build_http_client, parse_content_disposition, sanitize_filename, validate_download_url,
-    CoreError, ProxyAuth, ProxyMode, Settings, SpawnMode, TlsBackend,
+    CoreError, ProxyAuth, ProxyMode, Settings, SpawnMode,
 };
 
 #[test]
@@ -16,12 +16,17 @@ fn url_validation_accepts_http_and_https_only() {
     assert!(validate_download_url("https://").is_err());
     assert!(validate_download_url("https://example.org/bad path").is_err());
     assert!(validate_download_url("").is_err());
+    assert!(validate_download_url("https://#frag").is_err());
+    assert!(validate_download_url("https://user:pass@").is_err());
+    assert!(validate_download_url("https://example.com:999999").is_err());
+    assert!(validate_download_url("https://[invalid").is_err());
+    assert!(validate_download_url("https://example.com/\x00").is_err());
+    assert!(validate_download_url("https://example.com/a\nb").is_err());
 }
 
 #[test]
 fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     let mut settings = Settings::default();
-    assert_eq!(settings.tls_backend, TlsBackend::Rustls);
     assert_eq!(settings.general.max_connections, 8);
     assert_eq!(settings.general.spawn_mode, SpawnMode::AllAtOnce);
     assert_eq!(settings.general.bandwidth_limit_kbps, 0);
@@ -328,4 +333,11 @@ fn windows_filename_sanitization_and_motw_payload() {
     let huge_url = format!("https://example.org/{}", "a".repeat(3000));
     let huge_motw = format_zone_identifier_payload(&huge_url, None);
     assert_eq!(huge_motw, "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+    assert!(lindm_core::is_ignored_custom_header("User-Agent"));
+    assert!(lindm_core::is_ignored_custom_header("Cookie"));
+    assert!(lindm_core::is_ignored_custom_header("Host"));
+    assert!(lindm_core::is_ignored_custom_header("bad header\r\n"));
+    assert!(!lindm_core::is_ignored_custom_header("X-Api-Key"));
+    assert!(!lindm_core::is_ignored_custom_header("Authorization"));
 }

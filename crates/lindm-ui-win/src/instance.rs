@@ -104,7 +104,12 @@ pub fn bind_instance<F>(
 where
     F: Fn() + Send + 'static,
 {
-    ensure_private_dir(config_dir)?;
+    lindm_core::ensure_private_dir(config_dir).with_context(|| {
+        format!(
+            "failed to create instance config directory {}",
+            config_dir.display()
+        )
+    })?;
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .context("failed to bind local instance listener")?;
@@ -186,56 +191,63 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
-}
-
-fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(path).with_context(|| {
-            format!(
-                "failed to create instance config directory {}",
-                path.display()
-            )
-        })?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed to chmod 0700 {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path).with_context(|| {
-            format!(
-                "failed to create instance config directory {}",
-                path.display()
-            )
-        })?;
-    }
-    Ok(())
+    std::hint::black_box(diff) == 0
 }
 
 fn write_private_instance_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let suffix = random_hex_16()?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("instance");
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(format!(".{file_name}.{suffix}.tmp"))
+        }
+        _ => PathBuf::from(format!(".{file_name}.{suffix}.tmp")),
+    };
+
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to open instance file {}", path.display()))?;
-    file.write_all(contents)
-        .with_context(|| format!("failed to write instance file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+        .open(&tmp_path)
+        .with_context(|| format!("failed to open temp instance file {}", tmp_path.display()))?;
+    let write_res = (|| -> anyhow::Result<()> {
+        file.write_all(contents)
+            .with_context(|| format!("failed to write instance file {}", tmp_path.display()))?;
+        file.sync_data()
+            .with_context(|| format!("failed to sync instance file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to chmod 0600 {}", tmp_path.display()))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = lindm_core::retry_transient_fs(|| fs::rename(&tmp_path, path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically replace instance file {} from {}",
+                path.display(),
+                tmp_path.display()
+            )
+        });
     }
     Ok(())
 }

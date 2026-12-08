@@ -63,8 +63,9 @@ pub fn format_unix_desktop_exec(exec_path: &str) -> anyhow::Result<String> {
     quoted.push('"');
     for c in trimmed.chars() {
         match c {
-            '"' | '`' | '$' | '\\' => {
-                quoted.push('\\');
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
                 quoted.push(c);
             }
             '%' => quoted.push_str("%%"),
@@ -154,10 +155,6 @@ mod unix_impl {
         dirs.iter().any(|dir| dir.join(SYSTEMD_USER_UNIT).is_file())
     }
 
-    pub fn is_systemd_unit_installed() -> bool {
-        is_systemd_unit_installed_in(&default_systemd_unit_dirs())
-    }
-
     fn toggle_systemd_unit(enabled: bool) -> anyhow::Result<()> {
         let action = if enabled { "enable" } else { "disable" };
         let output = Command::new("systemctl")
@@ -208,16 +205,6 @@ mod unix_impl {
             &default_systemd_unit_dirs(),
             toggle_systemd_unit,
         )
-    }
-
-    pub fn set_autostart(enabled: bool) -> anyhow::Result<PathBuf> {
-        let path = default_autostart_path()?;
-        let exec_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string());
-        set_autostart_for_session(&path, enabled, &exec_path)?;
-        Ok(path)
     }
 
     pub fn is_autostart_enabled_at(path: &Path) -> bool {
@@ -324,10 +311,6 @@ mod windows_impl {
         Ok(PathBuf::from(WINDOWS_RUN_KEY))
     }
 
-    pub fn is_systemd_unit_installed() -> bool {
-        false
-    }
-
     pub fn is_autostart_enabled_at(path: &Path) -> bool {
         let key = path.to_string_lossy();
         reg_command()
@@ -396,16 +379,6 @@ mod windows_impl {
         set_autostart_at(path, enabled, exec_path)
     }
 
-    pub fn set_autostart(enabled: bool) -> anyhow::Result<PathBuf> {
-        let path = default_autostart_path()?;
-        let exec_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string());
-        set_autostart_for_session(&path, enabled, &exec_path)?;
-        Ok(path)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -438,24 +411,17 @@ mod windows_impl {
 
 #[cfg(unix)]
 pub use unix_impl::{
-    default_autostart_path, is_autostart_enabled_at, is_systemd_unit_installed, set_autostart,
-    set_autostart_at, set_autostart_for_session,
+    default_autostart_path, is_autostart_enabled_at, set_autostart_at, set_autostart_for_session,
 };
 
 #[cfg(windows)]
 pub use windows_impl::{
-    default_autostart_path, is_autostart_enabled_at, is_systemd_unit_installed, set_autostart,
-    set_autostart_at, set_autostart_for_session,
+    default_autostart_path, is_autostart_enabled_at, set_autostart_at, set_autostart_for_session,
 };
 
 #[cfg(all(not(unix), not(windows)))]
 pub fn default_autostart_path() -> anyhow::Result<std::path::PathBuf> {
     bail!("autostart is not supported on this platform")
-}
-
-#[cfg(all(not(unix), not(windows)))]
-pub fn is_systemd_unit_installed() -> bool {
-    false
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -478,11 +444,6 @@ pub fn set_autostart_for_session(
     _enabled: bool,
     _exec_path: &str,
 ) -> anyhow::Result<()> {
-    bail!("autostart is not supported on this platform")
-}
-
-#[cfg(all(not(unix), not(windows)))]
-pub fn set_autostart(_enabled: bool) -> anyhow::Result<std::path::PathBuf> {
     bail!("autostart is not supported on this platform")
 }
 
@@ -513,6 +474,10 @@ mod common_tests {
         assert_eq!(
             format_unix_desktop_exec("/opt/My Apps/lindm-daemon").ok(),
             Some("\"/opt/My Apps/lindm-daemon\"".to_string())
+        );
+        assert_eq!(
+            format_unix_desktop_exec(r#"/opt/a\b/c"d/$e/`f/lindm"#).ok(),
+            Some(r#""/opt/a\\\\b/c\\"d/\\$e/\\`f/lindm""#.to_string())
         );
         assert!(format_unix_desktop_exec("/usr/bin/lindm\nExec=evil").is_err());
     }

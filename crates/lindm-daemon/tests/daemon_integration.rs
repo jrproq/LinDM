@@ -1978,3 +1978,103 @@ async fn shutdown_endpoint_requires_master_token_broadcasts_and_stops_daemon() -
     tokio::time::timeout(Duration::from_secs(5), daemon.wait()).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn daemon_hardening_body_limits_headers_ws_origin_and_autostart_order() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let blocking_dir = temp.path().join("autostart-as-dir");
+    std::fs::create_dir_all(&blocking_dir)?;
+
+    let mut cfg = test_server_config(&temp, 0);
+    cfg.autostart_path = Some(blocking_dir);
+    let daemon = start_server(cfg).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    let big_pair_body = serde_json::json!({ "client_name": "A".repeat(5 * 1024) });
+    let pair_resp = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", "chrome-extension://abcdefghijklmnop")
+        .json(&big_pair_body)
+        .send()
+        .await?;
+    assert_eq!(pair_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let mut too_many_headers = std::collections::BTreeMap::new();
+    for i in 0..33 {
+        too_many_headers.insert(format!("X-H-{i}"), "v".to_string());
+    }
+    let dl_many = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::CreateDownloadRequest {
+            url: "https://example.org/file.bin".to_string(),
+            filename: None,
+            user_agent: None,
+            referer: None,
+            cookies: None,
+            headers: too_many_headers,
+            category: None,
+            checksum: None,
+        })
+        .send()
+        .await?;
+    assert_eq!(dl_many.status(), StatusCode::BAD_REQUEST);
+
+    let mut oversized_val_headers = std::collections::BTreeMap::new();
+    oversized_val_headers.insert("X-Big".to_string(), "v".repeat(4097));
+    let dl_big = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::CreateDownloadRequest {
+            url: "https://example.org/file.bin".to_string(),
+            filename: None,
+            user_agent: None,
+            referer: None,
+            cookies: None,
+            headers: oversized_val_headers,
+            category: None,
+            checksum: None,
+        })
+        .send()
+        .await?;
+    assert_eq!(dl_big.status(), StatusCode::BAD_REQUEST);
+
+    let ws_with_origin = client
+        .get(format!("{base}/api/v1/events"))
+        .bearer_auth(&daemon.token)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await?;
+    assert_eq!(ws_with_origin.status(), StatusCode::FORBIDDEN);
+
+    let mut settings = client
+        .get(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json::<Settings>()
+        .await?;
+    assert!(!settings.general.autostart);
+    settings.general.autostart = true;
+    let put_res = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+    assert_eq!(put_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let settings_file = temp.path().join("config").join("settings.json");
+    if settings_file.exists() {
+        let on_disk: Settings = serde_json::from_slice(&std::fs::read(&settings_file)?)?;
+        assert!(!on_disk.general.autostart);
+    }
+
+    let legacy_settings: Settings = serde_json::from_str(r#"{"tls_backend":"rustls"}"#)?;
+    assert_eq!(legacy_settings, Settings::default());
+
+    daemon.shutdown().await?;
+    Ok(())
+}

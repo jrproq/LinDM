@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
 
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONNECTION,
+    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, HOST, IF_RANGE,
+    LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, REFERER, RETRY_AFTER, TE, TRAILER,
+    TRANSFER_ENCODING, UPGRADE, USER_AGENT,
 };
 use reqwest::redirect::Policy;
-use reqwest::{Client, Proxy, RequestBuilder, StatusCode};
+use reqwest::{Client, Method, Proxy, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -77,45 +79,69 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-fn is_restricted_redirect_target(url: &Url) -> bool {
-    let bad_v4 = |ip: Ipv4Addr| {
-        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-    };
+fn is_restricted_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+}
+
+fn is_restricted_ipv6(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || ip.to_ipv4_mapped().is_some_and(is_restricted_ipv4)
+}
+
+fn is_restricted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_restricted_ipv4(v4),
+        IpAddr::V6(v6) => is_restricted_ipv6(v6),
+    }
+}
+
+fn is_restricted_redirect_target_sync(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(d)) => is_localhost_domain(d),
-        Some(Host::Ipv4(v4)) => bad_v4(v4),
-        Some(Host::Ipv6(v6)) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || v6.to_ipv4_mapped().is_some_and(bad_v4)
-        }
+        Some(Host::Ipv4(v4)) => is_restricted_ipv4(v4),
+        Some(Host::Ipv6(v6)) => is_restricted_ipv6(v6),
         None => true,
     }
 }
 
-pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
-    settings.validate()?;
+async fn is_restricted_redirect_target(url: &Url) -> bool {
+    if is_restricted_redirect_target_sync(url) {
+        return true;
+    }
+    let Some(Host::Domain(domain)) = url.host() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return true;
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((domain, port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.into_iter().any(|addr| is_restricted_ip(addr.ip())),
+        Ok(Err(_)) | Err(_) => false,
+    }
+}
 
-    let redirect_policy = Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_REDIRECT_HOPS {
-            return attempt.error("too many redirects");
-        }
-        let target = attempt.url();
-        if !matches!(target.scheme(), "http" | "https") {
-            return attempt.error("redirect to unsupported URL scheme");
-        }
-        let from_loopback = attempt.previous().last().is_some_and(is_loopback_host);
-        if !from_loopback && is_restricted_redirect_target(target) {
-            return attempt.error("redirect to restricted local/private address blocked");
-        }
-        attempt.follow()
-    });
+fn build_http_client_with_redirect(
+    settings: &Settings,
+    policy: Policy,
+) -> Result<Client, CoreError> {
+    settings.validate()?;
 
     let mut builder = Client::builder()
         .user_agent(settings.general.default_ua.clone())
-        .redirect(redirect_policy)
+        .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
 
@@ -130,6 +156,25 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     }
 
     builder.build().map_err(CoreError::from)
+}
+
+pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if !matches!(target.scheme(), "http" | "https") {
+            return attempt.error("redirect to unsupported URL scheme");
+        }
+        let from_loopback = attempt.previous().last().is_some_and(is_loopback_host);
+        if !from_loopback && is_restricted_redirect_target_sync(target) {
+            return attempt.error("redirect to restricted local/private address blocked");
+        }
+        attempt.follow()
+    });
+
+    build_http_client_with_redirect(settings, redirect_policy)
 }
 
 pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
@@ -156,6 +201,31 @@ fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
     }
 }
 
+fn is_ignored_custom_header_name(name: &HeaderName) -> bool {
+    matches!(
+        *name,
+        RANGE
+            | IF_RANGE
+            | USER_AGENT
+            | COOKIE
+            | REFERER
+            | HOST
+            | PROXY_AUTHORIZATION
+            | CONTENT_LENGTH
+            | TRANSFER_ENCODING
+            | CONNECTION
+            | TE
+            | TRAILER
+            | UPGRADE
+    )
+}
+
+pub fn is_ignored_custom_header(raw_name: &str) -> bool {
+    HeaderName::from_bytes(raw_name.trim().as_bytes())
+        .map(|name| is_ignored_custom_header_name(&name))
+        .unwrap_or(true)
+}
+
 pub(crate) fn apply_request_settings(
     mut req: RequestBuilder,
     origin_url: &str,
@@ -164,6 +234,11 @@ pub(crate) fn apply_request_settings(
     options: &ProbeOptions,
 ) -> RequestBuilder {
     let allow_credentials = same_origin(origin_url, target_url);
+    let stored_cred = if allow_credentials {
+        settings.passwords.get_for_url(target_url)
+    } else {
+        None
+    };
 
     if allow_credentials {
         for (raw_name, raw_value) in &options.headers {
@@ -171,7 +246,9 @@ pub(crate) fn apply_request_settings(
                 continue;
             };
 
-            if matches!(name, RANGE | IF_RANGE | USER_AGENT | COOKIE | REFERER) {
+            if is_ignored_custom_header_name(&name)
+                || (name == AUTHORIZATION && stored_cred.is_some())
+            {
                 continue;
             }
             if let Ok(value) = HeaderValue::from_str(raw_value.trim()) {
@@ -209,10 +286,8 @@ pub(crate) fn apply_request_settings(
         }
     }
 
-    if allow_credentials {
-        if let Some(cred) = settings.passwords.get_for_url(target_url) {
-            req = req.basic_auth(&cred.username, Some(&cred.password));
-        }
+    if let Some(cred) = stored_cred {
+        req = req.basic_auth(&cred.username, Some(&cred.password));
     }
 
     req
@@ -326,23 +401,107 @@ async fn wait_probe_rate_limit(
     Ok(())
 }
 
-pub async fn probe_url(
+enum ProbeHopError {
+    Transport(reqwest::Error),
+    Hard(CoreError),
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+async fn send_probe_with_redirects(
     client: &Client,
+    method: Method,
+    origin_url: &str,
+    range_header: Option<&str>,
+    settings: &Settings,
+    options: &ProbeOptions,
+) -> Result<reqwest::Response, ProbeHopError> {
+    let mut current_url = Url::parse(origin_url)
+        .map_err(|_| ProbeHopError::Hard(CoreError::InvalidUrl(origin_url.to_string())))?;
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let mut req = client.request(method.clone(), current_url.as_str());
+        if let Some(range) = range_header {
+            req = req.header(RANGE, range);
+        }
+        let req = apply_request_settings(req, origin_url, current_url.as_str(), settings, options);
+        let resp = req.send().await.map_err(ProbeHopError::Transport)?;
+
+        if is_redirect_status(resp.status()) {
+            let Some(raw_loc) = resp.headers().get(LOCATION) else {
+                return Ok(resp);
+            };
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(ProbeHopError::Hard(CoreError::InvalidState(
+                    "too many redirects".to_string(),
+                )));
+            }
+            let loc_str = raw_loc.to_str().map_err(|_| {
+                ProbeHopError::Hard(CoreError::InvalidUrl(
+                    "invalid redirect Location".to_string(),
+                ))
+            })?;
+            let next_url = current_url
+                .join(loc_str)
+                .map_err(|_| ProbeHopError::Hard(CoreError::InvalidUrl(loc_str.to_string())))?;
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(ProbeHopError::Hard(CoreError::InvalidUrl(
+                    next_url.to_string(),
+                )));
+            }
+            let from_loopback = is_loopback_host(&current_url);
+            if !from_loopback && is_restricted_redirect_target(&next_url).await {
+                return Err(ProbeHopError::Hard(CoreError::InvalidState(
+                    "redirect to restricted local/private address blocked".to_string(),
+                )));
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err(ProbeHopError::Hard(CoreError::InvalidState(
+        "too many redirects".to_string(),
+    )))
+}
+
+pub async fn probe_url(
+    _client: &Client,
     raw_url: &str,
     settings: &Settings,
     options: &ProbeOptions,
 ) -> Result<ProbeResult, CoreError> {
     validate_download_url(raw_url)?;
+    let origin_url = raw_url.trim();
+    let probe_client = build_http_client_with_redirect(settings, Policy::none())?;
 
     let mut head_partial: Option<ProbeResult> = None;
 
     for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
-        let head_req =
-            apply_request_settings(client.head(raw_url), raw_url, raw_url, settings, options);
-        let resp = match head_req.send().await {
+        let resp = match send_probe_with_redirects(
+            &probe_client,
+            Method::HEAD,
+            origin_url,
+            None,
+            settings,
+            options,
+        )
+        .await
+        {
             Ok(resp) => resp,
-            Err(err) if err.is_redirect() => return Err(CoreError::from(err)),
-            Err(_) => break,
+            Err(ProbeHopError::Hard(err)) => return Err(err),
+            Err(ProbeHopError::Transport(_)) => break,
         };
         let status = resp.status();
         if is_rate_limit_status(status) {
@@ -363,14 +522,19 @@ pub async fn probe_url(
     let resp = {
         let mut attempt = 0usize;
         loop {
-            let get_req = apply_request_settings(
-                client.get(raw_url).header(RANGE, "bytes=0-0"),
-                raw_url,
-                raw_url,
+            let resp = send_probe_with_redirects(
+                &probe_client,
+                Method::GET,
+                origin_url,
+                Some("bytes=0-0"),
                 settings,
                 options,
-            );
-            let resp = get_req.send().await?;
+            )
+            .await
+            .map_err(|err| match err {
+                ProbeHopError::Transport(e) => CoreError::from(e),
+                ProbeHopError::Hard(e) => e,
+            })?;
             if is_rate_limit_status(resp.status()) {
                 wait_probe_rate_limit("GET", &resp, attempt, 17).await?;
                 attempt += 1;
@@ -655,7 +819,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
     }
 }
 
-pub(crate) fn cap_filename_bytes_to(name: &str, max_bytes: usize) -> String {
+fn cap_filename_bytes_raw(name: &str, max_bytes: usize) -> String {
     if name.len() <= max_bytes {
         return name.to_string();
     }
@@ -672,6 +836,14 @@ pub(crate) fn cap_filename_bytes_to(name: &str, max_bytes: usize) -> String {
     truncate_utf8_bytes(name, max_bytes)
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_string()
+}
+
+pub(crate) fn cap_filename_bytes_to(name: &str, max_bytes: usize) -> String {
+    let capped = cap_filename_bytes_raw(name, max_bytes);
+    if is_windows_reserved_name(&capped) {
+        return cap_filename_bytes_raw(&format!("_{capped}"), max_bytes);
+    }
+    capped
 }
 
 fn cap_filename_bytes(name: &str) -> String {
@@ -734,5 +906,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn apply_request_settings_strips_hop_by_hop_host_and_conflicting_authorization() {
+        let client = Client::new();
+        let mut settings = Settings::default();
+        let mut headers = BTreeMap::new();
+        headers.insert("Host".to_string(), "evil.example".to_string());
+        headers.insert(
+            "Proxy-Authorization".to_string(),
+            "Basic secret".to_string(),
+        );
+        headers.insert("Content-Length".to_string(), "9999".to_string());
+        headers.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+        headers.insert("Connection".to_string(), "close".to_string());
+        headers.insert("TE".to_string(), "trailers".to_string());
+        headers.insert("Trailer".to_string(), "X-Check".to_string());
+        headers.insert("Upgrade".to_string(), "websocket".to_string());
+        headers.insert("Authorization".to_string(), "Bearer custom-tok".to_string());
+        headers.insert("X-Custom".to_string(), "keep-me".to_string());
+
+        let options = ProbeOptions {
+            headers,
+            ..Default::default()
+        };
+        let url = "https://files.example.org/app.bin";
+
+        let req_without_stored =
+            apply_request_settings(client.head(url), url, url, &settings, &options)
+                .build()
+                .unwrap();
+        let h = req_without_stored.headers();
+        assert!(h.get(HOST).is_none());
+        assert!(h.get(PROXY_AUTHORIZATION).is_none());
+        assert!(h.get(CONTENT_LENGTH).is_none());
+        assert!(h.get(TRANSFER_ENCODING).is_none());
+        assert!(h.get(CONNECTION).is_none());
+        assert!(h.get(TE).is_none());
+        assert!(h.get(TRAILER).is_none());
+        assert!(h.get(UPGRADE).is_none());
+        assert_eq!(
+            h.get("x-custom").and_then(|v| v.to_str().ok()),
+            Some("keep-me")
+        );
+        assert_eq!(
+            h.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+            Some("Bearer custom-tok")
+        );
+
+        settings
+            .passwords
+            .upsert("files.example.org", "alice", "pw123");
+        let req_with_stored =
+            apply_request_settings(client.head(url), url, url, &settings, &options)
+                .build()
+                .unwrap();
+        let auth_vals: Vec<&str> = req_with_stored
+            .headers()
+            .get_all(AUTHORIZATION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(auth_vals.len(), 1);
+        assert!(auth_vals[0].starts_with("Basic "));
+    }
+
+    #[test]
+    fn restricted_ip_rejects_multicast_loopback_private_link_local_and_unspecified() {
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(!is_restricted_ip(IpAddr::V4(Ipv4Addr::new(
+            93, 184, 216, 34
+        ))));
+        assert!(is_restricted_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_restricted_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(is_restricted_ip(IpAddr::V6(
+            "ff02::1".parse::<Ipv6Addr>().unwrap()
+        )));
+    }
+
+    #[test]
+    fn cap_filename_bytes_to_prevents_windows_reserved_name_after_truncation() {
+        let capped = cap_filename_bytes_to("CONaaaa.abcdefghijklmno", 19);
+        assert!(!is_windows_reserved_name(&capped));
+        assert!(capped.len() <= 19);
+        assert!(capped.ends_with(".abcdefghijklmno"));
     }
 }

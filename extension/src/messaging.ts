@@ -5,6 +5,11 @@ export const ENQUEUE_TIMEOUT_MS = 5000;
 export const NATIVE_HOST_NAME = "com.lindm.host";
 export const NATIVE_TOKEN_TIMEOUT_MS = 2000;
 
+export function getExtensionApi(): typeof chrome | undefined {
+  const g = globalThis as typeof globalThis & { browser?: typeof chrome; chrome?: typeof chrome };
+  return g.browser ?? g.chrome;
+}
+
 export interface HttpHeader {
   name: string;
   value?: string;
@@ -365,16 +370,7 @@ export async function postDaemonDownload(
     );
 
     if (!response.ok) {
-      let message = `HTTP ${response.status}`;
-      try {
-        const errBody = (await response.json()) as { error?: string };
-        if (typeof errBody.error === "string" && errBody.error.trim().length > 0) {
-          message = errBody.error.trim();
-        }
-      } catch {
-
-      }
-      return { ok: false, status: response.status, error: message };
+      return { ok: false, status: response.status, error: await readErrorMessage(response) };
     }
 
     const item = (await response.json()) as DownloadItemResponse;

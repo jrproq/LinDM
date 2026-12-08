@@ -8,7 +8,6 @@ pub const BYTES_PER_KB: u64 = 1024;
 
 #[derive(Debug)]
 struct BucketState {
-    limit_kbps: u64,
     rate_bytes_per_sec: f64,
     capacity_bytes: f64,
     tokens: f64,
@@ -19,7 +18,6 @@ impl BucketState {
     fn new(limit_kbps: u64) -> Self {
         let (rate, capacity) = rate_and_capacity(limit_kbps);
         Self {
-            limit_kbps,
             rate_bytes_per_sec: rate,
             capacity_bytes: capacity,
 
@@ -97,7 +95,6 @@ impl BandwidthThrottle {
         let now = Instant::now();
         guard.refill(now);
         let (rate, capacity) = rate_and_capacity(limit_kbps);
-        guard.limit_kbps = limit_kbps;
         guard.rate_bytes_per_sec = rate;
         guard.capacity_bytes = capacity;
         guard.tokens = if limit_kbps == 0 {

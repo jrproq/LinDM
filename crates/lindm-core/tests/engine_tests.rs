@@ -769,6 +769,16 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
                             guard.authorizations.push(s.to_string());
                         }
                     }
+                    for v in req_headers.get_all(REFERER) {
+                        if let Ok(s) = v.to_str() {
+                            guard.referers.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all("x-api-key") {
+                        if let Ok(s) = v.to_str() {
+                            guard.custom_api_keys.push(s.to_string());
+                        }
+                    }
                 }
                 head_response(cdn_head_len, Some("bytes"), Some("\"cdn-v1\""))
             }
@@ -2288,6 +2298,116 @@ async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin(
         recorded,
         vec![None, Some("http://other.example:8080/".to_string())]
     );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_download_adopts_content_disposition_filename_unless_explicit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = Bytes::from_static(b"queued-payload-contents");
+    let total = payload.len();
+    let get_payload = payload.clone();
+    let app = Router::new().route(
+        "/download",
+        get(move || {
+            let body = get_payload.clone();
+            async move {
+                let mut resp = Response::new(Body::from(body));
+                *resp.status_mut() = StatusCode::OK;
+                insert_header(resp.headers_mut(), CONTENT_LENGTH, &total.to_string());
+                resp.headers_mut().insert(
+                    CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=\"app.iso\""),
+                );
+                resp
+            }
+        })
+        .head(move || async move {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::OK;
+            insert_header(resp.headers_mut(), CONTENT_LENGTH, &total.to_string());
+            resp.headers_mut().insert(
+                CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"app.iso\""),
+            );
+            resp
+        }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+    let temp = TempDir::new()?;
+    let download_dir = temp.path().join("downloads");
+    let mut settings = Settings::default();
+    settings.general.download_dir = download_dir.clone();
+    settings.general.temp_dir = temp.path().join("parts");
+    let db_path = temp.path().join("state.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path)?;
+
+    let url = format!("http://{addr}/download?id=9");
+    let queued_auto = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: url.clone(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(queued_auto.filename, "download");
+
+    let queued_auto_second = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: url.clone(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(queued_auto_second.filename, "download (1)");
+
+    let queued_explicit = engine
+        .enqueue_record(DownloadTaskSpec {
+            url,
+            filename: Some("custom.bin".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(queued_explicit.filename, "custom.bin");
+
+    let (_h1, jh1) = engine
+        .start_persisted_with_cancel(&queued_auto.id, None, || false)
+        .await?
+        .ok_or("unexpected cancel")?;
+    let out1 = jh1.await??;
+    let DownloadOutcome::Completed(done1) = out1 else {
+        panic!("expected Completed outcome");
+    };
+    assert_eq!(done1.final_path, download_dir.join("app.iso"));
+    let rec1 = engine.store().load_download(&queued_auto.id)?;
+    assert_eq!(rec1.filename, "app.iso");
+    assert_eq!(rec1.dest_path, download_dir.join("app.iso"));
+
+    let (_h2, jh2) = engine
+        .start_persisted_with_cancel(&queued_auto_second.id, None, || false)
+        .await?
+        .ok_or("unexpected cancel")?;
+    let out2 = jh2.await??;
+    let DownloadOutcome::Completed(done2) = out2 else {
+        panic!("expected Completed outcome");
+    };
+    assert_eq!(done2.final_path, download_dir.join("app (1).iso"));
+    let rec2 = engine.store().load_download(&queued_auto_second.id)?;
+    assert_eq!(rec2.filename, "app (1).iso");
+    assert_eq!(rec2.dest_path, download_dir.join("app (1).iso"));
+
+    let (_h3, jh3) = engine
+        .start_persisted_with_cancel(&queued_explicit.id, None, || false)
+        .await?
+        .ok_or("unexpected cancel")?;
+    let out3 = jh3.await??;
+    let DownloadOutcome::Completed(done3) = out3 else {
+        panic!("expected Completed outcome");
+    };
+    assert_eq!(done3.final_path, download_dir.join("custom.bin"));
+    let rec3 = engine.store().load_download(&queued_explicit.id)?;
+    assert_eq!(rec3.filename, "custom.bin");
+    assert_eq!(rec3.dest_path, download_dir.join("custom.bin"));
 
     let _ = stop_tx.send(());
     Ok(())

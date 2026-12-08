@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lindm_client::DownloadItem;
@@ -13,8 +13,8 @@ use lindm_ui_win::instance::{
 };
 use lindm_ui_win::shell::is_safe_open_path;
 use lindm_ui_win::state::{
-    completion_dialog_subtitle, decide_close_action, should_tray_spawn_completion, CloseAction,
-    FilterTab, SettingsDraft,
+    completion_dialog_subtitle, decide_close_action, should_tray_spawn_completion, AtomicFlagGuard,
+    CloseAction, FilterTab, SettingsDraft,
 };
 use tempfile::TempDir;
 
@@ -102,7 +102,13 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
     assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
     assert!(rgba.iter().any(|&b| b != 0));
 
-    assert!(is_safe_open_path(Path::new("/tmp/archive.zip")));
+    let temp = TempDir::new().unwrap();
+    let existing = temp.path().join("archive.zip");
+    std::fs::write(&existing, b"ok").unwrap();
+    assert!(is_safe_open_path(&existing));
+    assert!(!is_safe_open_path(&temp.path().join("missing.zip")));
+    assert!(!is_safe_open_path(Path::new("relative.zip")));
+    assert!(!is_safe_open_path(Path::new("https://example.com/")));
     assert!(!is_safe_open_path(Path::new("")));
     assert!(!is_safe_open_path(Path::new("-flag")));
     assert!(!is_safe_open_path(Path::new("/tmp/bad\npath")));
@@ -234,4 +240,25 @@ async fn win_binaries_check_mode_connects_to_running_daemon() -> anyhow::Result<
     );
     assert!(String::from_utf8(tray_out.stdout)?.contains("lindm-tray connected to lindm-daemon"));
     Ok(())
+}
+
+#[test]
+fn atomic_flag_guard_resets_on_drop_and_panic() {
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let guard = AtomicFlagGuard::try_acquire(&flag);
+        assert!(guard.is_some());
+        assert!(flag.load(Ordering::Acquire));
+        assert!(AtomicFlagGuard::try_acquire(&flag).is_none());
+    }
+    assert!(!flag.load(Ordering::Acquire));
+
+    let panic_flag = Arc::clone(&flag);
+    let panicked = std::panic::catch_unwind(move || {
+        let _guard = AtomicFlagGuard::try_acquire(&panic_flag);
+        assert!(panic_flag.load(Ordering::Acquire));
+        panic!("simulated task panic");
+    });
+    assert!(panicked.is_err());
+    assert!(!flag.load(Ordering::Acquire));
 }

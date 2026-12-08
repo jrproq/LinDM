@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use lindm_client::{format_bytes, DownloadItem};
 use lindm_core::{PersistedStatus, Settings, MAX_CONNECTIONS, MIN_CONNECTIONS};
@@ -79,6 +81,26 @@ impl SettingsDraft {
         next.general.show_completion_dialog = self.show_completion_dialog;
         next.validate().map_err(|err| err.to_string())?;
         Ok(next)
+    }
+}
+
+pub struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl AtomicFlagGuard {
+    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
     }
 }
 

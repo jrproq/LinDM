@@ -3,13 +3,12 @@ import type {
   PairingPollOutcome,
   PopupStateSnapshot,
 } from "./background.js";
-import type { DownloadItemResponse, ExtensionMessage } from "./messaging.js";
+import {
+  getExtensionApi,
+  type DownloadItemResponse,
+  type ExtensionMessage,
+} from "./messaging.js";
 import type { DetectedMediaItem } from "./storage.js";
-
-function getExtensionApi(): typeof chrome | undefined {
-  const g = globalThis as typeof globalThis & { browser?: typeof chrome; chrome?: typeof chrome };
-  return g.browser ?? g.chrome;
-}
 
 export function formatBytes(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes) || bytes < 0) {

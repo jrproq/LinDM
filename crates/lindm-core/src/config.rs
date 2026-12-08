@@ -29,13 +29,6 @@ pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum TlsBackend {
-    #[default]
-    Rustls,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum SpawnMode {
     #[default]
     AllAtOnce,
@@ -318,8 +311,6 @@ pub struct Settings {
     pub proxy: ProxySettings,
     #[serde(default)]
     pub passwords: PasswordStore,
-    #[serde(default)]
-    pub tls_backend: TlsBackend,
 }
 
 impl Settings {
@@ -335,18 +326,30 @@ impl Settings {
 fn resolve_windows_config_dir(
     local_app_data: Option<&str>,
     user_profile: Option<&str>,
-    fallback_temp: &Path,
-) -> PathBuf {
+) -> Option<PathBuf> {
     if let Some(dir) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(dir).join("lindm");
+        return Some(PathBuf::from(dir).join("lindm"));
     }
     if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Local")
-            .join("lindm");
+        return Some(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("lindm"),
+        );
     }
-    fallback_temp.join("lindm")
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn resolve_unix_config_dir(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("lindm"));
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(h).join(".config").join("lindm"));
+    }
+    None
 }
 
 #[cfg(any(windows, test))]
@@ -360,31 +363,33 @@ fn resolve_windows_download_dir(user_profile: Option<&str>, home: Option<&str>) 
     PathBuf::from("Downloads")
 }
 
-pub fn default_config_dir() -> PathBuf {
+pub fn try_default_config_dir() -> Result<PathBuf, CoreError> {
     #[cfg(windows)]
     {
         resolve_windows_config_dir(
             std::env::var("LOCALAPPDATA").ok().as_deref(),
             std::env::var("USERPROFILE").ok().as_deref(),
-            &std::env::temp_dir(),
         )
+        .ok_or_else(|| CoreError::InvalidConfig {
+            field: "config_dir",
+            reason: "LOCALAPPDATA and USERPROFILE environment variables are not set".to_string(),
+        })
     }
     #[cfg(not(windows))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("lindm");
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join(".config").join("lindm");
-            }
-        }
-        std::env::temp_dir().join("lindm")
+        resolve_unix_config_dir(
+            std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        )
+        .ok_or_else(|| CoreError::InvalidConfig {
+            field: "config_dir",
+            reason: "XDG_CONFIG_HOME and HOME environment variables are not set".to_string(),
+        })
     }
+}
+
+pub fn default_config_dir() -> PathBuf {
+    try_default_config_dir().unwrap_or_else(|_| PathBuf::from("lindm"))
 }
 
 fn default_download_dir() -> PathBuf {
@@ -429,7 +434,7 @@ fn default_temp_dir() -> PathBuf {
                     .join("parts");
             }
         }
-        std::env::temp_dir().join("lindm").join("parts")
+        PathBuf::from("lindm").join("parts")
     }
 }
 
@@ -466,26 +471,32 @@ mod tests {
 
     #[test]
     fn windows_config_and_download_dir_resolution_and_fallbacks() {
-        let fallback = PathBuf::from("fallback-tmp");
         assert_eq!(
             resolve_windows_config_dir(
                 Some(r"C:\Users\alice\AppData\Local"),
                 Some(r"C:\Users\alice"),
-                &fallback
             ),
-            PathBuf::from(r"C:\Users\alice\AppData\Local").join("lindm")
+            Some(PathBuf::from(r"C:\Users\alice\AppData\Local").join("lindm"))
         );
         assert_eq!(
-            resolve_windows_config_dir(Some("  "), Some(r"C:\Users\alice"), &fallback),
-            PathBuf::from(r"C:\Users\alice")
-                .join("AppData")
-                .join("Local")
-                .join("lindm")
+            resolve_windows_config_dir(Some("  "), Some(r"C:\Users\alice")),
+            Some(
+                PathBuf::from(r"C:\Users\alice")
+                    .join("AppData")
+                    .join("Local")
+                    .join("lindm")
+            )
+        );
+        assert_eq!(resolve_windows_config_dir(None, None), None);
+        assert_eq!(
+            resolve_unix_config_dir(Some("/xdg"), Some("/home/alice")),
+            Some(PathBuf::from("/xdg/lindm"))
         );
         assert_eq!(
-            resolve_windows_config_dir(None, None, &fallback),
-            fallback.join("lindm")
+            resolve_unix_config_dir(Some("  "), Some("/home/alice")),
+            Some(PathBuf::from("/home/alice/.config/lindm"))
         );
+        assert_eq!(resolve_unix_config_dir(None, None), None);
         assert_eq!(
             resolve_windows_download_dir(Some(r"C:\Users\alice"), None),
             PathBuf::from(r"C:\Users\alice").join("Downloads")

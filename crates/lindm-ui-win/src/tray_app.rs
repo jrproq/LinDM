@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -19,7 +19,7 @@ use crate::instance::{
     UI_INSTANCE_FILE,
 };
 use crate::shell::spawn_ui;
-use crate::state::should_tray_spawn_completion;
+use crate::state::{should_tray_spawn_completion, AtomicFlagGuard};
 
 enum TrayUserEvent {
     Tray(TrayIconEvent),
@@ -217,18 +217,14 @@ impl TrayApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if self
-            .refresh_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(guard) = AtomicFlagGuard::try_acquire(&self.refresh_in_flight) else {
             return;
-        }
+        };
         let proxy = self.proxy.clone();
-        let in_flight = Arc::clone(&self.refresh_in_flight);
         self.rt.spawn(async move {
+            let _guard = guard;
             let res = client.list_downloads().await;
-            in_flight.store(false, Ordering::Release);
+            drop(_guard);
             if let Ok(items) = res {
                 let _ =
                     proxy.send_event(TrayUserEvent::Daemon(DaemonEvent::DownloadsLoaded(items)));
@@ -288,6 +284,7 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
         };
 
         self.tray = Some(tray);
+        self.update_tooltip();
     }
 
     fn window_event(

@@ -2,6 +2,7 @@
 name = "lindm-ui-win"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Windows egui/eframe desktop UI and system tray for lindm"
 

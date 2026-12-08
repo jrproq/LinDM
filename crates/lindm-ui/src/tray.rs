@@ -130,10 +130,7 @@ pub async fn send_completion_notification(filename: &str, dest_path: &Path) {
         .await;
 }
 
-pub fn is_safe_open_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    !text.is_empty() && !text.starts_with('-') && !text.chars().any(char::is_control)
-}
+pub use lindm_client::is_safe_open_path;
 
 pub async fn open_with_default_app(path: &Path) {
     if !is_safe_open_path(path) {

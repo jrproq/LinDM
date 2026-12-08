@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,8 @@ use crate::icon::{generate_rgba_icon, ICON_SIZE};
 use crate::instance::{bind_instance, focus_existing_ui, InstanceGuard, UI_INSTANCE_FILE};
 use crate::shell::{open_file, open_folder, spawn_tray_if_needed};
 use crate::state::{
-    completion_dialog_subtitle, decide_close_action, CloseAction, FilterTab, SettingsDraft,
+    completion_dialog_subtitle, decide_close_action, AtomicFlagGuard, CloseAction, FilterTab,
+    SettingsDraft,
 };
 
 const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
@@ -394,19 +395,15 @@ impl MainWindowApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if self
-            .refresh_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(guard) = AtomicFlagGuard::try_acquire(&self.refresh_in_flight) else {
             return;
-        }
+        };
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
-        let in_flight = Arc::clone(&self.refresh_in_flight);
         self.rt.spawn(async move {
+            let _guard = guard;
             let res = client.list_downloads().await;
-            in_flight.store(false, Ordering::Release);
+            drop(_guard);
             if let Ok(items) = res {
                 let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
                 repaint_ctx.request_repaint();
@@ -554,6 +551,9 @@ impl MainWindowApp {
     }
 
     fn prune_expired_pairing(&mut self, ctx: &egui::Context) {
+        if self.pairing_in_flight {
+            return;
+        }
         let now = Instant::now();
         if let (Some(id), Some(received_at)) = (
             self.pairing_queue.active_id().map(ToOwned::to_owned),

@@ -25,7 +25,7 @@ If you prefer a manual install, `.deb` packages, standalone extension archives, 
 2. Click the LinDM icon in your browser toolbar, then click **Connect to LinDM**.
 3. Check the 6-digit code in the popup and click **Approve** in the LinDM window.
 
-If you need to connect manually, copy the token from **Settings > Copy Auth Token** in LinDM and paste it into the extension's Options page.
+If you need to connect manually, copy the token from **Settings > Copy Extension Token** in LinDM and paste it into the extension's Options page.
 
 ## Using the Extension
 

@@ -30,18 +30,7 @@ pub fn xdg_config_home() -> anyhow::Result<PathBuf> {
 }
 
 pub fn default_config_dir() -> anyhow::Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        Ok(xdg_config_home()?.join("lindm"))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(lindm_core::default_config_dir())
-    }
-}
-
-pub fn default_token_path() -> anyhow::Result<PathBuf> {
-    Ok(default_config_dir()?.join(AUTH_TOKEN_FILENAME))
+    lindm_core::try_default_config_dir().map_err(anyhow::Error::from)
 }
 
 pub fn generate_hex_token() -> anyhow::Result<String> {
@@ -58,23 +47,8 @@ pub fn generate_hex_token() -> anyhow::Result<String> {
 }
 
 pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(path)
-            .with_context(|| format!("failed to create directory {}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed to chmod 0700 {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)
-            .with_context(|| format!("failed to create directory {}", path.display()))?;
-    }
-    Ok(())
+    lindm_core::ensure_private_dir(path)
+        .with_context(|| format!("failed to prepare private directory {}", path.display()))
 }
 
 pub fn load_or_create_token(token_path: &Path) -> anyhow::Result<String> {
@@ -233,7 +207,7 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         return Err(err);
     }
 
-    if let Err(err) = rename_with_retry(&tmp_path, path) {
+    if let Err(err) = lindm_core::retry_transient_fs(|| fs::rename(&tmp_path, path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -245,32 +219,6 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-fn is_transient_rename_error(err: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
-    }
-    #[cfg(not(windows))]
-    {
-        err.kind() == ErrorKind::PermissionDenied
-    }
-}
-
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    const BACKOFF_MS: [u64; 5] = [25, 50, 100, 200, 400];
-    let mut attempt = 0usize;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_transient_rename_error(&err) && attempt < BACKOFF_MS.len() => {
-                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 pub(crate) fn enforce_private_permissions(path: &Path) -> anyhow::Result<()> {

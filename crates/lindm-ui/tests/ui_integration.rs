@@ -496,6 +496,20 @@ fn selection_summary_and_clipboard_url_validation() {
     assert_eq!(args[2], "--");
     assert_eq!(args[3], "Download Complete");
 
+    let safe_dir = TempDir::new().unwrap();
+    let safe_file = safe_dir.path().join("ok.bin");
+    std::fs::write(&safe_file, b"ok").unwrap();
+    assert!(lindm_ui::tray::is_safe_open_path(&safe_file));
+    assert!(!lindm_ui::tray::is_safe_open_path(
+        &safe_dir.path().join("missing.bin")
+    ));
+    assert!(!lindm_ui::tray::is_safe_open_path(std::path::Path::new(
+        "https://example.com/"
+    )));
+    assert!(!lindm_ui::tray::is_safe_open_path(std::path::Path::new(
+        "relative.bin"
+    )));
+
     let snap = lindm_ui::window::snapshot_completed_ids(&[&done, &active]);
     assert!(lindm_ui::window::should_delete_file_for("d1", true, &snap));
     assert!(!lindm_ui::window::should_delete_file_for("a1", true, &snap));

@@ -86,7 +86,7 @@ impl DaemonEndpoint {
 }
 
 pub fn default_config_dir() -> anyhow::Result<PathBuf> {
-    Ok(lindm_core::default_config_dir())
+    lindm_core::try_default_config_dir().map_err(anyhow::Error::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -996,6 +996,15 @@ async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     }
 
     serde_json::from_slice(&bytes).context("failed to decode JSON response from lindm-daemon")
+}
+
+pub fn is_safe_open_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    !text.is_empty()
+        && !text.starts_with('-')
+        && !text.chars().any(char::is_control)
+        && path.is_absolute()
+        && path.exists()
 }
 
 fn validate_path_segment(label: &str, value: &str) -> anyhow::Result<()> {

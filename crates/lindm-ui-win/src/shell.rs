@@ -87,10 +87,7 @@ pub fn spawn_tray_if_needed(endpoint: &DaemonEndpoint) {
     let _ = cmd.spawn();
 }
 
-pub fn is_safe_open_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    !text.is_empty() && !text.starts_with('-') && !text.chars().any(char::is_control)
-}
+pub use lindm_client::is_safe_open_path;
 
 #[cfg(windows)]
 fn resolve_explorer_exe() -> PathBuf {

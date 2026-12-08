@@ -1,4 +1,4 @@
-import { pingDaemonHealth } from "./messaging.js";
+import { getExtensionApi, pingDaemonHealth } from "./messaging.js";
 import {
   DEFAULT_EXTENSIONS,
   DEFAULT_SETTINGS,
@@ -6,11 +6,6 @@ import {
   normalizeExtensions,
   PersistedSettings,
 } from "./storage.js";
-
-function getExtensionApi(): typeof chrome | undefined {
-  const g = globalThis as typeof globalThis & { browser?: typeof chrome; chrome?: typeof chrome };
-  return g.browser ?? g.chrome;
-}
 
 function formatThresholdPreview(kb: number): string {
   if (!Number.isFinite(kb) || kb < 0) {

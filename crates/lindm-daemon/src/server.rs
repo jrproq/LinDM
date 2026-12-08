@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use axum::body::Bytes;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, HOST,
     ORIGIN, VARY,
@@ -55,6 +57,13 @@ const MAX_PENDING_PAIRINGS_PER_ORIGIN: usize = 2;
 const PAIR_RATE_LIMIT_MAX: usize = 10;
 const PAIR_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CLIENT_NAME_CHARS: usize = 64;
+const PAIR_BODY_LIMIT_BYTES: usize = 4 * 1024;
+const JSON_BODY_LIMIT_BYTES: usize = 64 * 1024;
+const MAX_DOWNLOAD_HEADERS: usize = 32;
+const MAX_DOWNLOAD_HEADER_NAME_BYTES: usize = 256;
+const MAX_DOWNLOAD_HEADER_VALUE_BYTES: usize = 4096;
+const WS_MAX_MESSAGE_BYTES: usize = 4096;
+const WS_MAX_FRAME_BYTES: usize = 4096;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const EWMA_TAU_SECS: f64 = 2.0;
 const EWMA_MIN_DT_SECS: f64 = 0.05;
@@ -387,7 +396,12 @@ pub async fn start_server_with_pairing_ttl(
 
 fn build_router(state: AppState) -> Router {
     let master_only = Router::new()
-        .route("/api/v1/settings", get(get_settings).put(update_settings))
+        .route(
+            "/api/v1/settings",
+            get(get_settings)
+                .put(update_settings)
+                .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
+        )
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
         .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
         .route("/api/v1/shutdown", post(shutdown_server))
@@ -396,11 +410,16 @@ fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route(
             "/api/v1/downloads",
-            post(create_download).get(list_downloads),
+            post(create_download)
+                .get(list_downloads)
+                .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
         )
         .route("/api/v1/downloads/:id/pause", post(pause_download))
         .route("/api/v1/downloads/:id/resume", post(resume_download))
-        .route("/api/v1/downloads/:id/cancel", post(cancel_download))
+        .route(
+            "/api/v1/downloads/:id/cancel",
+            post(cancel_download).layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
+        )
         .merge(master_only)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -411,7 +430,9 @@ fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route(
             "/api/v1/pair/request",
-            post(request_pairing).options(pair_preflight),
+            post(request_pairing)
+                .options(pair_preflight)
+                .layer(DefaultBodyLimit::max(PAIR_BODY_LIMIT_BYTES)),
         )
         .route(
             "/api/v1/pair/status/:request_id",
@@ -509,6 +530,22 @@ async fn create_download(
     if let Err(err) = validate_download_url(&req.url) {
         return api_error(StatusCode::BAD_REQUEST, err.to_string());
     }
+    if req.headers.len() > MAX_DOWNLOAD_HEADERS {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("too many custom headers (max {MAX_DOWNLOAD_HEADERS})"),
+        );
+    }
+    for (name, value) in &req.headers {
+        if name.len() > MAX_DOWNLOAD_HEADER_NAME_BYTES
+            || value.len() > MAX_DOWNLOAD_HEADER_VALUE_BYTES
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "custom header name or value exceeds size limit",
+            );
+        }
+    }
     let checksum = match req
         .checksum
         .as_deref()
@@ -537,7 +574,11 @@ async fn create_download(
         (guard.engine.clone(), start_guard)
     };
 
-    let extra_headers = req.headers.clone();
+    let extra_headers: BTreeMap<String, String> = req
+        .headers
+        .into_iter()
+        .filter(|(name, _)| !lindm_core::is_ignored_custom_header(name))
+        .collect();
     let spec = DownloadTaskSpec {
         id: Some(download_id.clone()),
         url: req.url,
@@ -545,7 +586,7 @@ async fn create_download(
         user_agent: req.user_agent,
         referer: req.referer,
         cookies: req.cookies,
-        headers: req.headers,
+        headers: extra_headers.clone(),
         category: req.category,
         bandwidth_limit_kbps: None,
         checksum,
@@ -785,9 +826,12 @@ async fn cancel_download(
     State(state): State<AppState>,
     Extension(scope): Extension<AuthScope>,
     AxumPath(id): AxumPath<String>,
-    body: Option<Json<CancelDownloadRequest>>,
+    body: Bytes,
 ) -> Response {
-    let delete_file = body.is_some_and(|Json(req)| req.delete_file);
+    let delete_file = (!body.is_empty())
+        .then(|| serde_json::from_slice::<CancelDownloadRequest>(&body).ok())
+        .flatten()
+        .is_some_and(|req| req.delete_file);
     if delete_file && scope != AuthScope::Master {
         return api_error(
             StatusCode::FORBIDDEN,
@@ -893,7 +937,6 @@ async fn update_settings(
     let prev_autostart = state.lock_inner().settings.general.autostart;
 
     let persist_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        write_private_file(&settings_path, &serialized)?;
         if autostart_enabled != prev_autostart {
             if let Some(desktop_path) = autostart_path {
                 let is_default = default_autostart_path()
@@ -906,6 +949,7 @@ async fn update_settings(
                 }
             }
         }
+        write_private_file(&settings_path, &serialized)?;
         Ok(())
     })
     .await;
@@ -941,9 +985,25 @@ async fn update_settings(
     (StatusCode::OK, Json(new_settings)).into_response()
 }
 
-async fn events_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn events_ws(
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    State(state): State<AppState>,
+) -> Response {
+    if headers.contains_key(ORIGIN) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "Origin header not allowed on WebSocket endpoint",
+        );
+    }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
     let rx = state.events_tx.subscribe();
-    ws.on_upgrade(move |socket| serve_ws(socket, rx))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| serve_ws(socket, rx))
 }
 
 async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
@@ -1059,6 +1119,7 @@ async fn pair_preflight(headers: HeaderMap) -> Response {
 fn sanitize_client_name(raw: Option<String>, origin: &str) -> String {
     let cleaned: String = raw
         .unwrap_or_default()
+        .trim()
         .chars()
         .filter(|&c| {
             !c.is_control()
@@ -1071,9 +1132,6 @@ fn sanitize_client_name(raw: Option<String>, origin: &str) -> String {
                         | '\u{FEFF}'
                 )
         })
-        .collect::<String>()
-        .trim()
-        .chars()
         .take(MAX_CLIENT_NAME_CHARS)
         .collect();
     let cleaned = cleaned.trim().to_string();
@@ -1091,22 +1149,15 @@ fn sanitize_client_name(raw: Option<String>, origin: &str) -> String {
 async fn request_pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Option<Json<PairRequestBody>>,
+    body: Bytes,
 ) -> Response {
     let Some(origin) = extract_extension_origin(&headers) else {
         return api_error(StatusCode::FORBIDDEN, "extension Origin required");
     };
 
-    let client_name = sanitize_client_name(body.and_then(|Json(b)| b.client_name), &origin);
-
-    let (request_id, code) = match generate_pairing_id_and_code() {
-        Ok(pair) => pair,
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-
     let now = Instant::now();
     let expires_at = now + state.pairing_ttl;
-    {
+    let (request_id, code) = {
         let mut guard = state.lock_inner();
         while guard
             .pair_request_times
@@ -1139,6 +1190,10 @@ async fn request_pairing(
                 &origin,
             );
         }
+        let (request_id, code) = match generate_pairing_id_and_code() {
+            Ok(pair) => pair,
+            Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
         guard.pairings.insert(
             request_id.clone(),
             PairingRequest {
@@ -1147,7 +1202,13 @@ async fn request_pairing(
                 expires_at,
             },
         );
-    }
+        (request_id, code)
+    };
+
+    let parsed_body = (!body.is_empty())
+        .then(|| serde_json::from_slice::<PairRequestBody>(&body).ok())
+        .flatten();
+    let client_name = sanitize_client_name(parsed_body.and_then(|b| b.client_name), &origin);
 
     if state.events_tx.receiver_count() > 0 {
         publish_ws_event(
@@ -1350,7 +1411,12 @@ fn promote_queued(state: &AppState) {
                     promote_queued(&state_clone);
                 }
                 Err(err) => {
-                    if !state_clone.lock_inner().cancelled_starting.remove(&id) {
+                    let cancelled = {
+                        let mut guard = state_clone.lock_inner();
+                        guard.extra_headers.remove(&id);
+                        guard.cancelled_starting.remove(&id)
+                    };
+                    if !cancelled {
                         let (store, id_fail, err_msg) =
                             (state_clone.store.clone(), id.clone(), err.to_string());
                         let failed = tokio::task::spawn_blocking(move || {
@@ -1434,7 +1500,7 @@ async fn register_active_or_abort(
 
         let removed = {
             let mut guard = watcher_state.lock_inner();
-            if status == PersistedStatus::Completed {
+            if matches!(status, PersistedStatus::Completed | PersistedStatus::Failed) {
                 guard.extra_headers.remove(&id);
             }
             guard.active.remove(&id)
@@ -1522,6 +1588,19 @@ fn completion_speed_bps(
     0
 }
 
+impl ActiveDownload {
+    fn sample_throughput(&mut self, downloaded_bytes: u64, now: Instant, elapsed: f64) {
+        if elapsed >= EWMA_MIN_DT_SECS {
+            let delta = downloaded_bytes.saturating_sub(self.last_bytes);
+            let (ewma, speed_bps) = update_ewma_speed(self.ewma_speed_bps, delta, elapsed);
+            self.ewma_speed_bps = ewma;
+            self.last_speed_bps = speed_bps;
+            self.last_bytes = downloaded_bytes;
+            self.last_sample = now;
+        }
+    }
+}
+
 fn emit_progress_tick(state: &AppState) {
     let has_subscribers = state.events_tx.receiver_count() > 0;
 
@@ -1541,14 +1620,7 @@ fn emit_progress_tick(state: &AppState) {
             let elapsed = now.duration_since(entry.last_sample).as_secs_f64();
             if has_subscribers {
                 let progress = entry.handle.progress();
-                if elapsed >= EWMA_MIN_DT_SECS {
-                    let delta = progress.downloaded_bytes.saturating_sub(entry.last_bytes);
-                    let (ewma, speed_bps) = update_ewma_speed(entry.ewma_speed_bps, delta, elapsed);
-                    entry.ewma_speed_bps = ewma;
-                    entry.last_speed_bps = speed_bps;
-                    entry.last_bytes = progress.downloaded_bytes;
-                    entry.last_sample = now;
-                }
+                entry.sample_throughput(progress.downloaded_bytes, now, elapsed);
                 let speed_bps = entry.last_speed_bps;
                 let eta_seconds =
                     compute_eta(progress.downloaded_bytes, progress.total_bytes, speed_bps);
@@ -1568,13 +1640,7 @@ fn emit_progress_tick(state: &AppState) {
                     last_error: None,
                 });
             } else if elapsed >= EWMA_MIN_DT_SECS {
-                let downloaded_bytes = entry.handle.downloaded_bytes();
-                let delta = downloaded_bytes.saturating_sub(entry.last_bytes);
-                let (ewma, speed_bps) = update_ewma_speed(entry.ewma_speed_bps, delta, elapsed);
-                entry.ewma_speed_bps = ewma;
-                entry.last_speed_bps = speed_bps;
-                entry.last_bytes = downloaded_bytes;
-                entry.last_sample = now;
+                entry.sample_throughput(entry.handle.downloaded_bytes(), now, elapsed);
             }
         }
         out

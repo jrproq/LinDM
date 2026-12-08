@@ -28,7 +28,7 @@ use lindm_client::{
     DownloadTableModel, DownloadView, PairingRequest,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::settings_dialog::open_settings_dialog;
 use crate::tray::{
@@ -276,7 +276,7 @@ struct UiController {
     rt: Arc<tokio::runtime::Runtime>,
     client: RefCell<Option<DaemonClient>>,
     tray_handle: RefCell<Option<ksni::Handle<LindmTray>>>,
-    last_tray_active_count: Cell<Option<usize>>,
+    tray_active_tx: RefCell<Option<watch::Sender<usize>>>,
     refresh_in_flight: Cell<bool>,
     model: RefCell<DownloadTableModel>,
     settings: RefCell<Settings>,
@@ -486,6 +486,8 @@ impl UiController {
 
         window.set_child(Some(&root));
 
+        let (tray_active_tx, _tray_active_rx) = watch::channel(0usize);
+
         let controller = Rc::new(Self {
             app: app.clone(),
             hold_guard: RefCell::new(Some(app.hold())),
@@ -494,7 +496,7 @@ impl UiController {
             rt,
             client: RefCell::new(None),
             tray_handle: RefCell::new(None),
-            last_tray_active_count: Cell::new(Some(0)),
+            tray_active_tx: RefCell::new(Some(tray_active_tx)),
             refresh_in_flight: Cell::new(false),
             model: RefCell::new(DownloadTableModel::default()),
             settings: RefCell::new(Settings::default()),
@@ -810,6 +812,7 @@ impl UiController {
     }
 
     fn quit_ui(&self) {
+        let _ = self.tray_active_tx.borrow_mut().take();
         if let Some(handle) = self.tray_handle.borrow_mut().take() {
             self.rt.spawn(async move {
                 handle.shutdown().await;
@@ -915,6 +918,33 @@ impl UiController {
                 .await
                 .ok()
                 .flatten();
+            if let Some(handle) = tray_handle.clone() {
+                let rx = ctrl_init
+                    .tray_active_tx
+                    .borrow()
+                    .as_ref()
+                    .map(watch::Sender::subscribe);
+                if let Some(mut rx) = rx {
+                    ctrl_init.rt.spawn(async move {
+                        let initial = *rx.borrow_and_update();
+                        if initial > 0 {
+                            handle
+                                .update(move |tray: &mut LindmTray| {
+                                    tray.set_active_downloads(initial);
+                                })
+                                .await;
+                        }
+                        while rx.changed().await.is_ok() {
+                            let active = *rx.borrow_and_update();
+                            handle
+                                .update(move |tray: &mut LindmTray| {
+                                    tray.set_active_downloads(active);
+                                })
+                                .await;
+                        }
+                    });
+                }
+            }
             *ctrl_init.tray_handle.borrow_mut() = tray_handle;
 
             let connect_endpoint = endpoint.clone();
@@ -1353,17 +1383,14 @@ impl UiController {
 
     fn sync_tray_badge(&self) {
         let active = self.model.borrow().active_count();
-        if self.last_tray_active_count.get() == Some(active) {
-            return;
-        }
-        if let Some(handle) = self.tray_handle.borrow().clone() {
-            self.last_tray_active_count.set(Some(active));
-            self.rt.spawn(async move {
-                handle
-                    .update(move |tray: &mut LindmTray| {
-                        tray.set_active_downloads(active);
-                    })
-                    .await;
+        if let Some(tx) = self.tray_active_tx.borrow().as_ref() {
+            tx.send_if_modified(|current| {
+                if *current == active {
+                    false
+                } else {
+                    *current = active;
+                    true
+                }
             });
         }
     }

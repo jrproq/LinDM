@@ -118,7 +118,6 @@ pub fn open_settings_dialog<F>(
             general: general_ui.collect(),
             proxy: proxy_ui.collect(),
             passwords: passwords_ui.collect(),
-            tls_backend: initial.tls_backend,
         };
 
         if let Err(err) = candidate.validate() {

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::config::{Settings, SpawnMode, MAX_CONNECTIONS};
 use crate::error::CoreError;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
     apply_request_settings, build_http_client, exponential_backoff_with_jitter,
@@ -26,13 +26,11 @@ use crate::probe::{
     ProbeResult,
 };
 use crate::throttle::BandwidthThrottle;
-use crate::validate_download_url;
+use crate::{ensure_private_dir, retry_transient_fs, validate_download_url};
 
 pub const MIN_INITIAL_SEGMENT_BYTES: u64 = 512 * 1024;
 
 pub const MIN_STEAL_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
-
-pub const MIN_SPLIT_REMAINING_BYTES: u64 = MIN_INITIAL_SEGMENT_BYTES;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
@@ -971,22 +969,6 @@ impl DownloadEngine {
         self.persist_new_record(record, target_dir).await
     }
 
-    pub async fn start_persisted(
-        &self,
-        download_id: &str,
-        override_spec: Option<DownloadTaskSpec>,
-    ) -> Result<
-        (
-            DownloadHandle,
-            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
-        ),
-        CoreError,
-    > {
-        self.start_persisted_with_cancel(download_id, override_spec, || false)
-            .await?
-            .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))
-    }
-
     pub async fn start_persisted_with_cancel<F: Fn() -> bool + Send + Sync>(
         &self,
         download_id: &str,
@@ -1025,15 +1007,25 @@ impl DownloadEngine {
             let _ = tokio::fs::remove_file(&record.part_path).await;
             return Ok(None);
         }
-        let target_dir = record
+        let mut target_dir = record
             .dest_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(&self.settings.general.download_dir)
             .to_path_buf();
+        let probed_filename = probe
+            .filename
+            .as_deref()
+            .and_then(sanitize_filename)
+            .filter(|_| is_url_fallback_filename(&record.url, &target_dir, &record.filename));
+        if let Some(ref name) = probed_filename {
+            if record.category.is_none() && self.settings.general.create_category_folders {
+                target_dir = self.settings.general.target_directory_for(name);
+            }
+        }
         prepare_part_file_async(
             self.settings.general.temp_dir.clone(),
-            target_dir,
+            target_dir.clone(),
             record.part_path.clone(),
             probe.content_length,
         )
@@ -1058,10 +1050,22 @@ impl DownloadEngine {
         );
 
         let store_clone = self.store.clone();
-        let record_for_save = record.clone();
-        tokio::task::spawn_blocking(move || store_clone.save_download(&record_for_save))
+        if let Some(new_name) = probed_filename {
+            record.filename = new_name;
+            let mut record_for_save = record;
+            record = tokio::task::spawn_blocking(move || {
+                store_clone
+                    .save_new_download_with_unique_dest(&mut record_for_save, &target_dir)?;
+                Ok::<PersistedDownload, CoreError>(record_for_save)
+            })
             .await
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        } else {
+            let record_for_save = record.clone();
+            tokio::task::spawn_blocking(move || store_clone.save_download(&record_for_save))
+                .await
+                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        }
 
         Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
@@ -3057,9 +3061,6 @@ async fn download_segment_loop(
 
         let status = resp.status();
         if is_rate_limit_status(status) {
-            let mut no_offset = None;
-            let _ =
-                flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut no_offset).await?;
             let retry_after = retry_after_from_headers(resp.headers(), &ctx.shared.url)?;
             ctx.shared.host_gate.record_rate_limit(retry_after);
             return Ok(SegmentOutcome::RateLimited { retry_after });
@@ -3443,32 +3444,6 @@ fn validate_resume_probe(record: &PersistedDownload, probe: &ProbeResult) -> Res
     Ok(())
 }
 
-fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
-    }
-    #[cfg(not(windows))]
-    {
-        err.kind() == ErrorKind::PermissionDenied
-    }
-}
-
-fn retry_transient_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    const BACKOFF_MS: [u64; 5] = [25, 50, 100, 200, 400];
-    let mut attempt = 0usize;
-    loop {
-        match op() {
-            Ok(val) => return Ok(val),
-            Err(err) if is_transient_fs_lock_error(&err) && attempt < BACKOFF_MS.len() => {
-                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 fn sanitize_motw_url(raw: &str) -> Option<String> {
     const MAX_MOTW_URL_BYTES: usize = 2048;
     let cleaned: String = raw
@@ -3551,19 +3526,31 @@ pub fn apply_zone_identifier(
     file.write_all(payload.as_bytes())
 }
 
+#[cfg(any(windows, test))]
+fn fit_filename_with_dir_units(dir_units: usize, filename: &str) -> String {
+    const WINDOWS_SAFE_PATH_UNITS: usize = 240;
+    const COLLISION_SUFFIX_RESERVE: usize = 8;
+    let budget = WINDOWS_SAFE_PATH_UNITS
+        .saturating_sub(dir_units.saturating_add(1))
+        .saturating_sub(COLLISION_SUFFIX_RESERVE);
+    if budget >= 16 && filename.encode_utf16().count() > budget {
+        return cap_filename_bytes_to(filename, budget);
+    }
+    filename.to_string()
+}
+
 fn fit_filename_to_dir(dir: &Path, filename: &str) -> String {
     #[cfg(windows)]
     {
-        const WINDOWS_SAFE_PATH_CHARS: usize = 240;
-        let dir_len = dir.to_string_lossy().len();
-        let budget = WINDOWS_SAFE_PATH_CHARS.saturating_sub(dir_len.saturating_add(1));
-        if budget >= 16 && filename.len() > budget {
-            return cap_filename_bytes_to(filename, budget);
-        }
+        use std::os::windows::ffi::OsStrExt;
+        let dir_units = dir.as_os_str().encode_wide().count();
+        return fit_filename_with_dir_units(dir_units, filename);
     }
     #[cfg(not(windows))]
-    let _ = dir;
-    filename.to_string()
+    {
+        let _ = dir;
+        filename.to_string()
+    }
 }
 
 fn numbered_filename(filename: &str, n: usize) -> String {
@@ -3576,6 +3563,45 @@ fn numbered_filename(filename: &str, n: usize) -> String {
             format!("{stem} ({n}).{ext}")
         }
         _ => format!("{filename} ({n})"),
+    }
+}
+
+fn is_url_fallback_filename(url: &str, dir: &Path, current_filename: &str) -> bool {
+    let fallback = ProbeResult {
+        final_url: url.to_string(),
+        status_code: 0,
+        content_length: None,
+        accept_ranges: false,
+        etag: None,
+        last_modified: None,
+        filename: None,
+    }
+    .suggested_filename();
+    let fitted = fit_filename_to_dir(dir, &fallback);
+    if current_filename == fitted {
+        return true;
+    }
+    let path = Path::new(&fitted);
+    let digits_only = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (
+        path.file_stem().and_then(|s| s.to_str()),
+        path.extension().and_then(|e| e.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !stem.is_empty() && !ext.is_empty() => {
+            let prefix = format!("{stem} (");
+            let suffix = format!(").{ext}");
+            current_filename
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .is_some_and(digits_only)
+        }
+        _ => {
+            let prefix = format!("{fitted} (");
+            current_filename
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(digits_only)
+        }
     }
 }
 
@@ -3667,6 +3693,9 @@ async fn finalize_part_file(
             .as_deref()
             .and_then(|lm| httpdate::parse_http_date(lm).ok());
 
+        #[cfg(windows)]
+        let _ = apply_zone_identifier(&part_path, &host_url, referer.as_deref());
+
         if let Some(ts) = mtime {
             if let Ok(file) =
                 retry_transient_fs(|| open_part_file_existing(&part_path, false, true))
@@ -3732,23 +3761,24 @@ async fn finalize_part_file(
                         let _ = retry_transient_fs(|| std::fs::remove_file(&candidate_path));
                         return Err(CoreError::Io(err));
                     }
+                    #[cfg(windows)]
+                    {
+                        let _ =
+                            apply_zone_identifier(&candidate_path, &host_url, referer.as_deref());
+                        if let Some(ts) = mtime {
+                            if let Ok(file) = retry_transient_fs(|| {
+                                open_part_file_existing(&candidate_path, false, true)
+                            }) {
+                                let _ = file.set_modified(ts);
+                            }
+                        }
+                    }
                     remove_part_file_with_retry(&part_path)?;
                     true
                 }
             };
 
             if placed {
-                #[cfg(windows)]
-                {
-                    let _ = apply_zone_identifier(&candidate_path, &host_url, referer.as_deref());
-                    if let Some(ts) = mtime {
-                        if let Ok(file) = retry_transient_fs(|| {
-                            open_part_file_existing(&candidate_path, false, true)
-                        }) {
-                            let _ = file.set_modified(ts);
-                        }
-                    }
-                }
                 #[cfg(not(windows))]
                 let _ = (&host_url, &referer);
                 return Ok((candidate_name, candidate_path));
@@ -3761,22 +3791,6 @@ async fn finalize_part_file(
     })
     .await
     .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
-}
-
-fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(path)?;
-    }
-    Ok(())
 }
 
 fn probe_options_for_record(
@@ -4786,6 +4800,15 @@ mod tests {
         assert_eq!(copied as usize, payload.len());
         assert_eq!(std::fs::read(&dst_path)?, payload);
         Ok(())
+    }
+
+    #[test]
+    fn fit_filename_reserves_collision_suffix_and_avoids_reserved_stem() {
+        let fitted = fit_filename_with_dir_units(212, "CONaaaa.abcdefghijklmno");
+        assert!(fitted.encode_utf16().count() <= 19);
+        assert!(!fitted.eq_ignore_ascii_case("CON.abcdefghijklmno"));
+        let numbered = numbered_filename(&fitted, 9999);
+        assert!(212 + 1 + numbered.encode_utf16().count() <= 240);
     }
 
     #[cfg(windows)]
