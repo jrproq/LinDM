@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -176,6 +176,7 @@ struct GeneralTab {
     preserve_server_mtime: CheckButton,
     show_completion_dialog: CheckButton,
     autostart: CheckButton,
+    close_to_tray: Rc<Cell<bool>>,
 }
 
 impl GeneralTab {
@@ -201,6 +202,7 @@ impl GeneralTab {
         self.show_completion_dialog
             .set_active(g.show_completion_dialog);
         self.autostart.set_active(g.autostart);
+        self.close_to_tray.set(g.close_to_tray);
     }
 
     fn collect(&self) -> GeneralSettings {
@@ -228,6 +230,7 @@ impl GeneralTab {
             preserve_server_mtime: self.preserve_server_mtime.is_active(),
             show_completion_dialog: self.show_completion_dialog.is_active(),
             autostart: self.autostart.is_active(),
+            close_to_tray: self.close_to_tray.get(),
         }
     }
 }
@@ -332,6 +335,7 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: Str
         preserve_server_mtime,
         show_completion_dialog,
         autostart,
+        close_to_tray: Rc::new(Cell::new(initial.close_to_tray)),
     };
     tab.apply(initial);
     tab

@@ -3,7 +3,9 @@ resolver = "2"
 members = [
     "crates/lindm-core",
     "crates/lindm-daemon",
+    "crates/lindm-client",
     "crates/lindm-ui",
+    "crates/lindm-ui-win",
 ]
 
 [workspace.package]
@@ -30,6 +32,7 @@ uuid = { version = "1", features = ["v4"] }
 # Prefer rustls over OpenSSL for static portability across Kali Linux and Zorin OS.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 lindm-core = { path = "crates/lindm-core" }
+lindm-client = { path = "crates/lindm-client" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

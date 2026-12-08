@@ -58,7 +58,7 @@ if ($ManifestObj.path -ne "lindm-native-host.exe" -or
 
 Push-Location $RepoRoot
 try {
-    & cargo build --release -p lindm-daemon --bin lindm-daemon --bin lindm-native-host
+    & cargo build --release -p lindm-daemon --bin lindm-daemon --bin lindm-native-host -p lindm-ui-win --bin lindm-ui-win --bin lindm-tray
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
@@ -69,7 +69,9 @@ try {
 $ReleaseDir = Join-Path $RepoRoot "target\release"
 $DaemonExe = Join-Path $ReleaseDir "lindm-daemon.exe"
 $NativeHostExe = Join-Path $ReleaseDir "lindm-native-host.exe"
-foreach ($required in @($DaemonExe, $NativeHostExe, $FirefoxManifest, $RegisterScript, $IssScript, $LicenseFile)) {
+$UiExe = Join-Path $ReleaseDir "lindm-ui-win.exe"
+$TrayExe = Join-Path $ReleaseDir "lindm-tray.exe"
+foreach ($required in @($DaemonExe, $NativeHostExe, $UiExe, $TrayExe, $FirefoxManifest, $RegisterScript, $IssScript, $LicenseFile)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Missing required build input: $required"
     }
@@ -83,7 +85,7 @@ if (Test-Path -LiteralPath $ZipPath) {
     Remove-Item -LiteralPath $ZipPath -Force
 }
 Compress-Archive `
-    -LiteralPath @($DaemonExe, $NativeHostExe, $FirefoxManifest, $RegisterScript, $LicenseFile) `
+    -LiteralPath @($DaemonExe, $NativeHostExe, $UiExe, $TrayExe, $FirefoxManifest, $RegisterScript, $LicenseFile) `
     -DestinationPath $ZipPath `
     -CompressionLevel Optimal
 

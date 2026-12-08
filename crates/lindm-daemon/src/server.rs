@@ -29,7 +29,7 @@ use lindm_core::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::auth::{
     constant_time_eq, default_config_dir, enforce_private_permissions, ensure_private_dir,
@@ -90,15 +90,13 @@ pub struct RunningDaemon {
     pub token_path: PathBuf,
     pub extension_token: String,
     pub extension_token_path: PathBuf,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: watch::Sender<bool>,
     join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 impl RunningDaemon {
-    pub async fn shutdown(mut self) -> anyhow::Result<()> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        let _ = self.shutdown_tx.send(true);
         self.join_handle
             .await
             .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
@@ -109,6 +107,32 @@ impl RunningDaemon {
             .await
             .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
     }
+
+    pub async fn wait_until<F>(self, signal: F) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let shutdown_tx = self.shutdown_tx;
+        let mut join_handle = self.join_handle;
+        tokio::select! {
+            sig = signal => {
+                sig?;
+                let _ = shutdown_tx.send(true);
+                join_handle
+                    .await
+                    .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
+            }
+            res = &mut join_handle => {
+                res.map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ShutdownWsEvent {
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +140,7 @@ impl RunningDaemon {
 enum WsEvent {
     Progress(ProgressFrame),
     PairingRequested(PairingRequestedEvent),
+    Shutdown(ShutdownWsEvent),
 }
 
 struct ActiveDownload {
@@ -188,6 +213,7 @@ struct AppState {
     store: CheckpointStore,
     inner: Arc<Mutex<DaemonInner>>,
     events_tx: broadcast::Sender<WsEvent>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -261,6 +287,7 @@ pub async fn start_server_with_pairing_ttl(
         .context("failed to initialize download engine")?;
 
     let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = AppState {
         token: Arc::new(token.clone()),
         extension_token: Arc::new(extension_token.clone()),
@@ -283,6 +310,7 @@ pub async fn start_server_with_pairing_ttl(
             pair_request_times: VecDeque::new(),
         })),
         events_tx,
+        shutdown_tx: shutdown_tx.clone(),
     };
 
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.port));
@@ -296,7 +324,6 @@ pub async fn start_server_with_pairing_ttl(
     promote_queued(&state);
 
     let router = build_router(state.clone());
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (ticker_stop_tx, mut ticker_stop_rx) = watch::channel(false);
 
     let ticker_state = state.clone();
@@ -319,7 +346,7 @@ pub async fn start_server_with_pairing_ttl(
     let join_handle = tokio::spawn(async move {
         let serve_res = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+                let _ = shutdown_rx.wait_for(|stop| *stop).await;
             })
             .await;
 
@@ -336,7 +363,7 @@ pub async fn start_server_with_pairing_ttl(
         token_path,
         extension_token,
         extension_token_path,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown_tx,
         join_handle,
     })
 }
@@ -346,6 +373,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/settings", get(get_settings).put(update_settings))
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
         .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
+        .route("/api/v1/shutdown", post(shutdown_server))
         .route_layer(middleware::from_fn(require_master_scope));
     let protected = Router::new()
         .route(
@@ -409,6 +437,22 @@ async fn health() -> Json<HealthResponse> {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+async fn shutdown_server(State(state): State<AppState>) -> Response {
+    let _ = state.events_tx.send(WsEvent::Shutdown(ShutdownWsEvent {
+        kind: "shutdown".to_string(),
+    }));
+    let shutdown_tx = state.shutdown_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = shutdown_tx.send(true);
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "shutting_down" })),
+    )
+        .into_response()
 }
 
 async fn require_bearer_auth(

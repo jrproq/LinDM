@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,14 +17,18 @@ use gtk4::{
     ShortcutController, ShortcutScope, ShortcutTrigger, SizeGroup, SizeGroupMode, ToggleButton,
     Window,
 };
-use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
-use tokio::sync::mpsc;
-
-use crate::client::{
+pub use lindm_client::{
+    apply_never_show_completion_dialog, clipboard_download_url, format_pairing_banner_label,
+    persist_disable_completion_dialog, PairingQueue,
+};
+use lindm_client::{
     format_bytes, format_eta, format_speed, format_status_label, segment_fraction,
     CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
     DownloadTableModel, DownloadView, PairingRequest,
 };
+use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
+use tokio::sync::mpsc;
+
 use crate::settings_dialog::open_settings_dialog;
 use crate::tray::{
     open_with_default_app, send_completion_notification, spawn_tray, LindmTray, TrayCommand,
@@ -33,81 +37,6 @@ use crate::tray::{
 const APP_ID: &str = "io.github.lindm.ui";
 const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
 const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
-
-#[derive(Debug, Clone)]
-struct QueuedPairing {
-    request: PairingRequest,
-    received_at: Instant,
-}
-
-#[derive(Debug, Default)]
-pub struct PairingQueue {
-    active: Option<QueuedPairing>,
-    queued: VecDeque<QueuedPairing>,
-}
-
-impl PairingQueue {
-    pub fn enqueue(&mut self, request: PairingRequest, now: Instant) -> Option<PairingRequest> {
-        if self.active.is_none() {
-            self.active = Some(QueuedPairing {
-                request: request.clone(),
-                received_at: now,
-            });
-            Some(request)
-        } else {
-            self.queued.push_back(QueuedPairing {
-                request,
-                received_at: now,
-            });
-            None
-        }
-    }
-
-    pub fn active_id(&self) -> Option<&str> {
-        self.active
-            .as_ref()
-            .map(|entry| entry.request.request_id.as_str())
-    }
-
-    pub fn finish_active_and_next(
-        &mut self,
-        now: Instant,
-        ttl: Duration,
-    ) -> Option<(PairingRequest, Duration)> {
-        self.active = None;
-        self.promote_next(now, ttl)
-    }
-
-    pub fn expire_active_and_next(
-        &mut self,
-        request_id: &str,
-        now: Instant,
-        ttl: Duration,
-    ) -> Option<Option<(PairingRequest, Duration)>> {
-        if self.active_id() != Some(request_id) {
-            return None;
-        }
-        self.active = None;
-        Some(self.promote_next(now, ttl))
-    }
-
-    pub fn queued_len(&self) -> usize {
-        self.queued.len()
-    }
-
-    fn promote_next(&mut self, now: Instant, ttl: Duration) -> Option<(PairingRequest, Duration)> {
-        while let Some(entry) = self.queued.pop_front() {
-            let elapsed = now.saturating_duration_since(entry.received_at);
-            if elapsed < ttl {
-                let remaining = ttl.saturating_sub(elapsed);
-                let req = entry.request.clone();
-                self.active = Some(entry);
-                return Some((req, remaining));
-            }
-        }
-        None
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SelectionSummary {
@@ -136,14 +65,6 @@ impl SelectionSummary {
     }
 }
 
-pub fn format_pairing_banner_label(req: &PairingRequest) -> String {
-    if req.origin.is_empty() {
-        format!("Pair {} — Code:", req.client_name)
-    } else {
-        format!("Pair {} ({}) — Code:", req.client_name, req.origin)
-    }
-}
-
 pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
     views
         .iter()
@@ -158,13 +79,6 @@ pub fn should_delete_file_for(
     completed_snapshot: &HashSet<String>,
 ) -> bool {
     delete_disk && completed_snapshot.contains(id)
-}
-
-pub fn clipboard_download_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    validate_download_url(trimmed)
-        .ok()
-        .map(|()| trimmed.to_string())
 }
 
 pub(crate) fn attach_escape_close(dialog: &Window) {
@@ -1111,6 +1025,9 @@ impl UiController {
             DaemonEvent::PairingRequested(req) => {
                 self.show_pairing_request(req);
             }
+            DaemonEvent::Shutdown => {
+                self.quit_ui();
+            }
         }
     }
 
@@ -1851,7 +1768,41 @@ impl UiController {
         );
     }
 
-    fn on_download_completed(&self, item: &DownloadItem) {
+    fn disable_completion_dialog(self: &Rc<Self>) {
+        let updated = {
+            let mut cached = self.settings.borrow_mut();
+            if !apply_never_show_completion_dialog(&mut cached, true) {
+                return;
+            }
+            cached.clone()
+        };
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let ctrl = self.clone();
+        let rt = self.rt.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move { persist_disable_completion_dialog(&client, updated).await })
+                .await;
+            match res {
+                Ok(Ok(saved)) => {
+                    *ctrl.settings.borrow_mut() = saved;
+                }
+                Ok(Err(err)) => {
+                    ctrl.status_label.set_text(&format!(
+                        "Failed to save completion dialog preference: {err}"
+                    ));
+                }
+                Err(err) => {
+                    ctrl.status_label
+                        .set_text(&format!("Settings task failed: {err}"));
+                }
+            }
+        });
+    }
+
+    fn on_download_completed(self: &Rc<Self>, item: &DownloadItem) {
         let filename = item.filename.clone();
         let dest_path = item.dest_path.clone();
         self.rt.spawn(async move {
@@ -1861,7 +1812,13 @@ impl UiController {
             .set_text(&format!("Completed: {}", item.filename));
 
         if self.settings.borrow().general.show_completion_dialog {
-            show_completion_dialog(self.window.upcast_ref::<Window>(), item, self.rt.clone());
+            let ctrl = self.clone();
+            show_completion_dialog(
+                self.window.upcast_ref::<Window>(),
+                item,
+                self.rt.clone(),
+                move || ctrl.disable_completion_dialog(),
+            );
         }
     }
 }
@@ -2092,7 +2049,14 @@ fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
     w.detail_label.set_text(&detail);
 }
 
-fn show_completion_dialog(parent: &Window, item: &DownloadItem, rt: Arc<tokio::runtime::Runtime>) {
+fn show_completion_dialog<F>(
+    parent: &Window,
+    item: &DownloadItem,
+    rt: Arc<tokio::runtime::Runtime>,
+    on_never_show: F,
+) where
+    F: Fn() + 'static,
+{
     let dialog = Window::builder()
         .title("Download Complete")
         .transient_for(parent)
@@ -2124,8 +2088,12 @@ fn show_completion_dialog(parent: &Window, item: &DownloadItem, rt: Arc<tokio::r
     detail.set_wrap(true);
     detail.add_css_class("dim-label");
 
+    let never_show_cb = CheckButton::with_label("Never show this again");
+    never_show_cb.set_halign(Align::Start);
+
     root.append(&title);
     root.append(&detail);
+    root.append(&never_show_cb);
     root.append(&Separator::new(Orientation::Horizontal));
 
     let actions = GtkBox::new(Orientation::Horizontal, 8);
@@ -2142,6 +2110,15 @@ fn show_completion_dialog(parent: &Window, item: &DownloadItem, rt: Arc<tokio::r
     root.append(&actions);
 
     dialog.set_child(Some(&root));
+
+    let handled_close = Cell::new(false);
+    let cb_close = never_show_cb.clone();
+    dialog.connect_close_request(move |_| {
+        if !handled_close.replace(true) && cb_close.is_active() {
+            on_never_show();
+        }
+        glib::Propagation::Proceed
+    });
 
     let file_path = item.dest_path.clone();
     let dlg_open_file = dialog.clone();
@@ -2171,6 +2148,7 @@ fn show_completion_dialog(parent: &Window, item: &DownloadItem, rt: Arc<tokio::r
     let dlg_close = dialog.clone();
     close_btn.connect_clicked(move |_| dlg_close.close());
 
+    attach_escape_close(&dialog);
     dialog.present();
 }
 

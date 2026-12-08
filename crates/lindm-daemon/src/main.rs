@@ -16,8 +16,7 @@ async fn main() -> anyhow::Result<()> {
     let daemon = start_server(config).await?;
     println!("lindm-daemon listening on http://{}", daemon.addr);
 
-    wait_for_shutdown_signal().await?;
-    daemon.shutdown().await
+    daemon.wait_until(wait_for_shutdown_signal()).await
 }
 
 fn parse_cli_config() -> anyhow::Result<(ServerConfig, bool)> {

@@ -503,3 +503,51 @@ fn selection_summary_and_clipboard_url_validation() {
         "d1", false, &snap
     ));
 }
+
+#[tokio::test]
+async fn never_show_completion_dialog_updates_local_and_daemon_settings() -> anyhow::Result<()> {
+    use lindm_ui::window::{apply_never_show_completion_dialog, persist_disable_completion_dialog};
+
+    let mut local = Settings::default();
+    local.general.max_connections = 10;
+    assert!(local.general.show_completion_dialog);
+    assert!(!apply_never_show_completion_dialog(&mut local, false));
+    assert!(local.general.show_completion_dialog);
+    assert!(apply_never_show_completion_dialog(&mut local, true));
+    assert!(!local.general.show_completion_dialog);
+    assert_eq!(local.general.max_connections, 10);
+    assert!(!apply_never_show_completion_dialog(&mut local, true));
+
+    let dir = TempDir::new()?;
+    let daemon = start_server(test_server_config(&dir, 0)).await?;
+    let endpoint = DaemonEndpoint {
+        port: daemon.addr.port(),
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+    let client = DaemonClient::connect_or_spawn(endpoint).await?;
+
+    let mut initial = client.get_settings().await?;
+    initial.general.max_connections = 14;
+    initial.general.bandwidth_limit_kbps = 4096;
+    initial.general.show_completion_dialog = true;
+    initial.proxy.mode = ProxyMode::Http;
+    initial.proxy.host = "127.0.0.1".to_string();
+    initial.proxy.port = 8080;
+    client.update_settings(&initial).await?;
+
+    let saved = persist_disable_completion_dialog(&client, Settings::default()).await?;
+    assert!(!saved.general.show_completion_dialog);
+    assert_eq!(saved.general.max_connections, 14);
+    assert_eq!(saved.general.bandwidth_limit_kbps, 4096);
+    assert_eq!(saved.proxy.mode, ProxyMode::Http);
+    assert_eq!(saved.proxy.port, 8080);
+
+    let reloaded = client.get_settings().await?;
+    assert!(!reloaded.general.show_completion_dialog);
+    assert_eq!(reloaded.general.max_connections, 14);
+    assert_eq!(reloaded.proxy.port, 8080);
+
+    daemon.shutdown().await?;
+    Ok(())
+}

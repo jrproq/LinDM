@@ -24,11 +24,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Clippy core and daemon
-        run: cargo clippy -p lindm-core -p lindm-daemon --all-targets -- -D warnings
+      - name: Clippy core, daemon, client, and Windows UI
+        run: cargo clippy -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --all-targets -- -D warnings
 
-      - name: Test core and daemon
-        run: cargo test -p lindm-core -p lindm-daemon -- --test-threads=2
+      - name: Test core, daemon, client, and Windows UI
+        run: cargo test -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win -- --test-threads=2
 
       - name: Install Inno Setup 6
         shell: pwsh
@@ -60,15 +60,22 @@ jobs:
             throw "Silent install failed with exit code $($installProc.ExitCode)"
           }
 
-          foreach ($name in @("lindm-daemon.exe", "lindm-native-host.exe", "com.lindm.host.firefox.json")) {
+          foreach ($name in @("lindm-daemon.exe", "lindm-native-host.exe", "lindm-ui-win.exe", "lindm-tray.exe", "com.lindm.host.firefox.json")) {
             $path = Join-Path $smokeDir $name
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Missing installed file: $path"
             }
           }
 
-          if (Get-Process -Name "lindm-daemon" -ErrorAction SilentlyContinue) {
-            throw "lindm-daemon.exe should not auto-launch during silent install"
+          $startMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "LinDM.lnk"
+          if (-not (Test-Path -LiteralPath $startMenuShortcut -PathType Leaf)) {
+            throw "Missing Start Menu shortcut: $startMenuShortcut"
+          }
+
+          foreach ($procName in @("lindm-daemon", "lindm-tray", "lindm-ui-win")) {
+            if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+              throw "$procName.exe should not auto-launch during silent install"
+            }
           }
 
           $firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.lindm.host"

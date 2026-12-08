@@ -1,0 +1,33 @@
+[package]
+name = "lindm-ui-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows egui/eframe desktop UI and system tray for lindm"
+
+[[bin]]
+name = "lindm-ui-win"
+path = "src/bin/lindm-ui-win.rs"
+
+[[bin]]
+name = "lindm-tray"
+path = "src/bin/lindm-tray.rs"
+
+[dependencies]
+anyhow.workspace = true
+getrandom.workspace = true
+lindm-client.workspace = true
+lindm-core.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+tray-icon = "0.21"
+winit = "0.30"
+
+[dev-dependencies]
+lindm-daemon = { path = "../lindm-daemon" }
+tempfile = "3"
+
+[lints]
+workspace = true

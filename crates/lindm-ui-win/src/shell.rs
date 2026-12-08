@@ -1,0 +1,129 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::Context;
+use lindm_client::DaemonEndpoint;
+
+use crate::instance::{is_instance_running, TRAY_INSTANCE_FILE};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn ui_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "lindm-ui-win.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "lindm-ui-win"
+    }
+}
+
+pub fn tray_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "lindm-tray.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "lindm-tray"
+    }
+}
+
+pub fn resolve_sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+pub fn spawn_ui(endpoint: &DaemonEndpoint, completed_id: Option<&str>) -> anyhow::Result<()> {
+    let bin = resolve_sibling_binary(ui_binary_name());
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--port")
+        .arg(endpoint.port.to_string())
+        .arg("--config-dir")
+        .arg(&endpoint.config_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(id) = completed_id {
+        cmd.arg("--completed").arg(id);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to spawn {}", bin.display()))?;
+    Ok(())
+}
+
+pub fn spawn_tray_if_needed(endpoint: &DaemonEndpoint) {
+    if is_instance_running(&endpoint.config_dir, TRAY_INSTANCE_FILE) {
+        return;
+    }
+    let bin = resolve_sibling_binary(tray_binary_name());
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--port")
+        .arg(endpoint.port.to_string())
+        .arg("--config-dir")
+        .arg(&endpoint.config_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+}
+
+pub fn is_safe_open_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    !text.is_empty() && !text.starts_with('-') && !text.contains('\0')
+}
+
+pub fn open_file(path: &Path) {
+    if !is_safe_open_path(path) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if text.starts_with('/') {
+            return;
+        }
+        let _ = Command::new("explorer.exe")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+pub fn open_folder(dest_path: &Path) {
+    let target = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(dest_path);
+    open_file(target);
+}

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use futures_util::StreamExt;
 use lindm_core::api::CancelDownloadRequest;
+use lindm_core::{
+    validate_download_url, ErrorBody, PairDecisionResponse, PairingRequestedEvent, PersistedStatus,
+    SegmentSnapshot, Settings,
+};
 pub use lindm_core::{
     CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
-};
-use lindm_core::{
-    ErrorBody, PairDecisionResponse, PairingRequestedEvent, PersistedStatus, SegmentSnapshot,
-    Settings,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const WS_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub struct DaemonEndpoint {
@@ -62,18 +65,7 @@ impl DaemonEndpoint {
 }
 
 pub fn default_config_dir() -> anyhow::Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed).join("lindm"));
-        }
-    }
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-    let trimmed = home.trim();
-    if trimmed.is_empty() {
-        bail!("HOME environment variable is empty");
-    }
-    Ok(PathBuf::from(trimmed).join(".config").join("lindm"))
+    Ok(lindm_core::default_config_dir())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +75,122 @@ pub struct PairingRequest {
     pub client_name: String,
     #[serde(default)]
     pub origin: String,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedPairing {
+    request: PairingRequest,
+    received_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct PairingQueue {
+    active: Option<QueuedPairing>,
+    queued: VecDeque<QueuedPairing>,
+}
+
+impl PairingQueue {
+    pub fn enqueue(&mut self, request: PairingRequest, now: Instant) -> Option<PairingRequest> {
+        if self.active.is_none() {
+            self.active = Some(QueuedPairing {
+                request: request.clone(),
+                received_at: now,
+            });
+            Some(request)
+        } else {
+            self.queued.push_back(QueuedPairing {
+                request,
+                received_at: now,
+            });
+            None
+        }
+    }
+
+    pub fn active(&self) -> Option<&PairingRequest> {
+        self.active.as_ref().map(|entry| &entry.request)
+    }
+
+    pub fn active_received_at(&self) -> Option<Instant> {
+        self.active.as_ref().map(|entry| entry.received_at)
+    }
+
+    pub fn active_id(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .map(|entry| entry.request.request_id.as_str())
+    }
+
+    pub fn finish_active_and_next(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<(PairingRequest, Duration)> {
+        self.active = None;
+        self.promote_next(now, ttl)
+    }
+
+    pub fn expire_active_and_next(
+        &mut self,
+        request_id: &str,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<Option<(PairingRequest, Duration)>> {
+        if self.active_id() != Some(request_id) {
+            return None;
+        }
+        self.active = None;
+        Some(self.promote_next(now, ttl))
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn promote_next(&mut self, now: Instant, ttl: Duration) -> Option<(PairingRequest, Duration)> {
+        while let Some(entry) = self.queued.pop_front() {
+            let elapsed = now.saturating_duration_since(entry.received_at);
+            if elapsed < ttl {
+                let remaining = ttl.saturating_sub(elapsed);
+                let req = entry.request.clone();
+                self.active = Some(entry);
+                return Some((req, remaining));
+            }
+        }
+        None
+    }
+}
+
+pub fn format_pairing_banner_label(req: &PairingRequest) -> String {
+    if req.origin.is_empty() {
+        format!("Pair {} — Code:", req.client_name)
+    } else {
+        format!("Pair {} ({}) — Code:", req.client_name, req.origin)
+    }
+}
+
+pub fn apply_never_show_completion_dialog(settings: &mut Settings, never_show: bool) -> bool {
+    if never_show && settings.general.show_completion_dialog {
+        settings.general.show_completion_dialog = false;
+        true
+    } else {
+        false
+    }
+}
+
+pub async fn persist_disable_completion_dialog(
+    client: &DaemonClient,
+    fallback: Settings,
+) -> anyhow::Result<Settings> {
+    let mut updated = client.get_settings().await.unwrap_or(fallback);
+    updated.general.show_completion_dialog = false;
+    client.update_settings(&updated).await
+}
+
+pub fn clipboard_download_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    validate_download_url(trimmed)
+        .ok()
+        .map(|()| trimmed.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +208,7 @@ pub enum DaemonEvent {
     Progress(ProgressFrame),
     SettingsLoaded(Settings),
     PairingRequested(PairingRequest),
+    Shutdown,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +230,25 @@ impl DaemonClient {
 
         let token = wait_for_token(&endpoint.token_path(), SPAWN_WAIT_TIMEOUT).await?;
         Self::with_token(endpoint, token)
+    }
+
+    pub async fn try_connect_existing(endpoint: DaemonEndpoint) -> anyhow::Result<Option<Self>> {
+        let probe_http = build_http_client(HEALTH_TIMEOUT)?;
+        let health_url = format!("{}/health", endpoint.base_url());
+        if !check_health(&probe_http, &health_url).await {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(endpoint.token_path()).with_context(|| {
+            format!(
+                "failed to read daemon auth token at {}",
+                endpoint.token_path().display()
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("daemon auth token is empty");
+        }
+        Ok(Some(Self::with_token(endpoint, trimmed.to_string())?))
     }
 
     pub fn with_token(endpoint: DaemonEndpoint, token: String) -> anyhow::Result<Self> {
@@ -278,6 +406,19 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub async fn shutdown_daemon(&self) -> anyhow::Result<()> {
+        let url = format!("{}/api/v1/shutdown", self.endpoint.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let _: serde_json::Value = parse_json_response(resp).await?;
+        Ok(())
+    }
+
     pub async fn run_events_loop(self, tx: mpsc::UnboundedSender<DaemonEvent>) {
         let endpoint = self.endpoint.clone();
         Self::run_events_loop_from_endpoint(endpoint, Some(self), tx).await;
@@ -316,7 +457,8 @@ impl DaemonClient {
             };
 
             match active.connect_ws_once(&tx).await {
-                Ok(()) => {
+                Ok(true) => return,
+                Ok(false) => {
                     let _ = tx.send(DaemonEvent::Disconnected(
                         "daemon event stream closed".to_string(),
                     ));
@@ -330,7 +472,10 @@ impl DaemonClient {
         }
     }
 
-    async fn connect_ws_once(&self, tx: &mpsc::UnboundedSender<DaemonEvent>) -> anyhow::Result<()> {
+    async fn connect_ws_once(
+        &self,
+        tx: &mpsc::UnboundedSender<DaemonEvent>,
+    ) -> anyhow::Result<bool> {
         let ws_url = self.endpoint.events_ws_url();
         let mut req = ws_url
             .into_client_request()
@@ -381,6 +526,9 @@ impl DaemonClient {
                                     break;
                                 }
                             }
+                        } else if ev.kind == "shutdown" {
+                            let _ = tx.send(DaemonEvent::Shutdown);
+                            return Ok(true);
                         }
                     }
                 }
@@ -390,7 +538,7 @@ impl DaemonClient {
             }
         }
 
-        Ok(())
+        Ok(false)
     }
 
     fn auth_headers(&self) -> anyhow::Result<HeaderMap> {
@@ -704,6 +852,17 @@ async fn check_health(http: &reqwest::Client, health_url: &str) -> bool {
     matches!(http.get(health_url).send().await, Ok(resp) if resp.status().is_success())
 }
 
+fn daemon_binary_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "lindm-daemon.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "lindm-daemon"
+    }
+}
+
 fn resolve_daemon_binary(override_path: Option<&Path>) -> PathBuf {
     if let Some(explicit) = override_path {
         return explicit.to_path_buf();
@@ -714,15 +873,16 @@ fn resolve_daemon_binary(override_path: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    let bin_name = daemon_binary_name();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("lindm-daemon");
+            let sibling = dir.join(bin_name);
             if sibling.is_file() {
                 return sibling;
             }
         }
     }
-    PathBuf::from("lindm-daemon")
+    PathBuf::from(bin_name)
 }
 
 fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
@@ -735,6 +895,11 @@ fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = cmd
         .spawn()

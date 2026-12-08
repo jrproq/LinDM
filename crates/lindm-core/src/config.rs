@@ -21,6 +21,10 @@ const fn default_max_concurrent_downloads() -> u8 {
     DEFAULT_MAX_CONCURRENT_DOWNLOADS
 }
 
+const fn default_close_to_tray() -> bool {
+    true
+}
+
 pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -55,6 +59,8 @@ pub struct GeneralSettings {
     pub preserve_server_mtime: bool,
     pub show_completion_dialog: bool,
     pub autostart: bool,
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
 }
 
 impl Default for GeneralSettings {
@@ -72,6 +78,7 @@ impl Default for GeneralSettings {
             preserve_server_mtime: true,
             show_completion_dialog: true,
             autostart: false,
+            close_to_tray: true,
         }
     }
 }
@@ -487,5 +494,10 @@ mod tests {
             resolve_windows_download_dir(None, None),
             PathBuf::from("Downloads")
         );
+    }
+
+    #[test]
+    fn close_to_tray_defaults_to_true() {
+        assert!(Settings::default().general.close_to_tray);
     }
 }

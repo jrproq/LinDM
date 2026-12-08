@@ -1356,9 +1356,11 @@ fn legacy_settings_json_defaults_max_concurrent_downloads_and_validates_bounds(
     let mut val = serde_json::to_value(Settings::default())?;
     if let Some(general) = val.get_mut("general").and_then(|v| v.as_object_mut()) {
         general.remove("max_concurrent_downloads");
+        general.remove("close_to_tray");
     }
     let parsed: Settings = serde_json::from_value(val)?;
     assert_eq!(parsed.general.max_concurrent_downloads, 3);
+    assert!(parsed.general.close_to_tray);
 
     for (cap, expected_ok) in [(0u8, false), (1, true), (16, true), (17, false)] {
         let mut s = Settings::default();
@@ -1900,5 +1902,48 @@ async fn mid_probe_cancel_does_not_resurrect_download_or_part_file() -> anyhow::
 
     daemon.shutdown().await?;
     let _ = mock.stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_endpoint_requires_master_token_broadcasts_and_stops_daemon() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    let unauth = client
+        .post(format!("{base}/api/v1/shutdown"))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let ext = client
+        .post(format!("{base}/api/v1/shutdown"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
+    assert_eq!(ext.status(), StatusCode::FORBIDDEN);
+
+    let api = TestApi::new(&daemon);
+    let mut ws = api.connect_ws().await?;
+
+    let ok = client
+        .post(format!("{base}/api/v1/shutdown"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let ws_msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+    let Some(Ok(WsMessage::Text(text))) = ws_msg else {
+        anyhow::bail!("expected shutdown WS message");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(parsed["type"], "shutdown");
+    drop(ws);
+
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait()).await??;
     Ok(())
 }
