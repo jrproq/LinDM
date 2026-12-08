@@ -1,6 +1,6 @@
 # LinDM
 
-LinDM is an open-source lightweight Linux download manager inspired by Neat Download Manager (NDM). It has a Rust background daemon, a GTK4 desktop app, and a Manifest V3 browser extension for Chrome and Firefox. Because the desktop app uses `rustls` with no Electron or Node.js runtime, a single `.deb` package runs on Zorin OS 18, Ubuntu 24.04+, Debian, and Kali Linux.
+LinDM is an open-source lightweight download manager. It has a Rust background daemon, a GTK4 desktop app, and a Manifest V3 browser extension for Chrome and Firefox. Because the desktop app uses `rustls` with no Electron or Node.js runtime, a single `.deb` package runs on Zorin OS 18, Ubuntu 24.04+, Debian, and Kali Linux.
 
 ## Quick Setup
 
