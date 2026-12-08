@@ -1,11 +1,18 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
-use lindm_daemon::{start_server, ServerConfig, DEFAULT_PORT};
+use lindm_daemon::{run_native_host, start_server, ServerConfig, DEFAULT_PORT};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = parse_cli_config()?;
+    let (config, native_host) = parse_cli_config()?;
+    if native_host {
+        return run_native_host(
+            &config.config_dir,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+        );
+    }
     let daemon = start_server(config).await?;
     println!("lindm-daemon listening on http://{}", daemon.addr);
 
@@ -13,7 +20,8 @@ async fn main() -> anyhow::Result<()> {
     daemon.shutdown().await
 }
 
-fn parse_cli_config() -> anyhow::Result<ServerConfig> {
+fn parse_cli_config() -> anyhow::Result<(ServerConfig, bool)> {
+    let mut native_host = false;
     let mut port = match std::env::var("LINDM_PORT") {
         Ok(raw) if !raw.trim().is_empty() => raw
             .trim()
@@ -42,6 +50,7 @@ fn parse_cli_config() -> anyhow::Result<ServerConfig> {
                     .context("expected directory path after --config-dir")?;
                 config_dir = Some(PathBuf::from(value));
             }
+            "--native-host" => native_host = true,
             other => bail!("unknown argument `{other}`"),
         }
     }
@@ -50,7 +59,7 @@ fn parse_cli_config() -> anyhow::Result<ServerConfig> {
     if let Some(dir) = config_dir {
         cfg.config_dir = dir;
     }
-    Ok(cfg)
+    Ok((cfg, native_host))
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {

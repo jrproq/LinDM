@@ -86,6 +86,45 @@ chmod 644 "$deb_path"
 echo "Installing ${deb_file}..."
 sudo apt-get install -y "$deb_path"
 
+native_host="/usr/lib/lindm/lindm-native-host"
+write_host_manifest() {
+    mkdir -p "$1"
+    cat > "$1/com.lindm.host.json" <<EOF
+{
+  "name": "com.lindm.host",
+  "description": "LinDM extension token bootstrap",
+  "path": "${native_host}",
+  "type": "stdio",
+  $2
+}
+EOF
+    chmod 0644 "$1/com.lindm.host.json"
+}
+
+if [ -x "$native_host" ]; then
+    gecko_id="$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]+"' /usr/share/lindm/extensions/firefox/manifest.json \
+        | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+    if [ -n "$gecko_id" ]; then
+        write_host_manifest "${HOME}/.mozilla/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
+        echo "Registered Firefox native messaging host for ${gecko_id}."
+    fi
+
+    chrome_id="${LINDM_CHROME_EXTENSION_ID:-}"
+    if printf '%s' "$chrome_id" | grep -Eqx '[a-p]{32}'; then
+        for browser in google-chrome chromium BraveSoftware/Brave-Browser vivaldi; do
+            if [ -d "${HOME}/.config/${browser}" ]; then
+                write_host_manifest "${HOME}/.config/${browser}/NativeMessagingHosts" \
+                    "\"allowed_origins\": [\"chrome-extension://${chrome_id}/\"]"
+                echo "Registered ${browser} native messaging host for ${chrome_id}."
+            fi
+        done
+    elif [ -n "$chrome_id" ]; then
+        echo "warning: ignoring invalid LINDM_CHROME_EXTENSION_ID (expected 32 chars a-p)" >&2
+    fi
+else
+    echo "Note: installed package has no ${native_host}; zero-click pairing disabled."
+fi
+
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     echo "Enabling user service lindm.service..."
     systemctl --user daemon-reload
@@ -107,6 +146,9 @@ Next steps:
      Open about:debugging#/runtime/this-firefox, click "Load Temporary Add-on...", and select:
        /usr/share/lindm/extensions/firefox/manifest.json
   3. Pair the extension:
+     Firefox pairs automatically through the com.lindm.host native messaging host.
+     Chromium-family browsers pair automatically only if you re-run this installer with
+     LINDM_CHROME_EXTENSION_ID=<id from chrome://extensions>. Otherwise:
      Open LinDM (lindm-ui), click the LinDM extension icon -> "Connect to LinDM",
      then click "Approve" in LinDM.
 EOF

@@ -1,0 +1,7 @@
+{
+  "name": "com.lindm.host",
+  "description": "LinDM extension token bootstrap",
+  "path": "/usr/lib/lindm/lindm-native-host",
+  "type": "stdio",
+  "allowed_extensions": ["lindm@local.dev"]
+}

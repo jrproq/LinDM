@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinDM Companion",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Intercept browser downloads and detect media streams for the LinDM download manager.",
   "permissions": [
     "downloads",
@@ -10,7 +10,8 @@
     "webRequest",
     "activeTab",
     "contextMenus",
-    "alarms"
+    "alarms",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "http://*/*",

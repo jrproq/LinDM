@@ -21,6 +21,7 @@ import {
   resumePendingPairingIfPresent,
 } from "../src/background.js";
 import type { FetchLike } from "../src/messaging.js";
+import { NATIVE_HOST_NAME, requestNativeToken } from "../src/messaging.js";
 import {
   addTabMedia,
   clearTabMedia,
@@ -670,6 +671,92 @@ describe("Pairing, context menu, and active downloads", () => {
     assert.equal(saved.authToken, "paired-token-xyz");
   });
 
+  test("zero-click native bootstrap persists extension token without HTTP pairing", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const rt = createMockRuntime(storage, async () => jsonResponse({ error: "unexpected" }, 500));
+    const sent: Array<{ app: string; message: object }> = [];
+    rt.deps.sendNativeMessage = async (app, message) => {
+      sent.push({ app, message });
+      return { ok: true, token: " native-ext-token " };
+    };
+
+    await handleInstalled(rt.deps);
+    assert.equal((await loadSettings(storage)).authToken, "native-ext-token");
+    assert.deepEqual(sent, [{ app: NATIVE_HOST_NAME, message: { type: "get_token" } }]);
+
+    await handleInstalled(rt.deps);
+    assert.equal(sent.length, 1);
+
+    await saveSessionState(storage, {
+      ...(await loadSessionState(storage)),
+      lastError: "Daemon rejected token (HTTP 401).",
+      pendingPairing: { requestId: "old", code: "000000", expiresAtMs: Date.now() + 60_000 },
+    });
+    assert.deepEqual(await handleStartPairing(rt.deps), { ok: true, status: "approved" });
+    assert.equal(rt.requests.length, 0);
+    const cleanedSession = await loadSessionState(storage);
+    assert.equal(cleanedSession.lastError, null);
+    assert.equal(cleanedSession.pendingPairing, null);
+  });
+
+  test("native bootstrap failures fall back silently to manual HTTP pairing", async () => {
+    const failures: Array<NonNullable<BackgroundDependencies["sendNativeMessage"]> | undefined> = [
+      undefined,
+      () => {
+        throw new Error("sendNativeMessage unavailable");
+      },
+      async () => {
+        throw new Error("Specified native messaging host not found.");
+      },
+      async () => ({ ok: false, error: "unsupported native message request" }),
+      async () => ({ ok: true, token: "  " }),
+      async () => undefined,
+    ];
+    for (const failure of failures) {
+      const storage: ExtensionStorageBackend = {
+        local: new InMemoryStorageArea(),
+        session: new InMemoryStorageArea(),
+      };
+      const rt = createMockRuntime(storage, async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.1.0" });
+        }
+        if (url.endsWith("/api/v1/pair/request") && init?.method === "POST") {
+          return jsonResponse({ request_id: "req-9", code: "123456" });
+        }
+        return jsonResponse({ error: "not found" }, 404);
+      });
+      if (failure) {
+        rt.deps.sendNativeMessage = failure;
+      }
+
+      await handleInstalled(rt.deps);
+      assert.equal((await loadSettings(storage)).authToken, "");
+      assert.equal((await loadSessionState(storage)).lastError, null);
+      const started = await handleStartPairing(rt.deps);
+      assert.deepEqual(started, { ok: true, status: "pending", code: "123456", requestId: "req-9" });
+    }
+  });
+
+  test("native token request times out to null when the host never answers", async () => {
+    const startedAt = Date.now();
+    let rejectLate: ((err: Error) => void) | undefined;
+    const token = await requestNativeToken(
+      () =>
+        new Promise<unknown>((_resolve, reject) => {
+          rejectLate = reject;
+        }),
+      20
+    );
+    assert.equal(token, null);
+    assert.ok(Date.now() - startedAt < 1000);
+    rejectLate?.(new Error("late native host exit"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+
   test("context menu sends link or media URL with cookies and referer directly to daemon", async () => {
     const storage: ExtensionStorageBackend = {
       local: new InMemoryStorageArea(),
@@ -826,7 +913,7 @@ describe("Pairing, context menu, and active downloads", () => {
       storage,
       async (url, init) => {
         if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.2.0" });
+          return jsonResponse({ status: "ok", version: "0.3.0" });
         }
         if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
           const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -935,7 +1022,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     });
     const rt = createMockRuntime(readOkWriteFailStorage, async (url, init) => {
       if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.2.0" });
+        return jsonResponse({ status: "ok", version: "0.3.0" });
       }
       if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
         return jsonResponse({ id: "dl-99", url: "https://example.org/a.iso", filename: "a.iso", status: "downloading" }, 201);
@@ -973,7 +1060,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       },
       session: new InMemoryStorageArea(),
     };
-    const rt = createMockRuntime(failingStorage, async () => jsonResponse({ status: "ok", version: "0.2.0" }));
+    const rt = createMockRuntime(failingStorage, async () => jsonResponse({ status: "ok", version: "0.3.0" }));
 
     assert.equal(handleRuntimeMessage(rt.deps, null, () => {}), false);
 
@@ -989,7 +1076,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
 
     const nonErrorRt = createMockRuntime(
       { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() },
-      async () => jsonResponse({ status: "ok", version: "0.2.0" })
+      async () => jsonResponse({ status: "ok", version: "0.3.0" })
     );
     nonErrorRt.deps.tabs = {
       async getActiveTabId() {

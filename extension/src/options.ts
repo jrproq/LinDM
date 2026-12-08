@@ -28,12 +28,20 @@ function formatThresholdPreview(kb: number): string {
   return `${Math.floor(kb)} KB`;
 }
 
+function settingsOrThrow(res: unknown): PersistedSettings {
+  const failed = res as { ok?: unknown; error?: unknown } | undefined;
+  if (!res || failed?.ok === false) {
+    throw new Error(typeof failed?.error === "string" ? failed.error : "Extension background did not respond.");
+  }
+  return res as PersistedSettings;
+}
+
 async function fetchStoredSettings(): Promise<PersistedSettings> {
   const api = getExtensionApi();
   if (!api?.runtime?.sendMessage) {
     throw new Error("Extension runtime is unavailable.");
   }
-  return (await api.runtime.sendMessage({ kind: "get_settings" })) as PersistedSettings;
+  return settingsOrThrow(await api.runtime.sendMessage({ kind: "get_settings" }));
 }
 
 async function persistSettings(settings: PersistedSettings): Promise<PersistedSettings> {
@@ -41,10 +49,12 @@ async function persistSettings(settings: PersistedSettings): Promise<PersistedSe
   if (!api?.runtime?.sendMessage) {
     throw new Error("Extension runtime is unavailable.");
   }
-  return (await api.runtime.sendMessage({
-    kind: "save_settings",
-    settings,
-  })) as PersistedSettings;
+  return settingsOrThrow(
+    await api.runtime.sendMessage({
+      kind: "save_settings",
+      settings,
+    })
+  );
 }
 
 export async function initOptions(): Promise<void> {

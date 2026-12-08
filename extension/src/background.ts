@@ -20,6 +20,8 @@ import {
   pollDaemonPairingStatus,
   postDaemonDownload,
   requestDaemonPairing,
+  requestNativeToken,
+  SendNativeMessageLike,
 } from "./messaging.js";
 import {
   addTabMedia,
@@ -91,6 +93,7 @@ export interface BackgroundDependencies {
   };
   userAgent?: string;
   now?: () => Date;
+  sendNativeMessage?: SendNativeMessageLike;
 }
 
 export interface PopupStateSnapshot {
@@ -154,6 +157,36 @@ export async function handleInstalled(deps: BackgroundDependencies): Promise<voi
   await saveSettings(deps.storage, { ...DEFAULT_SETTINGS, ...existing });
   const session = await loadSessionState(deps.storage);
   await saveSessionState(deps.storage, { ...DEFAULT_SESSION_STATE, ...session });
+  await bootstrapNativeTokenIfUnpaired(deps);
+}
+
+export async function tryNativeTokenBootstrap(deps: BackgroundDependencies): Promise<boolean> {
+  if (!deps.sendNativeMessage) {
+    return false;
+  }
+  const token = await requestNativeToken(deps.sendNativeMessage);
+  if (!token) {
+    return false;
+  }
+  const [settings, session] = await Promise.all([
+    loadSettings(deps.storage),
+    loadSessionState(deps.storage),
+  ]);
+  await saveSettings(deps.storage, { ...settings, authToken: token });
+  if (session.lastError !== null || session.pendingPairing !== null) {
+    await saveSessionState(deps.storage, {
+      ...session,
+      lastError: null,
+      pendingPairing: null,
+    });
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
+  }
+  return true;
+}
+
+export async function bootstrapNativeTokenIfUnpaired(deps: BackgroundDependencies): Promise<boolean> {
+  const settings = await loadSettings(deps.storage);
+  return settings.authToken.length === 0 && tryNativeTokenBootstrap(deps);
 }
 
 export async function handlePingDaemon(deps: BackgroundDependencies): Promise<SessionState> {
@@ -365,6 +398,9 @@ function defaultClientName(): string {
 }
 
 export async function handleStartPairing(deps: BackgroundDependencies): Promise<PairingPollOutcome> {
+  if (await tryNativeTokenBootstrap(deps)) {
+    return { ok: true, status: "approved" };
+  }
   const settings = await loadSettings(deps.storage);
   const session = await handlePingDaemon(deps);
   if (!session.daemonReachable) {
@@ -789,6 +825,12 @@ function getRuntimeDependencies(): BackgroundDependencies {
     ...(typeof navigator !== "undefined" && navigator.userAgent
       ? { userAgent: navigator.userAgent }
       : {}),
+    ...(typeof api.runtime?.sendNativeMessage === "function"
+      ? {
+          sendNativeMessage: (application: string, message: object) =>
+            api.runtime.sendNativeMessage(application, message),
+        }
+      : {}),
   };
 }
 
@@ -893,6 +935,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
   runtimeApi.runtime.onStartup?.addListener(() => {
     registerContextMenu(runtimeApi);
     resumeBackgroundPairingPoll();
+    void bootstrapNativeTokenIfUnpaired(getRuntimeDependencies()).catch(() => {});
   });
 
   runtimeApi.alarms?.onAlarm.addListener((alarm) => {

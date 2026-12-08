@@ -2,6 +2,8 @@ import type { DetectedMediaItem, MediaKind, PersistedSettings } from "./storage.
 
 export const HEALTH_TIMEOUT_MS = 150;
 export const ENQUEUE_TIMEOUT_MS = 5000;
+export const NATIVE_HOST_NAME = "com.lindm.host";
+export const NATIVE_TOKEN_TIMEOUT_MS = 2000;
 
 export interface HttpHeader {
   name: string;
@@ -75,6 +77,32 @@ export type ExtensionMessage =
   | { kind: "save_settings"; settings: PersistedSettings };
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export type SendNativeMessageLike = (application: string, message: object) => Promise<unknown>;
+
+export async function requestNativeToken(
+  sendNativeMessage: SendNativeMessageLike,
+  timeoutMs: number = NATIVE_TOKEN_TIMEOUT_MS
+): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const request = Promise.resolve()
+      .then(() => sendNativeMessage(NATIVE_HOST_NAME, { type: "get_token" }))
+      .catch(() => null);
+    const res = (await Promise.race([
+      request,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ])) as { ok?: unknown; token?: unknown } | null | undefined;
+    const token = res?.ok === true && typeof res.token === "string" ? res.token.trim() : "";
+    return token.length > 0 ? token : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const HLS_MIME_TYPES = new Set([
   "application/vnd.apple.mpegurl",

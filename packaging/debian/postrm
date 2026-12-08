@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    rm -f /etc/opt/chrome/native-messaging-hosts/com.lindm.host.json \
+        /etc/chromium/native-messaging-hosts/com.lindm.host.json
+fi
+
+exit 0

@@ -51,6 +51,14 @@ async function sendBackgroundMessage(message: ExtensionMessage): Promise<Extensi
   return (await api.runtime.sendMessage(message)) as ExtensionMessageResponse;
 }
 
+function snapshotOrThrow(res: ExtensionMessageResponse | undefined): PopupStateSnapshot {
+  const failed = res as { ok?: unknown; error?: unknown } | undefined;
+  if (!res || failed?.ok === false) {
+    throw new Error(typeof failed?.error === "string" ? failed.error : "Could not load extension state.");
+  }
+  return res as PopupStateSnapshot;
+}
+
 interface ActiveTabInfo {
   id?: number;
   url?: string;
@@ -479,10 +487,12 @@ export async function initPopup(): Promise<void> {
     try {
       const tab = await getActiveTabInfo();
       currentTab = tab;
-      const response = (await sendBackgroundMessage({
-        kind: "get_popup_state",
-        ...(tab.id !== undefined ? { tabId: tab.id } : {}),
-      })) as PopupStateSnapshot;
+      const response = snapshotOrThrow(
+        await sendBackgroundMessage({
+          kind: "get_popup_state",
+          ...(tab.id !== undefined ? { tabId: tab.id } : {}),
+        })
+      );
       applySnapshot(response);
     } catch (err) {
       statusEl.dataset["state"] = "offline";
@@ -508,6 +518,9 @@ export async function initPopup(): Promise<void> {
       if (res.ok && res.status === "pending") {
         pairBtn.textContent = "Connect to LinDM";
         startPairingPoll(res.code);
+      } else if (res.ok && res.status === "approved") {
+        pairBtn.textContent = "Connect to LinDM";
+        await loadState(true);
       } else {
         errorBannerEl.textContent =
           "error" in res ? res.error : "Could not start pairing with LinDM.";
@@ -528,10 +541,12 @@ export async function initPopup(): Promise<void> {
     const desired = toggleEl.checked;
     toggleEl.disabled = true;
     try {
-      const snapshot = (await sendBackgroundMessage({
-        kind: "set_enabled",
-        enabled: desired,
-      })) as PopupStateSnapshot;
+      const snapshot = snapshotOrThrow(
+        await sendBackgroundMessage({
+          kind: "set_enabled",
+          enabled: desired,
+        })
+      );
       applySnapshot(snapshot);
     } catch (err) {
       toggleEl.checked = !desired;

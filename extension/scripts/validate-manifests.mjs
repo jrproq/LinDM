@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REQUIRED_PERMISSIONS = ["downloads", "cookies", "storage", "webRequest", "activeTab", "contextMenus", "alarms"];
+const REQUIRED_PERMISSIONS = ["downloads", "cookies", "storage", "webRequest", "activeTab", "contextMenus", "alarms", "nativeMessaging"];
 const REQUIRED_HOST_PERMISSIONS = ["http://*/*", "https://*/*"];
 const EXPECTED_GECKO_ID = "lindm@local.dev";
 

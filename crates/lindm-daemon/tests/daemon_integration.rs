@@ -331,7 +331,7 @@ async fn daemon_enforces_loopback_0600_token_and_rejects_unauthorized_401() -> a
     assert_eq!(health_resp.status(), StatusCode::OK);
     let health: HealthResponse = health_resp.json().await?;
     assert_eq!(health.status, "ok");
-    assert_eq!(health.version, "0.2.0");
+    assert_eq!(health.version, "0.3.0");
 
     let no_auth_post = client
         .post(format!("{base}/api/v1/downloads"))
@@ -627,6 +627,55 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
     Ok(())
 }
 
+fn run_native_host_binary(
+    config_dir: &std::path::Path,
+    request: &[u8],
+) -> anyhow::Result<(bool, serde_json::Value)> {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lindm-daemon"))
+        .arg("--native-host")
+        .env("LINDM_CONFIG_DIR", config_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing stdin"))?;
+    stdin.write_all(&(request.len() as u32).to_ne_bytes())?;
+    stdin.write_all(request)?;
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    let (prefix, payload) = output.stdout.split_at(4.min(output.stdout.len()));
+    let len = u32::from_ne_bytes(prefix.try_into()?) as usize;
+    assert_eq!(len, payload.len(), "stdout must hold exactly one frame");
+    Ok((output.status.success(), serde_json::from_slice(payload)?))
+}
+
+#[test]
+fn native_host_binary_returns_extension_token_only_on_stdout() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let config_dir = temp.path().join("native");
+    let master = load_or_create_token(&config_dir.join(AUTH_TOKEN_FILENAME))?;
+
+    let (ok, reply) = run_native_host_binary(&config_dir, br#"{"type":"get_token"}"#)?;
+    assert!(ok);
+    assert_eq!(reply["ok"], true);
+    let token = reply["token"].as_str().unwrap_or_default();
+    assert_eq!(
+        token,
+        std::fs::read_to_string(config_dir.join("extension.token"))?.trim()
+    );
+    assert_ne!(token, master);
+
+    let (ok, reply) = run_native_host_binary(&config_dir, br#"{"type":"get_master"}"#)?;
+    assert!(!ok);
+    assert_eq!(reply["ok"], false);
+    assert!(reply.get("token").is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn daemon_binary_starts_and_serves_health_endpoint() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
@@ -668,7 +717,7 @@ async fn daemon_binary_starts_and_serves_health_endpoint() -> anyhow::Result<()>
     let health =
         health.ok_or_else(|| anyhow::anyhow!("lindm-daemon binary did not answer /health"))?;
     assert_eq!(health.status, "ok");
-    assert_eq!(health.version, "0.2.0");
+    assert_eq!(health.version, "0.3.0");
     assert!(config_dir.join(AUTH_TOKEN_FILENAME).exists());
 
     Ok(())

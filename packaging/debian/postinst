@@ -9,6 +9,25 @@ if [ "$1" = "configure" ]; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
     fi
 
+    chrome_id="${LINDM_CHROME_EXTENSION_ID:-}"
+    if printf '%s' "$chrome_id" | grep -Eqx '[a-p]{32}'; then
+        for dir in /etc/opt/chrome/native-messaging-hosts /etc/chromium/native-messaging-hosts; do
+            mkdir -p "$dir"
+            cat > "$dir/com.lindm.host.json" <<EOF
+{
+  "name": "com.lindm.host",
+  "description": "LinDM extension token bootstrap",
+  "path": "/usr/lib/lindm/lindm-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://${chrome_id}/"]
+}
+EOF
+            chmod 0644 "$dir/com.lindm.host.json"
+        done
+    elif [ -n "$chrome_id" ]; then
+        echo "warning: ignoring invalid LINDM_CHROME_EXTENSION_ID (expected 32 chars a-p)" >&2
+    fi
+
     cat <<'EOF'
 lindm installed.
 
@@ -27,6 +46,12 @@ Browser extension setup:
 
   Signed packages:
     Install the signed lindm .xpi (Firefox) or .crx (Chromium) package from the release artifacts if available.
+
+Zero-click pairing (Native Messaging host com.lindm.host):
+  Firefox: enabled via /usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json.
+  Chromium/Chrome: the unpacked extension ID is not pinned, so copy it from chrome://extensions and run:
+    sudo LINDM_CHROME_EXTENSION_ID=<id> dpkg-reconfigure lindm
+  Without a host manifest the extension falls back to "Connect to LinDM" + Approve.
 EOF
 fi
 

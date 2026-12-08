@@ -44,6 +44,8 @@ assets = [
     ["../../packaging/desktop/lindm.desktop", "usr/share/applications/lindm.desktop", "644"],
     ["../../packaging/icons/hicolor/scalable/apps/lindm.svg", "usr/share/icons/hicolor/scalable/apps/lindm.svg", "644"],
     ["../../packaging/lindm.service", "usr/lib/systemd/user/lindm.service", "644"],
+    ["../../packaging/native-messaging/lindm-native-host", "usr/lib/lindm/lindm-native-host", "755"],
+    ["../../packaging/native-messaging/com.lindm.host.firefox.json", "usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json", "644"],
     ["../../extension/dist/chrome/*", "usr/share/lindm/extensions/chrome/", "644"],
     ["../../extension/dist/firefox/*", "usr/share/lindm/extensions/firefox/", "644"],
 ]
