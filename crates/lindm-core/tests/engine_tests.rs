@@ -2114,3 +2114,116 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
 
     let _ = stop_tx.send(());
 }
+
+#[test]
+fn expected_checksum_parser_accepts_sha256_sha512_and_rejects_malformed() {
+    use lindm_core::engine::ExpectedChecksum;
+
+    let hex256 = "A".repeat(64);
+    let parsed_prefixed = ExpectedChecksum::parse(&format!("  SHA256:{hex256}  ")).unwrap();
+    let parsed_bare = ExpectedChecksum::parse(&hex256.to_lowercase()).unwrap();
+    assert_eq!(parsed_prefixed, parsed_bare);
+    assert_eq!(parsed_prefixed.to_canonical(), format!("sha256:{}", "a".repeat(64)));
+
+    let hex512 = "0f".repeat(64);
+    let parsed_512 = ExpectedChecksum::parse(&format!("sha512:{hex512}")).unwrap();
+    assert_eq!(parsed_512, ExpectedChecksum::parse(&hex512.to_uppercase()).unwrap());
+    assert_eq!(parsed_512.to_canonical(), format!("sha512:{hex512}"));
+
+    for bad in ["", "   ", "md5:d41d8cd98f00b204e9800998ecf8427e", "sha256:1234", &"z".repeat(64)] {
+        assert!(
+            matches!(ExpectedChecksum::parse(bad), Err(CoreError::InvalidConfig { field: "checksum", .. })),
+            "expected InvalidConfig for {bad:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checksum_verification_succeeds_and_fails_cleanly_with_persisted_last_error() {
+    let payload = generate_deterministic_payload(512 * 1024);
+    let good_sha = sha256_bytes(&payload);
+    let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let engine = DownloadEngine::new(make_settings(&temp, 4, 0), temp.path().join("state.sqlite")).unwrap();
+
+    // 1. Valid SHA-256 completes and moves file to dest_path.
+    let ok_outcome = engine
+        .download(DownloadTaskSpec {
+            id: Some("dl-sha-ok".to_string()),
+            url: format!("http://{addr}/payload.bin"),
+            filename: Some("ok.bin".to_string()),
+            checksum: Some(format!("SHA256:{good_sha}")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let completed = match ok_outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got {p:?}"),
+    };
+    assert!(completed.final_path.is_file());
+    let ok_rec = engine.store().load_download("dl-sha-ok").unwrap();
+    assert_eq!(ok_rec.status, PersistedStatus::Completed);
+    assert_eq!(ok_rec.last_error, None);
+
+    // 2. Mismatched SHA-256 fails with ChecksumMismatch, keeps dest_path absent, leaves .part, persists last_error.
+    let err = engine
+        .download(DownloadTaskSpec {
+            id: Some("dl-sha-bad".to_string()),
+            url: format!("http://{addr}/payload.bin"),
+            filename: Some("bad.bin".to_string()),
+            checksum: Some("0".repeat(64)),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::ChecksumMismatch { .. }), "got {err:?}");
+
+    let bad_rec = engine.store().load_download("dl-sha-bad").unwrap();
+    assert_eq!(bad_rec.status, PersistedStatus::Failed);
+    assert!(!bad_rec.dest_path.exists(), "corrupt file must never be finalized");
+    assert!(bad_rec.part_path.is_file(), ".part should remain in place on mismatch");
+    assert!(
+        bad_rec.last_error.as_deref().is_some_and(|e| e.contains("checksum mismatch")),
+        "expected persisted last_error, got {:?}",
+        bad_rec.last_error
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[test]
+fn pre_v0_2_0_sqlite_migrates_expected_checksum_and_last_error_cleanly() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("legacy.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE downloads (
+                id TEXT PRIMARY KEY, url TEXT NOT NULL, final_url TEXT NOT NULL,
+                filename TEXT NOT NULL, dest_path TEXT NOT NULL, part_path TEXT NOT NULL,
+                total_size INTEGER, accept_ranges INTEGER NOT NULL, etag TEXT,
+                last_modified TEXT, status TEXT NOT NULL,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            INSERT INTO downloads VALUES (
+                'dl-legacy', 'https://example.com/a.bin', 'https://example.com/a.bin',
+                'a.bin', '/tmp/a.bin', '/tmp/dl-legacy.part', 1024, 1, NULL, NULL,
+                'paused', 100, 100
+            );",
+        )
+        .unwrap();
+    }
+
+    let store = CheckpointStore::open(&db_path).unwrap();
+    let rec = store.load_download("dl-legacy").unwrap();
+    assert_eq!(rec.status, PersistedStatus::Paused);
+    assert_eq!(rec.expected_checksum, None);
+    assert_eq!(rec.last_error, None);
+
+    store.save_failed_download("dl-legacy", &[], "disk full").unwrap();
+    let failed = store.load_download("dl-legacy").unwrap();
+    assert_eq!(failed.status, PersistedStatus::Failed);
+    assert_eq!(failed.last_error.as_deref(), Some("disk full"));
+}

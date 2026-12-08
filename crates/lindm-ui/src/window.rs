@@ -1017,11 +1017,11 @@ impl UiController {
             seg_count,
             if seg_count == 1 { "" } else { "s" }
         ));
-        self.drawer_subtitle.set_text(&format!(
-            "{}  →  {}",
-            view.item.url,
-            view.item.dest_path.display()
-        ));
+        let subtitle = match (view.item.status, view.item.last_error.as_deref()) {
+            (PersistedStatus::Failed, Some(err)) => format!("Error: {err}"),
+            _ => format!("{}  →  {}", view.item.url, view.item.dest_path.display()),
+        };
+        self.drawer_subtitle.set_text(&subtitle);
 
         let mut rows = self.segment_rows.borrow_mut();
         while rows.len() > seg_count {
@@ -1091,6 +1091,10 @@ impl UiController {
             .placeholder_text("Optional HTTP Referer")
             .hexpand(true)
             .build();
+        let checksum_entry = Entry::builder()
+            .placeholder_text("Optional sha256:... or sha512:...")
+            .hexpand(true)
+            .build();
 
         let url_lbl = Label::new(Some("URL:"));
         url_lbl.set_halign(Align::End);
@@ -1098,6 +1102,8 @@ impl UiController {
         file_lbl.set_halign(Align::End);
         let ref_lbl = Label::new(Some("Referer:"));
         ref_lbl.set_halign(Align::End);
+        let checksum_lbl = Label::new(Some("Checksum (SHA-256 / SHA-512):"));
+        checksum_lbl.set_halign(Align::End);
 
         grid.attach(&url_lbl, 0, 0, 1, 1);
         grid.attach(&url_entry, 1, 0, 1, 1);
@@ -1105,6 +1111,8 @@ impl UiController {
         grid.attach(&filename_entry, 1, 1, 1, 1);
         grid.attach(&ref_lbl, 0, 2, 1, 1);
         grid.attach(&referer_entry, 1, 2, 1, 1);
+        grid.attach(&checksum_lbl, 0, 3, 1, 1);
+        grid.attach(&checksum_entry, 1, 3, 1, 1);
         root.append(&grid);
 
         let err_label = Label::new(None);
@@ -1144,10 +1152,12 @@ impl UiController {
 
             let filename = non_empty_trimmed(&filename_entry.text());
             let referer = non_empty_trimmed(&referer_entry.text());
+            let checksum = non_empty_trimmed(&checksum_entry.text());
             let req = CreateDownloadRequest {
                 url: raw_url,
                 filename,
                 referer,
+                checksum,
                 ..Default::default()
             };
 
@@ -1443,6 +1453,11 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
         None => w.progress_bar.pulse(),
     }
     w.status.set_text(&format_status_label(view));
+    let error_tip = (view.item.status == PersistedStatus::Failed)
+        .then_some(view.item.last_error.as_deref())
+        .flatten();
+    w.row.set_tooltip_text(error_tip);
+    w.status.set_tooltip_text(error_tip);
 
     let speed_text = if view.item.status == PersistedStatus::Downloading {
         format_speed(view.speed_bps)

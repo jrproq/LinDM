@@ -18,6 +18,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
     validate_download_url, CancelResponse, CheckpointStore, CoreError, CreateDownloadRequest,
     DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome, DownloadProgress,
@@ -390,6 +391,10 @@ async fn create_download(
     if let Err(err) = validate_download_url(&req.url) {
         return api_error(StatusCode::BAD_REQUEST, err.to_string());
     }
+    let checksum = match req.checksum.as_deref().map(ExpectedChecksum::parse).transpose() {
+        Ok(parsed) => parsed.map(|c| c.to_canonical()),
+        Err(err) => return core_error_response(err),
+    };
 
     let download_id = match random_hex_16() {
         Ok(hex) => format!("dl-{hex}"),
@@ -417,6 +422,7 @@ async fn create_download(
         headers: req.headers,
         category: req.category,
         bandwidth_limit_kbps: None,
+        checksum,
     };
 
     let Some(start_guard) = start_guard else {
@@ -1087,6 +1093,11 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
         total_speed_bps: 0,
         eta_seconds: None,
         segments: record.segments.clone(),
+        last_error: if status == "failed" {
+            record.last_error.clone()
+        } else {
+            None
+        },
     }));
 }
 
@@ -1123,12 +1134,14 @@ fn promote_queued(state: &AppState) {
                     register_active_download(&state_clone, handle, join_handle);
                     drop(start_guard);
                 }
-                Err(_) => {
+                Err(err) => {
                     let store = state_clone.store.clone();
                     let id_fail = id.clone();
+                    let err_msg = err.to_string();
                     let failed = tokio::task::spawn_blocking(move || {
-                        let rec = store.load_download(&id_fail)?;
-                        store.save_segments_and_status(&id_fail, PersistedStatus::Failed, &[])?;
+                        let mut rec = store.load_download(&id_fail)?;
+                        store.save_failed_download(&id_fail, &[], &err_msg)?;
+                        rec.last_error = Some(err_msg);
                         Ok::<PersistedDownload, CoreError>(rec)
                     })
                     .await;
@@ -1175,10 +1188,11 @@ fn register_active_download(
     tokio::spawn(async move {
         let outcome = join_handle.await;
         let progress = handle.progress();
-        let status = match outcome {
-            Ok(Ok(DownloadOutcome::Completed(_))) => PersistedStatus::Completed,
-            Ok(Ok(DownloadOutcome::Paused(_))) => PersistedStatus::Paused,
-            Ok(Err(_)) | Err(_) => PersistedStatus::Failed,
+        let (status, last_error) = match outcome {
+            Ok(Ok(DownloadOutcome::Completed(_))) => (PersistedStatus::Completed, None),
+            Ok(Ok(DownloadOutcome::Paused(_))) => (PersistedStatus::Paused, None),
+            Ok(Err(err)) => (PersistedStatus::Failed, Some(err.to_string())),
+            Err(err) => (PersistedStatus::Failed, Some(err.to_string())),
         };
 
         let removed = {
@@ -1216,6 +1230,7 @@ fn register_active_download(
             total_speed_bps,
             eta_seconds,
             segments: progress.segments,
+            last_error,
         }));
 
         promote_queued(&watcher_state);
@@ -1303,12 +1318,17 @@ fn emit_progress_tick(state: &AppState) {
 
                 out.push(ProgressFrame {
                     download_id: id.clone(),
-                    status: status_to_str(progress.status).to_string(),
+                    status: if progress.verifying {
+                        "verifying".to_string()
+                    } else {
+                        status_to_str(progress.status).to_string()
+                    },
                     downloaded_bytes: progress.downloaded_bytes,
                     total_bytes: progress.total_bytes,
                     total_speed_bps: speed_bps,
                     eta_seconds,
                     segments: progress.segments,
+                    last_error: None,
                 });
             }
         }
@@ -1411,6 +1431,11 @@ fn merge_download_item(
             } else {
                 progress.segments
             },
+            last_error: if progress.status == PersistedStatus::Failed {
+                record.last_error
+            } else {
+                None
+            },
         },
         None => {
             let downloaded_bytes = if record.status == PersistedStatus::Completed {
@@ -1432,6 +1457,7 @@ fn merge_download_item(
                 speed_bps: 0,
                 active_workers: 0,
                 segments: record.segments,
+                last_error: record.last_error,
             }
         }
     }
@@ -1488,6 +1514,7 @@ fn core_error_response(err: CoreError) -> Response {
         CoreError::InvalidUrl(_) | CoreError::InvalidConfig { .. } => StatusCode::BAD_REQUEST,
         CoreError::DownloadNotFound(_) => StatusCode::NOT_FOUND,
         CoreError::ValidatorMismatch { .. } | CoreError::InvalidState(_) => StatusCode::CONFLICT,
+        CoreError::ChecksumMismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         CoreError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         CoreError::Http(_) | CoreError::HttpStatus { .. } => StatusCode::BAD_GATEWAY,
         CoreError::Io(_) | CoreError::Database(_) | CoreError::WorkerJoin(_) => {

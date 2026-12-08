@@ -27,6 +27,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
+        last_error: None,
     };
     let active = DownloadItem {
         id: "dl-2".to_string(),
@@ -55,6 +56,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
                 completed: false,
             },
         ],
+        last_error: None,
     };
 
     // Initial sync must not fire completion notifications for historical items.
@@ -87,6 +89,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
                 completed: false,
             },
         ],
+        last_error: None,
     });
     assert!(!needs_refresh);
     assert!(completed.is_none());
@@ -99,6 +102,19 @@ fn table_model_tracks_segments_completion_and_cancel() {
         assert!((segment_fraction(&v.item.segments[1]) - 0.5).abs() < f64::EPSILON);
     }
 
+    // Verifying transient frame renders "Verifying…" while staying Downloading.
+    let _ = model.apply_progress(&ProgressFrame {
+        download_id: "dl-2".to_string(),
+        status: "verifying".to_string(),
+        downloaded_bytes: 2000,
+        total_bytes: Some(2000),
+        total_speed_bps: 0,
+        eta_seconds: None,
+        segments: vec![],
+        last_error: None,
+    });
+    assert_eq!(model.get("dl-2").map(format_status_label).as_deref(), Some("Verifying…"));
+
     // Live transition to completed fires exactly once.
     let (_, completed) = model.apply_progress(&ProgressFrame {
         download_id: "dl-2".to_string(),
@@ -108,6 +124,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: Some(0),
         segments: vec![],
+        last_error: None,
     });
     assert_eq!(completed.map(|c| c.id).as_deref(), Some("dl-2"));
     assert_eq!(model.active_count(), 0);
@@ -125,6 +142,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
+        last_error: None,
     });
     if let Some(q) = model.get("q-1") {
         assert_eq!(format_status_label(q), "Queued");
@@ -138,8 +156,22 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 999,
         eta_seconds: Some(10),
         segments: vec![],
+        last_error: None,
     });
     assert_eq!(model.get("q-1").map(|v| (v.item.status, v.speed_bps, v.eta_seconds)), Some((PersistedStatus::Queued, 0, None)));
+
+    // Failed frame propagates last_error onto the row view.
+    let _ = model.apply_progress(&ProgressFrame {
+        download_id: "q-1".to_string(),
+        status: "failed".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        total_speed_bps: 0,
+        eta_seconds: None,
+        segments: vec![],
+        last_error: Some("checksum mismatch".to_string()),
+    });
+    assert_eq!(model.get("q-1").and_then(|v| v.item.last_error.as_deref()), Some("checksum mismatch"));
 
     // Cancelled frame removes the row from the table model.
     let (_, _) = model.apply_progress(&ProgressFrame {
@@ -150,6 +182,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
+        last_error: None,
     });
     assert!(model.get("done-1").is_none());
     assert_eq!(model.len(), 2);

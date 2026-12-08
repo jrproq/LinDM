@@ -39,6 +39,9 @@ pub enum CoreError {
         actual: Option<String>,
     },
 
+    #[error("checksum mismatch (expected {expected}, got {actual})")]
+    ChecksumMismatch { expected: String, actual: String },
+
     #[error("invalid download state: {0}")]
     InvalidState(String),
 

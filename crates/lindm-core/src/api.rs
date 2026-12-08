@@ -28,6 +28,8 @@ pub struct CreateDownloadRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
 }
 
 /// Download item returned by `lindm-daemon` REST endpoints.
@@ -46,6 +48,8 @@ pub struct DownloadItem {
     pub speed_bps: u64,
     pub active_workers: usize,
     pub segments: Vec<SegmentSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Response from `POST /api/v1/downloads/:id/cancel`.
@@ -65,6 +69,8 @@ pub struct ProgressFrame {
     pub total_speed_bps: u64,
     pub eta_seconds: Option<u64>,
     pub segments: Vec<SegmentSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Request body for `POST /api/v1/pair/request`.

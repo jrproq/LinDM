@@ -327,6 +327,7 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
             user_agent: Some("CustomTestAgent/1.0".to_string()),
             headers,
             category: Some("ISOs".to_string()),
+            checksum: None,
         })
         .send()
         .await?;
@@ -1005,6 +1006,8 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
             referer: Some("https://persisted.example/dl".to_string()),
             user_agent: Some("PersistedAgent/2.0".to_string()),
             cookies: Some("session=persisted_across_restart".to_string()),
+            expected_checksum: None,
+            last_error: None,
             status: PersistedStatus::Downloading,
             segments: vec![SegmentSnapshot {
                 segment_id: 0,
@@ -1524,6 +1527,8 @@ async fn startup_recovers_queued_rows_in_fifo_order_without_starting_paused() ->
         referer: None,
         user_agent: None,
         cookies: None,
+        expected_checksum: None,
+        last_error: None,
         status,
         segments: Vec::new(),
     };
@@ -1557,6 +1562,74 @@ async fn startup_recovers_queued_rows_in_fifo_order_without_starting_paused() ->
             break;
         }
         assert!(Instant::now() < deadline, "timed out waiting for startup recovery: {items:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    daemon.shutdown().await?;
+    let _ = mock_stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_rejects_malformed_checksum_before_probing_and_persists_mismatch_last_error()
+-> anyhow::Result<()> {
+    let payload = make_payload(64 * 1024);
+    let (mock_addr, _recorded, mock_stop) = start_mock_file_server(payload).await?;
+
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", daemon.addr);
+
+    // 1. Malformed checksum fails with 400 Bad Request before probing (unreachable port 1).
+    let bad_resp = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&CreateDownloadRequest {
+            url: "http://127.0.0.1:1/never-probed.bin".to_string(),
+            checksum: Some("sha256:not-valid-hex".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await?;
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Mismatched SHA-256 fails, keeps dest_path absent, and exposes last_error via REST.
+    let created: DownloadItem = client
+        .post(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .json(&CreateDownloadRequest {
+            url: format!("http://{mock_addr}/file.bin"),
+            filename: Some("corrupt.bin".to_string()),
+            checksum: Some("0".repeat(64)),
+            ..Default::default()
+        })
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let items: Vec<DownloadItem> = client
+            .get(format!("{base}/api/v1/downloads"))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        if let Some(item) = items.into_iter().find(|i| i.id == created.id) {
+            if item.status == PersistedStatus::Failed {
+                assert!(!item.dest_path.exists());
+                assert!(
+                    item.last_error.as_deref().is_some_and(|e| e.contains("checksum mismatch")),
+                    "expected checksum mismatch last_error, got {:?}",
+                    item.last_error
+                );
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for checksum failure");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 

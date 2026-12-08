@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,7 @@ use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -63,6 +65,69 @@ pub struct DownloadTaskSpec {
     pub category: Option<String>,
     /// Optional per-download bandwidth limit in KB/s (`None` uses `settings.general.bandwidth_limit_kbps`).
     pub bandwidth_limit_kbps: Option<u64>,
+    /// Optional expected checksum (`"sha256:<64-hex>"`, `"sha512:<128-hex>"`, or bare 64/128 hex).
+    pub checksum: Option<String>,
+}
+
+/// Validated post-download digest expectation (SHA-256 or SHA-512).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedChecksum {
+    Sha256([u8; 32]),
+    Sha512([u8; 64]),
+}
+
+impl ExpectedChecksum {
+    /// Parses `"sha256:<64-hex>"`, `"sha512:<128-hex>"`, or bare 64/128 hex (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let trimmed = raw.trim();
+        let err = |reason: &str| CoreError::InvalidConfig {
+            field: "checksum",
+            reason: reason.to_string(),
+        };
+        let (alg, hex) = match trimmed.split_once(':') {
+            Some((p, d)) => (Some(p.trim().to_ascii_lowercase()), d.trim()),
+            None => (None, trimmed),
+        };
+        match alg.as_deref() {
+            Some("sha256") | None if alg.is_some() || hex.len() == 64 => {
+                decode_hex::<32>(hex).map(Self::Sha256).ok_or_else(|| err("expected 64 hex chars for sha256"))
+            }
+            Some("sha512") | None if alg.is_some() || hex.len() == 128 => {
+                decode_hex::<64>(hex).map(Self::Sha512).ok_or_else(|| err("expected 128 hex chars for sha512"))
+            }
+            Some(_) => Err(err("unsupported algorithm; use sha256 or sha512")),
+            None => Err(err("expected sha256 (64 hex) or sha512 (128 hex) checksum")),
+        }
+    }
+
+    /// Returns canonical lowercase `"<alg>:<hex>"` representation.
+    pub fn to_canonical(&self) -> String {
+        match self {
+            Self::Sha256(b) => format!("sha256:{}", encode_hex(b)),
+            Self::Sha512(b) => format!("sha512:{}", encode_hex(b)),
+        }
+    }
+}
+
+fn decode_hex<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *slot = (((pair[0] as char).to_digit(16)? << 4) | (pair[1] as char).to_digit(16)?) as u8;
+    }
+    Some(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Persisted lifecycle state stored in SQLite for a download.
@@ -132,6 +197,10 @@ pub struct PersistedDownload {
     pub user_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookies: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub status: PersistedStatus,
     pub segments: Vec<SegmentSnapshot>,
 }
@@ -146,6 +215,7 @@ pub struct DownloadProgress {
     pub segment_count: usize,
     pub segments: Vec<SegmentSnapshot>,
     pub status: PersistedStatus,
+    pub verifying: bool,
 }
 
 /// Summary returned when a download finishes and is finalized to disk.
@@ -249,6 +319,8 @@ impl CheckpointStore {
                 referer TEXT,
                 user_agent TEXT,
                 cookies TEXT,
+                expected_checksum TEXT,
+                last_error TEXT,
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -277,7 +349,14 @@ impl CheckpointStore {
             }
             cols
         };
-        for col in ["category", "referer", "user_agent", "cookies"] {
+        for col in [
+            "category",
+            "referer",
+            "user_agent",
+            "cookies",
+            "expected_checksum",
+            "last_error",
+        ] {
             if !existing_cols.contains(col) {
                 conn.execute(&format!("ALTER TABLE downloads ADD COLUMN {col} TEXT"), [])?;
             }
@@ -365,7 +444,12 @@ impl CheckpointStore {
 
         if status == PersistedStatus::Completed {
             tx.execute(
-                "UPDATE downloads SET status = ?1, cookies = NULL, updated_at = ?2 WHERE id = ?3",
+                "UPDATE downloads SET status = ?1, cookies = NULL, last_error = NULL, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now, download_id],
+            )?;
+        } else if matches!(status, PersistedStatus::Queued | PersistedStatus::Downloading) {
+            tx.execute(
+                "UPDATE downloads SET status = ?1, last_error = NULL, updated_at = ?2 WHERE id = ?3",
                 params![status.as_str(), now, download_id],
             )?;
         } else {
@@ -380,8 +464,26 @@ impl CheckpointStore {
         Ok(())
     }
 
+    /// Atomically marks a download failed, persists `last_error`, and saves segment progress.
+    pub fn save_failed_download(
+        &self,
+        download_id: &str,
+        segments: &[SegmentSnapshot],
+        error: &str,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = guard.transaction()?;
+        tx.execute(
+            "UPDATE downloads SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3",
+            params![error, unix_timestamp_secs(), download_id],
+        )?;
+        upsert_segments_tx(&tx, download_id, segments)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically marks a download completed, persists its final path/filename, clears stored
-    /// cookies, and writes final segment checkpoints.
+    /// cookies and `last_error`, and writes final segment checkpoints.
     fn save_completed_download(
         &self,
         download_id: &str,
@@ -399,7 +501,7 @@ impl CheckpointStore {
         tx.execute(
             "
             UPDATE downloads
-            SET filename = ?1, dest_path = ?2, status = 'completed', cookies = NULL, updated_at = ?3
+            SET filename = ?1, dest_path = ?2, status = 'completed', cookies = NULL, last_error = NULL, updated_at = ?3
             WHERE id = ?4
             ",
             params![filename, dest_path.to_string_lossy().as_ref(), now, download_id],
@@ -422,7 +524,8 @@ impl CheckpointStore {
                 "
                 SELECT id, url, final_url, filename, dest_path, part_path,
                        total_size, accept_ranges, etag, last_modified,
-                       category, referer, user_agent, cookies, status
+                       category, referer, user_agent, cookies,
+                       expected_checksum, last_error, status
                 FROM downloads
                 WHERE id = ?1
                 ",
@@ -479,7 +582,8 @@ impl CheckpointStore {
             "
             SELECT id, url, final_url, filename, dest_path, part_path,
                    total_size, accept_ranges, etag, last_modified,
-                   category, referer, user_agent, cookies, status
+                   category, referer, user_agent, cookies,
+                   expected_checksum, last_error, status
             FROM downloads
             ORDER BY created_at DESC, id ASC
             ",
@@ -568,6 +672,8 @@ struct DownloadRowRecord {
     referer: Option<String>,
     user_agent: Option<String>,
     cookies: Option<String>,
+    expected_checksum: Option<String>,
+    last_error: Option<String>,
     status_raw: String,
 }
 
@@ -588,7 +694,9 @@ impl DownloadRowRecord {
             referer: row.get(11)?,
             user_agent: row.get(12)?,
             cookies: row.get(13)?,
-            status_raw: row.get(14)?,
+            expected_checksum: row.get(14)?,
+            last_error: row.get(15)?,
+            status_raw: row.get(16)?,
         })
     }
 
@@ -608,6 +716,8 @@ impl DownloadRowRecord {
             referer: self.referer,
             user_agent: self.user_agent,
             cookies: self.cookies,
+            expected_checksum: self.expected_checksum,
+            last_error: self.last_error,
             status: PersistedStatus::parse(&self.status_raw)?,
             segments,
         })
@@ -629,9 +739,10 @@ fn upsert_download_tx(
         INSERT INTO downloads (
             id, url, final_url, filename, dest_path, part_path,
             total_size, accept_ranges, etag, last_modified,
-            category, referer, user_agent, cookies, status,
+            category, referer, user_agent, cookies,
+            expected_checksum, last_error, status,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             final_url = excluded.final_url,
@@ -646,6 +757,8 @@ fn upsert_download_tx(
             referer = excluded.referer,
             user_agent = excluded.user_agent,
             cookies = excluded.cookies,
+            expected_checksum = excluded.expected_checksum,
+            last_error = excluded.last_error,
             status = excluded.status,
             updated_at = excluded.updated_at
         ",
@@ -664,6 +777,8 @@ fn upsert_download_tx(
             record.referer,
             record.user_agent,
             cookies,
+            record.expected_checksum,
+            record.last_error,
             record.status.as_str(),
             now,
             now,
@@ -770,6 +885,7 @@ impl DownloadEngine {
         spec: &DownloadTaskSpec,
         probe: Option<&ProbeResult>,
         status: PersistedStatus,
+        expected_checksum: Option<String>,
     ) -> (PathBuf, PersistedDownload) {
         let download_id = spec
             .id
@@ -818,6 +934,8 @@ impl DownloadEngine {
             referer: spec.referer.clone(),
             user_agent: spec.user_agent.clone(),
             cookies: spec.cookies.clone(),
+            expected_checksum,
+            last_error: None,
             status,
             segments,
         };
@@ -851,6 +969,12 @@ impl DownloadEngine {
         CoreError,
     > {
         validate_download_url(&spec.url)?;
+        let expected_checksum = spec
+            .checksum
+            .as_deref()
+            .map(ExpectedChecksum::parse)
+            .transpose()?
+            .map(|c| c.to_canonical());
 
         let options = ProbeOptions {
             user_agent: spec.user_agent.clone(),
@@ -859,8 +983,12 @@ impl DownloadEngine {
             headers: spec.headers.clone(),
         };
         let probe = probe_url(&self.client, &spec.url, &self.settings, &options).await?;
-        let (target_dir, record) =
-            self.build_new_record(&spec, Some(&probe), PersistedStatus::Downloading);
+        let (target_dir, record) = self.build_new_record(
+            &spec,
+            Some(&probe),
+            PersistedStatus::Downloading,
+            expected_checksum,
+        );
         prepare_part_file_async(
             self.settings.general.temp_dir.clone(),
             target_dir.clone(),
@@ -879,7 +1007,14 @@ impl DownloadEngine {
     /// Persists a `Queued` download record without probing the remote URL or creating a `.part` file.
     pub async fn enqueue_record(&self, spec: DownloadTaskSpec) -> Result<PersistedDownload, CoreError> {
         validate_download_url(&spec.url)?;
-        let (target_dir, record) = self.build_new_record(&spec, None, PersistedStatus::Queued);
+        let expected_checksum = spec
+            .checksum
+            .as_deref()
+            .map(ExpectedChecksum::parse)
+            .transpose()?
+            .map(|c| c.to_canonical());
+        let (target_dir, record) =
+            self.build_new_record(&spec, None, PersistedStatus::Queued, expected_checksum);
         self.persist_new_record(record, target_dir).await
     }
 
@@ -936,6 +1071,7 @@ impl DownloadEngine {
         record.accept_ranges = probe.accept_ranges;
         record.etag = probe.etag;
         record.last_modified = probe.last_modified;
+        record.last_error = None;
         record.status = PersistedStatus::Downloading;
         record.segments = build_initial_segments(
             record.total_size,
@@ -1006,6 +1142,7 @@ impl DownloadEngine {
                 segment_count: record.segments.len(),
                 segments: record.segments.clone(),
                 status: PersistedStatus::Completed,
+                verifying: false,
             };
             let (_progress_tx, progress_rx) = watch::channel(initial_progress);
             let handle = DownloadHandle {
@@ -1088,6 +1225,7 @@ impl DownloadEngine {
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
         }
 
+        record.last_error = None;
         record.status = PersistedStatus::Downloading;
         let store_clone = self.store.clone();
         let record_for_save = record.clone();
@@ -1131,6 +1269,7 @@ impl DownloadEngine {
             segment_count: record.segments.len(),
             segments: record.segments.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         };
         let (progress_tx, progress_rx) = watch::channel(initial_progress);
         let throttle = BandwidthThrottle::new(limit_kbps);
@@ -1152,6 +1291,81 @@ impl DownloadEngine {
         (handle, join)
     }
 
+    async fn persist_failure(
+        &self,
+        record: &PersistedDownload,
+        segments: Vec<SegmentSnapshot>,
+        progress_tx: &watch::Sender<DownloadProgress>,
+        err: CoreError,
+    ) -> CoreError {
+        let (store, id, segs, msg) = (self.store.clone(), record.id.clone(), segments.clone(), err.to_string());
+        let _ = tokio::task::spawn_blocking(move || store.save_failed_download(&id, &segs, &msg)).await;
+        let downloaded: u64 = segments.iter().map(|s| s.written_byte.saturating_sub(s.start_byte)).sum();
+        progress_tx.send_replace(make_progress(&record.id, downloaded, record.total_size, segments, PersistedStatus::Failed, false));
+        err
+    }
+
+    async fn persist_paused(
+        &self,
+        record: &PersistedDownload,
+        downloaded_bytes: u64,
+        segments: Vec<SegmentSnapshot>,
+        progress_tx: &watch::Sender<DownloadProgress>,
+    ) -> Result<DownloadOutcome, CoreError> {
+        let (store, id, segs) = (self.store.clone(), record.id.clone(), segments.clone());
+        tokio::task::spawn_blocking(move || store.save_segments_and_status(&id, PersistedStatus::Paused, &segs))
+            .await
+            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let progress = make_progress(&record.id, downloaded_bytes, record.total_size, segments, PersistedStatus::Paused, false);
+        progress_tx.send_replace(progress.clone());
+        Ok(DownloadOutcome::Paused(progress))
+    }
+
+    async fn verify_and_finalize(
+        &self,
+        record: &PersistedDownload,
+        done: RunCompleted,
+        cancel_rx: watch::Receiver<bool>,
+        progress_tx: &watch::Sender<DownloadProgress>,
+    ) -> Result<DownloadOutcome, CoreError> {
+        let segs_backup = done.segments.clone();
+        match self.verify_and_finalize_inner(record, done, cancel_rx, progress_tx).await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(self.persist_failure(record, segs_backup, progress_tx, err).await),
+        }
+    }
+
+    async fn verify_and_finalize_inner(
+        &self,
+        record: &PersistedDownload,
+        done: RunCompleted,
+        cancel_rx: watch::Receiver<bool>,
+        progress_tx: &watch::Sender<DownloadProgress>,
+    ) -> Result<DownloadOutcome, CoreError> {
+        if let Some(raw) = record.expected_checksum.as_deref() {
+            let expected = ExpectedChecksum::parse(raw)?;
+            progress_tx.send_replace(make_progress(&record.id, done.total_bytes, Some(done.total_bytes), done.segments.clone(), PersistedStatus::Downloading, true));
+            if !verify_part_checksum(record.part_path.clone(), expected, cancel_rx).await? {
+                return self.persist_paused(record, done.total_bytes, done.segments, progress_tx).await;
+            }
+        }
+        let (final_name, final_path) =
+            finalize_part_file(&self.store, record, self.settings.general.preserve_server_mtime).await?;
+        let (store, id, segs, path_db) = (self.store.clone(), record.id.clone(), done.segments.clone(), final_path.clone());
+        tokio::task::spawn_blocking(move || store.save_completed_download(&id, &final_name, &path_db, &segs))
+            .await
+            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        progress_tx.send_replace(make_progress(&record.id, done.total_bytes, Some(done.total_bytes), done.segments, PersistedStatus::Completed, false));
+        Ok(DownloadOutcome::Completed(CompletedDownload {
+            download_id: record.id.clone(),
+            final_path,
+            total_bytes: done.total_bytes,
+            segmented: done.segmented,
+            peak_connections: done.peak_connections,
+            work_steals: done.work_steals,
+        }))
+    }
+
     async fn execute_download(
         self,
         record: PersistedDownload,
@@ -1160,42 +1374,17 @@ impl DownloadEngine {
         cancel_rx: watch::Receiver<bool>,
         progress_tx: watch::Sender<DownloadProgress>,
     ) -> Result<DownloadOutcome, CoreError> {
-        // Fast path for empty 0-byte files.
         if record.total_size == Some(0) {
-            let (final_name, final_path) = finalize_part_file(
-                &self.store,
-                &record,
-                self.settings.general.preserve_server_mtime,
-            )
-            .await?;
-            let store = self.store.clone();
-            let id = record.id.clone();
-            let segments = record.segments.clone();
-            let final_path_for_db = final_path.clone();
-            tokio::task::spawn_blocking(move || {
-                store.save_completed_download(&id, &final_name, &final_path_for_db, &segments)
-            })
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
-
-            let done = CompletedDownload {
-                download_id: record.id.clone(),
-                final_path,
+            let empty = RunCompleted {
                 total_bytes: 0,
                 segmented: false,
                 peak_connections: 0,
                 work_steals: 0,
+                segments: record.segments.clone(),
             };
-            progress_tx.send_replace(DownloadProgress {
-                download_id: Arc::from(record.id),
-                downloaded_bytes: 0,
-                total_bytes: Some(0),
-                active_workers: 0,
-                segment_count: 0,
-                segments: Vec::new(),
-                status: PersistedStatus::Completed,
-            });
-            return Ok(DownloadOutcome::Completed(done));
+            return self
+                .verify_and_finalize(&record, empty, cancel_rx, &progress_tx)
+                .await;
         }
 
         let part_path = record.part_path.clone();
@@ -1211,7 +1400,7 @@ impl DownloadEngine {
                 shared_file.clone(),
                 &options,
                 throttle,
-                cancel_rx,
+                cancel_rx.clone(),
                 &progress_tx,
             )
             .await
@@ -1221,13 +1410,12 @@ impl DownloadEngine {
                 shared_file.clone(),
                 &options,
                 throttle,
-                cancel_rx,
+                cancel_rx.clone(),
                 &progress_tx,
             )
             .await
         };
 
-        // Sync data before closing or finalizing.
         let file_for_sync = shared_file.clone();
         let sync_res = tokio::task::spawn_blocking(move || file_for_sync.sync_data())
             .await
@@ -1242,100 +1430,31 @@ impl DownloadEngine {
                 work_steals,
                 segments,
             }) => {
-                sync_res?;
-                let (final_name, final_path) = finalize_part_file(
-                    &self.store,
-                    &record,
-                    self.settings.general.preserve_server_mtime,
-                )
-                .await?;
-
-                let store = self.store.clone();
-                let id = record.id.clone();
-                let segs_for_db = segments.clone();
-                let final_path_for_db = final_path.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.save_completed_download(
-                        &id,
-                        &final_name,
-                        &final_path_for_db,
-                        &segs_for_db,
-                    )
-                })
-                .await
-                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
-
-                progress_tx.send_replace(DownloadProgress {
-                    download_id: Arc::from(record.id.as_str()),
-                    downloaded_bytes: total_bytes,
-                    total_bytes: Some(total_bytes),
-                    active_workers: 0,
-                    segment_count: segments.len(),
-                    segments,
-                    status: PersistedStatus::Completed,
-                });
-
-                Ok(DownloadOutcome::Completed(CompletedDownload {
-                    download_id: record.id,
-                    final_path,
+                if let Err(io_err) = sync_res {
+                    return Err(self
+                        .persist_failure(&record, segments, &progress_tx, CoreError::from(io_err))
+                        .await);
+                }
+                let done = RunCompleted {
                     total_bytes,
                     segmented,
                     peak_connections,
                     work_steals,
-                }))
+                    segments,
+                };
+                self.verify_and_finalize(&record, done, cancel_rx, &progress_tx)
+                    .await
             }
             Ok(RunResult::Paused {
                 downloaded_bytes,
                 segments,
             }) => {
                 sync_res?;
-
-                let store = self.store.clone();
-                let id = record.id.clone();
-                let segs_for_db = segments.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.save_segments_and_status(&id, PersistedStatus::Paused, &segs_for_db)
-                })
-                .await
-                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
-
-                let progress = DownloadProgress {
-                    download_id: Arc::from(record.id),
-                    downloaded_bytes,
-                    total_bytes: record.total_size,
-                    active_workers: 0,
-                    segment_count: segments.len(),
-                    segments,
-                    status: PersistedStatus::Paused,
-                };
-                progress_tx.send_replace(progress.clone());
-
-                Ok(DownloadOutcome::Paused(progress))
+                self.persist_paused(&record, downloaded_bytes, segments, &progress_tx)
+                    .await
             }
             Err((err, segments)) => {
-                let store = self.store.clone();
-                let id = record.id.clone();
-                let segs_for_db = segments.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    store.save_segments_and_status(&id, PersistedStatus::Failed, &segs_for_db)
-                })
-                .await;
-
-                let downloaded: u64 = segments
-                    .iter()
-                    .map(|s| s.written_byte.saturating_sub(s.start_byte))
-                    .sum();
-                progress_tx.send_replace(DownloadProgress {
-                    download_id: Arc::from(record.id),
-                    downloaded_bytes: downloaded,
-                    total_bytes: record.total_size,
-                    active_workers: 0,
-                    segment_count: segments.len(),
-                    segments,
-                    status: PersistedStatus::Failed,
-                });
-
-                Err(err)
+                Err(self.persist_failure(&record, segments, &progress_tx, err).await)
             }
         }
     }
@@ -1619,6 +1738,7 @@ impl DownloadEngine {
                 segment_count: 1,
                 segments: vec![single_segment_snapshot(offset, record.total_size, false)],
                 status: PersistedStatus::Downloading,
+                verifying: false,
             });
         };
 
@@ -1780,6 +1900,84 @@ impl DownloadEngine {
             segments: vec![snap],
         })
     }
+}
+
+struct RunCompleted {
+    total_bytes: u64,
+    segmented: bool,
+    peak_connections: usize,
+    work_steals: usize,
+    segments: Vec<SegmentSnapshot>,
+}
+
+fn make_progress(
+    id: &str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    segments: Vec<SegmentSnapshot>,
+    status: PersistedStatus,
+    verifying: bool,
+) -> DownloadProgress {
+    DownloadProgress {
+        download_id: Arc::from(id),
+        downloaded_bytes,
+        total_bytes,
+        active_workers: 0,
+        segment_count: segments.len(),
+        segments,
+        status,
+        verifying,
+    }
+}
+
+fn hash_file_stream<D: Digest>(file: &mut File, buf: &mut [u8], cancel: &AtomicBool) -> std::io::Result<Option<Vec<u8>>> {
+    let mut hasher = D::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let n = file.read(buf)?;
+        if n == 0 {
+            return Ok(Some(hasher.finalize().to_vec()));
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+async fn verify_part_checksum(
+    part_path: PathBuf,
+    expected: ExpectedChecksum,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<bool, CoreError> {
+    let cancel_flag = Arc::new(AtomicBool::new(*cancel_rx.borrow()));
+    let flag_bridge = Arc::clone(&cancel_flag);
+    let bridge = tokio::spawn(async move {
+        wait_for_cancel(&mut cancel_rx).await;
+        if *cancel_rx.borrow() {
+            flag_bridge.store(true, Ordering::Relaxed);
+        }
+    });
+    let flag_worker = Arc::clone(&cancel_flag);
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, CoreError> {
+        let mut file = open_part_file_existing(&part_path, true, false)?;
+        let mut buf = vec![0u8; WRITE_BUFFER_BYTES];
+        let (alg, want, got) = match &expected {
+            ExpectedChecksum::Sha256(w) => ("sha256", w.as_slice(), hash_file_stream::<Sha256>(&mut file, &mut buf, &flag_worker)?),
+            ExpectedChecksum::Sha512(w) => ("sha512", w.as_slice(), hash_file_stream::<Sha512>(&mut file, &mut buf, &flag_worker)?),
+        };
+        let Some(actual) = got else { return Ok(false); };
+        if actual.as_slice() != want {
+            return Err(CoreError::ChecksumMismatch {
+                expected: expected.to_canonical(),
+                actual: format!("{alg}:{}", encode_hex(&actual)),
+            });
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|err| CoreError::WorkerJoin(err.to_string()))?;
+    bridge.abort();
+    res
 }
 
 fn single_segment_snapshot(offset: u64, total_size: Option<u64>, completed: bool) -> SegmentSnapshot {
@@ -2200,6 +2398,7 @@ impl Coordinator {
             segment_count: guard.segments.len(),
             segments,
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
     }
 }
@@ -3555,6 +3754,7 @@ mod tests {
             segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord = Coordinator::new("dl-throttle-pub".into(), Some(1024 * 1024), &initial, tx);
 
@@ -3596,6 +3796,7 @@ mod tests {
             segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord = Coordinator::new("dl-claim".into(), Some(64 * 1024), &initial, tx);
         let work = coord.acquire_work().unwrap();
@@ -3639,6 +3840,7 @@ mod tests {
             segment_count: 1,
             segments: small.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord1 = Coordinator::new("dl-small".into(), Some(1536 * 1024), &small, tx1);
         let _w0 = coord1.acquire_work().unwrap();
@@ -3663,6 +3865,7 @@ mod tests {
             segment_count: 1,
             segments: large.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord2 = Coordinator::new("dl-large".into(), Some(5 * 1024 * 1024), &large, tx2);
         let w0 = coord2.acquire_work().unwrap();
@@ -3697,6 +3900,7 @@ mod tests {
             segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord = Coordinator::with_steal_config(
             "dl-dirty".into(),
@@ -3750,6 +3954,8 @@ mod tests {
             referer: None,
             user_agent: None,
             cookies: None,
+            expected_checksum: None,
+            last_error: None,
             status: PersistedStatus::Downloading,
             segments: vec![SegmentSnapshot {
                 segment_id: 0,
@@ -3829,6 +4035,7 @@ mod tests {
             segment_count: 3,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord = Coordinator::with_steal_config(
             "dl-stall-prio".into(),
@@ -4000,6 +4207,7 @@ mod tests {
             segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
+            verifying: false,
         });
         let coord = Arc::new(Coordinator::new(
             "dl-stall".into(),

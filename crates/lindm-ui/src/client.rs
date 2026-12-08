@@ -424,6 +424,7 @@ pub struct DownloadView {
     pub item: DownloadItem,
     pub speed_bps: u64,
     pub eta_seconds: Option<u64>,
+    pub verifying: bool,
 }
 
 impl DownloadView {
@@ -438,6 +439,7 @@ impl DownloadView {
             item,
             speed_bps,
             eta_seconds: None,
+            verifying: false,
         }
     }
 
@@ -507,6 +509,8 @@ impl DownloadTableModel {
                 _ => (0, None),
             };
 
+            let verifying =
+                prev.is_some_and(|old| old.verifying && item.status == PersistedStatus::Downloading);
             next_order.push(item.id.clone());
             next_items.insert(
                 item.id.clone(),
@@ -514,6 +518,7 @@ impl DownloadTableModel {
                     item,
                     speed_bps,
                     eta_seconds,
+                    verifying,
                 },
             );
         }
@@ -537,6 +542,7 @@ impl DownloadTableModel {
             if item.status != PersistedStatus::Downloading {
                 existing.speed_bps = 0;
                 existing.eta_seconds = None;
+                existing.verifying = false;
             }
             existing.item = item;
         } else {
@@ -568,6 +574,7 @@ impl DownloadTableModel {
         };
 
         let prev_status = view.item.status;
+        view.verifying = frame.status == "verifying";
         if let Some(parsed) = parse_status_str(&frame.status) {
             view.item.status = parsed;
         }
@@ -579,8 +586,15 @@ impl DownloadTableModel {
             view.item.segments = frame.segments.clone();
         }
         view.item.active_workers = view.active_connections();
+        if view.item.status == PersistedStatus::Failed {
+            if frame.last_error.is_some() {
+                view.item.last_error = frame.last_error.clone();
+            }
+        } else {
+            view.item.last_error = None;
+        }
 
-        if view.item.status == PersistedStatus::Downloading {
+        if view.item.status == PersistedStatus::Downloading && !view.verifying {
             view.speed_bps = frame.total_speed_bps;
             view.eta_seconds = frame.eta_seconds;
         } else {
@@ -684,6 +698,9 @@ pub fn format_eta(eta_seconds: Option<u64>) -> String {
 
 /// Formats download status and progress percentage for the table column.
 pub fn format_status_label(view: &DownloadView) -> String {
+    if view.verifying {
+        return "Verifying…".to_string();
+    }
     match view.item.status {
         PersistedStatus::Queued => "Queued".to_string(),
         PersistedStatus::Downloading => match view.progress_fraction() {
@@ -702,7 +719,7 @@ pub fn format_status_label(view: &DownloadView) -> String {
 fn parse_status_str(raw: &str) -> Option<PersistedStatus> {
     match raw {
         "queued" => Some(PersistedStatus::Queued),
-        "downloading" => Some(PersistedStatus::Downloading),
+        "downloading" | "verifying" => Some(PersistedStatus::Downloading),
         "paused" => Some(PersistedStatus::Paused),
         "completed" => Some(PersistedStatus::Completed),
         "failed" => Some(PersistedStatus::Failed),
