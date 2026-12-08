@@ -374,6 +374,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
         .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
         .route("/api/v1/shutdown", post(shutdown_server))
+        .route("/api/v1/events", get(events_ws))
         .route_layer(middleware::from_fn(require_master_scope));
     let protected = Router::new()
         .route(
@@ -383,7 +384,6 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/:id/pause", post(pause_download))
         .route("/api/v1/downloads/:id/resume", post(resume_download))
         .route("/api/v1/downloads/:id/cancel", post(cancel_download))
-        .route("/api/v1/events", get(events_ws))
         .merge(master_only)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -971,11 +971,20 @@ async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<WsEvent>) {
 }
 
 fn extract_extension_origin(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(ORIGIN)?.to_str().ok()?.trim();
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let (Some(first), None) = (origins.next(), origins.next()) else {
+        return None;
+    };
+    let raw = first.to_str().ok()?.trim();
     let rest = raw
         .strip_prefix("chrome-extension://")
         .or_else(|| raw.strip_prefix("moz-extension://"))?;
-    if rest.is_empty() || rest.contains('/') || rest.contains(char::is_whitespace) {
+    if rest.is_empty()
+        || rest.len() > 64
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return None;
     }
     Some(raw.to_string())

@@ -1,5 +1,5 @@
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,8 @@ pub const TRAY_INSTANCE_FILE: &str = "tray.instance";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const IO_TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_REQUEST_LINE_BYTES: u64 = 256;
+const MAX_REPLY_LINE_BYTES: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceCommand {
@@ -82,7 +84,7 @@ pub fn send_instance_command(config_dir: &Path, filename: &str, cmd: InstanceCom
     let _ = stream.flush();
 
     let mut reply = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(MAX_REPLY_LINE_BYTES);
     reader.read_line(&mut reply).is_ok() && reply.trim() == "OK"
 }
 
@@ -102,12 +104,7 @@ pub fn bind_instance<F>(
 where
     F: Fn() + Send + 'static,
 {
-    fs::create_dir_all(config_dir).with_context(|| {
-        format!(
-            "failed to create instance config directory {}",
-            config_dir.display()
-        )
-    })?;
+    ensure_private_dir(config_dir)?;
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .context("failed to bind local instance listener")?;
@@ -118,8 +115,7 @@ where
     let nonce = random_hex_16()?;
     let expected_content = format!("{port} {nonce}\n");
     let path = config_dir.join(filename);
-    fs::write(&path, &expected_content)
-        .with_context(|| format!("failed to write instance file {}", path.display()))?;
+    write_private_instance_file(&path, expected_content.as_bytes())?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -136,17 +132,18 @@ where
             let _ = conn.set_write_timeout(Some(IO_TIMEOUT));
             let mut line = String::new();
             let read_ok = {
-                let mut reader = BufReader::new(&conn);
+                let mut reader = BufReader::new(&conn).take(MAX_REQUEST_LINE_BYTES);
                 reader.read_line(&mut line).is_ok()
             };
             if !read_ok {
                 continue;
             }
             let mut parts = line.split_whitespace();
-            let (Some(got_nonce), Some(cmd)) = (parts.next(), parts.next()) else {
+            let (Some(got_nonce), Some(cmd), None) = (parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
-            if got_nonce != expected_nonce {
+            if !constant_time_eq(got_nonce.as_bytes(), expected_nonce.as_bytes()) {
                 continue;
             }
             match cmd {
@@ -181,4 +178,64 @@ fn random_hex_16() -> anyhow::Result<String> {
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path).with_context(|| {
+            format!(
+                "failed to create instance config directory {}",
+                path.display()
+            )
+        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to chmod 0700 {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path).with_context(|| {
+            format!(
+                "failed to create instance config directory {}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn write_private_instance_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to open instance file {}", path.display()))?;
+    file.write_all(contents)
+        .with_context(|| format!("failed to write instance file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+    }
+    Ok(())
 }

@@ -115,3 +115,47 @@ async fn client_settings_close_to_tray_disable_dialog_and_shutdown_event() -> an
     tokio::time::timeout(Duration::from_secs(5), daemon.wait()).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn client_redacts_token_in_debug_reads_extension_token_and_validates_ids(
+) -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let daemon = start_server(test_server_config(&dir, 0)).await?;
+    let endpoint = DaemonEndpoint {
+        port: daemon.addr.port(),
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+
+    let client = DaemonClient::try_connect_existing(endpoint.clone())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("expected running daemon"))?;
+
+    let debug_text = format!("{client:?}");
+    assert!(!debug_text.contains(&daemon.token));
+    assert!(debug_text.contains("[REDACTED]"));
+
+    let ext_token = endpoint.read_extension_token()?;
+    assert_eq!(ext_token, daemon.extension_token);
+    assert_ne!(ext_token, daemon.token);
+
+    for bad_id in [
+        "",
+        ".",
+        "..",
+        "../shutdown",
+        "a/b",
+        "a?x=1",
+        "a#frag",
+        "a%2fb",
+    ] {
+        assert!(client.pause_download(bad_id).await.is_err());
+        assert!(client.resume_download(bad_id).await.is_err());
+        assert!(client.cancel_download(bad_id).await.is_err());
+        assert!(client.approve_pairing(bad_id).await.is_err());
+        assert!(client.deny_pairing(bad_id).await.is_err());
+    }
+
+    daemon.shutdown().await?;
+    Ok(())
+}

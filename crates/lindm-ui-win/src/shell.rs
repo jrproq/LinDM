@@ -89,7 +89,16 @@ pub fn spawn_tray_if_needed(endpoint: &DaemonEndpoint) {
 
 pub fn is_safe_open_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    !text.is_empty() && !text.starts_with('-') && !text.contains('\0')
+    !text.is_empty() && !text.starts_with('-') && !text.chars().any(char::is_control)
+}
+
+#[cfg(windows)]
+fn resolve_explorer_exe() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"))
 }
 
 pub fn open_file(path: &Path) {
@@ -102,7 +111,7 @@ pub fn open_file(path: &Path) {
         if text.starts_with('/') {
             return;
         }
-        let _ = Command::new("explorer.exe")
+        let _ = Command::new(resolve_explorer_exe())
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

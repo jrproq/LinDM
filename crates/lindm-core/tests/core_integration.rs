@@ -317,4 +317,15 @@ fn windows_filename_sanitization_and_motw_payload() {
         1
     );
     assert_eq!(motw.lines().count(), 4);
+
+    let malformed_motw = format_zone_identifier_payload(
+        "https://user:secret@bad host/app.exe",
+        Some("file:///etc/passwd"),
+    );
+    assert_eq!(malformed_motw, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    assert!(!malformed_motw.contains("secret"));
+
+    let huge_url = format!("https://example.org/{}", "a".repeat(3000));
+    let huge_motw = format_zone_identifier_payload(&huge_url, None);
+    assert_eq!(huge_motw, "[ZoneTransfer]\r\nZoneId=3\r\n");
 }

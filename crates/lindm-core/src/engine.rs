@@ -3420,26 +3420,28 @@ fn retry_transient_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io:
 }
 
 fn sanitize_motw_url(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    const MAX_MOTW_URL_BYTES: usize = 2048;
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(mut parsed) = url::Url::parse(trimmed) {
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return None;
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-        }
-        return Some(parsed.into());
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Some(trimmed.to_string())
-    } else {
-        None
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
     }
+    let out: String = parsed.into();
+    if out.len() > MAX_MOTW_URL_BYTES {
+        return None;
+    }
+    Some(out)
 }
 
 pub fn format_zone_identifier_payload(host_url: &str, referrer_url: Option<&str>) -> String {
@@ -3457,6 +3459,22 @@ pub fn format_zone_identifier_payload(host_url: &str, referrer_url: Option<&str>
     body
 }
 
+#[cfg(any(windows, test))]
+fn zone_identifier_ads_path(path: &Path) -> std::io::Result<std::ffi::OsString> {
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "invalid path for Zone.Identifier")
+    })?;
+    if name.is_empty() || name.contains(':') || name.contains('\0') {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid filename for Zone.Identifier",
+        ));
+    }
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    Ok(ads)
+}
+
 #[cfg(windows)]
 pub fn apply_zone_identifier(
     path: &Path,
@@ -3464,8 +3482,14 @@ pub fn apply_zone_identifier(
     referrer_url: Option<&str>,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    let mut ads = path.as_os_str().to_os_string();
-    ads.push(":Zone.Identifier");
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Zone.Identifier target must be a regular file",
+        ));
+    }
+    let ads = zone_identifier_ads_path(path)?;
     let payload = format_zone_identifier_payload(host_url, referrer_url);
     let mut file = retry_transient_fs(|| {
         OpenOptions::new()
@@ -4639,6 +4663,14 @@ mod tests {
         });
         assert_eq!(out.ok(), Some(42));
         assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn zone_identifier_ads_path_rejects_stream_escapes_and_empty_names() {
+        assert!(zone_identifier_ads_path(Path::new("/tmp/downloaded.bin")).is_ok());
+        assert!(zone_identifier_ads_path(Path::new("/tmp/file.exe:evil")).is_err());
+        assert!(zone_identifier_ads_path(Path::new("")).is_err());
+        assert!(zone_identifier_ads_path(Path::new("/")).is_err());
     }
 
     #[cfg(windows)]

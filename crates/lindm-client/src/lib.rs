@@ -26,6 +26,8 @@ pub const DEFAULT_DAEMON_PORT: u16 = 47291;
 
 pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 
+pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
+
 const SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,6 +63,25 @@ impl DaemonEndpoint {
 
     pub fn token_path(&self) -> PathBuf {
         self.config_dir.join(AUTH_TOKEN_FILENAME)
+    }
+
+    pub fn extension_token_path(&self) -> PathBuf {
+        self.config_dir.join(EXTENSION_TOKEN_FILENAME)
+    }
+
+    pub fn read_extension_token(&self) -> anyhow::Result<String> {
+        let path = self.extension_token_path();
+        let raw = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "failed to read daemon extension token at {}",
+                path.display()
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("daemon extension token is empty");
+        }
+        Ok(trimmed.to_string())
     }
 }
 
@@ -211,11 +232,20 @@ pub enum DaemonEvent {
     Shutdown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonClient {
     endpoint: DaemonEndpoint,
     token: String,
     http: reqwest::Client,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl DaemonClient {
@@ -308,6 +338,7 @@ impl DaemonClient {
     }
 
     pub async fn pause_download(&self, id: &str) -> anyhow::Result<DownloadItem> {
+        validate_path_segment("download id", id)?;
         let url = format!("{}/api/v1/downloads/{id}/pause", self.endpoint.base_url());
         let resp = self
             .http
@@ -320,6 +351,7 @@ impl DaemonClient {
     }
 
     pub async fn resume_download(&self, id: &str) -> anyhow::Result<DownloadItem> {
+        validate_path_segment("download id", id)?;
         let url = format!("{}/api/v1/downloads/{id}/resume", self.endpoint.base_url());
         let resp = self
             .http
@@ -340,6 +372,7 @@ impl DaemonClient {
         id: &str,
         delete_file: bool,
     ) -> anyhow::Result<CancelResponse> {
+        validate_path_segment("download id", id)?;
         let url = format!("{}/api/v1/downloads/{id}/cancel", self.endpoint.base_url());
         let resp = self
             .http
@@ -378,6 +411,7 @@ impl DaemonClient {
     }
 
     pub async fn approve_pairing(&self, request_id: &str) -> anyhow::Result<()> {
+        validate_path_segment("pairing request id", request_id)?;
         let url = format!(
             "{}/api/v1/pair/approve/{request_id}",
             self.endpoint.base_url()
@@ -394,6 +428,7 @@ impl DaemonClient {
     }
 
     pub async fn deny_pairing(&self, request_id: &str) -> anyhow::Result<()> {
+        validate_path_segment("pairing request id", request_id)?;
         let url = format!("{}/api/v1/pair/deny/{request_id}", self.endpoint.base_url());
         let resp = self
             .http
@@ -964,4 +999,17 @@ async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     }
 
     serde_json::from_slice(&bytes).context("failed to decode JSON response from lindm-daemon")
+}
+
+fn validate_path_segment(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        bail!("invalid {label}");
+    }
+    Ok(())
 }

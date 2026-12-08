@@ -489,6 +489,56 @@ describe("MV3 download interception", () => {
     });
     assert.equal(noPrivRt.cookieQueries.length, 0);
     assert.equal(noPrivBodies[0]?.["cookies"], undefined);
+
+    const containerOnlyBodies: Array<Record<string, unknown>> = [];
+    const containerOnlyRt = createMockRuntime(
+      storage,
+      async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.3.0" });
+        }
+        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+          containerOnlyBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          return jsonResponse({ id: "dl-cont", url: targetUrl, filename: "archive.iso", status: "downloading" }, 201);
+        }
+        return jsonResponse({ error: "not found" }, 404);
+      },
+      {
+        stores: [
+          { id: "firefox-default", tabIds: [1] },
+          { id: "firefox-container-1", tabIds: [2] },
+        ],
+        byStore: {
+          "firefox-container-1": { [targetUrl]: [{ name: "work", value: "must-not-leak" }] },
+        },
+      }
+    );
+    await handleDownloadCreated(containerOnlyRt.deps, {
+      id: 405,
+      url: targetUrl,
+      fileSize: 2 * 1024 * 1024,
+      incognito: true,
+    });
+    assert.equal(containerOnlyRt.cookieQueries.length, 0);
+    assert.equal(containerOnlyBodies[0]?.["cookies"], undefined);
+
+    const unpairedStorage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const unpairedRt = createMockRuntime(
+      unpairedStorage,
+      async () => jsonResponse({ status: "ok", version: "0.3.0" }),
+      { [targetUrl]: [{ name: "sid", value: "must-not-leak" }] }
+    );
+    await handleInstalled(unpairedRt.deps);
+    const unpairedCtx = await handleContextMenuClick(unpairedRt.deps, {
+      menuItemId: CONTEXT_MENU_ID,
+      linkUrl: targetUrl,
+    });
+    assert.ok(unpairedCtx && !unpairedCtx.ok && unpairedCtx.status === 401);
+    assert.equal(unpairedRt.cookieQueries.length, 0);
+    assert.equal(unpairedRt.requests.length, 0);
   });
 
   test("respects enabled flag, minSizeBytes threshold, and extension whitelist", async () => {

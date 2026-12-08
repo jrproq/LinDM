@@ -36,12 +36,21 @@ pub fn write_frame(output: &mut impl Write, message: &Value) -> anyhow::Result<(
     Ok(())
 }
 
-fn extension_token_for(config_dir: &Path, input: &mut impl Read) -> anyhow::Result<String> {
-    let request: Value =
-        serde_json::from_slice(&read_frame(input)?).context("native message is not valid JSON")?;
+fn extension_token_for(
+    config_dir: &Path,
+    input: &mut impl Read,
+) -> Result<String, (anyhow::Error, &'static str)> {
+    let payload = read_frame(input).map_err(|err| (err, "invalid native message frame"))?;
+    let request: Value = serde_json::from_slice(&payload)
+        .context("native message is not valid JSON")
+        .map_err(|err| (err, "native message is not valid JSON"))?;
     match request.get("type").and_then(Value::as_str) {
-        Some("get_token") => load_or_create_token(&config_dir.join(EXTENSION_TOKEN_FILENAME)),
-        _ => bail!("unsupported native message request"),
+        Some("get_token") => load_or_create_token(&config_dir.join(EXTENSION_TOKEN_FILENAME))
+            .map_err(|err| (err, "failed to load extension token")),
+        _ => Err((
+            anyhow::anyhow!("unsupported native message request"),
+            "unsupported native message request",
+        )),
     }
 }
 
@@ -52,8 +61,8 @@ pub fn run_native_host(
 ) -> anyhow::Result<()> {
     match extension_token_for(config_dir, input) {
         Ok(token) => write_frame(output, &json!({ "ok": true, "token": token })),
-        Err(err) => {
-            write_frame(output, &json!({ "ok": false, "error": format!("{err:#}") }))?;
+        Err((err, public_error)) => {
+            write_frame(output, &json!({ "ok": false, "error": public_error }))?;
             Err(err)
         }
     }
@@ -140,6 +149,25 @@ mod tests {
                 0o600
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn io_failure_does_not_leak_filesystem_path_in_wire_error() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("not-a-dir-secret-path");
+        std::fs::write(&blocker, b"file")?;
+        let mut out = Vec::new();
+        assert!(run_native_host(
+            &blocker,
+            &mut &frame(br#"{"type":"get_token"}"#)[..],
+            &mut out
+        )
+        .is_err());
+        let reply = decode(&out)?;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "failed to load extension token");
+        assert!(reply.get("token").is_none());
         Ok(())
     }
 }

@@ -16,7 +16,7 @@ use lindm_core::{
     MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 
-use crate::client::DaemonClient;
+use crate::client::{DaemonClient, DaemonEndpoint};
 
 pub fn open_settings_dialog<F>(
     parent: &Window,
@@ -45,7 +45,7 @@ pub fn open_settings_dialog<F>(
     let notebook = Notebook::new();
     notebook.set_vexpand(true);
 
-    let general_ui = build_general_tab(&dialog, &initial.general, client.token().to_string());
+    let general_ui = build_general_tab(&dialog, &initial.general, client.endpoint().clone());
     notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
 
     let proxy_ui = build_proxy_tab(&initial.proxy);
@@ -235,7 +235,11 @@ impl GeneralTab {
     }
 }
 
-fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: String) -> GeneralTab {
+fn build_general_tab(
+    parent: &Window,
+    initial: &GeneralSettings,
+    endpoint: DaemonEndpoint,
+) -> GeneralTab {
     let grid = make_form_grid();
 
     let max_connections =
@@ -278,9 +282,9 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: Str
     let autostart = CheckButton::with_label("Start lindm-daemon automatically on login");
 
     let token_row = GtkBox::new(Orientation::Horizontal, 8);
-    let copy_token_btn = Button::with_label("Copy Auth Token");
+    let copy_token_btn = Button::with_label("Copy Extension Token");
     copy_token_btn.set_tooltip_text(Some(
-        "Manual fallback: copy daemon Bearer token for browser extension Options",
+        "Manual fallback: copy scoped extension Bearer token for browser extension Options",
     ));
     let copy_feedback = Label::new(None);
     copy_feedback.add_css_class("dim-label");
@@ -288,12 +292,17 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: Str
     token_row.append(&copy_feedback);
 
     let feedback_clone = copy_feedback.clone();
-    copy_token_btn.connect_clicked(move |_| {
-        if let Some(display) = gdk::Display::default() {
-            display.clipboard().set_text(&auth_token);
-            feedback_clone.set_text("Copied to clipboard");
-        } else {
-            feedback_clone.set_text("Clipboard unavailable");
+    copy_token_btn.connect_clicked(move |_| match endpoint.read_extension_token() {
+        Ok(ext_token) => {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(&ext_token);
+                feedback_clone.set_text("Copied to clipboard");
+            } else {
+                feedback_clone.set_text("Clipboard unavailable");
+            }
+        }
+        Err(_) => {
+            feedback_clone.set_text("Extension token unavailable");
         }
     });
 

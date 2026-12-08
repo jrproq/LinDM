@@ -105,6 +105,8 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
     assert!(is_safe_open_path(Path::new("/tmp/archive.zip")));
     assert!(!is_safe_open_path(Path::new("")));
     assert!(!is_safe_open_path(Path::new("-flag")));
+    assert!(!is_safe_open_path(Path::new("/tmp/bad\npath")));
+    assert!(!is_safe_open_path(Path::new("/tmp/bad\rpath")));
 
     let item = DownloadItem {
         id: "dl-1".to_string(),
@@ -137,6 +139,33 @@ fn instance_guard_detects_running_focuses_and_cleans_up_on_drop() -> anyhow::Res
         let _guard = bind_instance(dir.path(), UI_INSTANCE_FILE, move || {
             focuses_cb.fetch_add(1, Ordering::SeqCst);
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(UI_INSTANCE_FILE))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let raw = std::fs::read_to_string(dir.path().join(UI_INSTANCE_FILE))?;
+        let port: u16 = raw
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing port in instance file"))?
+            .parse()?;
+        {
+            use std::io::Write;
+            let mut bad_conn = std::net::TcpStream::connect(("127.0.0.1", port))?;
+            bad_conn.write_all(&vec![b'A'; 4096])?;
+            bad_conn.write_all(b"\n")?;
+        }
+        {
+            use std::io::Write;
+            let mut wrong_nonce = std::net::TcpStream::connect(("127.0.0.1", port))?;
+            wrong_nonce.write_all(b"00000000000000000000000000000000 FOCUS\n")?;
+        }
+        assert_eq!(focuses.load(Ordering::SeqCst), 0);
         assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
         assert!(focus_existing_ui(dir.path()));
         assert_eq!(focuses.load(Ordering::SeqCst), 1);

@@ -1813,6 +1813,37 @@ async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_a
         .send()
         .await?;
     assert_eq!(ext_deny.status(), StatusCode::FORBIDDEN);
+    let ext_events = client
+        .get(format!("{base}/api/v1/events"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
+    assert_eq!(ext_events.status(), StatusCode::FORBIDDEN);
+
+    for bad_origin in [
+        "chrome-extension://bad!origin",
+        "chrome-extension://user@host",
+        "chrome-extension://id:8080",
+        &format!("chrome-extension://{}", "a".repeat(65)),
+    ] {
+        let r = client
+            .post(format!("{base}/api/v1/pair/request"))
+            .header("Origin", bad_origin)
+            .send()
+            .await?;
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for Origin={bad_origin}"
+        );
+    }
+    let dup_origin = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", "chrome-extension://aaaaaaaaaaaaaaaa")
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await?;
+    assert_eq!(dup_origin.status(), StatusCode::FORBIDDEN);
     let ext_del_disk = client
         .post(format!("{base}/api/v1/downloads/dl-done/cancel"))
         .bearer_auth(&daemon.extension_token)

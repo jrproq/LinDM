@@ -239,7 +239,10 @@ async function resolveCookieStore(
       (store) =>
         store.incognito === true ||
         store.id === "firefox-private" ||
-        (store.incognito === undefined && store.id !== "0" && store.id !== "firefox-default")
+        (store.incognito === undefined &&
+          store.id !== "0" &&
+          store.id !== "firefox-default" &&
+          !store.id.startsWith("firefox-container-"))
     );
 
     return privateStore ? { skip: false, storeId: privateStore.id } : { skip: true };
@@ -372,6 +375,14 @@ export async function handleContextMenuClick(
   }
 
   const settings = await loadSettings(deps.storage);
+  if (settings.authToken.trim().length === 0) {
+    const session = await loadSessionState(deps.storage);
+    await saveSessionState(deps.storage, {
+      ...session,
+      lastError: "Not paired with LinDM. Click Connect to LinDM in the popup.",
+    });
+    return { ok: false, status: 401, error: "Not paired with LinDM." };
+  }
   const session = await handlePingDaemon(deps);
   if (!session.daemonReachable) {
     await saveSessionState(deps.storage, {
@@ -1011,12 +1022,18 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     }
   });
 
-  runtimeApi.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) =>
-    handleRuntimeMessage(
+  runtimeApi.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
+    if (
+      (sender?.id && runtimeApi.runtime.id && sender.id !== runtimeApi.runtime.id) ||
+      sender?.tab !== undefined
+    ) {
+      return false;
+    }
+    return handleRuntimeMessage(
       getRuntimeDependencies(),
       rawMessage,
       sendResponse,
       scheduleBackgroundPairingPoll
-    )
-  );
+    );
+  });
 }

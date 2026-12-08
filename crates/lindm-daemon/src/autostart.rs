@@ -21,13 +21,59 @@ pub fn format_windows_run_command(exec_path: &str) -> anyhow::Result<String> {
     let trimmed = exec_path.trim().trim_matches('"');
     if trimmed.is_empty()
         || trimmed.ends_with('\\')
-        || trimmed
-            .chars()
-            .any(|c| c == '"' || c == '\r' || c == '\n' || c == '\0')
+        || trimmed.chars().any(|c| c == '"' || c.is_control())
     {
         bail!("invalid daemon executable path for Windows autostart");
     }
     Ok(format!("\"{trimmed}\""))
+}
+
+#[cfg(any(unix, test))]
+pub fn format_unix_desktop_exec(exec_path: &str) -> anyhow::Result<String> {
+    let trimmed = exec_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("invalid daemon executable path for desktop autostart");
+    }
+    let needs_quoting = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '"'
+                | '\''
+                | '\\'
+                | '>'
+                | '<'
+                | '~'
+                | '|'
+                | '&'
+                | ';'
+                | '$'
+                | '*'
+                | '?'
+                | '#'
+                | '('
+                | ')'
+                | '`'
+                | '%'
+        )
+    });
+    if !needs_quoting {
+        return Ok(trimmed.to_string());
+    }
+    let mut quoted = String::with_capacity(trimmed.len() + 2);
+    quoted.push('"');
+    for c in trimmed.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    Ok(quoted)
 }
 
 #[cfg(unix)]
@@ -39,7 +85,9 @@ mod unix_impl {
 
     use anyhow::{bail, Context};
 
-    use super::{AUTOSTART_FILENAME, DEFAULT_DAEMON_EXEC, SYSTEMD_USER_UNIT};
+    use super::{
+        format_unix_desktop_exec, AUTOSTART_FILENAME, DEFAULT_DAEMON_EXEC, SYSTEMD_USER_UNIT,
+    };
     use crate::auth::xdg_config_home;
 
     pub fn default_autostart_path() -> anyhow::Result<PathBuf> {
@@ -69,11 +117,12 @@ mod unix_impl {
             }
         }
 
-        let exec = if exec_path.trim().is_empty() {
+        let raw_exec = if exec_path.trim().is_empty() {
             DEFAULT_DAEMON_EXEC
         } else {
             exec_path.trim()
         };
+        let exec = format_unix_desktop_exec(raw_exec)?;
 
         let content = format!(
             "[Desktop Entry]\n\
@@ -262,7 +311,12 @@ mod windows_impl {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn reg_command() -> Command {
-        let mut cmd = Command::new("reg.exe");
+        let exe = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("reg.exe"));
+        let mut cmd = Command::new(exe);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
@@ -304,11 +358,12 @@ mod windows_impl {
             );
         }
 
-        let exec = if exec_path.trim().is_empty() {
+        let raw_exec = if exec_path.trim().is_empty() {
             DEFAULT_DAEMON_EXEC
         } else {
             exec_path.trim()
         };
+        let exec = format_unix_desktop_exec(raw_exec)?;
         let quoted = format_windows_run_command(exec)?;
         let output = reg_command()
             .args([
@@ -452,5 +507,15 @@ mod common_tests {
         assert!(format_windows_run_command(r#"C:\a"b\lindm-daemon.exe"#).is_err());
         assert!(format_windows_run_command("C:\\a\\b\\").is_err());
         assert!(format_windows_run_command("C:\\a\r\nb.exe").is_err());
+        assert!(format_windows_run_command("C:\\a\tb.exe").is_err());
+        assert_eq!(
+            format_unix_desktop_exec("/usr/bin/lindm-daemon").ok(),
+            Some("/usr/bin/lindm-daemon".to_string())
+        );
+        assert_eq!(
+            format_unix_desktop_exec("/opt/My Apps/lindm-daemon").ok(),
+            Some("\"/opt/My Apps/lindm-daemon\"".to_string())
+        );
+        assert!(format_unix_desktop_exec("/usr/bin/lindm\nExec=evil").is_err());
     }
 }

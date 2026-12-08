@@ -63,7 +63,7 @@ function Register-HostKey {
 
 function Assert-ChromiumExtensionId {
     param([string]$Name, [string]$Value)
-    if ($Value -cnotmatch '^[a-p]{32}$') {
+    if ($Value -cnotmatch '\A[a-p]{32}\z') {
         throw "$Name must be a 32-character lowercase extension ID (a-p)."
     }
 }
@@ -72,8 +72,8 @@ $ResolvedManifestDir = Resolve-AbsoluteDir -Path $ManifestDir
 
 if ($Uninstall) {
     foreach ($key in @($FirefoxKey, $ChromeKey, $EdgeKey)) {
-        if (Test-Path $key) {
-            Remove-Item -Path $key -Recurse -Force
+        if (Test-Path -LiteralPath $key) {
+            Remove-Item -LiteralPath $key -Recurse -Force
         }
     }
     foreach ($name in @("com.lindm.host.firefox.json", "com.lindm.host.chrome.json", "com.lindm.host.edge.json")) {
