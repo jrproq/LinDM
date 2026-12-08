@@ -3,9 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LinDM | Lightweight Rust Download Manager for Linux &amp; Windows</title>
-  <meta name="description" content="LinDM is a lightweight, memory-safe Rust download manager for Linux and Windows with multi-connection downloads, browser Native Messaging integration, and a strict loopback security model.">
-  <link rel="icon" type="image/svg+xml" href="assets/lindm.svg">
+  <title>LinDM | Fast, lightweight download manager</title>
+  <meta name="description" content="LinDM is a fast, lightweight native download manager for Linux and Windows with Firefox and Chromium browser integration.">
+  <link rel="icon" type="image/svg+xml" href="assets/lindm_light.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
+  <script>
+    try { var t = localStorage.getItem("lindm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body id="top">
@@ -14,153 +18,126 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top">
-        <img src="assets/lindm.svg" alt="" width="28" height="28" decoding="async">
         <span>LinDM</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
-        <a href="#features">Features</a>
-        <a href="#install">Install</a>
-        <a href="#verify">Verify</a>
+        <a href="#download">Download</a>
         <a href="https://github.com/jrproq/LinDM">GitHub</a>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
       </nav>
     </div>
   </header>
 
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="container">
-        <div class="hero-mark">
-          <img src="assets/lindm.svg" alt="LinDM application icon" width="56" height="56" fetchpriority="high">
-          <h1 id="hero-title">LinDM</h1>
-        </div>
+      <div class="container hero-inner">
+        <img class="hero-logo logo-light" src="assets/lindm_light.svg" alt="LinDM logo" width="192" height="192" fetchpriority="high">
+        <img class="hero-logo logo-dark" src="assets/lindm_dark.svg" alt="" width="192" height="192" fetchpriority="high">
+        <h1 id="hero-title">Fast, lightweight downloads.</h1>
         <p class="hero-lead">
-          A lightweight, memory-safe Rust download manager for Linux and Windows.
-          Pairs a native desktop window and background service with a Manifest V3 browser extension, with no Electron or Node.js runtime.
+          LinDM is a native download manager for Linux and Windows with a Firefox and Chromium extension.
+          Built to stay quick and light, with no Electron bloat.
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/jrproq/LinDM/releases/latest">Download Latest Release</a>
-          <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM">View Source on GitHub</a>
+          <a class="btn btn-primary" href="https://github.com/jrproq/LinDM/releases/latest">Download Latest</a>
+          <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM">GitHub</a>
         </div>
+      </div>
+    </section>
 
-        <dl class="spec-strip" aria-label="Technical overview">
-          <div class="spec-item">
-            <dt>Platforms</dt>
-            <dd>Linux &amp; Windows x64</dd>
+    <section id="download" class="install-section" aria-labelledby="install-title">
+      <div class="container install-inner">
+        <h2 id="install-title" class="sr-only">Install LinDM</h2>
+
+        <div class="os-switcher">
+          <input class="sr-only" type="radio" name="os-tab" id="os-linux" checked>
+          <input class="sr-only" type="radio" name="os-tab" id="os-windows">
+
+          <div class="os-tabs" aria-label="Choose platform">
+            <label for="os-linux">Linux</label>
+            <label for="os-windows">Windows</label>
           </div>
-          <div class="spec-item">
-            <dt>Connections</dt>
-            <dd class="num">Default 8, up to 32</dd>
+
+          <div class="os-panel os-panel-linux">
+            <pre class="install-cmd"><code>curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
+            <p class="install-note">
+              Installs the .deb package for Debian, Ubuntu, Zorin, and Kali, and sets up browser integration.
+              Manual packages are on <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a>.
+            </p>
           </div>
-          <div class="spec-item">
-            <dt>Safety</dt>
-            <dd><code>#![forbid(unsafe_code)]</code></dd>
+
+          <div class="os-panel os-panel-windows">
+            <p class="windows-download">
+              <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">Get Windows Installer or Portable ZIP</a>
+            </p>
+            <p class="install-note">
+              Choose the per-user Setup .exe (no admin rights required) or the Portable .zip.
+              Runs quietly in the system tray and pairs with Firefox, Chrome, and Edge.
+            </p>
           </div>
-          <div class="spec-item">
-            <dt>TLS &amp; Storage</dt>
-            <dd><code>rustls</code> &amp; SQLite WAL</dd>
+        </div>
+      </div>
+    </section>
+
+    <section class="features-section" aria-label="Key capabilities">
+      <div class="container">
+        <dl class="feature-list">
+          <div class="feature-row">
+            <dt>Parallel downloads</dt>
+            <dd>Splits files across multiple connections. Pause anytime and pick up where you left off.</dd>
+          </div>
+          <div class="feature-row">
+            <dt>Browser extension</dt>
+            <dd>Catches downloads from Firefox, Zen, Chrome, Brave, and Edge, or send any link from the right-click menu.</dd>
+          </div>
+          <div class="feature-row">
+            <dt>Stays in the tray</dt>
+            <dd>Close the window and downloads keep going in the background without eating RAM.</dd>
+          </div>
+          <div class="feature-row">
+            <dt>Local only</dt>
+            <dd>Everything stays on your machine. No accounts or tracking, and the source is MIT licensed.</dd>
           </div>
         </dl>
-      </div>
-    </section>
-
-    <section id="features" class="section" aria-labelledby="features-title">
-      <div class="container">
-        <h2 id="features-title">Built for predictable local downloads</h2>
-        <div class="feature-grid">
-          <article class="panel">
-            <h3>Multi-connection engine</h3>
-            <p>
-              Splits transfers across multiple connections (default <span class="num">8</span>, up to <span class="num">32</span>) with pause and resume, a concurrent download queue, and optional speed limits.
-              Progress is saved to a local SQLite database with WAL checkpoints so active and paused downloads pick up after a restart.
-            </p>
-          </article>
-
-          <article class="panel">
-            <h3>Browser integration</h3>
-            <p>
-              Includes a Manifest V3 extension for Firefox and Chromium browsers (Chrome, Brave, Chromium, Edge, Vivaldi).
-              Pairs automatically over Native Messaging, with a <span class="num">6</span>-digit pairing popup and manual token copy as fallbacks, plus right-click <strong>Download with LinDM</strong> forwarding cookies and referer.
-            </p>
-          </article>
-
-          <article class="panel">
-            <h3>Local security model</h3>
-            <p>
-              Listens on <code>127.0.0.1</code> only with token authentication, separating the browser extension's scoped <code>extension.token</code> from full app access.
-              Compiled with <code>#![forbid(unsafe_code)]</code> across the workspace, and tags finished Windows files with NTFS Mark of the Web (<code>Zone.Identifier</code>).
-            </p>
-          </article>
-
-          <article class="panel">
-            <h3>Lightweight background footprint</h3>
-            <p>
-              Runs a native Rust background service using <code>rustls</code> with <code>close_to_tray</code> enabled by default.
-              Uses a native GTK4 desktop app (<code>lindm-ui</code>) on Linux and a spawn-on-demand <code>egui</code> window paired with a minimal system tray icon on Windows.
-            </p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="install" class="section" aria-labelledby="install-title">
-      <div class="container">
-        <h2 id="install-title">Platform install overview</h2>
-        <div class="platform-grid">
-          <article class="panel">
-            <h3>Linux</h3>
-            <p class="platform-targets">Zorin OS 18, Ubuntu 24.04+, Debian, and Kali Linux</p>
-            <p>
-              Installs the single <code>.deb</code> package (GTK4 <code>lindm-ui</code> + <code>systemd</code> user service or XDG autostart), verifies the SHA-256 checksum, registers Firefox auto-pairing, and enables <code>lindm.service</code>:
-            </p>
-            <pre><code>curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
-            <p class="panel-note">
-              Manual <code>.deb</code> packages and standalone extension archives are also published on
-              <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a>.
-            </p>
-          </article>
-
-          <article class="panel">
-            <h3>Windows 10 &amp; 11 (64-bit)</h3>
-            <p class="platform-targets">Per-user Inno Setup installer or Portable ZIP</p>
-            <ul class="detail-list">
-              <li>
-                <strong>Installer (<code>LinDM-Setup-&lt;version&gt;-x64.exe</code>):</strong>
-                installs for your user account without admin rights, registers Firefox auto-pairing, and optionally starts on sign-in.
-              </li>
-              <li>
-                <strong>Portable ZIP (<code>LinDM-portable-&lt;version&gt;-x64.zip</code>):</strong>
-                extract into one folder and run <code>lindm-daemon.exe</code> and <code>lindm-tray.exe</code> (or open <code>lindm-ui-win.exe</code> directly).
-              </li>
-            </ul>
-            <p class="panel-note">
-              Chrome, Edge, and portable Firefox auto-pairing can be registered with the bundled <code>register-native-host.ps1</code> script.
-            </p>
-          </article>
-        </div>
-
-        <aside id="verify" class="verify-box" aria-labelledby="verify-title">
-          <div>
-            <h3 id="verify-title">Verify release checksums</h3>
-            <p>
-              Every release publishes <code>SHA256SUMS.txt</code> alongside the Linux <code>.deb</code>, Windows installer, portable ZIP, and browser extension archives.
-              Verify downloaded files before installing, or let <code>install.sh</code> check them automatically on Linux.
-            </p>
-          </div>
-          <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">View SHA256SUMS.txt on Releases</a>
-        </aside>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <p>LinDM is open-source software under the <a href="https://github.com/jrproq/LinDM/blob/main/LICENSE">MIT License</a>.</p>
+    <div class="container">
       <ul class="footer-links">
         <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
-        <li><a href="https://github.com/jrproq/LinDM#quick-setup">Documentation</a></li>
-        <li><a href="https://github.com/jrproq/LinDM">Source Code</a></li>
+        <li><a href="https://github.com/jrproq/LinDM/blob/main/LICENSE">MIT License</a></li>
+        <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
       </ul>
     </div>
   </footer>
+
+  <script>
+    (function () {
+      var btn = document.getElementById("theme-toggle"), root = document.documentElement;
+      var mq = window.matchMedia("(prefers-color-scheme: dark)");
+      var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
+      var sync = function () {
+        btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
+      };
+      btn.addEventListener("click", function () {
+        var next = isDark() ? "light" : "dark";
+        root.dataset.theme = next;
+        try { localStorage.setItem("lindm-theme", next); } catch (e) {}
+        sync();
+      });
+      mq.addEventListener("change", sync);
+      sync();
+    })();
+  </script>
 </body>
 </html>
