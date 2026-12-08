@@ -165,6 +165,7 @@ pub fn open_settings_dialog<F>(
         });
     });
 
+    crate::window::attach_escape_close(&dialog);
     dialog.present();
 }
 

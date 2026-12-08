@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use futures_util::StreamExt;
+use lindm_core::api::CancelDownloadRequest;
 pub use lindm_core::{
     CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
 };
@@ -223,11 +224,21 @@ impl DaemonClient {
 
     /// Calls `POST /api/v1/downloads/:id/cancel` (pauses if active, deletes partial file & record).
     pub async fn cancel_download(&self, id: &str) -> anyhow::Result<CancelResponse> {
+        self.cancel_download_with_options(id, false).await
+    }
+
+    /// Calls `POST /api/v1/downloads/:id/cancel`, optionally deleting a completed file from disk.
+    pub async fn cancel_download_with_options(
+        &self,
+        id: &str,
+        delete_file: bool,
+    ) -> anyhow::Result<CancelResponse> {
         let url = format!("{}/api/v1/downloads/{id}/cancel", self.endpoint.base_url());
         let resp = self
             .http
             .post(&url)
             .headers(self.auth_headers()?)
+            .json(&CancelDownloadRequest { delete_file })
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;

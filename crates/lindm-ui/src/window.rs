@@ -4,15 +4,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use gtk4::gdk;
-use gtk4::gio::{ApplicationFlags, ApplicationHoldGuard};
+use gtk4::gio::{self, ApplicationFlags, ApplicationHoldGuard};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, Grid,
-    HeaderBar, Label, ListBox, ListBoxRow, Orientation, PolicyType, ProgressBar, Revealer,
-    RevealerTransitionType, ScrolledWindow, SelectionMode, Separator, SizeGroup, SizeGroupMode,
-    ToggleButton, Window,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CallbackAction, CheckButton,
+    CssProvider, Entry, EventControllerKey, GestureClick, Grid, HeaderBar, Label, ListBox,
+    ListBoxRow, Orientation, PolicyType, PopoverMenu, ProgressBar, PropagationPhase, Revealer,
+    RevealerTransitionType, ScrolledWindow, SearchEntry, SelectionMode, Separator, Shortcut,
+    ShortcutController, ShortcutScope, ShortcutTrigger, SizeGroup, SizeGroupMode, ToggleButton,
+    Window,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::mpsc;
@@ -114,7 +117,88 @@ impl PairingQueue {
     }
 }
 
+/// Pure-Rust summary of selected downloads driving toolbar labels and menu state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionSummary {
+    pub total: usize,
+    pub pausable: usize,
+    pub resumable: usize,
+    pub completed: usize,
+    pub single_openable: bool,
+}
+
+impl SelectionSummary {
+    pub fn from_views(views: &[&DownloadView]) -> Self {
+        let mut s = Self {
+            total: views.len(),
+            ..Self::default()
+        };
+        for v in views {
+            match v.item.status {
+                PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
+                PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
+                PersistedStatus::Completed => s.completed += 1,
+            }
+        }
+        s.single_openable = s.total == 1 && s.completed == 1;
+        s
+    }
+}
+
+/// Returns a trimmed HTTP(S) URL if clipboard text passes `validate_download_url`.
+pub fn clipboard_download_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    validate_download_url(trimmed)
+        .ok()
+        .map(|()| trimmed.to_string())
+}
+
+pub(crate) fn attach_escape_close(dialog: &Window) {
+    let sc = ShortcutController::new();
+    sc.set_scope(ShortcutScope::Local);
+    let dlg = dialog.clone();
+    sc.add_shortcut(Shortcut::new(
+        ShortcutTrigger::parse_string("Escape"),
+        Some(CallbackAction::new(move |_, _| {
+            dlg.close();
+            glib::Propagation::Stop
+        })),
+    ));
+    dialog.add_controller(sc);
+}
+
+fn is_editable_focused(window: &ApplicationWindow) -> bool {
+    GtkWindowExt::focus(window).is_some_and(|w| w.is::<gtk4::Editable>())
+}
+
+fn matches_filter(view: &DownloadView, query_lower: &str) -> bool {
+    query_lower.is_empty()
+        || view.item.filename.to_lowercase().contains(query_lower)
+        || view.item.url.to_lowercase().contains(query_lower)
+}
+
+fn count_label(base: &str, count: usize, total: usize) -> String {
+    if total > 1 && count > 0 {
+        format!("{base} ({count})")
+    } else {
+        base.to_string()
+    }
+}
+
+fn format_batch_status(verb: &str, ok: usize, failed: usize, suffix: &str) -> String {
+    let noun = if ok == 1 { "download" } else { "downloads" };
+    match (ok, failed) {
+        (0, f) => format!("{verb} failed ({f} failed)"),
+        (n, 0) => format!("{verb} {n} {noun}{suffix}"),
+        (n, f) => format!("{verb} {n} {noun}{suffix} ({f} failed)"),
+    }
+}
+
 const COMPACT_CSS: &str = r#"
+.lindm-search-bar {
+    padding: 6px 10px;
+    border-bottom: 1px solid @borders;
+}
 .lindm-table-header {
     padding: 6px 10px;
     border-bottom: 1px solid @borders;
@@ -264,9 +348,11 @@ struct UiController {
     tray_handle: RefCell<Option<ksni::Handle<LindmTray>>>,
     model: RefCell<DownloadTableModel>,
     settings: RefCell<Settings>,
-    selected_id: RefCell<Option<String>>,
+    selected_ids: RefCell<Vec<String>>,
 
-    // Table widgets
+    // Search & table widgets
+    search_revealer: Revealer,
+    search_entry: SearchEntry,
     cols: ColumnGroups,
     list_box: ListBox,
     empty_label: Label,
@@ -374,6 +460,22 @@ impl UiController {
         pair_revealer.set_child(Some(&pair_bar));
         root.append(&pair_revealer);
 
+        // Inline search filter bar (revealed on Ctrl+F)
+        let search_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideDown)
+            .transition_duration(120)
+            .reveal_child(false)
+            .build();
+        let search_bar = GtkBox::new(Orientation::Horizontal, 6);
+        search_bar.add_css_class("lindm-search-bar");
+        let search_entry = SearchEntry::builder()
+            .placeholder_text("Filter by filename or URL…")
+            .hexpand(true)
+            .build();
+        search_bar.append(&search_entry);
+        search_revealer.set_child(Some(&search_bar));
+        root.append(&search_revealer);
+
         // Compact table header
         let cols = ColumnGroups::new();
         let table_header = build_table_header(&cols);
@@ -381,7 +483,7 @@ impl UiController {
 
         // Download rows list
         let list_box = ListBox::new();
-        list_box.set_selection_mode(SelectionMode::Single);
+        list_box.set_selection_mode(SelectionMode::Multiple);
         list_box.set_activate_on_single_click(false);
 
         let empty_label = Label::new(Some(
@@ -472,7 +574,9 @@ impl UiController {
             tray_handle: RefCell::new(None),
             model: RefCell::new(DownloadTableModel::default()),
             settings: RefCell::new(Settings::default()),
-            selected_id: RefCell::new(None),
+            selected_ids: RefCell::new(Vec::new()),
+            search_revealer,
+            search_entry,
             cols,
             list_box,
             empty_label,
@@ -524,29 +628,50 @@ impl UiController {
         // Selection change updates toolbar sensitivity and detail drawer.
         {
             let ctrl = self.clone();
-            self.list_box.connect_row_selected(move |_, row_opt| {
-                let id = row_opt.and_then(|r| {
-                    let name = r.widget_name();
-                    if name.is_empty() {
-                        None
-                    } else {
-                        Some(name.to_string())
-                    }
-                });
-                *ctrl.selected_id.borrow_mut() = id;
+            self.list_box.connect_selected_rows_changed(move |lb| {
+                let ids: Vec<String> = lb
+                    .selected_rows()
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.widget_name();
+                        (!name.is_empty()).then(|| name.to_string())
+                    })
+                    .collect();
+                *ctrl.selected_ids.borrow_mut() = ids;
                 ctrl.refresh_toolbar_sensitivity();
                 ctrl.refresh_drawer();
             });
         }
 
-        // Double-clicking a row expands the per-segment detail drawer.
+        // Enter / double-click: open completed single file, inspect non-completed single, no-op on multi.
         {
             let ctrl = self.clone();
             self.list_box.connect_row_activated(move |_, _| {
-                ctrl.details_btn.set_active(true);
-                ctrl.drawer_revealer.set_reveal_child(true);
-                ctrl.refresh_drawer();
+                let ids = ctrl.selected_ids.borrow();
+                if ids.len() != 1 {
+                    return;
+                }
+                let item = ctrl.model.borrow().get(&ids[0]).map(|v| v.item.clone());
+                drop(ids);
+                let Some(item) = item else { return };
+                if item.status == PersistedStatus::Completed {
+                    let path = item.dest_path;
+                    ctrl.rt.spawn(async move {
+                        open_with_default_app(&path).await;
+                    });
+                } else {
+                    ctrl.details_btn.set_active(true);
+                    ctrl.drawer_revealer.set_reveal_child(true);
+                    ctrl.refresh_drawer();
+                }
             });
+        }
+
+        // Inline search filter
+        {
+            let ctrl = self.clone();
+            self.search_entry
+                .connect_search_changed(move |_| ctrl.apply_search_filter());
         }
 
         // Segments drawer toggle
@@ -569,23 +694,28 @@ impl UiController {
         // Toolbar buttons
         {
             let ctrl = self.clone();
-            self.add_btn.connect_clicked(move |_| ctrl.open_add_url_dialog());
+            self.add_btn
+                .connect_clicked(move |_| ctrl.open_add_url_dialog(None));
         }
         {
             let ctrl = self.clone();
-            self.pause_btn.connect_clicked(move |_| ctrl.action_pause_selected());
+            self.pause_btn
+                .connect_clicked(move |_| ctrl.run_batch_action(true));
         }
         {
             let ctrl = self.clone();
-            self.resume_btn.connect_clicked(move |_| ctrl.action_resume_selected());
+            self.resume_btn
+                .connect_clicked(move |_| ctrl.run_batch_action(false));
         }
         {
             let ctrl = self.clone();
-            self.delete_btn.connect_clicked(move |_| ctrl.action_delete_selected());
+            self.delete_btn
+                .connect_clicked(move |_| ctrl.open_delete_confirm_dialog(false));
         }
         {
             let ctrl = self.clone();
-            self.settings_btn.connect_clicked(move |_| ctrl.open_settings());
+            self.settings_btn
+                .connect_clicked(move |_| ctrl.open_settings());
         }
         {
             let ctrl = self.clone();
@@ -597,6 +727,262 @@ impl UiController {
             self.pair_deny_btn
                 .connect_clicked(move |_| ctrl.respond_to_pairing(false));
         }
+
+        self.wire_context_menu();
+        self.wire_shortcuts();
+    }
+
+    fn wire_context_menu(self: &Rc<Self>) {
+        let group = gio::SimpleActionGroup::new();
+        let add_act = |name: &str, f: Box<dyn Fn()>| {
+            let act = gio::SimpleAction::new(name, None);
+            act.connect_activate(move |_, _| f());
+            group.add_action(&act);
+            act
+        };
+        let (c1, c2, c3, c4, c5, c6, c7) = (
+            self.clone(), self.clone(), self.clone(), self.clone(),
+            self.clone(), self.clone(), self.clone(),
+        );
+        let act_pause = add_act("pause", Box::new(move || c1.run_batch_action(true)));
+        let act_resume = add_act("resume", Box::new(move || c2.run_batch_action(false)));
+        let act_open_file = add_act("open_file", Box::new(move || c3.open_selected_path(false)));
+        let act_open_folder = add_act("open_folder", Box::new(move || c4.open_selected_path(true)));
+        let act_copy_url = add_act("copy_url", Box::new(move || c5.copy_selected_url()));
+        let act_inspect = add_act("inspect_segments", Box::new(move || {
+            c6.details_btn.set_active(true);
+            c6.drawer_revealer.set_reveal_child(true);
+            c6.refresh_drawer();
+        }));
+        let act_delete = add_act("delete", Box::new(move || c7.open_delete_confirm_dialog(false)));
+        self.list_box.insert_action_group("row", Some(&group));
+
+        let menu = gio::Menu::new();
+        for section in [
+            &[("Pause", "row.pause"), ("Resume", "row.resume")][..],
+            &[
+                ("Open File", "row.open_file"),
+                ("Open Folder", "row.open_folder"),
+                ("Copy URL", "row.copy_url"),
+                ("Inspect Segments", "row.inspect_segments"),
+            ],
+            &[("Delete…", "row.delete")],
+        ] {
+            let sub = gio::Menu::new();
+            for &(label, action) in section {
+                sub.append(Some(label), Some(action));
+            }
+            menu.append_section(None, &sub);
+        }
+
+        let popover = PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(&self.list_box);
+        popover.set_has_arrow(false);
+        let pop_destroy = popover.clone();
+        self.list_box.connect_destroy(move |_| pop_destroy.unparent());
+
+        let click = GestureClick::new();
+        click.set_button(3);
+        let ctrl = self.clone();
+        click.connect_pressed(move |_, _, x, y| {
+            let Some(row) = ctrl.list_box.row_at_y(y as i32) else { return };
+            if !row.is_selected() {
+                ctrl.list_box.unselect_all();
+                ctrl.list_box.select_row(Some(&row));
+            }
+            let s = ctrl.selection_summary();
+            let single = s.total == 1;
+            act_pause.set_enabled(s.pausable > 0);
+            act_resume.set_enabled(s.resumable > 0);
+            act_open_file.set_enabled(s.single_openable);
+            act_open_folder.set_enabled(single);
+            act_copy_url.set_enabled(single);
+            act_inspect.set_enabled(single);
+            act_delete.set_enabled(s.total > 0);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.popup();
+        });
+        self.list_box.add_controller(click);
+    }
+
+    fn wire_shortcuts(self: &Rc<Self>) {
+        let sc = ShortcutController::new();
+        sc.set_scope(ShortcutScope::Local);
+        sc.set_propagation_phase(PropagationPhase::Bubble);
+
+        let add = |trigger: &str, skip_editable: bool, f: fn(&Rc<Self>)| {
+            let ctrl = self.clone();
+            sc.add_shortcut(Shortcut::new(
+                ShortcutTrigger::parse_string(trigger),
+                Some(CallbackAction::new(move |_, _| {
+                    if skip_editable && is_editable_focused(&ctrl.window) {
+                        return glib::Propagation::Proceed;
+                    }
+                    f(&ctrl);
+                    glib::Propagation::Stop
+                })),
+            ));
+        };
+
+        add("<Control>n", false, |c| c.open_add_url_dialog(None));
+        add("<Control>v", true, |c| c.paste_url_from_clipboard());
+        add("<Control>f", false, |c| {
+            c.search_revealer.set_reveal_child(true);
+            c.search_entry.grab_focus();
+        });
+        add("<Control>a", true, |c| c.select_all_visible());
+        add("<Control><Shift>a", true, |c| c.list_box.unselect_all());
+        add("<Control>o", true, |c| {
+            if c.selected_ids.borrow().len() == 1 {
+                c.open_selected_path(true);
+            }
+        });
+        add("Delete", true, |c| {
+            if !c.selected_ids.borrow().is_empty() {
+                c.open_delete_confirm_dialog(false);
+            }
+        });
+        add("<Shift>Delete", true, |c| {
+            if !c.selected_ids.borrow().is_empty() {
+                c.open_delete_confirm_dialog(true);
+            }
+        });
+        add("<Control>comma", false, |c| c.open_settings());
+        add("<Control>q", false, |c| c.quit_ui());
+
+        let c = self.clone();
+        sc.add_shortcut(Shortcut::new(
+            ShortcutTrigger::parse_string("Escape"),
+            Some(CallbackAction::new(move |_, _| {
+                if c.search_revealer.reveals_child() {
+                    c.search_entry.set_text("");
+                    c.search_revealer.set_reveal_child(false);
+                    c.list_box.grab_focus();
+                } else if !c.selected_ids.borrow().is_empty() {
+                    c.list_box.unselect_all();
+                } else if c.details_btn.is_active() {
+                    c.details_btn.set_active(false);
+                } else {
+                    return glib::Propagation::Proceed;
+                }
+                glib::Propagation::Stop
+            })),
+        ));
+        self.window.add_controller(sc);
+
+        // Plain Space on list_box in Capture phase so ListBox's activate-cursor-row doesn't swallow it.
+        let key_ctrl = EventControllerKey::new();
+        key_ctrl.set_propagation_phase(PropagationPhase::Capture);
+        let c = self.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if key != gdk::Key::space
+                || !mods.is_empty()
+                || GtkWindowExt::focus(&c.window)
+                    .is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<Button>())
+            {
+                return glib::Propagation::Proceed;
+            }
+            let s = c.selection_summary();
+            if s.pausable > 0 {
+                c.run_batch_action(true);
+            } else if s.resumable > 0 {
+                c.run_batch_action(false);
+            }
+            glib::Propagation::Stop
+        });
+        self.list_box.add_controller(key_ctrl);
+    }
+
+    fn quit_ui(&self) {
+        if let Some(handle) = self.tray_handle.borrow_mut().take() {
+            self.rt.spawn(async move {
+                handle.shutdown().await;
+            });
+        }
+        let _ = self.hold_guard.borrow_mut().take();
+        self.app.quit();
+    }
+
+    fn paste_url_from_clipboard(self: &Rc<Self>) {
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let ctrl = self.clone();
+        display
+            .clipboard()
+            .read_text_async(gio::Cancellable::NONE, move |res| {
+                if let Ok(Some(text)) = res {
+                    if let Some(url) = clipboard_download_url(&text) {
+                        ctrl.open_add_url_dialog(Some(url));
+                    }
+                }
+            });
+    }
+
+    fn open_selected_path(&self, open_folder: bool) {
+        let ids = self.selected_ids.borrow();
+        if ids.len() != 1 {
+            return;
+        }
+        let Some(item) = self.model.borrow().get(&ids[0]).map(|v| v.item.clone()) else {
+            return;
+        };
+        if !open_folder && item.status != PersistedStatus::Completed {
+            return;
+        }
+        let path = if open_folder {
+            item.dest_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or(item.dest_path)
+        } else {
+            item.dest_path
+        };
+        self.rt.spawn(async move {
+            open_with_default_app(&path).await;
+        });
+    }
+
+    fn copy_selected_url(&self) {
+        let ids = self.selected_ids.borrow();
+        if ids.len() != 1 {
+            return;
+        }
+        let Some(url) = self.model.borrow().get(&ids[0]).map(|v| v.item.url.clone()) else {
+            return;
+        };
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&url);
+            self.status_label.set_text("URL copied to clipboard");
+        }
+    }
+
+    fn apply_search_filter(&self) {
+        let query = self.search_entry.text().trim().to_lowercase();
+        let model = self.model.borrow();
+        let widgets = self.row_widgets.borrow();
+        for (id, w) in widgets.iter() {
+            let visible = model.get(id).is_some_and(|v| matches_filter(v, &query));
+            w.row.set_visible(visible);
+            if !visible && w.row.is_selected() {
+                self.list_box.unselect_row(&w.row);
+            }
+        }
+    }
+
+    fn select_all_visible(&self) {
+        for w in self.row_widgets.borrow().values() {
+            if w.row.is_visible() {
+                self.list_box.select_row(Some(&w.row));
+            }
+        }
+    }
+
+    fn selection_summary(&self) -> SelectionSummary {
+        let ids = self.selected_ids.borrow();
+        let model = self.model.borrow();
+        let views: Vec<&DownloadView> = ids.iter().filter_map(|id| model.get(id)).collect();
+        SelectionSummary::from_views(&views)
     }
 
     fn start_backend(self: &Rc<Self>) {
@@ -681,21 +1067,13 @@ impl UiController {
             }
             TrayCommand::ShowAddUrl => {
                 self.window.present();
-                self.open_add_url_dialog();
+                self.open_add_url_dialog(None);
             }
             TrayCommand::ShowSettings => {
                 self.window.present();
                 self.open_settings();
             }
-            TrayCommand::QuitUi => {
-                if let Some(handle) = self.tray_handle.borrow_mut().take() {
-                    self.rt.spawn(async move {
-                        handle.shutdown().await;
-                    });
-                }
-                let _ = self.hold_guard.borrow_mut().take();
-                self.app.quit();
-            }
+            TrayCommand::QuitUi => self.quit_ui(),
         }
     }
 
@@ -914,10 +1292,10 @@ impl UiController {
             self.remove_row_widget(&id);
         }
 
-        for view in &views {
+        for (idx, view) in views.iter().enumerate() {
             if !self.row_widgets.borrow().contains_key(&view.item.id) {
                 let widgets = create_download_row(&self.cols, view);
-                self.list_box.append(&widgets.row);
+                self.list_box.insert(&widgets.row, idx as i32);
                 self.row_widgets
                     .borrow_mut()
                     .insert(view.item.id.clone(), widgets);
@@ -926,6 +1304,7 @@ impl UiController {
             }
         }
 
+        self.apply_search_filter();
         self.empty_label.set_visible(views.is_empty());
         self.refresh_toolbar_sensitivity();
         self.refresh_drawer();
@@ -942,7 +1321,7 @@ impl UiController {
         }
         drop(model);
 
-        if self.selected_id.borrow().as_deref() == Some(id) {
+        if self.selected_ids.borrow().iter().any(|s| s == id) {
             self.refresh_toolbar_sensitivity();
             self.refresh_drawer();
         }
@@ -952,9 +1331,7 @@ impl UiController {
         if let Some(widgets) = self.row_widgets.borrow_mut().remove(id) {
             self.list_box.remove(&widgets.row);
         }
-        if self.selected_id.borrow().as_deref() == Some(id) {
-            *self.selected_id.borrow_mut() = None;
-        }
+        self.selected_ids.borrow_mut().retain(|s| s != id);
         self.empty_label.set_visible(self.model.borrow().is_empty());
         self.refresh_toolbar_sensitivity();
         self.refresh_drawer();
@@ -962,33 +1339,16 @@ impl UiController {
     }
 
     fn refresh_toolbar_sensitivity(&self) {
-        let selected = self.selected_id.borrow().clone();
-        let status = selected
-            .as_deref()
-            .and_then(|id| self.model.borrow().get(id).map(|v| v.item.status));
-
-        match status {
-            Some(PersistedStatus::Downloading | PersistedStatus::Queued) => {
-                self.pause_btn.set_sensitive(true);
-                self.resume_btn.set_sensitive(false);
-                self.delete_btn.set_sensitive(true);
-            }
-            Some(PersistedStatus::Paused | PersistedStatus::Failed) => {
-                self.pause_btn.set_sensitive(false);
-                self.resume_btn.set_sensitive(true);
-                self.delete_btn.set_sensitive(true);
-            }
-            Some(PersistedStatus::Completed) => {
-                self.pause_btn.set_sensitive(false);
-                self.resume_btn.set_sensitive(false);
-                self.delete_btn.set_sensitive(true);
-            }
-            None => {
-                self.pause_btn.set_sensitive(false);
-                self.resume_btn.set_sensitive(false);
-                self.delete_btn.set_sensitive(false);
-            }
-        }
+        let s = self.selection_summary();
+        self.pause_btn
+            .set_label(&count_label("Pause", s.pausable, s.total));
+        self.resume_btn
+            .set_label(&count_label("Resume", s.resumable, s.total));
+        self.delete_btn
+            .set_label(&count_label("Delete", s.total, s.total));
+        self.pause_btn.set_sensitive(s.pausable > 0);
+        self.resume_btn.set_sensitive(s.resumable > 0);
+        self.delete_btn.set_sensitive(s.total > 0);
     }
 
     fn refresh_drawer(&self) {
@@ -996,11 +1356,20 @@ impl UiController {
             return;
         }
 
-        let selected_view = self
-            .selected_id
-            .borrow()
-            .as_deref()
+        let ids = self.selected_ids.borrow();
+        if ids.len() > 1 {
+            self.drawer_title.set_text("Connection Segments");
+            self.drawer_subtitle.set_text(&format!(
+                "{} downloads selected — select a single download to inspect segments.",
+                ids.len()
+            ));
+            self.clear_segment_rows();
+            return;
+        }
+        let selected_view = ids
+            .first()
             .and_then(|id| self.model.borrow().get(id).cloned());
+        drop(ids);
 
         let Some(view) = selected_view else {
             self.drawer_title.set_text("Connection Segments");
@@ -1060,7 +1429,7 @@ impl UiController {
         }
     }
 
-    fn open_add_url_dialog(self: &Rc<Self>) {
+    fn open_add_url_dialog(self: &Rc<Self>, initial_url: Option<String>) {
         let dialog = Window::builder()
             .title("Add Download URL")
             .transient_for(&self.window)
@@ -1083,6 +1452,9 @@ impl UiController {
             .placeholder_text("https://example.com/file.iso")
             .hexpand(true)
             .build();
+        if let Some(url) = initial_url {
+            url_entry.set_text(&url);
+        }
         let filename_entry = Entry::builder()
             .placeholder_text("Optional filename override")
             .hexpand(true)
@@ -1179,6 +1551,7 @@ impl UiController {
                         let id = item.id.clone();
                         let completed = ctrl_done.model.borrow_mut().upsert_item(item);
                         ctrl_done.rebuild_or_update_table();
+                        ctrl_done.list_box.unselect_all();
                         if let Some(row_widgets) = ctrl_done.row_widgets.borrow().get(&id) {
                             ctrl_done.list_box.select_row(Some(&row_widgets.row));
                         }
@@ -1204,86 +1577,196 @@ impl UiController {
         url_entry.connect_activate(move |_| submit_enter());
         let submit_btn = submit_action.clone();
         start_btn.connect_clicked(move |_| submit_btn());
+        attach_escape_close(&dialog);
         dialog.present();
     }
 
-    fn action_pause_selected(self: &Rc<Self>) {
-        let Some(id) = self.selected_id.borrow().clone() else {
-            return;
+    fn open_delete_confirm_dialog(self: &Rc<Self>, precheck_disk: bool) {
+        let (ids, single_name, summary) = {
+            let selected = self.selected_ids.borrow();
+            let model = self.model.borrow();
+            let views: Vec<&DownloadView> =
+                selected.iter().filter_map(|id| model.get(id)).collect();
+            if views.is_empty() {
+                return;
+            }
+            let summary = SelectionSummary::from_views(&views);
+            let single_name = (views.len() == 1).then(|| views[0].item.filename.clone());
+            (views.iter().map(|v| v.item.id.clone()).collect::<Vec<_>>(), single_name, summary)
         };
-        let Some(client) = self.client.borrow().clone() else {
-            return;
+
+        let dialog = Window::builder()
+            .title("Remove Downloads")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(420)
+            .resizable(false)
+            .build();
+
+        let root = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(10)
+            .margin_top(14).margin_bottom(14).margin_start(14).margin_end(14)
+            .build();
+
+        let heading_text = single_name.map_or_else(
+            || format!("Remove {} downloads?", summary.total),
+            |name| format!("Remove \"{name}\"?"),
+        );
+        let heading = Label::builder().label(&heading_text).halign(Align::Start).wrap(true).build();
+        root.append(&heading);
+
+        if summary.total > 1 {
+            let parts: Vec<String> = [
+                (summary.pausable, "active/queued"),
+                (summary.resumable, "paused/failed"),
+                (summary.completed, "completed"),
+            ]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, label)| format!("{n} {label}"))
+            .collect();
+            let detail = Label::builder().label(parts.join(" • ")).halign(Align::Start).build();
+            detail.add_css_class("dim-label");
+            root.append(&detail);
+        }
+
+        let can_delete_disk = summary.completed > 0;
+        let delete_disk_cb = CheckButton::with_label("Also delete downloaded file(s) from disk");
+        delete_disk_cb.set_visible(can_delete_disk);
+        delete_disk_cb.set_sensitive(can_delete_disk);
+        delete_disk_cb.set_active(can_delete_disk && precheck_disk);
+        root.append(&delete_disk_cb);
+
+        let warn_lbl = Label::builder()
+            .label("Permanent: completed file(s) will be deleted from disk and cannot be recovered from Trash.")
+            .halign(Align::Start)
+            .wrap(true)
+            .visible(delete_disk_cb.is_active())
+            .build();
+        warn_lbl.add_css_class("error");
+        root.append(&warn_lbl);
+
+        let buttons = GtkBox::builder().orientation(Orientation::Horizontal).spacing(8).halign(Align::End).build();
+        let cancel_btn = Button::with_label("Cancel");
+        let confirm_btn = Button::with_label(if delete_disk_cb.is_active() { "Delete from Disk" } else { "Remove" });
+        confirm_btn.add_css_class("destructive-action");
+        buttons.append(&cancel_btn);
+        buttons.append(&confirm_btn);
+        root.append(&buttons);
+        dialog.set_child(Some(&root));
+
+        let (warn, confirm) = (warn_lbl.clone(), confirm_btn.clone());
+        delete_disk_cb.connect_toggled(move |cb| {
+            let on = cb.is_active();
+            warn.set_visible(on);
+            confirm.set_label(if on { "Delete from Disk" } else { "Remove" });
+        });
+        let dlg_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+        let (ctrl, dlg_confirm, cb_confirm) = (self.clone(), dialog.clone(), delete_disk_cb.clone());
+        confirm_btn.connect_clicked(move |_| {
+            let delete_file = cb_confirm.is_sensitive() && cb_confirm.is_active();
+            dlg_confirm.close();
+            ctrl.execute_delete_selected(ids.clone(), delete_file);
+        });
+
+        attach_escape_close(&dialog);
+        dialog.present();
+        cancel_btn.grab_focus();
+    }
+
+    fn run_batch_action(self: &Rc<Self>, pause: bool) {
+        let ids: Vec<String> = {
+            let model = self.model.borrow();
+            self.selected_ids
+                .borrow()
+                .iter()
+                .filter(|id| {
+                    model.get(id).is_some_and(|v| {
+                        matches!(
+                            (pause, v.item.status),
+                            (true, PersistedStatus::Downloading | PersistedStatus::Queued)
+                                | (false, PersistedStatus::Paused | PersistedStatus::Failed)
+                        )
+                    })
+                })
+                .cloned()
+                .collect()
         };
-        let ctrl = self.clone();
-        let rt = self.rt.clone();
+        let Some(client) = self.client.borrow().clone() else { return };
+        if ids.is_empty() { return; }
+        let (ctrl, rt, verb) = (self.clone(), self.rt.clone(), if pause { "Paused" } else { "Resumed" });
         glib::MainContext::default().spawn_local(async move {
-            match rt.spawn(async move { client.pause_download(&id).await }).await {
-                Ok(Ok(item)) => {
-                    ctrl.model.borrow_mut().upsert_item(item);
+            let res = rt.spawn(async move {
+                futures_util::stream::iter(ids)
+                    .map(|id| {
+                        let c = client.clone();
+                        async move {
+                            if pause { c.pause_download(&id).await } else { c.resume_download(&id).await }
+                        }
+                    })
+                    .buffer_unordered(4)
+                    .collect::<Vec<_>>()
+                    .await
+            }).await;
+            match res {
+                Ok(outcomes) => {
+                    let (mut ok, mut failed) = (0, 0);
+                    for outcome in outcomes {
+                        match outcome {
+                            Ok(item) => { ctrl.model.borrow_mut().upsert_item(item); ok += 1; }
+                            Err(_) => failed += 1,
+                        }
+                    }
                     ctrl.rebuild_or_update_table();
-                    ctrl.status_label.set_text("Download paused");
+                    ctrl.status_label.set_text(&format_batch_status(verb, ok, failed, ""));
                 }
-                Ok(Err(err)) => ctrl.status_label.set_text(&format!("Pause failed: {err}")),
-                Err(err) => ctrl.status_label.set_text(&format!("Pause task failed: {err}")),
+                Err(err) => ctrl.status_label.set_text(&format!("{verb} task failed: {err}")),
             }
         });
     }
 
-    fn action_resume_selected(self: &Rc<Self>) {
-        let Some(id) = self.selected_id.borrow().clone() else {
-            return;
-        };
-        let Some(client) = self.client.borrow().clone() else {
-            return;
-        };
-        let ctrl = self.clone();
-        let rt = self.rt.clone();
+    fn execute_delete_selected(self: &Rc<Self>, ids: Vec<String>, delete_file: bool) {
+        let Some(client) = self.client.borrow().clone() else { return };
+        if ids.is_empty() { return; }
+        let (ctrl, rt) = (self.clone(), self.rt.clone());
         glib::MainContext::default().spawn_local(async move {
-            match rt
-                .spawn(async move { client.resume_download(&id).await })
-                .await
-            {
-                Ok(Ok(item)) => {
-                    ctrl.model.borrow_mut().upsert_item(item);
-                    ctrl.rebuild_or_update_table();
-                    ctrl.status_label.set_text("Download resumed");
+            let res = rt.spawn(async move {
+                futures_util::stream::iter(ids)
+                    .map(|id| {
+                        let c = client.clone();
+                        async move { (id.clone(), c.cancel_download_with_options(&id, delete_file).await) }
+                    })
+                    .buffer_unordered(4)
+                    .collect::<Vec<_>>()
+                    .await
+            }).await;
+            match res {
+                Ok(outcomes) => {
+                    let (mut ok, mut failed, mut deleted_files) = (0, 0, 0);
+                    for (id, outcome) in outcomes {
+                        match outcome {
+                            Ok(resp) => {
+                                ctrl.model.borrow_mut().remove(&id);
+                                ctrl.remove_row_widget(&id);
+                                ok += 1;
+                                deleted_files += usize::from(resp.deleted_from_disk);
+                            }
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    let suffix = if deleted_files > 0 {
+                        format!(
+                            " ({deleted_files} file{} deleted from disk)",
+                            if deleted_files == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    ctrl.status_label.set_text(&format_batch_status("Removed", ok, failed, &suffix));
                 }
-                Ok(Err(err)) => ctrl
-                    .status_label
-                    .set_text(&format!("Resume failed: {err}")),
-                Err(err) => ctrl
-                    .status_label
-                    .set_text(&format!("Resume task failed: {err}")),
-            }
-        });
-    }
-
-    fn action_delete_selected(self: &Rc<Self>) {
-        let Some(id) = self.selected_id.borrow().clone() else {
-            return;
-        };
-        let Some(client) = self.client.borrow().clone() else {
-            return;
-        };
-        let ctrl = self.clone();
-        let rt = self.rt.clone();
-        let id_for_remove = id.clone();
-        glib::MainContext::default().spawn_local(async move {
-            match rt
-                .spawn(async move { client.cancel_download(&id).await })
-                .await
-            {
-                Ok(Ok(_)) => {
-                    ctrl.model.borrow_mut().remove(&id_for_remove);
-                    ctrl.remove_row_widget(&id_for_remove);
-                    ctrl.status_label.set_text("Download removed");
-                }
-                Ok(Err(err)) => ctrl
-                    .status_label
-                    .set_text(&format!("Delete failed: {err}")),
-                Err(err) => ctrl
-                    .status_label
-                    .set_text(&format!("Delete task failed: {err}")),
+                Err(err) => ctrl.status_label.set_text(&format!("Delete task failed: {err}")),
             }
         });
     }

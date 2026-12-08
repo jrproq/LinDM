@@ -1637,3 +1637,138 @@ async fn daemon_rejects_malformed_checksum_before_probing_and_persists_mismatch_
     let _ = mock_stop.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let config_dir = cfg.config_dir.clone();
+    let dl_dir = temp.path().join("downloads");
+    let tmp_dir = temp.path().join("tmp");
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::create_dir_all(&dl_dir)?;
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let seed = |store: &CheckpointStore, id: &str, status: PersistedStatus, dest: std::path::PathBuf| {
+        store.save_download(&PersistedDownload {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}.bin"),
+            final_url: format!("https://example.com/{id}.bin"),
+            filename: format!("{id}.bin"),
+            dest_path: dest,
+            part_path: tmp_dir.join(format!("{id}.part")),
+            total_size: Some(12),
+            etag: None,
+            last_modified: None,
+            accept_ranges: true,
+            status,
+            segments: vec![],
+            category: None,
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            expected_checksum: None,
+            last_error: None,
+        })
+    };
+
+    let f_empty = dl_dir.join("empty-body.bin");
+    let f_false = dl_dir.join("false-flag.bin");
+    let f_true = dl_dir.join("delete-me.bin");
+    let f_missing = dl_dir.join("already-gone.bin");
+    let f_sym_target = dl_dir.join("target.bin");
+    let f_symlink = dl_dir.join("link.bin");
+    let f_paused = dl_dir.join("paused-external.bin");
+    for p in [&f_empty, &f_false, &f_true, &f_sym_target, &f_paused] {
+        std::fs::write(p, b"sample-bytes")?;
+    }
+    std::os::unix::fs::symlink(&f_sym_target, &f_symlink)?;
+
+    {
+        let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+        seed(&store, "dl-empty", PersistedStatus::Completed, f_empty.clone())?;
+        seed(&store, "dl-false", PersistedStatus::Completed, f_false.clone())?;
+        seed(&store, "dl-true", PersistedStatus::Completed, f_true.clone())?;
+        seed(&store, "dl-missing", PersistedStatus::Completed, f_missing.clone())?;
+        seed(&store, "dl-symlink", PersistedStatus::Completed, f_symlink.clone())?;
+        seed(&store, "dl-paused", PersistedStatus::Paused, f_paused.clone())?;
+    }
+
+    let daemon = start_server(cfg).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    // 1. Empty body keeps completed file (backward compatibility).
+    let r: CancelResponse = client
+        .post(format!("{base}/api/v1/downloads/dl-empty/cancel"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!r.deleted_from_disk);
+    assert!(f_empty.exists());
+
+    // 2. {"delete_file": false} keeps completed file.
+    let r: CancelResponse = client
+        .post(format!("{base}/api/v1/downloads/dl-false/cancel"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: false })
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!r.deleted_from_disk);
+    assert!(f_false.exists());
+
+    // 3. {"delete_file": true} unlinks completed regular file.
+    let r: CancelResponse = client
+        .post(format!("{base}/api/v1/downloads/dl-true/cancel"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: true })
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(r.deleted_from_disk);
+    assert!(!f_true.exists());
+
+    // 4. Already-missing file is non-fatal (deleted_from_disk: false).
+    let resp = client
+        .post(format!("{base}/api/v1/downloads/dl-missing/cancel"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: true })
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let r: CancelResponse = resp.json().await?;
+    assert!(!r.deleted_from_disk);
+
+    // 5. Symlink is never unlinked (and target stays intact).
+    let r: CancelResponse = client
+        .post(format!("{base}/api/v1/downloads/dl-symlink/cancel"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: true })
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!r.deleted_from_disk);
+    assert!(std::fs::symlink_metadata(&f_symlink)?.file_type().is_symlink());
+    assert!(f_sym_target.exists());
+
+    // 6. Paused download never unlinks an external file at dest_path.
+    let r: CancelResponse = client
+        .post(format!("{base}/api/v1/downloads/dl-paused/cancel"))
+        .bearer_auth(&daemon.token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: true })
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!r.deleted_from_disk);
+    assert!(f_paused.exists());
+
+    daemon.shutdown().await?;
+    Ok(())
+}

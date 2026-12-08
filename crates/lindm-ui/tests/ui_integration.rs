@@ -427,3 +427,72 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
     assert!(reconnected_ws, "expected WS reconnect after token rotation");
     Ok(())
 }
+
+#[test]
+fn selection_summary_and_clipboard_url_validation() {
+    use lindm_ui::window::{clipboard_download_url, SelectionSummary};
+    use lindm_ui::DownloadView;
+
+    let make_view = |id: &str, status: PersistedStatus| {
+        DownloadView::from_item(DownloadItem {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}.bin"),
+            filename: format!("{id}.bin"),
+            dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+            category: None,
+            status,
+            downloaded_bytes: 0,
+            total_bytes: Some(100),
+            speed_bps: 0,
+            active_workers: 0,
+            segments: vec![],
+            last_error: None,
+        })
+    };
+
+    // 0 selected
+    let empty = SelectionSummary::from_views(&[]);
+    assert_eq!(empty, SelectionSummary::default());
+    assert!(!empty.single_openable);
+
+    // 1 completed -> single_openable = true
+    let done = make_view("d1", PersistedStatus::Completed);
+    let single_done = SelectionSummary::from_views(&[&done]);
+    assert_eq!(single_done.total, 1);
+    assert_eq!(single_done.completed, 1);
+    assert!(single_done.single_openable);
+
+    // 1 downloading -> single_openable = false, pausable = 1
+    let active = make_view("a1", PersistedStatus::Downloading);
+    let single_active = SelectionSummary::from_views(&[&active]);
+    assert_eq!(single_active.pausable, 1);
+    assert!(!single_active.single_openable);
+
+    // Mixed multi-select -> counts accurate and single_openable disabled
+    let queued = make_view("q1", PersistedStatus::Queued);
+    let paused = make_view("p1", PersistedStatus::Paused);
+    let failed = make_view("f1", PersistedStatus::Failed);
+    let multi = SelectionSummary::from_views(&[&done, &active, &queued, &paused, &failed]);
+    assert_eq!(multi.total, 5);
+    assert_eq!(multi.pausable, 2);
+    assert_eq!(multi.resumable, 2);
+    assert_eq!(multi.completed, 1);
+    assert!(!multi.single_openable);
+
+    // Two completed items still disable single_openable
+    let done2 = make_view("d2", PersistedStatus::Completed);
+    assert!(!SelectionSummary::from_views(&[&done, &done2]).single_openable);
+
+    // Clipboard URL validation helper
+    assert_eq!(
+        clipboard_download_url("  https://example.com/archive.tar.gz\n"),
+        Some("https://example.com/archive.tar.gz".to_string())
+    );
+    assert_eq!(
+        clipboard_download_url("http://files.example.org/a.iso"),
+        Some("http://files.example.org/a.iso".to_string())
+    );
+    assert_eq!(clipboard_download_url("ftp://example.com/a.iso"), None);
+    assert_eq!(clipboard_download_url("not a url at all"), None);
+    assert_eq!(clipboard_download_url("   "), None);
+}

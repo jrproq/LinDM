@@ -52,11 +52,20 @@ pub struct DownloadItem {
     pub last_error: Option<String>,
 }
 
+/// Request body for `POST /api/v1/downloads/:id/cancel`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelDownloadRequest {
+    #[serde(default)]
+    pub delete_file: bool,
+}
+
 /// Response from `POST /api/v1/downloads/:id/cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelResponse {
     pub id: String,
     pub status: String,
+    #[serde(default)]
+    pub deleted_from_disk: bool,
 }
 
 /// Live progress frame pushed over `WS /api/v1/events`.

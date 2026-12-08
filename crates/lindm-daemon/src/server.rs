@@ -18,6 +18,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
     validate_download_url, CancelResponse, CheckpointStore, CoreError, CreateDownloadRequest,
@@ -627,7 +628,9 @@ async fn resume_download(
 async fn cancel_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    body: Option<Json<CancelDownloadRequest>>,
 ) -> Response {
+    let delete_file = body.is_some_and(|Json(req)| req.delete_file);
     let active_pair = {
         let mut guard = state.lock_inner();
         guard.queue.retain(|q| q != &id);
@@ -641,15 +644,22 @@ async fn cancel_download(
 
     let store = state.store.clone();
     let id_for_cancel = id.clone();
-    let record = match tokio::task::spawn_blocking(move || -> Result<PersistedDownload, CoreError> {
-        let rec = store.load_download(&id_for_cancel)?;
-        let _ = remove_file_if_exists(&rec.part_path);
-        let _ = store.delete_download(&id_for_cancel)?;
-        Ok(rec)
-    })
+    let (record, deleted_from_disk) = match tokio::task::spawn_blocking(
+        move || -> Result<(PersistedDownload, bool), CoreError> {
+            let rec = store.load_download(&id_for_cancel)?;
+            let _ = remove_file_if_exists(&rec.part_path);
+            let deleted = if delete_file && rec.status == PersistedStatus::Completed {
+                remove_completed_regular_file(&rec.dest_path)?
+            } else {
+                false
+            };
+            let _ = store.delete_download(&id_for_cancel)?;
+            Ok((rec, deleted))
+        },
+    )
     .await
     {
-        Ok(Ok(rec)) => rec,
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => return core_error_response(err),
         Err(err) => {
             return api_error(
@@ -674,6 +684,7 @@ async fn cancel_download(
         Json(CancelResponse {
             id,
             status: "cancelled".to_string(),
+            deleted_from_disk,
         }),
     )
         .into_response()
@@ -1496,6 +1507,22 @@ fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+fn remove_completed_regular_file(path: &Path) -> Result<bool, CoreError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::Io(err)),
     }
 }
 
