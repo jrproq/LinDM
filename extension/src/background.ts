@@ -62,11 +62,15 @@ export interface CookieStoreInfo {
   incognito?: boolean;
 }
 
+export interface ExtensionCookie extends BrowserCookie {
+  sameSite?: string;
+}
+
 export interface BackgroundDependencies {
   storage: ExtensionStorageBackend;
   fetchFn: FetchLike;
   cookies: {
-    getAll(url: string, storeId?: string): Promise<BrowserCookie[]>;
+    getAll(url: string, storeId?: string): Promise<ExtensionCookie[]>;
     getAllCookieStores?(): Promise<CookieStoreInfo[]>;
   };
   downloads: {
@@ -218,6 +222,41 @@ async function resolveCookieStore(
   return { skip: false };
 }
 
+// shortcut: common 2-label ccTLD suffixes instead of bundling the full Public Suffix List; upgrade if full eTLD+1 fidelity is required.
+const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
+  "com.br", "co.nz", "co.za", "co.in", "com.cn", "com.sg", "com.tw", "com.hk", "com.mx", "co.kr",
+]);
+
+function registrableSite(host: string): string {
+  const labels = host.split(".").filter(Boolean);
+  if (labels.length <= 2) return labels.join(".");
+  const lastTwo = labels.slice(-2).join(".");
+  return TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo) ? labels.slice(-3).join(".") : lastTwo;
+}
+
+function isSameSite(referer: string | undefined, targetUrl: string): boolean {
+  if (!referer) return false;
+  try {
+    const [refUrl, tgtUrl] = [new URL(referer), new URL(targetUrl)];
+    if (refUrl.protocol !== tgtUrl.protocol || (refUrl.protocol !== "http:" && refUrl.protocol !== "https:")) {
+      return false;
+    }
+    const [refHost, tgtHost] = [refUrl, tgtUrl].map((u) => u.hostname.toLowerCase().replace(/\.$/, "")) as [string, string];
+    if (refHost === tgtHost) return true;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(refHost) || /^\d+\.\d+\.\d+\.\d+$/.test(tgtHost) || refHost.includes(":") || tgtHost.includes(":")) {
+      return false;
+    }
+    return registrableSite(refHost) === registrableSite(tgtHost);
+  } catch {
+    return false;
+  }
+}
+
+function filterCookiesForRequest(cookies: readonly ExtensionCookie[], referer: string | undefined, targetUrl: string): ExtensionCookie[] {
+  return isSameSite(referer, targetUrl) ? [...cookies] : cookies.filter((c) => c.sameSite?.toLowerCase() !== "strict");
+}
+
 async function submitToDaemon(
   deps: BackgroundDependencies,
   settings: PersistedSettings,
@@ -239,7 +278,8 @@ async function submitToDaemon(
     });
     if (!store.skip) {
       const cookies = await deps.cookies.getAll(input.url, store.storeId);
-      cookieHeader = formatCookieHeader(cookies);
+      const filtered = filterCookiesForRequest(cookies, input.referer, input.url);
+      cookieHeader = formatCookieHeader(filtered);
     }
   } catch {
     cookieHeader = undefined;
@@ -670,14 +710,18 @@ function getRuntimeDependencies(): BackgroundDependencies {
     },
     fetchFn: (input, init) => fetch(input, init),
     cookies: {
-      async getAll(url: string, storeId?: string): Promise<BrowserCookie[]> {
+      async getAll(url: string, storeId?: string): Promise<ExtensionCookie[]> {
         if (!api.cookies?.getAll) {
           return [];
         }
         const details: chrome.cookies.GetAllDetails =
           storeId !== undefined ? { url, storeId } : { url };
         const raw = await api.cookies.getAll(details);
-        return raw.map((c) => ({ name: c.name, value: c.value }));
+        return raw.map((c) => ({
+          name: c.name,
+          value: c.value,
+          ...(typeof c.sameSite === "string" ? { sameSite: c.sameSite } : {}),
+        }));
       },
       async getAllCookieStores(): Promise<CookieStoreInfo[]> {
         if (!api.cookies?.getAllCookieStores) {

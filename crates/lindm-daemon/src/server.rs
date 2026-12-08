@@ -10,14 +10,14 @@ use anyhow::Context;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, HOST,
     ORIGIN, VARY,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
@@ -34,6 +34,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::auth::{
     constant_time_eq, default_config_dir, enforce_private_permissions, ensure_private_dir,
     extract_bearer_token, load_or_create_token, write_private_file, AUTH_TOKEN_FILENAME,
+    EXTENSION_TOKEN_FILENAME,
 };
 use crate::autostart::{
     default_autostart_path, set_autostart_at, set_autostart_for_session, DEFAULT_DAEMON_EXEC,
@@ -54,6 +55,8 @@ const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENTS_CHANNEL_CAPACITY: usize = 256;
 const MAX_PENDING_PAIRINGS: usize = 32;
 const MAX_PENDING_PAIRINGS_PER_ORIGIN: usize = 2;
+const PAIR_RATE_LIMIT_MAX: usize = 10;
+const PAIR_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CLIENT_NAME_CHARS: usize = 64;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const EWMA_TAU_SECS: f64 = 2.0;
@@ -91,6 +94,8 @@ pub struct RunningDaemon {
     pub addr: SocketAddr,
     pub token: String,
     pub token_path: PathBuf,
+    pub extension_token: String,
+    pub extension_token_path: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -133,6 +138,12 @@ struct ActiveDownload {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthScope {
+    Master,
+    Extension,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PairingState {
     Pending,
     Approved,
@@ -150,10 +161,12 @@ struct DaemonInner {
     settings: Settings,
     active: HashMap<String, ActiveDownload>,
     starting: HashSet<String>,
+    cancelled_starting: HashSet<String>,
     queue: VecDeque<String>,
     // shortcut: arbitrary extra headers live in memory; category/referer/user_agent/cookies persist in SQLite
     extra_headers: HashMap<String, BTreeMap<String, String>>,
     pairings: HashMap<String, PairingRequest>,
+    pair_request_times: VecDeque<Instant>,
 }
 
 struct StartGuard {
@@ -168,12 +181,14 @@ impl Drop for StartGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.starting.remove(&self.id);
+        guard.cancelled_starting.remove(&self.id);
     }
 }
 
 #[derive(Clone)]
 struct AppState {
     token: Arc<String>,
+    extension_token: Arc<String>,
     settings_path: PathBuf,
     autostart_path: Option<PathBuf>,
     exec_path: String,
@@ -232,6 +247,8 @@ pub async fn start_server_with_pairing_ttl(
 
     let token_path = config.config_dir.join(AUTH_TOKEN_FILENAME);
     let token = load_or_create_token(&token_path)?;
+    let extension_token_path = config.config_dir.join(EXTENSION_TOKEN_FILENAME);
+    let extension_token = load_or_create_token(&extension_token_path)?;
 
     let settings_path = config.config_dir.join(SETTINGS_FILENAME);
     let settings = load_settings(&settings_path, config.initial_settings)?;
@@ -256,6 +273,7 @@ pub async fn start_server_with_pairing_ttl(
     let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
     let state = AppState {
         token: Arc::new(token.clone()),
+        extension_token: Arc::new(extension_token.clone()),
         settings_path,
         autostart_path: config.autostart_path,
         exec_path: config
@@ -268,9 +286,11 @@ pub async fn start_server_with_pairing_ttl(
             settings,
             active: HashMap::new(),
             starting: HashSet::new(),
+            cancelled_starting: HashSet::new(),
             queue: VecDeque::from(queued_ids),
             extra_headers: HashMap::new(),
             pairings: HashMap::new(),
+            pair_request_times: VecDeque::new(),
         })),
         events_tx,
     };
@@ -325,31 +345,27 @@ pub async fn start_server_with_pairing_ttl(
         addr: local_addr,
         token,
         token_path,
+        extension_token,
+        extension_token_path,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
 }
 
 fn build_router(state: AppState) -> Router {
-    let protected = Router::new()
-        .route(
-            "/api/v1/downloads",
-            post(create_download).get(list_downloads),
-        )
-        .route("/api/v1/downloads/:id/pause", post(pause_download))
-        .route("/api/v1/downloads/:id/resume", post(resume_download))
-        .route("/api/v1/downloads/:id/cancel", post(cancel_download))
-        .route(
-            "/api/v1/settings",
-            get(get_settings).put(update_settings),
-        )
-        .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
-        .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
-        .route("/api/v1/events", get(events_ws))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_bearer_auth,
-        ));
+        let master_only = Router::new()
+            .route("/api/v1/settings", get(get_settings).put(update_settings))
+            .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
+            .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
+            .route_layer(middleware::from_fn(require_master_scope));
+        let protected = Router::new()
+            .route("/api/v1/downloads", post(create_download).get(list_downloads))
+            .route("/api/v1/downloads/:id/pause", post(pause_download))
+            .route("/api/v1/downloads/:id/resume", post(resume_download))
+            .route("/api/v1/downloads/:id/cancel", post(cancel_download))
+            .route("/api/v1/events", get(events_ws))
+            .merge(master_only)
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer_auth));
 
     Router::new()
         .route("/health", get(health))
@@ -362,7 +378,27 @@ fn build_router(state: AppState) -> Router {
             get(pairing_status).options(pair_preflight),
         )
         .merge(protected)
+        .layer(middleware::from_fn(require_loopback_host))
         .with_state(state)
+}
+
+fn is_valid_loopback_host(raw: &str) -> bool {
+    let (host, port) = if let Some(rest) = raw.strip_prefix("[::1]") {
+        if !rest.is_empty() && !rest.starts_with(':') { return false; }
+        ("[::1]", rest.strip_prefix(':'))
+    } else if let Some((h, p)) = raw.split_once(':') { (h, Some(p)) } else { (raw, None) };
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()) {
+        return false;
+    }
+    host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost")
+}
+
+async fn require_loopback_host(req: Request, next: Next) -> Response {
+    let mut hosts = req.headers().get_all(HOST).iter();
+    match (hosts.next().and_then(|v| v.to_str().ok()), hosts.next()) {
+        (Some(host), None) if is_valid_loopback_host(host) => next.run(req).await,
+        _ => api_error(StatusCode::FORBIDDEN, "invalid Host header"),
+    }
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -372,16 +408,26 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn require_bearer_auth(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    match extract_bearer_token(req.headers()) {
-        Some(token) if constant_time_eq(token.as_bytes(), state.token.as_bytes()) => {
-            next.run(req).await
-        }
-        _ => api_error(StatusCode::UNAUTHORIZED, "unauthorized"),
+async fn require_bearer_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(token) = extract_bearer_token(req.headers()) else {
+        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let is_master = constant_time_eq(token.as_bytes(), state.token.as_bytes());
+    let is_ext = constant_time_eq(token.as_bytes(), state.extension_token.as_bytes());
+    let scope = match (is_master, is_ext) {
+        (true, _) => AuthScope::Master,
+        (false, true) => AuthScope::Extension,
+        (false, false) => return api_error(StatusCode::UNAUTHORIZED, "unauthorized"),
+    };
+    req.extensions_mut().insert(scope);
+    next.run(req).await
+}
+
+async fn require_master_scope(req: Request, next: Next) -> Response {
+    if req.extensions().get::<AuthScope>() == Some(&AuthScope::Master) {
+        next.run(req).await
+    } else {
+        api_error(StatusCode::FORBIDDEN, "master token required")
     }
 }
 
@@ -458,7 +504,7 @@ async fn create_download(
         state.lock_inner().extra_headers.insert(download_id.clone(), extra_headers);
     }
 
-    register_active_download(&state, handle.clone(), join_handle);
+    let _ = register_active_or_abort(&state, handle.clone(), join_handle).await;
     drop(start_guard);
     load_item_response(&state, &download_id, StatusCode::CREATED, Some(handle.progress())).await
 }
@@ -608,29 +654,42 @@ async fn resume_download(
         return (StatusCode::OK, Json(build_download_item(&state, record, None))).into_response();
     };
 
-    let (handle, join_handle) = match engine.start_persisted(&id, override_spec).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            drop(start_guard);
-            promote_queued(&state);
-            return core_error_response(err);
-        }
+    let (state_chk, id_chk) = (state.clone(), id.clone());
+    let (handle, join_handle) = match engine
+        .start_persisted_with_cancel(&id, override_spec, move || {
+            state_chk.lock_inner().cancelled_starting.contains(&id_chk)
+        })
+        .await
+    {
+        Ok(Some(pair)) => pair,
+        Ok(None) => { drop(start_guard); promote_queued(&state); return api_error(StatusCode::NOT_FOUND, "download was cancelled"); }
+        Err(err) => { drop(start_guard); promote_queued(&state); return core_error_response(err); }
     };
-
-    register_active_download(&state, handle.clone(), join_handle);
+    if !register_active_or_abort(&state, handle.clone(), join_handle).await {
+        drop(start_guard);
+        promote_queued(&state);
+        return api_error(StatusCode::NOT_FOUND, "download was cancelled");
+    }
     drop(start_guard);
     load_item_response(&state, &id, StatusCode::OK, Some(handle.progress())).await
 }
 
 async fn cancel_download(
     State(state): State<AppState>,
+    Extension(scope): Extension<AuthScope>,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<CancelDownloadRequest>>,
 ) -> Response {
     let delete_file = body.is_some_and(|Json(req)| req.delete_file);
+    if delete_file && scope != AuthScope::Master {
+        return api_error(StatusCode::FORBIDDEN, "master token required to delete files from disk");
+    }
     let active_pair = {
         let mut guard = state.lock_inner();
         guard.queue.retain(|q| q != &id);
+        if guard.starting.contains(&id) {
+            guard.cancelled_starting.insert(id.clone());
+        }
         guard.active.get(&id).map(|a| (a.handle.clone(), a.done_rx.clone()))
     };
 
@@ -931,6 +990,13 @@ async fn request_pairing(
     let expires_at = now + state.pairing_ttl;
     {
         let mut guard = state.lock_inner();
+        while guard.pair_request_times.front().is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_RATE_LIMIT_WINDOW) {
+            guard.pair_request_times.pop_front();
+        }
+        if guard.pair_request_times.len() >= PAIR_RATE_LIMIT_MAX {
+            return with_extension_cors(api_error(StatusCode::TOO_MANY_REQUESTS, "pairing rate limit exceeded"), &origin);
+        }
+        guard.pair_request_times.push_back(now);
         prune_expired_pairings(&mut guard.pairings, now);
         let origin_pending = guard
             .pairings
@@ -964,6 +1030,7 @@ async fn request_pairing(
             request_id: request_id.clone(),
             code: code.clone(),
             client_name,
+            origin: origin.clone(),
         },
     ));
 
@@ -1009,7 +1076,7 @@ async fn pairing_status(
                     guard.pairings.remove(&request_id);
                     Ok(PairStatusResponse {
                         status: "approved".to_string(),
-                        token: Some((*state.token).clone()),
+                        token: Some((*state.extension_token).clone()),
                     })
                 }
             },
@@ -1112,24 +1179,26 @@ fn promote_queued(state: &AppState) {
     for (id, engine, override_spec, start_guard) in to_start {
         let state_clone = state.clone();
         tokio::spawn(async move {
-            match engine.start_persisted(&id, override_spec).await {
-                Ok((handle, join_handle)) => {
-                    register_active_download(&state_clone, handle, join_handle);
+            let (state_chk, id_chk) = (state_clone.clone(), id.clone());
+            match engine.start_persisted_with_cancel(&id, override_spec, move || {
+                state_chk.lock_inner().cancelled_starting.contains(&id_chk)
+            }).await {
+                Ok(Some((handle, join_handle))) => {
+                    let registered = register_active_or_abort(&state_clone, handle, join_handle).await;
                     drop(start_guard);
+                    if !registered { promote_queued(&state_clone); }
                 }
+                Ok(None) => { drop(start_guard); promote_queued(&state_clone); }
                 Err(err) => {
-                    let store = state_clone.store.clone();
-                    let id_fail = id.clone();
-                    let err_msg = err.to_string();
-                    let failed = tokio::task::spawn_blocking(move || {
-                        let mut rec = store.load_download(&id_fail)?;
-                        store.save_failed_download(&id_fail, &[], &err_msg)?;
-                        rec.last_error = Some(err_msg);
-                        Ok::<PersistedDownload, CoreError>(rec)
-                    })
-                    .await;
-                    if let Ok(Ok(rec)) = failed {
-                        emit_status_frame(&state_clone, &rec, PersistedStatus::Failed);
+                    if !state_clone.lock_inner().cancelled_starting.remove(&id) {
+                        let (store, id_fail, err_msg) = (state_clone.store.clone(), id.clone(), err.to_string());
+                        let failed = tokio::task::spawn_blocking(move || {
+                            let mut rec = store.load_download(&id_fail)?;
+                            store.save_failed_download(&id_fail, &[], &err_msg)?;
+                            rec.last_error = Some(err_msg);
+                            Ok::<PersistedDownload, CoreError>(rec)
+                        }).await;
+                        if let Ok(Ok(rec)) = failed { emit_status_frame(&state_clone, &rec, PersistedStatus::Failed); }
                     }
                     drop(start_guard);
                     promote_queued(&state_clone);
@@ -1139,32 +1208,48 @@ fn promote_queued(state: &AppState) {
     }
 }
 
-fn register_active_download(
+async fn register_active_or_abort(
     state: &AppState,
     handle: DownloadHandle,
     join_handle: tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
-) {
+) -> bool {
     let id = handle.download_id().to_string();
     let initial = handle.progress();
     let now = Instant::now();
     let (done_tx, done_rx) = watch::channel(false);
 
-    {
+    let cancelled = {
         let mut guard = state.lock_inner();
         guard.starting.remove(&id);
-        guard.active.insert(
-            id.clone(),
-            ActiveDownload {
-                handle: handle.clone(),
-                done_rx,
-                started_at: now,
-                initial_bytes: initial.downloaded_bytes,
-                last_bytes: initial.downloaded_bytes,
-                last_sample: now,
-                ewma_speed_bps: None,
-                last_speed_bps: 0,
-            },
-        );
+        if guard.cancelled_starting.remove(&id) {
+            true
+        } else {
+            guard.active.insert(
+                id.clone(),
+                ActiveDownload {
+                    handle: handle.clone(),
+                    done_rx,
+                    started_at: now,
+                    initial_bytes: initial.downloaded_bytes,
+                    last_bytes: initial.downloaded_bytes,
+                    last_sample: now,
+                    ewma_speed_bps: None,
+                    last_speed_bps: 0,
+                },
+            );
+            false
+        }
+    };
+
+    if cancelled {
+        handle.pause();
+        let _ = join_handle.await;
+        let store = state.store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(rec) = store.load_download(&id) { let _ = remove_file_if_exists(&rec.part_path); }
+            let _ = store.delete_download(&id);
+        }).await;
+        return false;
     }
 
     let watcher_state = state.clone();
@@ -1216,6 +1301,7 @@ fn register_active_download(
         promote_queued(&watcher_state);
         let _ = done_tx.send(true);
     });
+    true
 }
 
 fn update_ewma_speed(prev: Option<f64>, delta_bytes: u64, dt_secs: f64) -> (Option<f64>, u64) {

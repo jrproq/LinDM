@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -143,6 +143,22 @@ impl SelectionSummary {
         s.single_openable = s.total == 1 && s.completed == 1;
         s
     }
+}
+
+/// Formats the pairing banner prompt, showing `origin` alongside `client_name` when present.
+pub fn format_pairing_banner_label(req: &PairingRequest) -> String {
+    if req.origin.is_empty() { format!("Pair {} — Code:", req.client_name) }
+    else { format!("Pair {} ({}) — Code:", req.client_name, req.origin) }
+}
+
+/// Snapshots selected IDs that were `Completed` when Safe Delete opened.
+pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
+    views.iter().filter(|v| v.item.status == PersistedStatus::Completed).map(|v| v.item.id.clone()).collect()
+}
+
+/// Returns `true` only when disk deletion was confirmed and `id` was `Completed` at dialog open.
+pub fn should_delete_file_for(id: &str, delete_disk: bool, completed_snapshot: &HashSet<String>) -> bool {
+    delete_disk && completed_snapshot.contains(id)
 }
 
 /// Returns a trimmed HTTP(S) URL if clipboard text passes `validate_download_url`.
@@ -1140,17 +1156,16 @@ impl UiController {
 
     fn present_pairing_banner(self: &Rc<Self>, req: PairingRequest, ttl: Duration) {
         self.cancel_pairing_timers();
-        self.pair_label
-            .set_text(&format!("Pair {} — Code:", req.client_name));
+        self.pair_label.set_text(&format_pairing_banner_label(&req));
         self.pair_code_label.set_text(&req.code);
         self.pair_approve_btn.set_sensitive(false);
         self.pair_deny_btn.set_sensitive(true);
         self.pair_revealer.set_reveal_child(true);
-        self.status_label.set_text(&format!(
-            "Pairing requested by {} (code {})",
-            req.client_name, req.code
-        ));
-        self.window.present();
+        self.status_label.set_text(&if req.origin.is_empty() {
+            format!("Pairing requested by {} (code {})", req.client_name, req.code)
+        } else {
+            format!("Pairing requested by {} ({}, code {})", req.client_name, req.origin, req.code)
+        });
 
         // Delay Approve sensitivity for 500 ms so a sudden banner cannot hijack an in-flight click.
         let ctrl_delay = self.clone();
@@ -1578,7 +1593,7 @@ impl UiController {
     }
 
     fn open_delete_confirm_dialog(self: &Rc<Self>, precheck_disk: bool) {
-        let (ids, single_name, summary) = {
+        let (ids, completed_ids, single_name, summary) = {
             let selected = self.selected_ids.borrow();
             let model = self.model.borrow();
             let views: Vec<&DownloadView> =
@@ -1587,8 +1602,14 @@ impl UiController {
                 return;
             }
             let summary = SelectionSummary::from_views(&views);
+            let completed_ids = snapshot_completed_ids(&views);
             let single_name = (views.len() == 1).then(|| views[0].item.filename.clone());
-            (views.iter().map(|v| v.item.id.clone()).collect::<Vec<_>>(), single_name, summary)
+            (
+                views.iter().map(|v| v.item.id.clone()).collect::<Vec<_>>(),
+                completed_ids,
+                single_name,
+                summary,
+            )
         };
 
         let dialog = Window::builder()
@@ -1664,7 +1685,11 @@ impl UiController {
         confirm_btn.connect_clicked(move |_| {
             let delete_file = cb_confirm.is_sensitive() && cb_confirm.is_active();
             dlg_confirm.close();
-            ctrl.execute_delete_selected(ids.clone(), delete_file);
+            let targets: Vec<(String, bool)> = ids
+                .iter()
+                .map(|id| (id.clone(), should_delete_file_for(id, delete_file, &completed_ids)))
+                .collect();
+            ctrl.execute_delete_selected(targets);
         });
 
         attach_escape_close(&dialog);
@@ -1723,14 +1748,14 @@ impl UiController {
         });
     }
 
-    fn execute_delete_selected(self: &Rc<Self>, ids: Vec<String>, delete_file: bool) {
+    fn execute_delete_selected(self: &Rc<Self>, targets: Vec<(String, bool)>) {
         let Some(client) = self.client.borrow().clone() else { return };
-        if ids.is_empty() { return; }
+        if targets.is_empty() { return; }
         let (ctrl, rt) = (self.clone(), self.rt.clone());
         glib::MainContext::default().spawn_local(async move {
             let res = rt.spawn(async move {
-                futures_util::stream::iter(ids)
-                    .map(|id| {
+                futures_util::stream::iter(targets)
+                    .map(|(id, delete_file)| {
                         let c = client.clone();
                         async move { (id.clone(), c.cancel_download_with_options(&id, delete_file).await) }
                     })

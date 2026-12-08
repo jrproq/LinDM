@@ -69,25 +69,64 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         settings.general.default_ua.as_str()
     );
 
-    // Password store specificity (exact > subdomain > none)
-    settings.passwords.upsert("example.org", "root", "pw1");
+    // Password store: HTTPS-only, exact-host default, explicit *. wildcard specificity.
+    settings.passwords.upsert("example.org", "apex", "pw0");
+    settings.passwords.upsert("*.example.org", "root", "pw1");
     settings
         .passwords
         .upsert("dl.example.org", "mirror", "pw2");
-    let exact = settings
+    assert_eq!(
+        settings
+            .passwords
+            .get_for_url("https://example.org/file.iso")
+            .map(|c| c.username.as_str()),
+        Some("apex")
+    );
+    assert_eq!(
+        settings
+            .passwords
+            .get_for_url("https://dl.example.org/file.iso")
+            .map(|c| c.username.as_str()),
+        Some("mirror")
+    );
+    assert_eq!(
+        settings
+            .passwords
+            .get_for_url("https://cdn.example.org/file.iso")
+            .map(|c| c.username.as_str()),
+        Some("root")
+    );
+    // Plain HTTP must never receive Basic Auth credentials.
+    assert!(settings
         .passwords
-        .get_for_url("https://dl.example.org/file.iso");
-    assert_eq!(exact.map(|c| c.username.as_str()), Some("mirror"));
-    let sub = settings
+        .get_for_url("http://dl.example.org/file.iso")
+        .is_none());
+    assert!(settings
         .passwords
-        .get_for_url("https://cdn.example.org/file.iso");
-    assert_eq!(sub.map(|c| c.username.as_str()), Some("root"));
+        .get_for_url("http://cdn.example.org/file.iso")
+        .is_none());
+    // Exact entry without *. must NOT implicitly match subdomains.
+    settings.passwords.upsert("strict.net", "exactonly", "pw3");
+    assert!(settings
+        .passwords
+        .get_for_url("https://sub.strict.net/file.iso")
+        .is_none());
     assert!(settings
         .passwords
         .get_for_url("https://other.net/file.iso")
         .is_none());
+    // Bare wildcard pattern is invalid.
+    let mut bad_pw = settings.clone();
+    bad_pw.passwords.upsert("*.", "bad", "pw");
+    assert!(matches!(
+        bad_pw.validate(),
+        Err(CoreError::InvalidConfig {
+            field: "passwords.entries",
+            ..
+        })
+    ));
 
-    // Content-Disposition parsing (RFC 5987, quoted, path traversal sanitization)
+    // Content-Disposition parsing (RFC 5987, quoted, path traversal & BiDi sanitization)
     assert_eq!(
         parse_content_disposition(
             "attachment; filename=\"fallback.bin\"; filename*=UTF-8''kali%20linux%202026.iso"
@@ -109,6 +148,17 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
         Some("bashrc")
     );
     assert_eq!(parse_content_disposition("attachment; filename=\"...\""), None);
+    assert_eq!(
+        parse_content_disposition(
+            "attachment; filename=\"\u{FEFF}invoice\u{202E}fdp.exe\u{2066}\u{061C}\u{200B}\""
+        )
+        .as_deref(),
+        Some("invoicefdp.exe")
+    );
+    assert_eq!(
+        parse_content_disposition("attachment; filename=\"\u{202E}\u{200B}\u{FEFF}\""),
+        None
+    );
 
     let long_utf8 = format!("attachment; filename=\"{}.iso\"", "é".repeat(200));
     let capped = parse_content_disposition(&long_utf8);

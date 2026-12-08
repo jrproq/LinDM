@@ -11,6 +11,9 @@ use subtle::ConstantTimeEq;
 /// Default filename for the Bearer auth token under `~/.config/lindm/`.
 pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 
+/// Default filename for the scoped browser extension Bearer token under `~/.config/lindm/`.
+pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
+
 /// Returns the user's configuration base directory (`$XDG_CONFIG_HOME` or `$HOME/.config`).
 pub fn xdg_config_home() -> anyhow::Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {

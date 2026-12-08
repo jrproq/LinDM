@@ -5,6 +5,7 @@ import {
   BackgroundDependencies,
   CONTEXT_MENU_ID,
   CookieStoreInfo,
+  ExtensionCookie,
   handleContextMenuClick,
   handleDownloadCreated,
   handleExtensionMessage,
@@ -18,7 +19,7 @@ import {
   PopupStateSnapshot,
   resumePendingPairingIfPresent,
 } from "../src/background.js";
-import type { BrowserCookie, FetchLike } from "../src/messaging.js";
+import type { FetchLike } from "../src/messaging.js";
 import {
   DEFAULT_DAEMON_PORT,
   ExtensionStorageBackend,
@@ -86,21 +87,21 @@ interface MockRuntime {
 }
 
 interface MockCookieOptions {
-  byUrl?: Record<string, BrowserCookie[]>;
-  byStore?: Record<string, Record<string, BrowserCookie[]>>;
+  byUrl?: Record<string, ExtensionCookie[]>;
+  byStore?: Record<string, Record<string, ExtensionCookie[]>>;
   stores?: CookieStoreInfo[];
 }
 
 function createMockRuntime(
   storage: ExtensionStorageBackend,
   handler: FetchLike,
-  cookiesInput: Record<string, BrowserCookie[]> | MockCookieOptions = {}
+  cookiesInput: Record<string, ExtensionCookie[]> | MockCookieOptions = {}
 ): MockRuntime {
   const isOptions =
     "byUrl" in cookiesInput || "byStore" in cookiesInput || "stores" in cookiesInput;
   const cookieOpts: MockCookieOptions = isOptions
     ? (cookiesInput as MockCookieOptions)
-    : { byUrl: cookiesInput as Record<string, BrowserCookie[]> };
+    : { byUrl: cookiesInput as Record<string, ExtensionCookie[]> };
 
   const pausedIds: number[] = [];
   const resumedIds: number[] = [];
@@ -812,5 +813,63 @@ describe("Pairing, context menu, and active downloads", () => {
         ["p-1", "paused"],
       ]
     );
+  });
+
+  test("omits SameSite=Strict cookies on missing or cross-site referers while preserving lax and no_restriction", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const postedCookies: Array<unknown> = [];
+    const targetUrl = "https://cdn.example.org/release.iso";
+    const ukUrl = "https://bank.co.uk/statement.iso";
+    const cookies: ExtensionCookie[] = [
+      { name: "strict_tok", value: "s1", sameSite: "strict" },
+      { name: "lax_tok", value: "l1", sameSite: "lax" },
+      { name: "none_tok", value: "n1", sameSite: "no_restriction" },
+    ];
+    const rt = createMockRuntime(
+      storage,
+      async (url, init) => {
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", version: "0.2.0" });
+        }
+        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          postedCookies.push(parsed["cookies"]);
+          return jsonResponse({ id: "dl-ss", url: targetUrl, filename: "release.iso", status: "downloading" }, 201);
+        }
+        return jsonResponse({ error: "not found" }, 404);
+      },
+      { [targetUrl]: cookies, [ukUrl]: cookies }
+    );
+
+    await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "ext-token",
+      extensions: ["iso"],
+      minSizeBytes: 0,
+    });
+
+    // Missing referer -> omit strict, keep lax + no_restriction.
+    await handleDownloadCreated(rt.deps, { id: 501, url: targetUrl, fileSize: 2 * 1024 * 1024 });
+    // Cross-site referer -> omit strict, keep lax + no_restriction.
+    await handleDownloadCreated(rt.deps, { id: 502, url: targetUrl, referrer: "https://evil.net/page", fileSize: 2 * 1024 * 1024 });
+    // Scheme mismatch (http -> https) -> omit strict.
+    await handleDownloadCreated(rt.deps, { id: 503, url: targetUrl, referrer: "http://cdn.example.org/page", fileSize: 2 * 1024 * 1024 });
+    // Two-label ccTLD cross-site (evil.co.uk -> bank.co.uk) -> omit strict.
+    await handleDownloadCreated(rt.deps, { id: 504, url: ukUrl, referrer: "https://evil.co.uk/page", fileSize: 2 * 1024 * 1024 });
+    // Same-site subdomain referer -> keep strict + lax + no_restriction.
+    await handleDownloadCreated(rt.deps, { id: 505, url: targetUrl, referrer: "https://www.example.org/dl", fileSize: 2 * 1024 * 1024 });
+
+    assert.deepEqual(postedCookies, [
+      "lax_tok=l1; none_tok=n1",
+      "lax_tok=l1; none_tok=n1",
+      "lax_tok=l1; none_tok=n1",
+      "lax_tok=l1; none_tok=n1",
+      "strict_tok=s1; lax_tok=l1; none_tok=n1",
+    ]);
   });
 });

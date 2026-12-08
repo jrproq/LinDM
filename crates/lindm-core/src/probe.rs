@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime};
 
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION,
-    CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER,
-    RETRY_AFTER, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
 };
+use reqwest::redirect::Policy;
 use reqwest::{Client, Proxy, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Host, Url};
 
 use crate::config::{ProxyMode, Settings};
 use crate::error::CoreError;
@@ -64,13 +65,59 @@ impl ProbeResult {
     }
 }
 
+const MAX_REDIRECT_HOPS: usize = 10;
+
+fn is_localhost_domain(d: &str) -> bool {
+    let lower = d.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(d)) => is_localhost_domain(d),
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v| v.is_loopback()),
+        None => false,
+    }
+}
+
+fn is_restricted_redirect_target(url: &Url) -> bool {
+    let bad_v4 = |ip: Ipv4Addr| ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified();
+    match url.host() {
+        Some(Host::Domain(d)) => is_localhost_domain(d),
+        Some(Host::Ipv4(v4)) => bad_v4(v4),
+        Some(Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || v6.to_ipv4_mapped().is_some_and(bad_v4)
+        }
+        None => true,
+    }
+}
+
 /// Builds a `reqwest::Client` configured with `rustls`, default User-Agent, and optional
 /// HTTP or SOCKS5 proxy settings.
 pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     settings.validate()?;
 
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if !matches!(target.scheme(), "http" | "https") {
+            return attempt.error("redirect to unsupported URL scheme");
+        }
+        let from_loopback = attempt.previous().last().is_some_and(is_loopback_host);
+        if !from_loopback && is_restricted_redirect_target(target) {
+            return attempt.error("redirect to restricted local/private address blocked");
+        }
+        attempt.follow()
+    });
+
     let mut builder = Client::builder()
         .user_agent(settings.general.default_ua.clone())
+        .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
 
@@ -99,6 +146,20 @@ pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
         && origin.port_or_known_default() == target.port_or_known_default()
 }
 
+fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
+    let (ref_url, target) = (Url::parse(referer).ok()?, Url::parse(target_url).ok()?);
+    if !matches!(ref_url.scheme(), "http" | "https")
+        || (ref_url.scheme() == "https" && target.scheme() == "http")
+    {
+        return None;
+    }
+    if same_origin(referer, target_url) {
+        Some(referer.to_string())
+    } else {
+        Some(format!("{}/", ref_url.origin().ascii_serialization()))
+    }
+}
+
 /// Applies User-Agent, Referer, Cookies, custom headers, and domain credentials from `Settings`.
 pub(crate) fn apply_request_settings(
     mut req: RequestBuilder,
@@ -109,52 +170,24 @@ pub(crate) fn apply_request_settings(
 ) -> RequestBuilder {
     let allow_credentials = same_origin(origin_url, target_url);
 
-    for (raw_name, raw_value) in &options.headers {
-        let Ok(name) = HeaderName::from_bytes(raw_name.trim().as_bytes()) else {
-            continue;
-        };
-        // Never allow caller headers to clobber range framing, forced UA, or dedicated fields.
-        if name == RANGE
-            || name == IF_RANGE
-            || name == USER_AGENT
-            || name == COOKIE
-            || name == REFERER
-        {
-            continue;
-        }
-        if name == AUTHORIZATION && !allow_credentials {
-            continue;
-        }
-        if let Ok(value) = HeaderValue::from_str(raw_value.trim()) {
-            req = req.header(name, value);
-        }
-    }
-
     if allow_credentials {
-        if let Some(cookies) = options
-            .cookies
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-        {
-            if let Ok(value) = HeaderValue::from_str(cookies) {
-                req = req.header(COOKIE, value);
-            }
+        for (raw_name, raw_value) in &options.headers {
+            let Ok(name) = HeaderName::from_bytes(raw_name.trim().as_bytes()) else { continue };
+            // Never allow caller headers to clobber range framing, forced UA, or dedicated fields.
+            if matches!(name, RANGE | IF_RANGE | USER_AGENT | COOKIE | REFERER) { continue; }
+            if let Ok(value) = HeaderValue::from_str(raw_value.trim()) { req = req.header(name, value); }
+        }
+        if let Some(cookies) = options.cookies.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            if let Ok(value) = HeaderValue::from_str(cookies) { req = req.header(COOKIE, value); }
         }
     }
 
-    let ua = settings
-        .general
-        .effective_user_agent(options.user_agent.as_deref());
-    req = req.header(USER_AGENT, ua);
+    req = req.header(USER_AGENT, settings.general.effective_user_agent(options.user_agent.as_deref()));
 
-    if let Some(referer) = options
-        .referer
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
+    if let Some(referer) = options.referer.as_deref().map(str::trim).filter(|r| !r.is_empty())
+        .and_then(|r| sanitize_referer(r, target_url))
     {
-        req = req.header(REFERER, referer);
+        if let Ok(value) = HeaderValue::from_str(&referer) { req = req.header(REFERER, value); }
     }
 
     if allow_credentials {
@@ -300,8 +333,10 @@ pub async fn probe_url(
     for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
         let head_req =
             apply_request_settings(client.head(raw_url), raw_url, raw_url, settings, options);
-        let Ok(resp) = head_req.send().await else {
-            break;
+        let resp = match head_req.send().await {
+            Ok(resp) => resp,
+            Err(err) if err.is_redirect() => return Err(CoreError::from(err)),
+            Err(_) => break,
         };
         let status = resp.status();
         if is_rate_limit_status(status) {
@@ -614,7 +649,13 @@ pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
 
     let cleaned: String = candidate
         .chars()
-        .filter(|c| !c.is_control() && *c != '\0')
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                )
+        })
         .collect();
 
     let trimmed = cleaned

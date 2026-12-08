@@ -270,7 +270,7 @@ impl PasswordStore {
         self.entries.len() < before
     }
 
-    /// Looks up the most specific credential matching `host` (exact match or parent domain).
+    /// Looks up the most specific credential matching `host` (exact match, or explicit `*.` wildcard).
     pub fn get_for_host(&self, host: &str) -> Option<&DomainCredential> {
         let normalized_host = normalize_domain(host);
         if normalized_host.is_empty() {
@@ -284,11 +284,17 @@ impl PasswordStore {
                 if candidate.is_empty() {
                     return None;
                 }
+                if let Some(suffix) = candidate.strip_prefix("*.") {
+                    if !suffix.is_empty()
+                        && !suffix.starts_with('.')
+                        && normalized_host.ends_with(&format!(".{suffix}"))
+                    {
+                        return Some((suffix.len(), entry));
+                    }
+                    return None;
+                }
                 if normalized_host == candidate {
                     return Some((usize::MAX, entry));
-                }
-                if normalized_host.ends_with(&format!(".{candidate}")) {
-                    return Some((candidate.len(), entry));
                 }
                 None
             })
@@ -296,9 +302,12 @@ impl PasswordStore {
             .map(|(_, entry)| entry)
     }
 
-    /// Looks up matching domain credentials for a raw URL.
+    /// Looks up matching domain credentials for an HTTPS URL.
     pub fn get_for_url(&self, raw_url: &str) -> Option<&DomainCredential> {
         let parsed = Url::parse(raw_url).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
         let host = parsed.host_str()?;
         self.get_for_host(host)
     }
@@ -306,7 +315,13 @@ impl PasswordStore {
     /// Validates all stored domain credential entries.
     pub fn validate(&self) -> Result<(), CoreError> {
         for entry in &self.entries {
-            if normalize_domain(&entry.domain).is_empty() {
+            let norm = normalize_domain(&entry.domain);
+            if norm.is_empty()
+                || norm == "*"
+                || norm
+                    .strip_prefix("*.")
+                    .is_some_and(|s| s.trim_start_matches('.').is_empty())
+            {
                 return Err(CoreError::InvalidConfig {
                     field: "passwords.entries",
                     reason: "domain must not be empty".to_string(),

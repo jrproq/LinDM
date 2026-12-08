@@ -667,6 +667,7 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
         cookies: Vec<String>,
         referers: Vec<String>,
         authorizations: Vec<String>,
+        custom_api_keys: Vec<String>,
     }
 
     let payload = generate_deterministic_payload(1024 * 1024);
@@ -698,6 +699,16 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
                     for v in req_headers.get_all(AUTHORIZATION) {
                         if let Ok(s) = v.to_str() {
                             guard.authorizations.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(REFERER) {
+                        if let Ok(s) = v.to_str() {
+                            guard.referers.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all("x-api-key") {
+                        if let Ok(s) = v.to_str() {
+                            guard.custom_api_keys.push(s.to_string());
                         }
                     }
                 }
@@ -792,6 +803,11 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
                             guard.authorizations.push(s.to_string());
                         }
                     }
+                    for v in req_headers.get_all("x-api-key") {
+                        if let Ok(s) = v.to_str() {
+                            guard.custom_api_keys.push(s.to_string());
+                        }
+                    }
                 }
                 let mut resp = Response::new(Body::empty());
                 *resp.status_mut() = StatusCode::FOUND;
@@ -818,12 +834,14 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
         "Authorization".to_string(),
         "Bearer origin-secret".to_string(),
     );
+    headers.insert("X-Api-Key".to_string(), "secret-api-key".to_string());
 
+    let origin_referer = format!("http://{origin_addr}/page?secret=1");
     let outcome = engine
         .download(DownloadTaskSpec {
             url: format!("http://{origin_addr}/redirect.bin"),
             cookies: Some("session=real_cookie".to_string()),
-            referer: Some("https://real.example/page".to_string()),
+            referer: Some(origin_referer.clone()),
             headers,
             ..Default::default()
         })
@@ -845,14 +863,15 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
     {
         let origin = origin_seen.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(origin.cookies, vec!["session=real_cookie".to_string()]);
-        assert_eq!(origin.referers, vec!["https://real.example/page".to_string()]);
+        assert_eq!(origin.referers, vec![origin_referer]);
         assert_eq!(
             origin.authorizations,
             vec!["Bearer origin-secret".to_string()]
         );
     }
 
-    // Cross-origin CDN server must NEVER receive Cookie or Authorization.
+    // Cross-origin CDN server must NEVER receive Cookie, Authorization, or custom X-Api-Key,
+    // and its Referer must be trimmed to origin-only.
     {
         let cdn = cdn_seen.lock().unwrap_or_else(|p| p.into_inner());
         assert!(
@@ -864,6 +883,20 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
             cdn.authorizations.is_empty(),
             "cross-origin redirect leaked Authorization: {:?}",
             cdn.authorizations
+        );
+        assert!(
+            cdn.custom_api_keys.is_empty(),
+            "cross-origin redirect leaked custom header: {:?}",
+            cdn.custom_api_keys
+        );
+        assert!(
+            !cdn.referers.is_empty()
+                && cdn
+                    .referers
+                    .iter()
+                    .all(|r| r == &format!("http://{origin_addr}/")),
+            "expected origin-only Referer on cross-origin CDN, got {:?}",
+            cdn.referers
         );
     }
 
@@ -2031,4 +2064,159 @@ fn pre_v0_2_0_sqlite_migrates_expected_checksum_and_last_error_cleanly() {
     let failed = store.load_download("dl-legacy").unwrap();
     assert_eq!(failed.status, PersistedStatus::Failed);
     assert_eq!(failed.last_error.as_deref(), Some("disk full"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_stream_aborts_when_response_exceeds_content_length() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = [0u8; 1024];
+            let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await else { continue };
+            let is_head = buf[..n].starts_with(b"HEAD ");
+            if is_head {
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            } else {
+                // Chunked body delivers 2048 bytes despite HEAD declaring Content-Length: 1024.
+                let chunk = vec![b'A'; 2048];
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n800\r\n",
+                )
+                .await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &chunk).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"\r\n0\r\n\r\n").await;
+            }
+        }
+    });
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 1, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("overrun.sqlite"))?;
+    let res = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/overrun.bin"),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(res, Err(CoreError::InvalidState(ref msg)) if msg.contains("Content-Length")),
+        "expected InvalidState on single-stream Content-Length overrun, got {res:?}"
+    );
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::http::Uri;
+
+    let app = Router::new()
+        .route("/scheme", get(|| async {
+            let mut r = StatusCode::FOUND.into_response();
+            insert_header(r.headers_mut(), LOCATION, "file:///etc/passwd");
+            r
+        }))
+        .route("/loop", get(|| async {
+            let mut r = StatusCode::FOUND.into_response();
+            insert_header(r.headers_mut(), LOCATION, "/loop");
+            r
+        }))
+        .fallback(get(|uri: Uri| async move {
+            let target = match uri.path() {
+                "/to-loopback" => "http://127.0.0.1:9/secret",
+                "/to-localhost" => "http://localhost/secret",
+                "/to-sub-localhost" => "http://api.localhost/secret",
+                "/to-link-local" => "http://169.254.169.254/latest/meta-data",
+                "/to-rfc1918" => "http://10.0.0.1/admin",
+                "/to-unspecified" => "http://0.0.0.0/secret",
+                "/to-ipv6-loopback" => "http://[::1]/secret",
+                _ => "http://public-cdn.example/ok.bin",
+            };
+            let mut r = StatusCode::FOUND.into_response();
+            insert_header(r.headers_mut(), LOCATION, target);
+            r
+        }));
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let direct_settings = Settings::default();
+    let direct_client = build_http_client(&direct_settings)?;
+    assert!(probe_url(&direct_client, &format!("http://{addr}/scheme"), &direct_settings, &ProbeOptions::default()).await.is_err());
+    assert!(probe_url(&direct_client, &format!("http://{addr}/loop"), &direct_settings, &ProbeOptions::default()).await.is_err());
+
+    // Route public.example requests through the local mock as an HTTP proxy to test non-loopback -> private redirects offline.
+    let mut proxy_settings = Settings::default();
+    proxy_settings.proxy.mode = lindm_core::ProxyMode::Http;
+    proxy_settings.proxy.host = "127.0.0.1".to_string();
+    proxy_settings.proxy.port = addr.port();
+    let proxy_client = build_http_client(&proxy_settings)?;
+
+    for path in [
+        "/to-loopback",
+        "/to-localhost",
+        "/to-sub-localhost",
+        "/to-link-local",
+        "/to-rfc1918",
+        "/to-unspecified",
+        "/to-ipv6-loopback",
+    ] {
+        let res = probe_url(
+            &proxy_client,
+            &format!("http://public.example{path}"),
+            &proxy_settings,
+            &ProbeOptions::default(),
+        )
+        .await;
+        assert!(res.is_err(), "expected SSRF redirect guard to reject {path}");
+    }
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_h = seen.clone();
+    let app = Router::new().route(
+        "/probe.bin",
+        get(|| async { StatusCode::OK }).head(move |headers: HeaderMap| {
+            let seen_h = seen_h.clone();
+            async move {
+                let r = headers.get(REFERER).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
+                seen_h.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+                head_response(16, Some("bytes"), None)
+            }
+        }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+    let settings = Settings::default();
+    let client = build_http_client(&settings)?;
+    let url = format!("http://{addr}/probe.bin");
+
+    // 1. HTTPS Referer -> HTTP target must drop Referer completely.
+    probe_url(&client, &url, &settings, &ProbeOptions {
+        referer: Some("https://secure.example/private?tok=1".to_string()),
+        ..Default::default()
+    }).await?;
+
+    // 2. HTTP cross-origin Referer -> HTTP target must trim to origin-only.
+    probe_url(&client, &url, &settings, &ProbeOptions {
+        referer: Some("http://other.example:8080/secret/path?tok=2".to_string()),
+        ..Default::default()
+    }).await?;
+
+    let recorded = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert_eq!(recorded, vec![None, Some("http://other.example:8080/".to_string())]);
+
+    let _ = stop_tx.send(());
+    Ok(())
 }

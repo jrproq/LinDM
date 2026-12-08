@@ -303,16 +303,19 @@ fn pairing_queue_preserves_fifo_order_and_skips_expired() {
         request_id: "req-a".to_string(),
         code: "111111".to_string(),
         client_name: "Chrome Extension".to_string(),
+        origin: "chrome-extension://aaaaaaaaaaaaaaaa".to_string(),
     };
     let req_b = PairingRequest {
         request_id: "req-b".to_string(),
         code: "222222".to_string(),
         client_name: "Firefox Extension".to_string(),
+        origin: "moz-extension://bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".to_string(),
     };
     let req_c = PairingRequest {
         request_id: "req-c".to_string(),
         code: "333333".to_string(),
         client_name: "Brave Extension".to_string(),
+        origin: "chrome-extension://cccccccccccccccc".to_string(),
     };
 
     // First request becomes active immediately; subsequent requests queue without overwriting.
@@ -471,4 +474,28 @@ fn selection_summary_and_clipboard_url_validation() {
     assert_eq!(clipboard_download_url("ftp://example.com/a.iso"), None);
     assert_eq!(clipboard_download_url("not a url at all"), None);
     assert_eq!(clipboard_download_url("   "), None);
+
+    // Fix #7: pairing banner label includes origin alongside client_name.
+    let banner = lindm_ui::window::format_pairing_banner_label(&PairingRequest {
+        request_id: "r1".to_string(),
+        code: "123456".to_string(),
+        client_name: "Chrome Extension".to_string(),
+        origin: "chrome-extension://abcdefghijklmnop".to_string(),
+    });
+    assert!(banner.contains("Chrome Extension"));
+    assert!(banner.contains("chrome-extension://abcdefghijklmnop"));
+
+    // Fix #9: notify-send args place "--" before positional summary/body.
+    let args = lindm_ui::tray::completion_notification_args(
+        "-t 0 --icon=evil.bin",
+        std::path::Path::new("/tmp/-t 0 --icon=evil.bin"),
+    );
+    assert_eq!(args[2], "--");
+    assert_eq!(args[3], "Download Complete");
+
+    // Fix #10: Safe Delete completion snapshot excludes items that were still Downloading at dialog open.
+    let snap = lindm_ui::window::snapshot_completed_ids(&[&done, &active]);
+    assert!(lindm_ui::window::should_delete_file_for("d1", true, &snap));
+    assert!(!lindm_ui::window::should_delete_file_for("a1", true, &snap));
+    assert!(!lindm_ui::window::should_delete_file_for("d1", false, &snap));
 }

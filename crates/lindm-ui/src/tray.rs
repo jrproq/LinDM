@@ -115,17 +115,22 @@ pub async fn spawn_tray(tx: mpsc::UnboundedSender<TrayCommand>) -> Option<ksni::
     }
 }
 
+/// Builds `notify-send` CLI arguments with `--` before positional arguments to block option injection.
+pub fn completion_notification_args(filename: &str, dest_path: &Path) -> [String; 5] {
+    [
+        "--app-name=lindm".to_string(),
+        "--icon=folder-download".to_string(),
+        "--".to_string(),
+        "Download Complete".to_string(),
+        format!("{filename}\nSaved to {}", dest_path.display()),
+    ]
+}
+
 /// Sends a best-effort desktop notification on download completion via `notify-send`.
 pub async fn send_completion_notification(filename: &str, dest_path: &Path) {
-    let body = format!("{filename}\nSaved to {}", dest_path.display());
     // shortcut: uses notify-send CLI for broad Kali Xfce/GNOME/Zorin support without requiring a registered desktop-id portal; switch to zbus org.freedesktop.Notifications if interactive notification actions are needed.
     let _ = tokio::process::Command::new("notify-send")
-        .args([
-            "--app-name=lindm",
-            "--icon=folder-download",
-            "Download Complete",
-            &body,
-        ])
+        .args(completion_notification_args(filename, dest_path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

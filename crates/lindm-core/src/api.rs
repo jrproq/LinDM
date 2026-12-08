@@ -119,6 +119,8 @@ pub struct PairingRequestedEvent {
     pub request_id: String,
     pub code: String,
     pub client_name: String,
+    #[serde(default)]
+    pub origin: String,
 }
 
 /// JSON error envelope returned by `lindm-daemon` HTTP error responses.

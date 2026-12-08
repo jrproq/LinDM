@@ -411,13 +411,14 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
     let mut headers = BTreeMap::new();
     headers.insert("X-Custom-Test".to_string(), "lindm-header-ok".to_string());
 
+    let same_origin_ref = format!("http://{}/releases", mock.addr);
     let create_resp = api
         .post("/api/v1/downloads")
         .json(&CreateDownloadRequest {
             url: format!("http://{}/file.bin", mock.addr),
             filename: Some("verified.bin".to_string()),
             cookies: Some("session=abc123".to_string()),
-            referer: Some("https://example.org/releases".to_string()),
+            referer: Some(same_origin_ref.clone()),
             user_agent: Some("CustomTestAgent/1.0".to_string()),
             headers,
             category: Some("ISOs".to_string()),
@@ -491,7 +492,7 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(rec.cookie.as_deref(), Some("session=abc123"));
-        assert_eq!(rec.referer.as_deref(), Some("https://example.org/releases"));
+        assert_eq!(rec.referer.as_deref(), Some(same_origin_ref.as_str()));
         assert_eq!(rec.user_agent.as_deref(), Some("CustomTestAgent/1.0"));
         assert_eq!(rec.custom_x_token.as_deref(), Some("lindm-header-ok"));
     }
@@ -740,6 +741,7 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
     assert_eq!(event.request_id, created.request_id);
     assert_eq!(event.code, created.code);
     assert_eq!(event.client_name, "Chrome Extension");
+    assert_eq!(event.origin, ext_origin);
 
     // Polling from a web origin or a different extension origin must fail with 403.
     let web_poll = client
@@ -790,7 +792,10 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .json()
         .await?;
     assert_eq!(approved.status, "approved");
-    assert_eq!(approved.token.as_deref(), Some(daemon.token.as_str()));
+    assert_eq!(approved.token.as_deref(), Some(daemon.extension_token.as_str()));
+    assert_ne!(approved.token.as_deref(), Some(daemon.token.as_str()));
+    let ext_mode = std::fs::metadata(&daemon.extension_token_path)?.permissions().mode() & 0o777;
+    assert_eq!(ext_mode, 0o600, "extension.token must have 0600 permissions");
 
     // Second poll must not re-deliver the token (once-only consumption).
     let second: PairStatusResponse = client
@@ -1026,7 +1031,7 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
         stale.etag = Some("\"mock-etag-v1\"".to_string());
         stale.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string());
         stale.category = Some("Archives".to_string());
-        stale.referer = Some("https://persisted.example/dl".to_string());
+        stale.referer = Some(format!("http://{}/dl", mock.addr));
         stale.user_agent = Some("PersistedAgent/2.0".to_string());
         stale.cookies = Some("session=persisted_across_restart".to_string());
         stale.segments = vec![SegmentSnapshot {
@@ -1079,7 +1084,7 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
             rec.cookie.as_deref(),
             Some("session=persisted_across_restart")
         );
-        assert_eq!(rec.referer.as_deref(), Some("https://persisted.example/dl"));
+        assert_eq!(rec.referer.as_deref(), Some(format!("http://{}/dl", mock.addr).as_str()));
         assert_eq!(rec.user_agent.as_deref(), Some("PersistedAgent/2.0"));
     }
 
@@ -1555,5 +1560,150 @@ async fn daemon_cancel_delete_file_guardrails_and_backward_compat() -> anyhow::R
     assert!(f_paused.exists());
 
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_rejects_non_loopback_host_headers_and_enforces_extension_scope_and_pair_rate_limit()
+-> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let dl_dir = temp.path().join("downloads");
+    let config_dir = cfg.config_dir.clone();
+    std::fs::create_dir_all(&dl_dir)?;
+    std::fs::create_dir_all(&config_dir)?;
+    let completed_file = dl_dir.join("keep.bin");
+    std::fs::write(&completed_file, b"important-data")?;
+    {
+        let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+        let mut rec = seed_download(
+            "dl-done",
+            "https://example.com/keep.bin".to_string(),
+            "keep.bin",
+            completed_file.clone(),
+            temp.path().join("tmp").join("dl-done.part"),
+            PersistedStatus::Completed,
+        );
+        rec.total_size = Some(14);
+        store.save_download(&rec)?;
+    }
+
+    let daemon = start_server(cfg).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    // Fix #6: Missing Host header over raw HTTP/1.1 -> 403 Forbidden.
+    let mut raw = tokio::net::TcpStream::connect(daemon.addr).await?;
+    raw.write_all(b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n").await?;
+    let mut resp_buf = Vec::new();
+    raw.read_to_end(&mut resp_buf).await?;
+    let raw_resp = String::from_utf8_lossy(&resp_buf);
+    assert!(raw_resp.starts_with("HTTP/1.1 403 "), "expected 403 for missing Host, got {raw_resp}");
+
+    // Spoofed/invalid Host headers -> 403; valid loopback Host headers -> 200.
+    for bad_host in ["evil.com", "localhost.evil.com", "127.0.0.1:bad", "::1"] {
+        let r = client.get(format!("{base}/health")).header("Host", bad_host).send().await?;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 for Host={bad_host}");
+    }
+    for good_host in [format!("127.0.0.1:{}", daemon.addr.port()), "localhost".to_string(), "[::1]:47291".to_string()] {
+        let r = client.get(format!("{base}/health")).header("Host", &good_host).send().await?;
+        assert_eq!(r.status(), StatusCode::OK, "expected 200 for Host={good_host}");
+    }
+
+    // Fix #7: Extension token can list downloads, is denied settings/pair-approve/deny/delete_file:true (403).
+    let ext_list = client.get(format!("{base}/api/v1/downloads")).bearer_auth(&daemon.extension_token).send().await?;
+    assert_eq!(ext_list.status(), StatusCode::OK);
+
+    let ext_get_settings = client.get(format!("{base}/api/v1/settings")).bearer_auth(&daemon.extension_token).send().await?;
+    assert_eq!(ext_get_settings.status(), StatusCode::FORBIDDEN);
+    let ext_put_settings = client.put(format!("{base}/api/v1/settings")).bearer_auth(&daemon.extension_token).json(&Settings::default()).send().await?;
+    assert_eq!(ext_put_settings.status(), StatusCode::FORBIDDEN);
+    let ext_approve = client.post(format!("{base}/api/v1/pair/approve/any")).bearer_auth(&daemon.extension_token).send().await?;
+    assert_eq!(ext_approve.status(), StatusCode::FORBIDDEN);
+    let ext_deny = client.post(format!("{base}/api/v1/pair/deny/any")).bearer_auth(&daemon.extension_token).send().await?;
+    assert_eq!(ext_deny.status(), StatusCode::FORBIDDEN);
+    let ext_del_disk = client
+        .post(format!("{base}/api/v1/downloads/dl-done/cancel"))
+        .bearer_auth(&daemon.extension_token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: true })
+        .send()
+        .await?;
+    assert_eq!(ext_del_disk.status(), StatusCode::FORBIDDEN);
+    assert!(completed_file.exists(), "extension token must not delete completed file from disk");
+
+    // Extension token CAN cancel with delete_file: false (list removal only).
+    let ext_cancel = client
+        .post(format!("{base}/api/v1/downloads/dl-done/cancel"))
+        .bearer_auth(&daemon.extension_token)
+        .json(&lindm_core::api::CancelDownloadRequest { delete_file: false })
+        .send()
+        .await?;
+    assert_eq!(ext_cancel.status(), StatusCode::OK);
+    assert!(completed_file.exists());
+
+    // Fix #7: Global unauthenticated rate limit on /api/v1/pair/request (10 per 60s across distinct origins).
+    for i in 0..10 {
+        let r = client
+            .post(format!("{base}/api/v1/pair/request"))
+            .header("Origin", format!("chrome-extension://spoofedorigin{i:02}"))
+            .send()
+            .await?;
+        assert_eq!(r.status(), StatusCode::OK, "request {i} should succeed");
+    }
+    let r11 = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", "chrome-extension://spoofedorigin10")
+        .send()
+        .await?;
+    assert_eq!(r11.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_probe_cancel_does_not_resurrect_download_or_part_file() -> anyhow::Result<()> {
+    let payload = make_payload(256 * 1024);
+    let mock = start_mock_file_server(payload).await?;
+    mock.head_delay.store(true, Ordering::SeqCst);
+
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let config_dir = cfg.config_dir.clone();
+    let part_path = temp.path().join("tmp").join("dl-midprobe.part");
+    std::fs::create_dir_all(&config_dir)?;
+    {
+        let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+        store.save_download(&seed_download(
+            "dl-midprobe",
+            format!("http://{}/file.bin", mock.addr),
+            "midprobe.bin",
+            temp.path().join("downloads").join("midprobe.bin"),
+            part_path.clone(),
+            PersistedStatus::Paused,
+        ))?;
+    }
+
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let resume_req = api.post("/api/v1/downloads/dl-midprobe/resume").send();
+    let cancel_task = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        api.post("/api/v1/downloads/dl-midprobe/cancel").send().await
+    };
+    let (resume_res, cancel_res) = tokio::join!(resume_req, cancel_task);
+    assert_eq!(cancel_res?.status(), StatusCode::OK);
+    assert_eq!(resume_res?.status(), StatusCode::NOT_FOUND);
+
+    // Wait past the 250ms HEAD delay to ensure nothing resurrects in SQLite or on disk.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(api.list_downloads().await?.is_empty(), "cancelled download resurrected");
+    assert!(!part_path.exists(), "cancelled download left .part file behind");
+
+    daemon.shutdown().await?;
+    let _ = mock.stop.send(());
     Ok(())
 }

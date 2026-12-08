@@ -91,6 +91,8 @@ pub struct PairingRequest {
     pub request_id: String,
     pub code: String,
     pub client_name: String,
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +398,7 @@ impl DaemonClient {
                                     request_id: ev.request_id,
                                     code: ev.code,
                                     client_name: ev.client_name,
+                                    origin: ev.origin,
                                 }))
                                 .is_err()
                         {

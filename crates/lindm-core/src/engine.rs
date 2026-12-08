@@ -998,13 +998,18 @@ impl DownloadEngine {
         &self,
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
-    ) -> Result<
-        (
-            DownloadHandle,
-            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
-        ),
-        CoreError,
-    > {
+    ) -> Result<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>), CoreError> {
+        self.start_persisted_with_cancel(download_id, override_spec, || false).await?
+            .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))
+    }
+
+    /// Starts a persisted download, aborting without persisting or spawning if `is_cancelled()` fires mid-probe.
+    pub async fn start_persisted_with_cancel<F: Fn() -> bool + Send + Sync>(
+        &self,
+        download_id: &str,
+        override_spec: Option<DownloadTaskSpec>,
+        is_cancelled: F,
+    ) -> Result<Option<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>)>, CoreError> {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
         let mut record =
@@ -1016,7 +1021,7 @@ impl DownloadEngine {
             || !record.segments.is_empty()
             || record.total_size.is_some()
         {
-            return self.resume_download(download_id, override_spec).await;
+            return self.resume_download_with_cancel(download_id, override_spec, is_cancelled).await;
         }
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
@@ -1026,6 +1031,10 @@ impl DownloadEngine {
             .unwrap_or(self.settings.general.bandwidth_limit_kbps);
 
         let probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
+        if is_cancelled() {
+            let _ = tokio::fs::remove_file(&record.part_path).await;
+            return Ok(None);
+        }
         let target_dir = record
             .dest_path
             .parent()
@@ -1039,6 +1048,10 @@ impl DownloadEngine {
             probe.content_length,
         )
         .await?;
+        if is_cancelled() {
+            let _ = tokio::fs::remove_file(&record.part_path).await;
+            return Ok(None);
+        }
 
         record.final_url = probe.final_url;
         record.total_size = probe.content_length;
@@ -1060,7 +1073,7 @@ impl DownloadEngine {
             .await
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
-        Ok(self.spawn_run(record, options, limit_kbps))
+        Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
 
     /// Convenience helper that starts a download and awaits its completion or pause.
@@ -1077,13 +1090,18 @@ impl DownloadEngine {
         &self,
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
-    ) -> Result<
-        (
-            DownloadHandle,
-            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
-        ),
-        CoreError,
-    > {
+    ) -> Result<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>), CoreError> {
+        self.resume_download_with_cancel(download_id, override_spec, || false)
+            .await?
+            .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))
+    }
+
+    async fn resume_download_with_cancel<F: Fn() -> bool + Send + Sync>(
+        &self,
+        download_id: &str,
+        override_spec: Option<DownloadTaskSpec>,
+        is_cancelled: F,
+    ) -> Result<Option<(DownloadHandle, tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>)>, CoreError> {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
         let mut record =
@@ -1132,11 +1150,15 @@ impl DownloadEngine {
                 work_steals: 0,
             };
             let join = tokio::spawn(async move { Ok(DownloadOutcome::Completed(completed)) });
-            return Ok((handle, join));
+            return Ok(Some((handle, join)));
         }
 
         // Re-probe the original URL so expiring redirect targets are refreshed and validators are verified.
         let fresh_probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
+        if is_cancelled() {
+            let _ = tokio::fs::remove_file(&record.part_path).await;
+            return Ok(None);
+        }
         validate_resume_probe(&record, &fresh_probe)?;
         record.final_url = fresh_probe.final_url;
 
@@ -1197,6 +1219,11 @@ impl DownloadEngine {
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
         }
 
+        if is_cancelled() {
+            let _ = tokio::fs::remove_file(&record.part_path).await;
+            return Ok(None);
+        }
+
         record.last_error = None;
         record.status = PersistedStatus::Downloading;
         let store_clone = self.store.clone();
@@ -1205,7 +1232,7 @@ impl DownloadEngine {
             .await
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
-        Ok(self.spawn_run(record, options, limit_kbps))
+        Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
 
     /// Convenience helper that resumes a download by ID and awaits completion or pause.
@@ -1751,6 +1778,16 @@ impl DownloadEngine {
             if chunk.is_empty() {
                 continue;
             }
+
+        if let Some(expected) = record.total_size {
+            let projected = offset.saturating_add(write_buf.len() as u64).saturating_add(chunk.len() as u64);
+            if projected > expected {
+                return Err((
+                    CoreError::InvalidState(format!("single-stream response exceeded Content-Length ({projected} > {expected} bytes)")),
+                    vec![single_segment_snapshot(offset, Some(expected), false)],
+                ));
+            }
+        }
 
             if !throttle.acquire_or_cancel(chunk.len(), &cancel_rx).await {
                 match flush_write_buf(&file, &mut write_buf, offset).await {
