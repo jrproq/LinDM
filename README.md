@@ -17,7 +17,7 @@ If you prefer a manual install, `.deb` packages, standalone extension archives, 
 ### 2. Load the browser extension
 
 - **Chrome, Brave, Chromium, or Edge**: open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and select `/usr/share/lindm/extensions/chrome/`.
-- **Firefox**: install the signed `.xpi` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) if available, or open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json`.
+- **Firefox**: open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json` (or `lindm-firefox.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest)).
 
 ### 3. Connect the extension
 
