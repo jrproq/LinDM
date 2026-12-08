@@ -26,7 +26,7 @@ use lindm_core::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 const PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 const TEST_ETAG: &str = "\"lindm-test-10mb-v1\"";
@@ -42,6 +42,8 @@ struct ServerMetrics {
     no_range_get_requests: AtomicUsize,
     no_range_in_flight: AtomicUsize,
     no_range_max_in_flight: AtomicUsize,
+    skewed_stolen: AtomicBool,
+    skewed_notify: Notify,
 }
 
 #[derive(Clone)]
@@ -226,10 +228,19 @@ async fn head_method_not_allowed() -> StatusCode {
 }
 
 async fn get_skewed_payload(State(state): State<ServerState>, req_headers: HeaderMap) -> Response {
+    let total = state.payload.len();
     if let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some((start, _)) = parse_single_range(range_val, state.payload.len()) {
-            if start == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Some((start, end)) = parse_single_range(range_val, total) {
+            if start == 0 && end > 0 {
+                let notified = state.metrics.skewed_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !state.metrics.skewed_stolen.load(Ordering::Acquire) {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+                }
+            } else if start > 0 && start < total / 4 {
+                state.metrics.skewed_stolen.store(true, Ordering::Release);
+                state.metrics.skewed_notify.notify_waiters();
             }
         }
     }
