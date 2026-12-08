@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION,
     CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER,
-    USER_AGENT,
+    RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, Proxy, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -166,10 +166,102 @@ pub(crate) fn apply_request_settings(
     req
 }
 
+/// Maximum accepted `Retry-After` delay; values between 120s and 300s are clamped here.
+pub const MAX_RETRY_AFTER_CLAMP: Duration = Duration::from_secs(120);
+/// Server-requested `Retry-After` values above this threshold fail fast instead of stalling.
+pub const MAX_RETRY_AFTER_ABORT: Duration = Duration::from_secs(300);
+
+const MAX_PROBE_RATE_LIMIT_RETRIES: usize = 3;
+const BASE_BACKOFF_MS: u64 = 1_000;
+const MAX_BACKOFF_MS: u64 = 30_000;
+
+/// Parsed RFC 9110 `Retry-After` outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAfter {
+    /// Accepted retry delay, clamped to `<= MAX_RETRY_AFTER_CLAMP` (120s).
+    Delay(Duration),
+    /// Server requested a delay exceeding `MAX_RETRY_AFTER_ABORT` (300s); callers fail fast.
+    TooLong(Duration),
+}
+
+/// Parses an RFC 9110 `Retry-After` header (delta-seconds or HTTP-date) relative to `now`.
+///
+/// Returns `None` if empty or invalid (caller should use exponential backoff),
+/// `Some(RetryAfter::Delay(d))` with `d <= 120s` when retryable, or
+/// `Some(RetryAfter::TooLong(requested))` when the server requested `> 300s`.
+pub fn parse_retry_after_at(header_value: &str, now: SystemTime) -> Option<RetryAfter> {
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let delta = if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        match trimmed.parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => return Some(RetryAfter::TooLong(Duration::from_secs(u64::MAX))),
+        }
+    } else {
+        let target = httpdate::parse_http_date(trimmed).ok()?;
+        target.duration_since(now).unwrap_or(Duration::ZERO)
+    };
+
+    if delta > MAX_RETRY_AFTER_ABORT {
+        Some(RetryAfter::TooLong(delta))
+    } else {
+        Some(RetryAfter::Delay(delta.min(MAX_RETRY_AFTER_CLAMP)))
+    }
+}
+
+/// Parses an RFC 9110 `Retry-After` header relative to `SystemTime::now()`.
+pub fn parse_retry_after(header_value: &str) -> Option<RetryAfter> {
+    parse_retry_after_at(header_value, SystemTime::now())
+}
+
+pub(crate) fn is_rate_limit_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
+}
+
+pub(crate) fn retry_after_from_headers(
+    headers: &HeaderMap,
+    url: &str,
+) -> Result<Option<Duration>, CoreError> {
+    let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    match parse_retry_after(raw) {
+        Some(RetryAfter::Delay(delay)) => Ok(Some(delay)),
+        Some(RetryAfter::TooLong(requested)) => Err(CoreError::RateLimited {
+            url: url.to_string(),
+            retry_after: Some(requested),
+            reason: format!(
+                "server requested Retry-After of {}s (exceeds {}s limit)",
+                requested.as_secs(),
+                MAX_RETRY_AFTER_ABORT.as_secs()
+            ),
+        }),
+        None => Ok(None),
+    }
+}
+
+/// Computes exponential backoff `1s * 2^attempt` capped at `30s` with ±20% lightweight jitter.
+pub(crate) fn exponential_backoff_with_jitter(attempt: u32, seed: u64) -> Duration {
+    let shift = attempt.min(5);
+    let base_ms = BASE_BACKOFF_MS.saturating_mul(1u64 << shift).min(MAX_BACKOFF_MS);
+    let mut z = seed
+        .wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let permille = 800 + (z % 401);
+    Duration::from_millis((base_ms * permille) / 1_000)
+}
+
 /// Probes `raw_url` using `HEAD` with automatic fallback to `GET` + `Range: bytes=0-0`.
 ///
 /// Extracts `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`, and
-/// `Content-Disposition` filename.
+/// `Content-Disposition` filename. Retries HTTP `429` and `503` up to 3 times honoring
+/// `Retry-After` without falling back from `HEAD 429`/`503` to `GET Range: bytes=0-0`.
 pub async fn probe_url(
     client: &Client,
     raw_url: &str,
@@ -178,14 +270,35 @@ pub async fn probe_url(
 ) -> Result<ProbeResult, CoreError> {
     validate_download_url(raw_url)?;
 
-    let head_req =
-        apply_request_settings(client.head(raw_url), raw_url, raw_url, settings, options);
-    let head_attempt = head_req.send().await;
-
     let mut head_partial: Option<ProbeResult> = None;
 
-    if let Ok(resp) = head_attempt {
+    for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
+        let head_req =
+            apply_request_settings(client.head(raw_url), raw_url, raw_url, settings, options);
+        let Ok(resp) = head_req.send().await else {
+            break;
+        };
         let status = resp.status();
+        if is_rate_limit_status(status) {
+            let url = resp.url().as_str().to_string();
+            let retry_after = retry_after_from_headers(resp.headers(), &url)?;
+            if attempt == MAX_PROBE_RATE_LIMIT_RETRIES {
+                return Err(CoreError::RateLimited {
+                    url,
+                    retry_after,
+                    reason: format!(
+                        "HTTP {} on HEAD probe after {} retries",
+                        status.as_u16(),
+                        MAX_PROBE_RATE_LIMIT_RETRIES
+                    ),
+                });
+            }
+            let delay = retry_after.unwrap_or_else(|| {
+                exponential_backoff_with_jitter(attempt as u32, attempt as u64 + 1)
+            });
+            tokio::time::sleep(delay).await;
+            continue;
+        }
         if status.is_success() {
             let result = extract_from_headers(resp.url().as_str(), status.as_u16(), resp.headers());
             // Return immediately when HEAD already yielded Content-Length or explicitly rejected ranges.
@@ -196,17 +309,46 @@ pub async fn probe_url(
             }
             head_partial = Some(result);
         }
+        break;
     }
 
     // Fallback to GET with Range: bytes=0-0 (for servers rejecting HEAD or omitting Content-Length on HEAD).
-    let get_req = apply_request_settings(
-        client.get(raw_url).header(RANGE, "bytes=0-0"),
-        raw_url,
-        raw_url,
-        settings,
-        options,
-    );
-    let resp = get_req.send().await?;
+    let resp = {
+        let mut attempt = 0usize;
+        loop {
+            let get_req = apply_request_settings(
+                client.get(raw_url).header(RANGE, "bytes=0-0"),
+                raw_url,
+                raw_url,
+                settings,
+                options,
+            );
+            let resp = get_req.send().await?;
+            let status = resp.status();
+            if is_rate_limit_status(status) {
+                let url = resp.url().as_str().to_string();
+                let retry_after = retry_after_from_headers(resp.headers(), &url)?;
+                if attempt == MAX_PROBE_RATE_LIMIT_RETRIES {
+                    return Err(CoreError::RateLimited {
+                        url,
+                        retry_after,
+                        reason: format!(
+                            "HTTP {} on GET probe after {} retries",
+                            status.as_u16(),
+                            MAX_PROBE_RATE_LIMIT_RETRIES
+                        ),
+                    });
+                }
+                let delay = retry_after.unwrap_or_else(|| {
+                    exponential_backoff_with_jitter(attempt as u32, attempt as u64 + 17)
+                });
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                continue;
+            }
+            break resp;
+        }
+    };
     let status = resp.status();
     let final_url = resp.url().as_str().to_string();
     let headers = resp.headers().clone();
@@ -527,4 +669,25 @@ pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
         return None;
     }
     Some(capped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exponential_backoff_stays_within_20_percent_jitter_and_30s_cap() {
+        let expected_bases_ms = [1_000u64, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+        for (attempt, &base) in expected_bases_ms.iter().enumerate() {
+            let min = Duration::from_millis((base * 800) / 1_000);
+            let max = Duration::from_millis((base * 1_200) / 1_000);
+            for seed in 0..32u64 {
+                let d = exponential_backoff_with_jitter(attempt as u32, seed);
+                assert!(
+                    d >= min && d <= max,
+                    "attempt {attempt} seed {seed}: {d:?} outside [{min:?}, {max:?}]"
+                );
+            }
+        }
+    }
 }

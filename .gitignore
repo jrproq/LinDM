@@ -1,14 +1,11 @@
-# Rust
 target/
 **/*.rs.bk
 
-# Extension (TypeScript / Node)
 extension/node_modules/
 extension/dist/
 extension/dist-test/
 extension/*.tsbuildinfo
 
-# Packaging & release outputs
 packaging/out/
 release-assets/
 *.deb
@@ -17,7 +14,6 @@ release-assets/
 *.xpi
 *.crx
 
-# Local state, logs & secrets
 *.db
 *.db-shm
 *.db-wal
@@ -30,7 +26,6 @@ release-assets/
 .env
 .env.*
 
-# AI agents & local rules
 .antigravity/
 .agents/
 .agent/
@@ -45,10 +40,8 @@ anti-slop/
 .antislop-pixel/
 skills-lock.json
 
-# Reference binaries / installers
 NeatDM*
 
-# OS / Editor
 .DS_Store
 Thumbs.db
 *.swp
@@ -57,3 +50,4 @@ Thumbs.db
 *~
 .idea/
 .vscode/
+AUDIT-v0.2.0.md

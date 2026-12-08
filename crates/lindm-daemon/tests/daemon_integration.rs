@@ -1312,3 +1312,255 @@ fn atomic_auth_token_creation_converges_under_concurrency() -> anyhow::Result<()
 
     Ok(())
 }
+
+#[test]
+fn legacy_settings_json_defaults_max_concurrent_downloads_and_validates_bounds() -> anyhow::Result<()>
+{
+    let mut val = serde_json::to_value(Settings::default())?;
+    if let Some(general) = val.get_mut("general").and_then(|v| v.as_object_mut()) {
+        general.remove("max_concurrent_downloads");
+    }
+    let parsed: Settings = serde_json::from_value(val)?;
+    assert_eq!(parsed.general.max_concurrent_downloads, 3);
+
+    for (cap, expected_ok) in [(0u8, false), (1, true), (16, true), (17, false)] {
+        let mut s = Settings::default();
+        s.general.max_concurrent_downloads = cap;
+        assert_eq!(s.validate().is_ok(), expected_ok, "cap={cap}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_fifo_queue_enforces_cap_promotes_and_skips_failed_promotion() -> anyhow::Result<()>
+{
+    let payload = make_payload(256 * 1024);
+    let (mock_addr, _recorded, mock_stop) = start_mock_file_server(payload).await?;
+
+    let temp = TempDir::new()?;
+    let mut cfg = test_server_config(&temp, 32);
+    if let Some(settings) = cfg.initial_settings.as_mut() {
+        settings.general.max_concurrent_downloads = 2;
+        settings.general.max_connections = 1;
+    }
+    let daemon = start_server(cfg).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    let mut ws_req = format!("ws://{}/api/v1/events", daemon.addr).into_client_request()?;
+    ws_req.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", daemon.token))?,
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await?;
+
+    let post_dl = |url: String, name: &str| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = daemon.token.clone();
+        let filename = Some(name.to_string());
+        async move {
+            client
+                .post(format!("{base}/api/v1/downloads"))
+                .bearer_auth(&token)
+                .json(&CreateDownloadRequest { url, filename, ..Default::default() })
+                .send()
+                .await?
+                .json::<DownloadItem>()
+                .await
+        }
+    };
+
+    let good_url = format!("http://{mock_addr}/file.bin");
+    let d1 = post_dl(good_url.clone(), "q1.bin").await?;
+    let d2 = post_dl(good_url.clone(), "q2.bin").await?;
+    let d3 = post_dl(good_url.clone(), "q3.bin").await?;
+    let d4 = post_dl(good_url.clone(), "q4.bin").await?;
+    assert_eq!(d1.status, PersistedStatus::Downloading);
+    assert_eq!(d2.status, PersistedStatus::Downloading);
+    assert_eq!(d3.status, PersistedStatus::Queued);
+    assert_eq!(d4.status, PersistedStatus::Queued);
+    assert!(!temp.path().join("tmp").join(format!("{}.part", d3.id)).exists());
+
+    // Pause queued d3 so it leaves the queue; enqueue a dead URL ahead of re-queued d3.
+    let d3_paused: DownloadItem = client
+        .post(format!("{base}/api/v1/downloads/{}/pause", d3.id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(d3_paused.status, PersistedStatus::Paused);
+
+    let d_bad = post_dl(format!("http://{mock_addr}/missing.bin"), "bad.bin").await?;
+    assert_eq!(d_bad.status, PersistedStatus::Queued);
+
+    // Resuming paused d3 while at capacity re-queues it (and second resume is deduplicated).
+    for _ in 0..2 {
+        let resp: DownloadItem = client
+            .post(format!("{base}/api/v1/downloads/{}/resume", d3.id))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(resp.status, PersistedStatus::Queued);
+    }
+
+    // Lowering max_concurrent_downloads live must NOT pause already-running d1/d2.
+    let mut settings: Settings = client
+        .get(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    settings.general.max_concurrent_downloads = 1;
+    let put_lower = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+    assert_eq!(put_lower.status(), StatusCode::OK);
+    let listed: Vec<DownloadItem> = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        listed.iter().filter(|i| i.status == PersistedStatus::Downloading).count(),
+        2
+    );
+
+    // Cancel d1 (still at cap=1 because d2 is running), then raise cap=2 + unthrottle to promote FIFO.
+    let cancel_resp = client
+        .post(format!("{base}/api/v1/downloads/{}/cancel", d1.id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+    settings.general.max_concurrent_downloads = 2;
+    settings.general.bandwidth_limit_kbps = 0;
+    let put_raise = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&daemon.token)
+        .json(&settings)
+        .send()
+        .await?;
+    assert_eq!(put_raise.status(), StatusCode::OK);
+
+    // Wait for d2, d4, d3 to complete and d_bad to fail without stalling d3 behind it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let items: Vec<DownloadItem> = client
+            .get(format!("{base}/api/v1/downloads"))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let status_of = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.status);
+        if status_of(&d2.id) == Some(PersistedStatus::Completed)
+            && status_of(&d4.id) == Some(PersistedStatus::Completed)
+            && status_of(&d3.id) == Some(PersistedStatus::Completed)
+            && status_of(&d_bad.id) == Some(PersistedStatus::Failed)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for queue drain: {items:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Drain WS frames and verify queued + failed events were emitted.
+    let mut saw_queued = false;
+    let mut saw_failed = false;
+    while let Ok(Some(Ok(WsMessage::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(100), ws.next()).await
+    {
+        if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
+            if frame.download_id == d3.id && frame.status == "queued" {
+                saw_queued = true;
+            }
+            if frame.download_id == d_bad.id && frame.status == "failed" {
+                saw_failed = true;
+            }
+        }
+    }
+    assert!(saw_queued, "expected WS queued frame");
+    assert!(saw_failed, "expected WS failed frame for dead promoted URL");
+
+    daemon.shutdown().await?;
+    let _ = mock_stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_recovers_queued_rows_in_fifo_order_without_starting_paused() -> anyhow::Result<()>
+{
+    let payload = make_payload(64 * 1024);
+    let (mock_addr, _recorded, mock_stop) = start_mock_file_server(payload).await?;
+
+    let temp = TempDir::new()?;
+    let config_dir = temp.path().join("config");
+    std::fs::create_dir_all(&config_dir)?;
+    let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+
+    let mk = |id: &str, name: &str, status: PersistedStatus| PersistedDownload {
+        id: id.to_string(),
+        url: format!("http://{mock_addr}/file.bin"),
+        final_url: format!("http://{mock_addr}/file.bin"),
+        filename: name.to_string(),
+        dest_path: temp.path().join("downloads").join(name),
+        part_path: temp.path().join("tmp").join(format!("{id}.part")),
+        total_size: None,
+        accept_ranges: false,
+        etag: None,
+        last_modified: None,
+        category: None,
+        referer: None,
+        user_agent: None,
+        cookies: None,
+        status,
+        segments: Vec::new(),
+    };
+    store.save_download(&mk("dl-paused", "paused.bin", PersistedStatus::Paused))?;
+    store.save_download(&mk("dl-q1", "q1.bin", PersistedStatus::Queued))?;
+    store.save_download(&mk("dl-q2", "q2.bin", PersistedStatus::Queued))?;
+    drop(store);
+
+    let mut cfg = test_server_config(&temp, 0);
+    if let Some(settings) = cfg.initial_settings.as_mut() {
+        settings.general.max_concurrent_downloads = 1;
+    }
+    let daemon = start_server(cfg).await?;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", daemon.addr);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let items: Vec<DownloadItem> = client
+            .get(format!("{base}/api/v1/downloads"))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let status_of = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.status);
+        if status_of("dl-q1") == Some(PersistedStatus::Completed)
+            && status_of("dl-q2") == Some(PersistedStatus::Completed)
+        {
+            assert_eq!(status_of("dl-paused"), Some(PersistedStatus::Paused));
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for startup recovery: {items:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    daemon.shutdown().await?;
+    let _ = mock_stop.send(());
+    Ok(())
+}

@@ -770,4 +770,47 @@ describe("Pairing, context menu, and active downloads", () => {
     });
     assert.ok("ok" in paused && paused.ok);
   });
+
+  test("popup state includes queued downloads ahead of paused and behind downloading", async () => {
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const rt = createMockRuntime(storage, async (url, init) => {
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.1.1" });
+      }
+      if (url.endsWith("/api/v1/downloads") && init?.method === "GET") {
+        return jsonResponse([
+          { id: "p-1", url: "https://e.org/p", filename: "p.iso", status: "paused", downloaded_bytes: 10, total_bytes: 100, speed_bps: 0 },
+          { id: "q-1", url: "https://e.org/q", filename: "q.iso", status: "queued", downloaded_bytes: 0, total_bytes: null, speed_bps: 0 },
+          { id: "d-1", url: "https://e.org/d", filename: "d.iso", status: "downloading", downloaded_bytes: 20, total_bytes: 100, speed_bps: 5000 },
+          { id: "done-1", url: "https://e.org/c", filename: "c.iso", status: "completed", downloaded_bytes: 100, total_bytes: 100, speed_bps: 0 },
+        ]);
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+
+    await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "valid-token",
+      extensions: ["iso"],
+      minSizeBytes: 0,
+    });
+
+    const snapshot = (await handleExtensionMessage(rt.deps, {
+      kind: "get_popup_state",
+      tabId: 7,
+    })) as PopupStateSnapshot;
+    assert.deepEqual(
+      snapshot.downloads.map((d) => [d.id, d.status]),
+      [
+        ["d-1", "downloading"],
+        ["q-1", "queued"],
+        ["p-1", "paused"],
+      ]
+    );
+  });
 });

@@ -1584,3 +1584,533 @@ async fn live_lowering_bandwidth_limit_slows_active_download() {
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_url_retries_head_429_and_503_without_falling_back_to_get() {
+    use axum::http::header::RETRY_AFTER;
+
+    #[derive(Clone)]
+    struct ProbeRateLimitState {
+        head_calls: Arc<AtomicUsize>,
+        get_calls: Arc<AtomicUsize>,
+    }
+
+    async fn head_flaky(State(st): State<ProbeRateLimitState>) -> Response {
+        let call = st.head_calls.fetch_add(1, Ordering::SeqCst);
+        match call {
+            0 => {
+                let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+                resp
+            }
+            1 => {
+                let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+                resp
+            }
+            _ => {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from_static("4096"));
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                resp
+            }
+        }
+    }
+
+    async fn get_unexpected(State(st): State<ProbeRateLimitState>) -> Response {
+        st.get_calls.fetch_add(1, Ordering::SeqCst);
+        let mut resp = Response::new(Body::from(vec![0u8; 1]));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        resp.headers_mut()
+            .insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/4096"));
+        resp
+    }
+
+    let state = ProbeRateLimitState {
+        head_calls: Arc::new(AtomicUsize::new(0)),
+        get_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/probe.bin", get(get_unexpected).head(head_flaky))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let settings = Settings::default();
+    let client = build_http_client(&settings).unwrap();
+    let probe = probe_url(
+        &client,
+        &format!("http://{addr}/probe.bin"),
+        &settings,
+        &ProbeOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(probe.content_length, Some(4096));
+    assert!(probe.accept_ranges);
+    assert_eq!(
+        state.head_calls.load(Ordering::SeqCst),
+        3,
+        "HEAD probe should retry 429 and 503 up to success"
+    );
+    assert_eq!(
+        state.get_calls.load(Ordering::SeqCst),
+        0,
+        "HEAD 429/503 must NOT fall back to GET Range: bytes=0-0"
+    );
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
+    use axum::http::header::RETRY_AFTER;
+
+    struct InFlightGuard(Arc<AtomicUsize>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct RateLimitServerState {
+        payload: Bytes,
+        in_flight: Arc<AtomicUsize>,
+        rejected_429: Arc<AtomicUsize>,
+        post_convergence_429: Arc<AtomicUsize>,
+        accepted_206: Arc<AtomicUsize>,
+    }
+
+    async fn head_ok(State(st): State<RateLimitServerState>) -> Response {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_LENGTH,
+            &st.payload.len().to_string(),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static("\"aimd-v1\""));
+        resp
+    }
+
+    async fn get_rate_limited(
+        State(st): State<RateLimitServerState>,
+        req_headers: HeaderMap,
+    ) -> Response {
+        let current = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = InFlightGuard(st.in_flight.clone());
+
+        if current > 2 {
+            st.rejected_429.fetch_add(1, Ordering::SeqCst);
+            if st.accepted_206.load(Ordering::SeqCst) >= 4 {
+                st.post_convergence_429.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            return resp;
+        }
+
+        // Hold the slot briefly so concurrent requests overlap and trigger the >2 ceiling.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let total = st.payload.len();
+        let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some((start, end)) = parse_single_range(range_val, total) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
+
+        st.accepted_206.fetch_add(1, Ordering::SeqCst);
+
+        let slice = st.payload.slice(start..=end);
+        let slice_len = slice.len();
+        let mut resp = Response::new(Body::from(slice));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        insert_header(resp.headers_mut(), CONTENT_LENGTH, &slice_len.to_string());
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_RANGE,
+            &format!("bytes {start}-{end}/{total}"),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static("\"aimd-v1\""));
+        resp
+    }
+
+    // 4 MiB with max_connections = 8 => 8 segments of 512 KiB each.
+    let total_size = 4 * 1024 * 1024;
+    let payload = generate_deterministic_payload(total_size);
+    let expected_sha = sha256_bytes(&payload);
+
+    let state = RateLimitServerState {
+        payload,
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        rejected_429: Arc::new(AtomicUsize::new(0)),
+        post_convergence_429: Arc::new(AtomicUsize::new(0)),
+        accepted_206: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/limited.bin", get(get_rate_limited).head(head_ok))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 8, 0);
+    let db_path = temp.path().join("aimd.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let started = Instant::now();
+    let outcome = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/limited.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+
+    assert_eq!(completed.total_bytes, total_size as u64);
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+    assert!(
+        state.rejected_429.load(Ordering::SeqCst) > 0,
+        "expected server to trigger 429 rate-limiting on initial 8-connection burst"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "expected AIMD to respect Retry-After: 1 cooldown, completed too fast in {elapsed:?}"
+    );
+    assert_eq!(
+        state.post_convergence_429.load(Ordering::SeqCst),
+        0,
+        "after AIMD halves 8 -> 4 -> 2, remaining segments must not trigger 429s"
+    );
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aimd_pauses_promptly_mid_cooldown() {
+    use axum::http::header::RETRY_AFTER;
+
+    #[derive(Clone)]
+    struct CooldownState {
+        got_429: Arc<AtomicBool>,
+    }
+
+    async fn head_ok() -> Response {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("1048576"));
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp
+    }
+
+    async fn get_long_429(State(st): State<CooldownState>) -> Response {
+        st.got_429.store(true, Ordering::SeqCst);
+        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("30"));
+        resp
+    }
+
+    let state = CooldownState {
+        got_429: Arc::new(AtomicBool::new(false)),
+    };
+    let app = Router::new()
+        .route("/cooldown.bin", get(get_long_429).head(head_ok))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 2, 0);
+    let db_path = temp.path().join("cooldown_pause.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let (handle, join) = engine
+        .start_download(DownloadTaskSpec {
+            url: format!("http://{addr}/cooldown.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Wait for at least one 429 so workers are parked inside the 30s cooldown.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !state.got_429.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        state.got_429.load(Ordering::SeqCst),
+        "expected worker to hit 429 before pause"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let pause_started = Instant::now();
+    handle.pause();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), join)
+        .await
+        .expect("pause must cancel mid-cooldown without waiting 30s")
+        .unwrap()
+        .unwrap();
+    let pause_elapsed = pause_started.elapsed();
+
+    assert!(matches!(outcome, DownloadOutcome::Paused(_)));
+    assert!(
+        pause_elapsed < Duration::from_secs(1),
+        "expected prompt cancel mid-cooldown, took {pause_elapsed:?}"
+    );
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_stream_recovers_from_429_and_503_via_host_gate() {
+    use axum::http::header::RETRY_AFTER;
+
+    #[derive(Clone)]
+    struct SingleStreamRlState {
+        payload: Bytes,
+        get_calls: Arc<AtomicUsize>,
+    }
+
+    async fn head_no_range(State(st): State<SingleStreamRlState>) -> Response {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_LENGTH,
+            &st.payload.len().to_string(),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+        resp
+    }
+
+    async fn get_flaky_single(State(st): State<SingleStreamRlState>) -> Response {
+        let call = st.get_calls.fetch_add(1, Ordering::SeqCst);
+        match call {
+            0 => {
+                let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+                resp
+            }
+            1 => {
+                let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+                resp
+            }
+            _ => {
+                let mut resp = Response::new(Body::from(st.payload.clone()));
+                *resp.status_mut() = StatusCode::OK;
+                insert_header(
+                    resp.headers_mut(),
+                    CONTENT_LENGTH,
+                    &st.payload.len().to_string(),
+                );
+                resp
+            }
+        }
+    }
+
+    let payload = generate_deterministic_payload(300 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let state = SingleStreamRlState {
+        payload,
+        get_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/single.bin", get(get_flaky_single).head(head_no_range))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 4, 0);
+    let db_path = temp.path().join("single_rl.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let outcome = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/single.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert!(!completed.segmented);
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+    assert_eq!(state.get_calls.load(Ordering::SeqCst), 3);
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
+    use axum::http::header::RETRY_AFTER;
+
+    #[derive(Clone)]
+    struct ProbeExhaustState {
+        head_calls: Arc<AtomicUsize>,
+        get_calls: Arc<AtomicUsize>,
+    }
+
+    async fn head_too_long(State(st): State<ProbeExhaustState>) -> Response {
+        st.head_calls.fetch_add(1, Ordering::SeqCst);
+        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("301"));
+        resp
+    }
+
+    async fn head_always_429(State(st): State<ProbeExhaustState>) -> Response {
+        st.head_calls.fetch_add(1, Ordering::SeqCst);
+        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        resp
+    }
+
+    async fn get_never(State(st): State<ProbeExhaustState>) -> Response {
+        st.get_calls.fetch_add(1, Ordering::SeqCst);
+        StatusCode::OK.into_response()
+    }
+
+    let state_long = ProbeExhaustState {
+        head_calls: Arc::new(AtomicUsize::new(0)),
+        get_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let state_exhaust = ProbeExhaustState {
+        head_calls: Arc::new(AtomicUsize::new(0)),
+        get_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route(
+            "/too-long.bin",
+            get(get_never).head(head_too_long).with_state(state_long.clone()),
+        )
+        .route(
+            "/always-429.bin",
+            get(get_never)
+                .head(head_always_429)
+                .with_state(state_exhaust.clone()),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let settings = Settings::default();
+    let client = build_http_client(&settings).unwrap();
+
+    // 1. Retry-After: 301 (> 300s) fails fast with CoreError::RateLimited without sleeping or GET fallback.
+    let started = Instant::now();
+    let err_long = probe_url(
+        &client,
+        &format!("http://{addr}/too-long.bin"),
+        &settings,
+        &ProbeOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "Retry-After > 300s must fail fast"
+    );
+    assert!(
+        matches!(
+            err_long,
+            CoreError::RateLimited {
+                retry_after: Some(d),
+                ..
+            } if d == Duration::from_secs(301)
+        ),
+        "expected CoreError::RateLimited with 301s retry_after, got {err_long:?}"
+    );
+    assert_eq!(state_long.head_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state_long.get_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Persistent HEAD 429 retries 3 times (4 total HEADs) and fails with RateLimited without GET fallback.
+    let err_exhaust = probe_url(
+        &client,
+        &format!("http://{addr}/always-429.bin"),
+        &settings,
+        &ProbeOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_exhaust, CoreError::RateLimited { .. }),
+        "expected CoreError::RateLimited after exhausting retries, got {err_exhaust:?}"
+    );
+    assert_eq!(state_exhaust.head_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(state_exhaust.get_calls.load(Ordering::SeqCst), 0);
+
+    let _ = stop_tx.send(());
+}

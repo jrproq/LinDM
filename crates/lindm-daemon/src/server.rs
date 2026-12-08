@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -54,6 +54,8 @@ const MAX_PENDING_PAIRINGS: usize = 32;
 const MAX_PENDING_PAIRINGS_PER_ORIGIN: usize = 2;
 const MAX_CLIENT_NAME_CHARS: usize = 64;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const EWMA_TAU_SECS: f64 = 2.0;
+const EWMA_MIN_DT_SECS: f64 = 0.05;
 
 /// Configuration for starting the `lindm-daemon` HTTP + WebSocket server.
 #[derive(Debug, Clone)]
@@ -121,8 +123,10 @@ struct ActiveDownload {
     handle: DownloadHandle,
     done_rx: watch::Receiver<bool>,
     started_at: Instant,
+    initial_bytes: u64,
     last_bytes: u64,
     last_sample: Instant,
+    ewma_speed_bps: Option<f64>,
     last_speed_bps: u64,
 }
 
@@ -143,24 +147,25 @@ struct DaemonInner {
     engine: DownloadEngine,
     settings: Settings,
     active: HashMap<String, ActiveDownload>,
-    resuming: HashSet<String>,
+    starting: HashSet<String>,
+    queue: VecDeque<String>,
     // shortcut: arbitrary extra headers live in memory; category/referer/user_agent/cookies persist in SQLite
     extra_headers: HashMap<String, BTreeMap<String, String>>,
     pairings: HashMap<String, PairingRequest>,
 }
 
-struct ResumeGuard {
+struct StartGuard {
     inner: Arc<Mutex<DaemonInner>>,
     id: String,
 }
 
-impl Drop for ResumeGuard {
+impl Drop for StartGuard {
     fn drop(&mut self) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.resuming.remove(&self.id);
+        guard.starting.remove(&self.id);
     }
 }
 
@@ -174,6 +179,36 @@ struct AppState {
     store: CheckpointStore,
     inner: Arc<Mutex<DaemonInner>>,
     events_tx: broadcast::Sender<WsEvent>,
+}
+
+impl AppState {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, DaemonInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl DaemonInner {
+    fn override_spec_for(&self, id: &str) -> Option<DownloadTaskSpec> {
+        self.extra_headers.get(id).map(|headers| DownloadTaskSpec {
+            headers: headers.clone(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn load_item_response(
+    state: &AppState,
+    id: &str,
+    status: StatusCode,
+    live: Option<DownloadProgress>,
+) -> Response {
+    let store = state.store.clone();
+    let id_owned = id.to_string();
+    match tokio::task::spawn_blocking(move || store.load_download(&id_owned)).await {
+        Ok(Ok(rec)) => (status, Json(build_download_item(state, rec, live))).into_response(),
+        Ok(Err(err)) => core_error_response(err),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 /// Starts the `lindm-daemon` HTTP + WebSocket server bound exclusively to `127.0.0.1:<port>`.
@@ -210,6 +245,9 @@ pub async fn start_server_with_pairing_ttl(
     store
         .reset_stale_downloading()
         .context("failed to reset stale downloading rows on startup")?;
+    let queued_ids = store
+        .list_queued_ids()
+        .context("failed to recover queued downloads on startup")?;
     let engine = DownloadEngine::with_store(settings.clone(), store.clone())
         .context("failed to initialize download engine")?;
 
@@ -227,7 +265,8 @@ pub async fn start_server_with_pairing_ttl(
             engine,
             settings,
             active: HashMap::new(),
-            resuming: HashSet::new(),
+            starting: HashSet::new(),
+            queue: VecDeque::from(queued_ids),
             extra_headers: HashMap::new(),
             pairings: HashMap::new(),
         })),
@@ -242,6 +281,8 @@ pub async fn start_server_with_pairing_ttl(
     let local_addr = listener
         .local_addr()
         .context("failed to determine bound socket address")?;
+
+    promote_queued(&state);
 
     let router = build_router(state.clone());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -350,18 +391,24 @@ async fn create_download(
         return api_error(StatusCode::BAD_REQUEST, err.to_string());
     }
 
-    let engine = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.engine.clone()
+    let download_id = match random_hex_16() {
+        Ok(hex) => format!("dl-{hex}"),
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let (engine, start_guard) = {
+        let mut guard = state.lock_inner();
+        let cap = usize::from(guard.settings.general.max_concurrent_downloads);
+        let start_guard = (guard.active.len() + guard.starting.len() < cap).then(|| {
+            guard.starting.insert(download_id.clone());
+            StartGuard { inner: state.inner.clone(), id: download_id.clone() }
+        });
+        (guard.engine.clone(), start_guard)
     };
 
     let extra_headers = req.headers.clone();
-
     let spec = DownloadTaskSpec {
-        id: None,
+        id: Some(download_id.clone()),
         url: req.url,
         filename: req.filename,
         user_agent: req.user_agent,
@@ -372,36 +419,41 @@ async fn create_download(
         bandwidth_limit_kbps: None,
     };
 
-    let (handle, join_handle) = match engine.start_download(spec).await {
-        Ok(pair) => pair,
-        Err(err) => return core_error_response(err),
+    let Some(start_guard) = start_guard else {
+        let record = match engine.enqueue_record(spec).await {
+            Ok(rec) => rec,
+            Err(err) => return core_error_response(err),
+        };
+        {
+            let mut guard = state.lock_inner();
+            if !extra_headers.is_empty() {
+                guard.extra_headers.insert(record.id.clone(), extra_headers);
+            }
+            if !guard.queue.iter().any(|q| q == &record.id) {
+                guard.queue.push_back(record.id.clone());
+            }
+        }
+        emit_status_frame(&state, &record, PersistedStatus::Queued);
+        promote_queued(&state);
+        return (StatusCode::CREATED, Json(build_download_item(&state, record, None))).into_response();
     };
 
-    let download_id = handle.download_id().to_string();
+    let (handle, join_handle) = match engine.start_download(spec).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            drop(start_guard);
+            promote_queued(&state);
+            return core_error_response(err);
+        }
+    };
+
     if !extra_headers.is_empty() {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.extra_headers.insert(download_id.clone(), extra_headers);
+        state.lock_inner().extra_headers.insert(download_id.clone(), extra_headers);
     }
 
     register_active_download(&state, handle.clone(), join_handle);
-
-    let store = state.store.clone();
-    let id_for_load = download_id.clone();
-    let record_res = tokio::task::spawn_blocking(move || store.load_download(&id_for_load)).await;
-    match record_res {
-        Ok(Ok(record)) => {
-            let item = build_download_item(&state, record, Some(handle.progress()));
-            (StatusCode::CREATED, Json(item)).into_response()
-        }
-        Ok(Err(err)) => core_error_response(err),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load created download: {err}"),
-        ),
-    }
+    drop(start_guard);
+    load_item_response(&state, &download_id, StatusCode::CREATED, Some(handle.progress())).await
 }
 
 async fn list_downloads(State(state): State<AppState>) -> Response {
@@ -441,17 +493,15 @@ async fn pause_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let active_pair = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .active
-            .get(&id)
-            .map(|a| (a.handle.clone(), a.done_rx.clone()))
+    let (active_pair, was_queued) = {
+        let mut guard = state.lock_inner();
+        let active = guard.active.get(&id).map(|a| (a.handle.clone(), a.done_rx.clone()));
+        let before = guard.queue.len();
+        guard.queue.retain(|q| q != &id);
+        (active, guard.queue.len() < before)
     };
 
+    let was_active = active_pair.is_some();
     if let Some((handle, mut done_rx)) = active_pair {
         handle.pause();
         let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
@@ -459,8 +509,22 @@ async fn pause_download(
 
     let store = state.store.clone();
     let id_for_load = id.clone();
-    match tokio::task::spawn_blocking(move || store.load_download(&id_for_load)).await {
-        Ok(Ok(record)) => {
+    match tokio::task::spawn_blocking(move || -> Result<(PersistedDownload, bool), CoreError> {
+        let mut record = store.load_download(&id_for_load)?;
+        let queued_to_paused =
+            !was_active && (was_queued || record.status == PersistedStatus::Queued);
+        if queued_to_paused {
+            store.save_segments_and_status(&id_for_load, PersistedStatus::Paused, &[])?;
+            record.status = PersistedStatus::Paused;
+        }
+        Ok((record, queued_to_paused))
+    })
+    .await
+    {
+        Ok(Ok((record, queued_to_paused))) => {
+            if queued_to_paused {
+                emit_status_frame(&state, &record, PersistedStatus::Paused);
+            }
             let item = build_download_item(&state, record, None);
             (StatusCode::OK, Json(item)).into_response()
         }
@@ -476,65 +540,82 @@ async fn resume_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let (already_active, engine, override_spec, _resume_guard) = {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (already_live, already_queued, start_bundle) = {
+        let mut guard = state.lock_inner();
         if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
-            (Some(live), guard.engine.clone(), None, None)
+            (Some(live), false, None)
+        } else if guard.starting.contains(&id) {
+            return api_error(StatusCode::CONFLICT, "download is already resuming");
+        } else if guard.queue.iter().any(|q| q == &id) {
+            (None, true, None)
+        } else if guard.active.len() + guard.starting.len()
+            < usize::from(guard.settings.general.max_concurrent_downloads)
+        {
+            guard.starting.insert(id.clone());
+            let spec = guard.override_spec_for(&id);
+            (
+                None,
+                false,
+                Some((
+                    guard.engine.clone(),
+                    spec,
+                    StartGuard { inner: state.inner.clone(), id: id.clone() },
+                )),
+            )
         } else {
-            if !guard.resuming.insert(id.clone()) {
-                return api_error(StatusCode::CONFLICT, "download is already resuming");
-            }
-            let resume_guard = ResumeGuard {
-                inner: state.inner.clone(),
-                id: id.clone(),
-            };
-            let spec = guard.extra_headers.get(&id).map(|headers| DownloadTaskSpec {
-                headers: headers.clone(),
-                ..Default::default()
-            });
-            (None, guard.engine.clone(), spec, Some(resume_guard))
+            (None, false, None)
         }
     };
 
-    if let Some(progress) = already_active {
-        let store = state.store.clone();
-        let id_for_load = id.clone();
-        return match tokio::task::spawn_blocking(move || store.load_download(&id_for_load)).await {
-            Ok(Ok(record)) => {
-                let item = build_download_item(&state, record, Some(progress));
-                (StatusCode::OK, Json(item)).into_response()
-            }
-            Ok(Err(err)) => core_error_response(err),
-            Err(err) => api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to load active download: {err}"),
-            ),
-        };
+    if already_live.is_some() || already_queued {
+        return load_item_response(&state, &id, StatusCode::OK, already_live).await;
     }
 
-    let (handle, join_handle) = match engine.resume_download(&id, override_spec).await {
+    let Some((engine, override_spec, start_guard)) = start_bundle else {
+        let store = state.store.clone();
+        let id_q = id.clone();
+        let record = match tokio::task::spawn_blocking(move || {
+            let mut rec = store.load_download(&id_q)?;
+            if rec.status != PersistedStatus::Completed {
+                store.save_segments_and_status(&id_q, PersistedStatus::Queued, &[])?;
+                rec.status = PersistedStatus::Queued;
+            }
+            Ok::<PersistedDownload, CoreError>(rec)
+        })
+        .await
+        {
+            Ok(Ok(rec)) => rec,
+            Ok(Err(err)) => return core_error_response(err),
+            Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+        if record.status != PersistedStatus::Completed {
+            {
+                let mut guard = state.lock_inner();
+                if !guard.active.contains_key(&id)
+                    && !guard.starting.contains(&id)
+                    && !guard.queue.iter().any(|q| q == &id)
+                {
+                    guard.queue.push_back(id.clone());
+                }
+            }
+            emit_status_frame(&state, &record, PersistedStatus::Queued);
+            promote_queued(&state);
+        }
+        return (StatusCode::OK, Json(build_download_item(&state, record, None))).into_response();
+    };
+
+    let (handle, join_handle) = match engine.start_persisted(&id, override_spec).await {
         Ok(pair) => pair,
-        Err(err) => return core_error_response(err),
+        Err(err) => {
+            drop(start_guard);
+            promote_queued(&state);
+            return core_error_response(err);
+        }
     };
 
     register_active_download(&state, handle.clone(), join_handle);
-
-    let store = state.store.clone();
-    let id_for_load = id.clone();
-    match tokio::task::spawn_blocking(move || store.load_download(&id_for_load)).await {
-        Ok(Ok(record)) => {
-            let item = build_download_item(&state, record, Some(handle.progress()));
-            (StatusCode::OK, Json(item)).into_response()
-        }
-        Ok(Err(err)) => core_error_response(err),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load resumed download: {err}"),
-        ),
-    }
+    drop(start_guard);
+    load_item_response(&state, &id, StatusCode::OK, Some(handle.progress())).await
 }
 
 async fn cancel_download(
@@ -542,14 +623,9 @@ async fn cancel_download(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let active_pair = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .active
-            .get(&id)
-            .map(|a| (a.handle.clone(), a.done_rx.clone()))
+        let mut guard = state.lock_inner();
+        guard.queue.retain(|q| q != &id);
+        guard.active.get(&id).map(|a| (a.handle.clone(), a.done_rx.clone()))
     };
 
     if let Some((handle, mut done_rx)) = active_pair {
@@ -578,24 +654,14 @@ async fn cancel_download(
     };
 
     {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
         guard.active.remove(&id);
+        guard.queue.retain(|q| q != &id);
         guard.extra_headers.remove(&id);
     }
 
-    let downloaded = sum_segment_bytes(&record.segments);
-    let _ = state.events_tx.send(WsEvent::Progress(ProgressFrame {
-        download_id: id.clone(),
-        status: "cancelled".to_string(),
-        downloaded_bytes: downloaded,
-        total_bytes: record.total_size,
-        total_speed_bps: 0,
-        eta_seconds: None,
-        segments: record.segments,
-    }));
+    promote_queued(&state);
+    emit_record_frame(&state, &record, "cancelled");
 
     (
         StatusCode::OK,
@@ -700,6 +766,8 @@ async fn update_settings(
         guard.settings = new_settings.clone();
     }
 
+    promote_queued(&state);
+
     (StatusCode::OK, Json(new_settings)).into_response()
 }
 
@@ -781,16 +849,20 @@ fn with_extension_cors(mut resp: Response, origin: &str) -> Response {
     resp
 }
 
-fn generate_pairing_id_and_code() -> anyhow::Result<(String, String)> {
+fn random_hex_16() -> anyhow::Result<String> {
     let mut id_bytes = [0u8; 16];
     getrandom::getrandom(&mut id_bytes)
-        .map_err(|err| anyhow::anyhow!("failed to generate pairing request id: {err}"))?;
-    let mut request_id = String::with_capacity(32);
+        .map_err(|err| anyhow::anyhow!("failed to generate random id: {err}"))?;
+    let mut out = String::with_capacity(32);
     for b in id_bytes {
         use std::fmt::Write as _;
-        let _ = write!(&mut request_id, "{b:02x}");
+        let _ = write!(&mut out, "{b:02x}");
     }
+    Ok(out)
+}
 
+fn generate_pairing_id_and_code() -> anyhow::Result<(String, String)> {
+    let request_id = random_hex_16()?;
     let mut code_bytes = [0u8; 4];
     getrandom::getrandom(&mut code_bytes)
         .map_err(|err| anyhow::anyhow!("failed to generate pairing code: {err}"))?;
@@ -1006,6 +1078,71 @@ fn resolve_pairing(
         .into_response()
 }
 
+fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str) {
+    let _ = state.events_tx.send(WsEvent::Progress(ProgressFrame {
+        download_id: record.id.clone(),
+        status: status.to_string(),
+        downloaded_bytes: sum_segment_bytes(&record.segments),
+        total_bytes: record.total_size,
+        total_speed_bps: 0,
+        eta_seconds: None,
+        segments: record.segments.clone(),
+    }));
+}
+
+fn emit_status_frame(state: &AppState, record: &PersistedDownload, status: PersistedStatus) {
+    emit_record_frame(state, record, status_to_str(status));
+}
+
+fn promote_queued(state: &AppState) {
+    let to_start: Vec<(String, DownloadEngine, Option<DownloadTaskSpec>, StartGuard)> = {
+        let mut guard = state.lock_inner();
+        let cap = usize::from(guard.settings.general.max_concurrent_downloads);
+        let mut batch = Vec::new();
+        while guard.active.len() + guard.starting.len() < cap {
+            let Some(next_id) = guard.queue.pop_front() else { break };
+            if guard.active.contains_key(&next_id) || !guard.starting.insert(next_id.clone()) {
+                continue;
+            }
+            let spec = guard.override_spec_for(&next_id);
+            batch.push((
+                next_id.clone(),
+                guard.engine.clone(),
+                spec,
+                StartGuard { inner: state.inner.clone(), id: next_id },
+            ));
+        }
+        batch
+    };
+
+    for (id, engine, override_spec, start_guard) in to_start {
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            match engine.start_persisted(&id, override_spec).await {
+                Ok((handle, join_handle)) => {
+                    register_active_download(&state_clone, handle, join_handle);
+                    drop(start_guard);
+                }
+                Err(_) => {
+                    let store = state_clone.store.clone();
+                    let id_fail = id.clone();
+                    let failed = tokio::task::spawn_blocking(move || {
+                        let rec = store.load_download(&id_fail)?;
+                        store.save_segments_and_status(&id_fail, PersistedStatus::Failed, &[])?;
+                        Ok::<PersistedDownload, CoreError>(rec)
+                    })
+                    .await;
+                    if let Ok(Ok(rec)) = failed {
+                        emit_status_frame(&state_clone, &rec, PersistedStatus::Failed);
+                    }
+                    drop(start_guard);
+                    promote_queued(&state_clone);
+                }
+            }
+        });
+    }
+}
+
 fn register_active_download(
     state: &AppState,
     handle: DownloadHandle,
@@ -1017,18 +1154,18 @@ fn register_active_download(
     let (done_tx, done_rx) = watch::channel(false);
 
     {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
+        guard.starting.remove(&id);
         guard.active.insert(
             id.clone(),
             ActiveDownload {
                 handle: handle.clone(),
                 done_rx,
                 started_at: now,
+                initial_bytes: initial.downloaded_bytes,
                 last_bytes: initial.downloaded_bytes,
                 last_sample: now,
+                ewma_speed_bps: None,
                 last_speed_bps: 0,
             },
         );
@@ -1056,15 +1193,12 @@ fn register_active_download(
         };
 
         let total_speed_bps = match removed {
-            Some(entry) if entry.last_speed_bps > 0 => entry.last_speed_bps,
-            Some(entry) => {
-                let elapsed = entry.started_at.elapsed().as_secs_f64();
-                if elapsed > 0.0 && progress.downloaded_bytes > 0 {
-                    (progress.downloaded_bytes as f64 / elapsed).round() as u64
-                } else {
-                    0
-                }
-            }
+            Some(entry) => completion_speed_bps(
+                entry.last_speed_bps,
+                progress.downloaded_bytes,
+                entry.initial_bytes,
+                entry.started_at.elapsed().as_secs_f64(),
+            ),
             None => 0,
         };
 
@@ -1084,8 +1218,52 @@ fn register_active_download(
             segments: progress.segments,
         }));
 
+        promote_queued(&watcher_state);
         let _ = done_tx.send(true);
     });
+}
+
+fn update_ewma_speed(prev: Option<f64>, delta_bytes: u64, dt_secs: f64) -> (Option<f64>, u64) {
+    let prev_bps = prev.map_or(0, |v| if v < 1.0 { 0 } else { v.round() as u64 });
+    if !dt_secs.is_finite() || dt_secs < EWMA_MIN_DT_SECS {
+        return (prev, prev_bps);
+    }
+    let inst_bps = delta_bytes as f64 / dt_secs;
+    if !inst_bps.is_finite() {
+        return (prev, prev_bps);
+    }
+    let next = match prev {
+        None if delta_bytes == 0 => return (None, 0),
+        None => inst_bps,
+        Some(prev_ewma) => {
+            let alpha = 1.0 - (-dt_secs / EWMA_TAU_SECS).exp();
+            alpha * inst_bps + (1.0 - alpha) * prev_ewma
+        }
+    };
+    if !next.is_finite() || next < 1.0 {
+        (Some(0.0), 0)
+    } else {
+        (Some(next), next.round() as u64)
+    }
+}
+
+fn completion_speed_bps(
+    last_speed_bps: u64,
+    downloaded_bytes: u64,
+    initial_bytes: u64,
+    elapsed_secs: f64,
+) -> u64 {
+    if last_speed_bps > 0 {
+        return last_speed_bps;
+    }
+    let session_bytes = downloaded_bytes.saturating_sub(initial_bytes);
+    if elapsed_secs.is_finite() && elapsed_secs > 0.0 && session_bytes > 0 {
+        let speed = session_bytes as f64 / elapsed_secs;
+        if speed.is_finite() && speed >= 1.0 {
+            return speed.round() as u64;
+        }
+    }
+    0
 }
 
 fn emit_progress_tick(state: &AppState) {
@@ -1109,16 +1287,15 @@ fn emit_progress_tick(state: &AppState) {
         for (id, entry) in guard.active.iter_mut() {
             let progress = entry.handle.progress();
             let elapsed = now.duration_since(entry.last_sample).as_secs_f64();
-            let delta = progress.downloaded_bytes.saturating_sub(entry.last_bytes);
-            let speed_bps = if elapsed > 0.0 {
-                (delta as f64 / elapsed).round() as u64
-            } else {
-                entry.last_speed_bps
-            };
-
-            entry.last_bytes = progress.downloaded_bytes;
-            entry.last_sample = now;
-            entry.last_speed_bps = speed_bps;
+            if elapsed >= EWMA_MIN_DT_SECS {
+                let delta = progress.downloaded_bytes.saturating_sub(entry.last_bytes);
+                let (ewma, speed_bps) = update_ewma_speed(entry.ewma_speed_bps, delta, elapsed);
+                entry.ewma_speed_bps = ewma;
+                entry.last_speed_bps = speed_bps;
+                entry.last_bytes = progress.downloaded_bytes;
+                entry.last_sample = now;
+            }
+            let speed_bps = entry.last_speed_bps;
 
             if has_subscribers {
                 let eta_seconds =
@@ -1156,10 +1333,9 @@ fn compute_eta(downloaded: u64, total: Option<u64>, speed_bps: u64) -> Option<u6
 
 async fn pause_all_active(state: &AppState) {
     let receivers: Vec<watch::Receiver<bool>> = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
+        // Stop in-memory promotions during shutdown while leaving persisted `queued` rows intact.
+        guard.queue.clear();
         guard
             .active
             .values()
@@ -1270,6 +1446,7 @@ fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
 
 fn status_to_str(status: PersistedStatus) -> &'static str {
     match status {
+        PersistedStatus::Queued => "queued",
         PersistedStatus::Downloading => "downloading",
         PersistedStatus::Paused => "paused",
         PersistedStatus::Completed => "completed",
@@ -1311,10 +1488,47 @@ fn core_error_response(err: CoreError) -> Response {
         CoreError::InvalidUrl(_) | CoreError::InvalidConfig { .. } => StatusCode::BAD_REQUEST,
         CoreError::DownloadNotFound(_) => StatusCode::NOT_FOUND,
         CoreError::ValidatorMismatch { .. } | CoreError::InvalidState(_) => StatusCode::CONFLICT,
+        CoreError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         CoreError::Http(_) | CoreError::HttpStatus { .. } => StatusCode::BAD_GATEWAY,
         CoreError::Io(_) | CoreError::Database(_) | CoreError::WorkerJoin(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
     };
     api_error(status, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ewma_speed_smooths_bursts_decays_to_zero_and_fixes_resume_fallback() {
+        // Sub-50ms ticks are skipped; leading zero ticks preserve warm-start on first positive delta.
+        assert_eq!(update_ewma_speed(None, 0, 0.25), (None, 0));
+        assert_eq!(update_ewma_speed(None, 500, 0.01), (None, 0));
+        let (mut ewma, bps) = update_ewma_speed(None, 262_144, 0.25);
+        assert_eq!(bps, 1_048_576);
+        assert_eq!(update_ewma_speed(ewma, 999_999, 0.04).1, bps);
+
+        // Alternating 256 KiB bursts and 0-byte ticks stay smooth and never drop to 0.
+        for &(delta, dt) in &[(0u64, 0.25), (262_144, 0.25), (0, 0.25), (262_144, 0.25)] {
+            let (next, speed) = update_ewma_speed(ewma, delta, dt);
+            ewma = next;
+            assert!(speed > 500_000, "burst/zero tick should stay smooth, got {speed}");
+        }
+
+        // Sustained stall decays exponentially and clamps < 1 B/s to 0 with ETA = None.
+        let mut stalled = Some(100.0);
+        for _ in 0..40 {
+            stalled = update_ewma_speed(stalled, 0, 0.25).0;
+        }
+        let (clamped, speed) = update_ewma_speed(stalled, 0, 0.25);
+        assert_eq!((clamped, speed), (Some(0.0), 0));
+        assert_eq!(compute_eta(500, Some(1000), speed), None);
+
+        // Completion fallback subtracts initial_bytes so resumed downloads don't count prior bytes.
+        assert_eq!(completion_speed_bps(0, 10_100_000, 10_000_000, 0.1), 1_000_000);
+        assert_eq!(completion_speed_bps(0, 10_000_000, 10_000_000, 0.1), 0);
+        assert_eq!(completion_speed_bps(42_000, 10_100_000, 10_000_000, 0.1), 42_000);
+    }
 }

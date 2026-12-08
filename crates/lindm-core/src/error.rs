@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Structured errors produced by `lindm-core`.
@@ -14,6 +16,13 @@ pub enum CoreError {
 
     #[error("unexpected HTTP status {status} for {url}")]
     HttpStatus { url: String, status: u16 },
+
+    #[error("rate limited for {url}: {reason}")]
+    RateLimited {
+        url: String,
+        retry_after: Option<Duration>,
+        reason: String,
+    },
 
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),

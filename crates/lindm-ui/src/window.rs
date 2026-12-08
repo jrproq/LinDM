@@ -968,7 +968,7 @@ impl UiController {
             .and_then(|id| self.model.borrow().get(id).map(|v| v.item.status));
 
         match status {
-            Some(PersistedStatus::Downloading) => {
+            Some(PersistedStatus::Downloading | PersistedStatus::Queued) => {
                 self.pause_btn.set_sensitive(true);
                 self.resume_btn.set_sensitive(false);
                 self.delete_btn.set_sensitive(true);

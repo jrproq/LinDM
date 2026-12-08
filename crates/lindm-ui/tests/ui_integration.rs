@@ -112,6 +112,35 @@ fn table_model_tracks_segments_completion_and_cancel() {
     assert_eq!(completed.map(|c| c.id).as_deref(), Some("dl-2"));
     assert_eq!(model.active_count(), 0);
 
+    // Queued status label and progress transitions (queued -> downloading).
+    model.upsert_item(DownloadItem {
+        id: "q-1".to_string(),
+        url: "https://example.com/queued.bin".to_string(),
+        filename: "queued.bin".to_string(),
+        dest_path: PathBuf::from("/tmp/queued.bin"),
+        category: None,
+        status: PersistedStatus::Queued,
+        downloaded_bytes: 0,
+        total_bytes: None,
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+    });
+    if let Some(q) = model.get("q-1") {
+        assert_eq!(format_status_label(q), "Queued");
+        assert_eq!(q.active_connections(), 0);
+    }
+    let _ = model.apply_progress(&ProgressFrame {
+        download_id: "q-1".to_string(),
+        status: "queued".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        total_speed_bps: 999,
+        eta_seconds: Some(10),
+        segments: vec![],
+    });
+    assert_eq!(model.get("q-1").map(|v| (v.item.status, v.speed_bps, v.eta_seconds)), Some((PersistedStatus::Queued, 0, None)));
+
     // Cancelled frame removes the row from the table model.
     let (_, _) = model.apply_progress(&ProgressFrame {
         download_id: "done-1".to_string(),
@@ -123,7 +152,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
     });
     assert!(model.get("done-1").is_none());
-    assert_eq!(model.len(), 1);
+    assert_eq!(model.len(), 2);
 }
 
 #[test]
@@ -167,6 +196,7 @@ async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::
     // Exercise all 3 settings sections: General, Proxy/Socks, Passwords.
     let mut settings: Settings = client.get_settings().await?;
     settings.general.max_connections = 12;
+    settings.general.max_concurrent_downloads = 5;
     settings.general.spawn_mode = SpawnMode::OneByOne;
     settings.general.bandwidth_limit_kbps = 2048;
     settings.general.show_completion_dialog = false;
@@ -186,6 +216,7 @@ async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::
 
     let reloaded = client.get_settings().await?;
     assert_eq!(reloaded.general.max_connections, 12);
+    assert_eq!(reloaded.general.max_concurrent_downloads, 5);
     assert_eq!(reloaded.general.spawn_mode, SpawnMode::OneByOne);
     assert_eq!(reloaded.proxy.mode, ProxyMode::Socks5);
     assert_eq!(reloaded.proxy.port, 1080);

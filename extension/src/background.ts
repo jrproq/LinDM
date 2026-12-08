@@ -413,13 +413,12 @@ export async function resumePendingPairingIfPresent(
 }
 
 function selectActiveDownloads(items: readonly DownloadItemResponse[]): DownloadItemResponse[] {
-  const active = items.filter((item) => item.status === "downloading" || item.status === "paused");
-  active.sort((a, b) => {
-    if (a.status === b.status) {
-      return 0;
-    }
-    return a.status === "downloading" ? -1 : 1;
-  });
+  const rank = (status: string): number =>
+    status === "downloading" ? 0 : status === "queued" ? 1 : 2;
+  const active = items.filter(
+    (item) => item.status === "downloading" || item.status === "queued" || item.status === "paused"
+  );
+  active.sort((a, b) => rank(a.status) - rank(b.status));
   return active.slice(0, MAX_POPUP_DOWNLOADS);
 }
 

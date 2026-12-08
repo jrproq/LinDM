@@ -14,6 +14,19 @@ pub const MIN_CONNECTIONS: u8 = 1;
 /// Maximum allowed connections per download.
 pub const MAX_CONNECTIONS: u8 = 32;
 
+/// Default maximum concurrent active downloads.
+pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: u8 = 3;
+
+/// Minimum allowed concurrent active downloads.
+pub const MIN_CONCURRENT_DOWNLOADS: u8 = 1;
+
+/// Maximum allowed concurrent active downloads.
+pub const MAX_CONCURRENT_DOWNLOADS: u8 = 16;
+
+const fn default_max_concurrent_downloads() -> u8 {
+    DEFAULT_MAX_CONCURRENT_DOWNLOADS
+}
+
 /// Default HTTP User-Agent used by `lindm`.
 pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
 
@@ -43,6 +56,8 @@ pub enum SpawnMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralSettings {
     pub max_connections: u8,
+    #[serde(default = "default_max_concurrent_downloads")]
+    pub max_concurrent_downloads: u8,
     pub spawn_mode: SpawnMode,
     /// Per-download bandwidth limit in KB/s (`0` = unlimited).
     pub bandwidth_limit_kbps: u64,
@@ -60,6 +75,7 @@ impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_DOWNLOADS,
             spawn_mode: SpawnMode::AllAtOnce,
             bandwidth_limit_kbps: 0,
             default_ua: DEFAULT_USER_AGENT.to_string(),
@@ -81,6 +97,17 @@ impl GeneralSettings {
             return Err(CoreError::InvalidConfig {
                 field: "general.max_connections",
                 reason: format!("must be between {MIN_CONNECTIONS} and {MAX_CONNECTIONS}"),
+            });
+        }
+
+        if self.max_concurrent_downloads < MIN_CONCURRENT_DOWNLOADS
+            || self.max_concurrent_downloads > MAX_CONCURRENT_DOWNLOADS
+        {
+            return Err(CoreError::InvalidConfig {
+                field: "general.max_concurrent_downloads",
+                reason: format!(
+                    "must be between {MIN_CONCURRENT_DOWNLOADS} and {MAX_CONCURRENT_DOWNLOADS}"
+                ),
             });
         }
 

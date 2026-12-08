@@ -10,6 +10,7 @@ use gtk4::{
     Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode, SpinButton, StringList,
     Window,
 };
+use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
     MAX_CONNECTIONS, MIN_CONNECTIONS,
@@ -171,6 +172,7 @@ pub fn open_settings_dialog<F>(
 struct GeneralTab {
     container: ScrolledWindow,
     max_connections: SpinButton,
+    max_concurrent_downloads: SpinButton,
     spawn_mode: DropDown,
     bandwidth_limit: SpinButton,
     default_ua: Entry,
@@ -186,6 +188,8 @@ struct GeneralTab {
 impl GeneralTab {
     fn apply(&self, g: &GeneralSettings) {
         self.max_connections.set_value(f64::from(g.max_connections));
+        self.max_concurrent_downloads
+            .set_value(f64::from(g.max_concurrent_downloads));
         self.spawn_mode.set_selected(match g.spawn_mode {
             SpawnMode::AllAtOnce => 0,
             SpawnMode::OneByOne => 1,
@@ -216,6 +220,10 @@ impl GeneralTab {
                 .value_as_int()
                 .clamp(i32::from(MIN_CONNECTIONS), i32::from(MAX_CONNECTIONS))
                 as u8,
+            max_concurrent_downloads: self.max_concurrent_downloads.value_as_int().clamp(
+                i32::from(MIN_CONCURRENT_DOWNLOADS),
+                i32::from(MAX_CONCURRENT_DOWNLOADS),
+            ) as u8,
             spawn_mode,
             bandwidth_limit_kbps: self.bandwidth_limit.value_as_int().max(0) as u64,
             default_ua: self.default_ua.text().trim().to_string(),
@@ -239,6 +247,13 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: Str
         1.0,
     );
     max_connections.set_halign(Align::Start);
+
+    let max_concurrent_downloads = SpinButton::with_range(
+        f64::from(MIN_CONCURRENT_DOWNLOADS),
+        f64::from(MAX_CONCURRENT_DOWNLOADS),
+        1.0,
+    );
+    max_concurrent_downloads.set_halign(Align::Start);
 
     let spawn_modes = StringList::new(&["All at once", "One by one"]);
     let spawn_mode = DropDown::new(Some(spawn_modes), gtk4::Expression::NONE);
@@ -289,17 +304,23 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: Str
     });
 
     attach_row(&grid, 0, "Max connections:", &max_connections);
-    attach_row(&grid, 1, "Connection spawn:", &spawn_mode);
-    attach_row(&grid, 2, "Speed limit (KB/s):", &bandwidth_limit);
-    attach_row(&grid, 3, "Default User-Agent:", &default_ua);
-    grid.attach(&force_default_ua, 1, 4, 1, 1);
-    attach_row(&grid, 5, "Download folder:", &download_dir_row);
-    grid.attach(&create_category_folders, 1, 6, 1, 1);
-    attach_row(&grid, 7, "Temporary folder:", &temp_dir_row);
-    grid.attach(&preserve_server_mtime, 1, 8, 1, 1);
-    grid.attach(&show_completion_dialog, 1, 9, 1, 1);
-    grid.attach(&autostart, 1, 10, 1, 1);
-    attach_row(&grid, 11, "Browser extension:", &token_row);
+    attach_row(
+        &grid,
+        1,
+        "Max concurrent downloads:",
+        &max_concurrent_downloads,
+    );
+    attach_row(&grid, 2, "Connection spawn:", &spawn_mode);
+    attach_row(&grid, 3, "Speed limit (KB/s):", &bandwidth_limit);
+    attach_row(&grid, 4, "Default User-Agent:", &default_ua);
+    grid.attach(&force_default_ua, 1, 5, 1, 1);
+    attach_row(&grid, 6, "Download folder:", &download_dir_row);
+    grid.attach(&create_category_folders, 1, 7, 1, 1);
+    attach_row(&grid, 8, "Temporary folder:", &temp_dir_row);
+    grid.attach(&preserve_server_mtime, 1, 9, 1, 1);
+    grid.attach(&show_completion_dialog, 1, 10, 1, 1);
+    grid.attach(&autostart, 1, 11, 1, 1);
+    attach_row(&grid, 12, "Browser extension:", &token_row);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -309,6 +330,7 @@ fn build_general_tab(parent: &Window, initial: &GeneralSettings, auth_token: Str
     let tab = GeneralTab {
         container: scroller,
         max_connections,
+        max_concurrent_downloads,
         spawn_mode,
         bandwidth_limit,
         default_ua,

@@ -685,6 +685,7 @@ pub fn format_eta(eta_seconds: Option<u64>) -> String {
 /// Formats download status and progress percentage for the table column.
 pub fn format_status_label(view: &DownloadView) -> String {
     match view.item.status {
+        PersistedStatus::Queued => "Queued".to_string(),
         PersistedStatus::Downloading => match view.progress_fraction() {
             Some(frac) => format!("{:.1}%", frac * 100.0),
             None => format_bytes(view.item.downloaded_bytes),
@@ -700,6 +701,7 @@ pub fn format_status_label(view: &DownloadView) -> String {
 
 fn parse_status_str(raw: &str) -> Option<PersistedStatus> {
     match raw {
+        "queued" => Some(PersistedStatus::Queued),
         "downloading" => Some(PersistedStatus::Downloading),
         "paused" => Some(PersistedStatus::Paused),
         "completed" => Some(PersistedStatus::Completed),
