@@ -107,7 +107,11 @@ impl BandwidthThrottle {
         guard.limit_kbps = limit_kbps;
         guard.rate_bytes_per_sec = rate;
         guard.capacity_bytes = capacity;
-        guard.tokens = guard.tokens.min(capacity);
+        guard.tokens = if limit_kbps == 0 {
+            0.0
+        } else {
+            guard.tokens.min(capacity)
+        };
         guard.last_refill = now;
         drop(guard);
         self.inner.config_notify.notify_waiters();
@@ -115,11 +119,19 @@ impl BandwidthThrottle {
 
     /// Waits until `bytes` tokens are available under the configured rate limit.
     pub async fn acquire(&self, bytes: usize) {
-        let wait = self.reserve(bytes);
-        if !wait.is_zero() {
+        let notified = self.inner.config_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let mut wait = self.reserve(bytes);
+        while !wait.is_zero() {
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.inner.config_notify.notified() => {}
+                _ = tokio::time::sleep(wait) => break,
+                _ = &mut notified => {
+                    notified.set(self.inner.config_notify.notified());
+                    notified.as_mut().enable();
+                    wait = self.remaining_wait();
+                }
             }
         }
     }
@@ -131,7 +143,11 @@ impl BandwidthThrottle {
             return false;
         }
 
-        let wait = self.reserve(bytes);
+        let notified = self.inner.config_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let mut wait = self.reserve(bytes);
         if wait.is_zero() {
             return !*cancel.borrow();
         }
@@ -141,16 +157,32 @@ impl BandwidthThrottle {
             return false;
         }
 
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => !*cancel_rx.borrow(),
-            _ = self.inner.config_notify.notified() => !*cancel_rx.borrow(),
-            changed = cancel_rx.changed() => {
-                match changed {
-                    Ok(()) => !*cancel_rx.borrow(),
-                    Err(_) => false,
+        while !wait.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => return !*cancel_rx.borrow(),
+                _ = &mut notified => {
+                    if *cancel_rx.borrow() {
+                        return false;
+                    }
+                    notified.set(self.inner.config_notify.notified());
+                    notified.as_mut().enable();
+                    wait = self.remaining_wait();
+                }
+                changed = cancel_rx.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            if *cancel_rx.borrow() {
+                                return false;
+                            }
+                            wait = self.remaining_wait();
+                        }
+                        Err(_) => return false,
+                    }
                 }
             }
         }
+
+        !*cancel.borrow()
     }
 
     fn reserve(&self, bytes: usize) -> Duration {
@@ -177,5 +209,115 @@ impl BandwidthThrottle {
         } else {
             Duration::from_secs_f64((-guard.tokens) / guard.rate_bytes_per_sec)
         }
+    }
+
+    fn remaining_wait(&self) -> Duration {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if guard.rate_bytes_per_sec <= 0.0 {
+            return Duration::ZERO;
+        }
+
+        let now = Instant::now();
+        guard.refill(now);
+
+        if guard.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((-guard.tokens) / guard.rate_bytes_per_sec)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lowering_limit_live_re_evaluates_wait_in_acquire() {
+        let throttle = BandwidthThrottle::new(1000);
+        let t2 = throttle.clone();
+        let start = Instant::now();
+
+        let waiter = tokio::spawn(async move {
+            t2.acquire(100 * 1024).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        throttle.set_limit_kbps(200);
+        waiter.await.unwrap();
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "lowering limit live must re-evaluate wait (~440ms), but released in {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lowering_limit_live_re_evaluates_wait_in_acquire_or_cancel() {
+        let throttle = BandwidthThrottle::new(1000);
+        let t2 = throttle.clone();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let start = Instant::now();
+
+        let waiter = tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        throttle.set_limit_kbps(200);
+        let acquired = waiter.await.unwrap();
+
+        assert!(acquired);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "lowering limit live must re-evaluate wait (~440ms), but released in {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_unlimited_releases_waiter_immediately() {
+        let throttle = BandwidthThrottle::new(100);
+        let t2 = throttle.clone();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let start = Instant::now();
+
+        let waiter = tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        throttle.set_limit_kbps(0);
+        let acquired = waiter.await.unwrap();
+
+        assert!(acquired);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "setting unlimited should wake waiter immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_re_evaluated_wait() {
+        let throttle = BandwidthThrottle::new(1000);
+        let t2 = throttle.clone();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let start = Instant::now();
+
+        let waiter = tokio::spawn(async move { t2.acquire_or_cancel(100 * 1024, &cancel_rx).await });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        throttle.set_limit_kbps(50);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = cancel_tx.send(true);
+
+        let acquired = waiter.await.unwrap();
+        assert!(!acquired);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "cancel should interrupt re-evaluated wait immediately"
+        );
     }
 }

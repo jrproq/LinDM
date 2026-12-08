@@ -1110,6 +1110,7 @@ dependencies = [
  "libc",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "sha2",
  "tempfile",

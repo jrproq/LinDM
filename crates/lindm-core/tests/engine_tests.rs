@@ -622,7 +622,8 @@ async fn dynamic_work_stealing_splits_slow_segment_and_matches_sha256() {
     let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
 
     let temp = TempDir::new().unwrap();
-    let settings = make_settings(&temp, 8, 0);
+    // 4 connections over 10 MiB yields 2.5 MiB per initial segment (> 2 MiB steal threshold).
+    let settings = make_settings(&temp, 4, 0);
     let db_path = temp.path().join("steal.sqlite");
     let engine = DownloadEngine::new(settings, &db_path).unwrap();
 
@@ -1275,4 +1276,311 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
     );
 
     let _ = stop_tx.send(());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn part_file_preallocates_disk_blocks_on_linux() {
+    use std::os::unix::fs::MetadataExt;
+
+    let payload = generate_deterministic_payload(512 * 1024);
+    let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
+
+    let temp = TempDir::new().unwrap();
+    // Very slow throttle so we pause before writing any data and inspect preallocated blocks.
+    let settings = make_settings(&temp, 1, 1);
+    let db_path = temp.path().join("fallocate.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let (handle, join) = engine
+        .start_download(DownloadTaskSpec {
+            url: format!("http://{addr}/payload.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    handle.pause();
+    let _ = join.await.unwrap().unwrap();
+
+    let rec = engine.store().load_download(handle.download_id()).unwrap();
+    let meta = std::fs::metadata(&rec.part_path).unwrap();
+    assert_eq!(meta.len(), 512 * 1024);
+    assert!(
+        meta.blocks() * 512 >= 512 * 1024,
+        "expected fallocate to preallocate >= 512 KiB of blocks, got {} bytes ({} blocks)",
+        meta.blocks() * 512,
+        meta.blocks()
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_body_error_flushes_buffer_and_retries_without_aborting_siblings() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total_size: usize = 4 * 1024 * 1024;
+    let payload = generate_deterministic_payload(total_size);
+    let expected_sha = sha256_bytes(&payload);
+    let seg0_attempts = Arc::new(AtomicUsize::new(0));
+    let seg0_retry_start = Arc::new(AtomicU64::new(u64::MAX));
+    let sibling_requests = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let payload_srv = payload.clone();
+    let seg0_attempts_srv = seg0_attempts.clone();
+    let seg0_retry_start_srv = seg0_retry_start.clone();
+    let sibling_requests_srv = sibling_requests.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut stop_rx => break,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            let payload = payload_srv.clone();
+            let seg0_attempts = seg0_attempts_srv.clone();
+            let seg0_retry_start = seg0_retry_start_srv.clone();
+            let sibling_requests = sibling_requests_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let mut read_len = 0usize;
+                while read_len < req_buf.len() {
+                    let Ok(n) = stream.read(&mut req_buf[read_len..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    read_len += n;
+                    if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf[..read_len]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let is_head = first_line.starts_with("HEAD ");
+                let total = payload.len();
+
+                if is_head {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"flaky-v1\"\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let range_val = req_text.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("range").then(|| v.trim())
+                });
+                let Some((start, end)) = range_val.and_then(|r| parse_single_range(r, total))
+                else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+
+                let expected_len = end - start + 1;
+                let headers = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {expected_len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nETag: \"flaky-v1\"\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(headers.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                if start < 1024 * 1024 {
+                    let attempt = seg0_attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Send 40 KiB (< 256 KiB write buffer) and abruptly drop TCP mid-body.
+                        let _ = stream.write_all(&payload[start..start + 40 * 1024]).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+                    seg0_retry_start.store(start as u64, Ordering::SeqCst);
+                } else {
+                    sibling_requests.fetch_add(1, Ordering::SeqCst);
+                    // Slight delay so sibling is actively streaming while seg0 drops & retries.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+
+                let _ = stream.write_all(&payload[start..=end]).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 4, 0);
+    let db_path = temp.path().join("flaky.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let outcome = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/flaky.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert_eq!(completed.total_bytes, total_size as u64);
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+    assert_eq!(seg0_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        seg0_retry_start.load(Ordering::SeqCst),
+        40 * 1024,
+        "retry must resume from flushed buffered bytes (40 KiB)"
+    );
+    assert_eq!(
+        sibling_requests.load(Ordering::SeqCst),
+        3,
+        "sibling workers must not be aborted or re-requested on transient body error"
+    );
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_stream_buffered_and_zero_copy_pwrite_matches_sha256() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total_size: usize = 700 * 1024;
+    let payload = generate_deterministic_payload(total_size);
+    let expected_sha = sha256_bytes(&payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let payload_srv = payload.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut stop_rx => break,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            let payload = payload_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 2048];
+                let mut n = 0usize;
+                while n < req_buf.len() {
+                    let Ok(r) = stream.read(&mut req_buf[n..]).await else {
+                        return;
+                    };
+                    if r == 0 {
+                        return;
+                    }
+                    n += r;
+                    if req_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&req_buf[..n]);
+                let is_head = text.starts_with("HEAD ");
+                let total = payload.len();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(hdr.as_bytes()).await.is_err() || is_head {
+                    return;
+                }
+                // Mix small unaligned writes (19 KiB) and a large 300 KiB write to cover both
+                // buffered 256 KiB flushing and zero-copy bypass.
+                let mut pos = 0usize;
+                let plan = [19 * 1024, 19 * 1024, 300 * 1024, 240 * 1024, 37 * 1024];
+                for sz in plan {
+                    let end = (pos + sz).min(total);
+                    if stream.write_all(&payload[pos..end]).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    pos = end;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if pos < total {
+                    let _ = stream.write_all(&payload[pos..total]).await;
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 4, 0);
+    let db_path = temp.path().join("single_buf.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let outcome = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/stream.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert!(!completed.segmented);
+    assert_eq!(completed.total_bytes, total_size as u64);
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_lowering_bandwidth_limit_slows_active_download() {
+    let payload_size = 512 * 1024;
+    let payload = generate_deterministic_payload(payload_size);
+    let expected_sha = sha256_bytes(&payload);
+    let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let settings = make_settings(&temp, 2, 2000);
+    let db_path = temp.path().join("live_throttle.sqlite");
+    let engine = DownloadEngine::new(settings, &db_path).unwrap();
+
+    let started = Instant::now();
+    let (handle, join) = engine
+        .start_download(DownloadTaskSpec {
+            url: format!("http://{addr}/payload.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Immediately lower the live limit to 256 KB/s so remaining bytes take ~1.5-2s instead of ~0.25s.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    handle.set_bandwidth_limit_kbps(256);
+
+    let outcome = join.await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+
+    let completed = match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    };
+    assert_eq!(completed.total_bytes, payload_size as u64);
+    assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "lowering bandwidth limit live to 256 KB/s should slow 512 KiB download, took {elapsed:?}"
+    );
+
+    let _ = shutdown.send(());
 }

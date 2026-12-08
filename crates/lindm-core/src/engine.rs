@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
@@ -23,11 +23,19 @@ use crate::probe::{
 use crate::throttle::BandwidthThrottle;
 use crate::validate_download_url;
 
-/// Minimum remaining bytes an active segment must have before another worker can split it.
-pub const MIN_SPLIT_REMAINING_BYTES: u64 = 512 * 1024;
+/// Minimum size per initial segment when partitioning a range-capable download.
+pub const MIN_INITIAL_SEGMENT_BYTES: u64 = 512 * 1024;
+/// Minimum remaining bytes an active segment must have before another worker can steal from it.
+pub const MIN_STEAL_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
+/// Compatibility alias for [`MIN_INITIAL_SEGMENT_BYTES`].
+pub const MIN_SPLIT_REMAINING_BYTES: u64 = MIN_INITIAL_SEGMENT_BYTES;
 
-const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(200);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
+const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 const ONE_BY_ONE_RAMP_INTERVAL: Duration = Duration::from_millis(25);
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const SEGMENT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const STEAL_STALL_IDLE_THRESHOLD: Duration = Duration::from_secs(2);
 const MAX_SEGMENT_RETRIES: usize = 3;
 
 /// Specification for starting a new download task.
@@ -122,7 +130,7 @@ pub struct PersistedDownload {
 /// Live progress snapshot broadcast via `tokio::sync::watch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
-    pub download_id: String,
+    pub download_id: Arc<str>,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub active_workers: usize,
@@ -152,7 +160,7 @@ pub enum DownloadOutcome {
 /// Control handle for an in-flight download task.
 #[derive(Clone, Debug)]
 pub struct DownloadHandle {
-    download_id: String,
+    download_id: Arc<str>,
     cancel_tx: watch::Sender<bool>,
     progress_rx: watch::Receiver<DownloadProgress>,
     throttle: BandwidthThrottle,
@@ -358,7 +366,7 @@ impl CheckpointStore {
             )?;
         }
 
-        replace_segments_tx(&tx, download_id, segments)?;
+        upsert_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
     }
@@ -388,7 +396,7 @@ impl CheckpointStore {
             params![filename, dest_path.to_string_lossy().as_ref(), now, download_id],
         )?;
 
-        replace_segments_tx(&tx, download_id, segments)?;
+        upsert_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
     }
@@ -640,24 +648,29 @@ fn upsert_download_tx(
             now,
         ],
     )?;
-    replace_segments_tx(tx, &record.id, &record.segments)
+    upsert_segments_tx(tx, &record.id, &record.segments)
 }
 
-fn replace_segments_tx(
+fn upsert_segments_tx(
     tx: &rusqlite::Transaction<'_>,
     download_id: &str,
     segments: &[SegmentSnapshot],
 ) -> Result<(), CoreError> {
-    tx.execute(
-        "DELETE FROM segments WHERE download_id = ?1",
-        params![download_id],
-    )?;
-
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "
         INSERT INTO segments (
             download_id, segment_id, start_byte, written_byte, end_byte, completed
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(download_id, segment_id) DO UPDATE SET
+            start_byte = excluded.start_byte,
+            written_byte = excluded.written_byte,
+            end_byte = excluded.end_byte,
+            completed = excluded.completed
+        WHERE
+            segments.start_byte != excluded.start_byte
+            OR segments.written_byte != excluded.written_byte
+            OR segments.end_byte != excluded.end_byte
+            OR segments.completed != excluded.completed
         ",
     )?;
     for seg in segments {
@@ -784,7 +797,7 @@ impl DownloadEngine {
             std::fs::create_dir_all(&target_dir_clone)?;
             let file = open_part_file_create(&part_path_clone)?;
             if let Some(size) = total_size {
-                file.set_len(size)?;
+                preallocate_part_file(&file, &part_path_clone, size, true)?;
             }
             Ok(())
         })
@@ -895,8 +908,9 @@ impl DownloadEngine {
                     .sum()
             });
             let (cancel_tx, _cancel_rx) = watch::channel(false);
+            let download_id_arc: Arc<str> = Arc::from(record.id.as_str());
             let initial_progress = DownloadProgress {
-                download_id: record.id.clone(),
+                download_id: Arc::clone(&download_id_arc),
                 downloaded_bytes: total,
                 total_bytes: Some(total),
                 active_workers: 0,
@@ -906,7 +920,7 @@ impl DownloadEngine {
             };
             let (_progress_tx, progress_rx) = watch::channel(initial_progress);
             let handle = DownloadHandle {
-                download_id: record.id.clone(),
+                download_id: download_id_arc,
                 cancel_tx,
                 progress_rx,
                 throttle: BandwidthThrottle::new(limit_kbps),
@@ -940,7 +954,7 @@ impl DownloadEngine {
                 }
                 let file = open_part_file_create(&part_path)?;
                 if let Some(size) = total_size {
-                    file.set_len(size)?;
+                    preallocate_part_file(&file, &part_path, size, true)?;
                 }
                 Ok(())
             })
@@ -976,7 +990,7 @@ impl DownloadEngine {
                 }
                 if let Some(size) = expected_size {
                     if file.metadata()?.len() < size {
-                        file.set_len(size)?;
+                        preallocate_part_file(&file, &part_path, size, false)?;
                     }
                 }
                 Ok(())
@@ -1019,8 +1033,9 @@ impl DownloadEngine {
             .map(|s| s.written_byte.saturating_sub(s.start_byte))
             .sum();
 
+        let download_id_arc: Arc<str> = Arc::from(record.id.as_str());
         let initial_progress = DownloadProgress {
-            download_id: record.id.clone(),
+            download_id: Arc::clone(&download_id_arc),
             downloaded_bytes: initial_downloaded,
             total_bytes: record.total_size,
             active_workers: 0,
@@ -1032,7 +1047,7 @@ impl DownloadEngine {
         let throttle = BandwidthThrottle::new(limit_kbps);
 
         let handle = DownloadHandle {
-            download_id: record.id.clone(),
+            download_id: download_id_arc,
             cancel_tx,
             progress_rx,
             throttle: throttle.clone(),
@@ -1083,7 +1098,7 @@ impl DownloadEngine {
                 work_steals: 0,
             };
             progress_tx.send_replace(DownloadProgress {
-                download_id: record.id,
+                download_id: Arc::from(record.id),
                 downloaded_bytes: 0,
                 total_bytes: Some(0),
                 active_workers: 0,
@@ -1162,7 +1177,7 @@ impl DownloadEngine {
                 .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
                 progress_tx.send_replace(DownloadProgress {
-                    download_id: record.id.clone(),
+                    download_id: Arc::from(record.id.as_str()),
                     downloaded_bytes: total_bytes,
                     total_bytes: Some(total_bytes),
                     active_workers: 0,
@@ -1196,7 +1211,7 @@ impl DownloadEngine {
                 .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
                 let progress = DownloadProgress {
-                    download_id: record.id,
+                    download_id: Arc::from(record.id),
                     downloaded_bytes,
                     total_bytes: record.total_size,
                     active_workers: 0,
@@ -1222,7 +1237,7 @@ impl DownloadEngine {
                     .map(|s| s.written_byte.saturating_sub(s.start_byte))
                     .sum();
                 progress_tx.send_replace(DownloadProgress {
-                    download_id: record.id,
+                    download_id: Arc::from(record.id),
                     downloaded_bytes: downloaded,
                     total_bytes: record.total_size,
                     active_workers: 0,
@@ -1255,8 +1270,9 @@ impl DownloadEngine {
             }
         };
 
+        let download_id: Arc<str> = Arc::from(record.id.as_str());
         let coordinator = Arc::new(Coordinator::new(
-            record.id.clone(),
+            Arc::clone(&download_id),
             Some(total_size),
             &record.segments,
             progress_tx.clone(),
@@ -1270,23 +1286,29 @@ impl DownloadEngine {
         let max_workers = usize::from(self.settings.general.max_connections).max(1);
         let spawn_mode = self.settings.general.spawn_mode;
 
-        // Periodic background SQLite checkpointer while download is running.
+        // Periodic background SQLite checkpointer while download is running (dirty-tracked).
         let (ckpt_stop_tx, mut ckpt_stop_rx) = watch::channel(false);
         let ckpt_coord = coordinator.clone();
         let ckpt_store = self.store.clone();
-        let ckpt_id = record.id.clone();
+        let ckpt_id = Arc::clone(&download_id);
         let checkpoint_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(CHECKPOINT_INTERVAL);
             interval.tick().await;
+            let mut last_persisted_gen: u64 = 0;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let snaps = ckpt_coord.snapshot_segments();
+                        let Some((gen, snaps)) = ckpt_coord.snapshot_if_dirty(last_persisted_gen) else {
+                            continue;
+                        };
                         let store = ckpt_store.clone();
-                        let id = ckpt_id.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let id = Arc::clone(&ckpt_id);
+                        let res = tokio::task::spawn_blocking(move || {
                             store.save_segments_and_status(&id, PersistedStatus::Downloading, &snaps)
                         }).await;
+                        if matches!(res, Ok(Ok(()))) {
+                            last_persisted_gen = gen;
+                        }
                     }
                     _ = ckpt_stop_rx.changed() => {
                         break;
@@ -1332,6 +1354,7 @@ impl DownloadEngine {
                     coordinator: coordinator.clone(),
                     throttle: throttle.clone(),
                     cancel_rx: abort_rx.clone(),
+                    stall_timeout: SEGMENT_STALL_TIMEOUT,
                 },
                 assignment,
             );
@@ -1363,6 +1386,7 @@ impl DownloadEngine {
                                         coordinator: coordinator.clone(),
                                         throttle: throttle.clone(),
                                         cancel_rx: abort_rx.clone(),
+                                        stall_timeout: SEGMENT_STALL_TIMEOUT,
                                     },
                                     assignment,
                                 );
@@ -1467,7 +1491,31 @@ impl DownloadEngine {
             ));
         }
 
+        let download_id: Arc<str> = Arc::from(record.id.as_str());
         let mut offset: u64 = 0;
+        let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+        let mut last_publish: Option<Instant> = None;
+
+        let publish_single = |offset: u64, last_publish: &mut Option<Instant>, force: bool| {
+            let now = Instant::now();
+            if !force {
+                if let Some(prev) = *last_publish {
+                    if now.saturating_duration_since(prev) < PROGRESS_PUBLISH_INTERVAL {
+                        return;
+                    }
+                }
+            }
+            *last_publish = Some(now);
+            progress_tx.send_replace(DownloadProgress {
+                download_id: Arc::clone(&download_id),
+                downloaded_bytes: offset,
+                total_bytes: record.total_size,
+                active_workers: 1,
+                segment_count: 1,
+                segments: vec![single_segment_snapshot(offset, record.total_size, false)],
+                status: PersistedStatus::Downloading,
+            });
+        };
 
         loop {
             let chunk_opt = tokio::select! {
@@ -1475,17 +1523,29 @@ impl DownloadEngine {
                     match res {
                         Ok(opt) => opt,
                         Err(err) => {
+                            if let Ok(flushed) = flush_write_buf(&file, &mut write_buf, offset).await {
+                                offset += flushed as u64;
+                            }
                             let snap = single_segment_snapshot(offset, record.total_size, false);
                             return Err((CoreError::from(err), vec![snap]));
                         }
                     }
                 }
                 _ = wait_for_cancel(&mut cancel_rx) => {
-                    let snap = single_segment_snapshot(offset, record.total_size, false);
-                    return Ok(RunResult::Paused {
-                        downloaded_bytes: offset,
-                        segments: vec![snap],
-                    });
+                    match flush_write_buf(&file, &mut write_buf, offset).await {
+                        Ok(flushed) => {
+                            offset += flushed as u64;
+                            let snap = single_segment_snapshot(offset, record.total_size, false);
+                            return Ok(RunResult::Paused {
+                                downloaded_bytes: offset,
+                                segments: vec![snap],
+                            });
+                        }
+                        Err(err) => {
+                            let snap = single_segment_snapshot(offset, record.total_size, false);
+                            return Err((err, vec![snap]));
+                        }
+                    }
                 }
             };
 
@@ -1498,42 +1558,85 @@ impl DownloadEngine {
             }
 
             if !throttle.acquire_or_cancel(chunk.len(), &cancel_rx).await {
-                let snap = single_segment_snapshot(offset, record.total_size, false);
-                return Ok(RunResult::Paused {
-                    downloaded_bytes: offset,
-                    segments: vec![snap],
-                });
+                match flush_write_buf(&file, &mut write_buf, offset).await {
+                    Ok(flushed) => {
+                        offset += flushed as u64;
+                        let snap = single_segment_snapshot(offset, record.total_size, false);
+                        return Ok(RunResult::Paused {
+                            downloaded_bytes: offset,
+                            segments: vec![snap],
+                        });
+                    }
+                    Err(err) => {
+                        let snap = single_segment_snapshot(offset, record.total_size, false);
+                        return Err((err, vec![snap]));
+                    }
+                }
             }
 
-            let write_len = chunk.len() as u64;
-            let write_file = file.clone();
-            let write_offset = offset;
-            let write_res = tokio::task::spawn_blocking(move || {
-                write_all_at(&write_file, &chunk, write_offset)
-            })
-            .await;
+            if !write_buf.is_empty() && write_buf.len() + chunk.len() > WRITE_BUFFER_BYTES {
+                match flush_write_buf(&file, &mut write_buf, offset).await {
+                    Ok(flushed) => {
+                        offset += flushed as u64;
+                        publish_single(offset, &mut last_publish, false);
+                    }
+                    Err(err) => {
+                        let snap = single_segment_snapshot(offset, record.total_size, false);
+                        return Err((err, vec![snap]));
+                    }
+                }
+            }
 
-            match write_res {
-                Ok(Ok(())) => {
-                    offset += write_len;
-                    progress_tx.send_replace(DownloadProgress {
-                        download_id: record.id.clone(),
-                        downloaded_bytes: offset,
-                        total_bytes: record.total_size,
-                        active_workers: 1,
-                        segment_count: 1,
-                        segments: vec![single_segment_snapshot(offset, record.total_size, false)],
-                        status: PersistedStatus::Downloading,
-                    });
+            if write_buf.is_empty() && chunk.len() >= WRITE_BUFFER_BYTES {
+                let write_len = chunk.len() as u64;
+                let write_file = Arc::clone(&file);
+                let write_offset = offset;
+                let write_res = tokio::task::spawn_blocking(move || {
+                    write_all_at(&write_file, &chunk, write_offset)
+                })
+                .await;
+
+                match write_res {
+                    Ok(Ok(())) => {
+                        offset += write_len;
+                        publish_single(offset, &mut last_publish, false);
+                    }
+                    Ok(Err(io_err)) => {
+                        let snap = single_segment_snapshot(offset, record.total_size, false);
+                        return Err((CoreError::from(io_err), vec![snap]));
+                    }
+                    Err(join_err) => {
+                        let snap = single_segment_snapshot(offset, record.total_size, false);
+                        return Err((CoreError::WorkerJoin(join_err.to_string()), vec![snap]));
+                    }
                 }
-                Ok(Err(io_err)) => {
-                    let snap = single_segment_snapshot(offset, record.total_size, false);
-                    return Err((CoreError::from(io_err), vec![snap]));
+            } else {
+                write_buf.extend_from_slice(&chunk);
+                if write_buf.len() >= WRITE_BUFFER_BYTES {
+                    match flush_write_buf(&file, &mut write_buf, offset).await {
+                        Ok(flushed) => {
+                            offset += flushed as u64;
+                            publish_single(offset, &mut last_publish, false);
+                        }
+                        Err(err) => {
+                            let snap = single_segment_snapshot(offset, record.total_size, false);
+                            return Err((err, vec![snap]));
+                        }
+                    }
                 }
-                Err(join_err) => {
-                    let snap = single_segment_snapshot(offset, record.total_size, false);
-                    return Err((CoreError::WorkerJoin(join_err.to_string()), vec![snap]));
+            }
+        }
+
+        match flush_write_buf(&file, &mut write_buf, offset).await {
+            Ok(flushed) => {
+                if flushed > 0 {
+                    offset += flushed as u64;
+                    publish_single(offset, &mut last_publish, true);
                 }
+            }
+            Err(err) => {
+                let snap = single_segment_snapshot(offset, record.total_size, false);
+                return Err((err, vec![snap]));
             }
         }
 
@@ -1606,6 +1709,7 @@ struct LiveSegment {
     cursor: u64,
     end: u64,
     status: SegmentStatus,
+    last_activity: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1624,22 +1728,45 @@ struct CoordinatorInner {
     active_workers: usize,
     peak_connections: usize,
     work_steals: usize,
+    dirty_gen: u64,
+    last_publish: Option<Instant>,
 }
 
 struct Coordinator {
-    download_id: String,
+    download_id: Arc<str>,
     total_bytes: Option<u64>,
+    min_steal_remaining_bytes: u64,
+    stall_steal_threshold: Duration,
     state: Mutex<CoordinatorInner>,
     progress_tx: watch::Sender<DownloadProgress>,
 }
 
 impl Coordinator {
     fn new(
-        download_id: String,
+        download_id: Arc<str>,
         total_bytes: Option<u64>,
         initial: &[SegmentSnapshot],
         progress_tx: watch::Sender<DownloadProgress>,
     ) -> Self {
+        Self::with_steal_config(
+            download_id,
+            total_bytes,
+            initial,
+            progress_tx,
+            MIN_STEAL_REMAINING_BYTES,
+            STEAL_STALL_IDLE_THRESHOLD,
+        )
+    }
+
+    fn with_steal_config(
+        download_id: Arc<str>,
+        total_bytes: Option<u64>,
+        initial: &[SegmentSnapshot],
+        progress_tx: watch::Sender<DownloadProgress>,
+        min_steal_remaining_bytes: u64,
+        stall_steal_threshold: Duration,
+    ) -> Self {
+        let now = Instant::now();
         let mut max_id: u32 = 0;
         let segments: Vec<LiveSegment> = initial
             .iter()
@@ -1657,6 +1784,7 @@ impl Coordinator {
                     } else {
                         SegmentStatus::Pending
                     },
+                    last_activity: now,
                 }
             })
             .collect();
@@ -1664,12 +1792,16 @@ impl Coordinator {
         Self {
             download_id,
             total_bytes,
+            min_steal_remaining_bytes,
+            stall_steal_threshold,
             state: Mutex::new(CoordinatorInner {
                 segments,
                 next_segment_id: max_id,
                 active_workers: 0,
                 peak_connections: 0,
                 work_steals: 0,
+                dirty_gen: 0,
+                last_publish: None,
             }),
             progress_tx,
         }
@@ -1680,6 +1812,7 @@ impl Coordinator {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
 
         // 1. Prefer any Pending incomplete segment.
         if let Some(seg) = guard
@@ -1689,32 +1822,51 @@ impl Coordinator {
         {
             seg.status = SegmentStatus::Active;
             seg.cursor = seg.written;
+            seg.last_activity = now;
             let assignment = WorkAssignment { segment_id: seg.id };
             guard.active_workers += 1;
             guard.peak_connections = guard.peak_connections.max(guard.active_workers);
-            self.publish_locked(&guard);
+            self.publish_locked(&mut guard, true);
             return Some(assignment);
         }
 
-        // 2. Dynamic work-stealing: split the largest active segment with > 512KB remaining.
-        let largest_idx = guard
+        // 2. Dynamic work-stealing: prioritize longest-idle stalled segments, then largest remaining.
+        let (idx, midpoint) = guard
             .segments
             .iter()
             .enumerate()
             .filter(|(_, s)| s.status == SegmentStatus::Active)
-            .map(|(idx, s)| (idx, s.end.saturating_sub(s.cursor)))
-            .filter(|(_, remaining)| *remaining > MIN_SPLIT_REMAINING_BYTES)
-            .max_by_key(|(_, remaining)| *remaining)
-            .map(|(idx, _)| idx);
+            .filter_map(|(idx, s)| {
+                let remaining = s.end.saturating_sub(s.cursor);
+                if remaining < self.min_steal_remaining_bytes {
+                    return None;
+                }
+                let midpoint = (s.cursor + remaining / 2) & !4095u64;
+                if midpoint <= s.cursor || midpoint >= s.end {
+                    return None;
+                }
+                let idle = now.saturating_duration_since(s.last_activity);
+                let is_stalled = idle >= self.stall_steal_threshold;
+                Some((idx, midpoint, is_stalled, idle, remaining))
+            })
+            .max_by(|a, b| {
+                a.2.cmp(&b.2)
+                    .then_with(|| {
+                        if a.2 {
+                            a.3.cmp(&b.3)
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .then_with(|| a.4.cmp(&b.4))
+            })
+            .map(|(idx, midpoint, _, _, _)| (idx, midpoint))?;
 
-        let idx = largest_idx?;
-        let (midpoint, old_end) = {
+        let old_end = {
             let victim = &mut guard.segments[idx];
-            let remaining = victim.end.saturating_sub(victim.cursor);
-            let midpoint = victim.cursor + remaining / 2;
             let old_end = victim.end;
             victim.end = midpoint;
-            (midpoint, old_end)
+            old_end
         };
 
         let new_id = guard.next_segment_id;
@@ -1726,11 +1878,13 @@ impl Coordinator {
             cursor: midpoint,
             end: old_end,
             status: SegmentStatus::Active,
+            last_activity: now,
         });
         guard.work_steals += 1;
         guard.active_workers += 1;
         guard.peak_connections = guard.peak_connections.max(guard.active_workers);
-        self.publish_locked(&guard);
+        guard.dirty_gen = guard.dirty_gen.wrapping_add(1);
+        self.publish_locked(&mut guard, true);
 
         Some(WorkAssignment { segment_id: new_id })
     }
@@ -1760,13 +1914,13 @@ impl Coordinator {
 
         let allowed = seg.end.saturating_sub(seg.cursor);
         if allowed == 0 {
-            seg.status = SegmentStatus::Completed;
             return ChunkPlan::Done;
         }
 
         let to_write = (chunk_len as u64).min(allowed) as usize;
         let offset = seg.cursor;
         seg.cursor += to_write as u64;
+        seg.last_activity = Instant::now();
         ChunkPlan::Write {
             offset,
             len: to_write,
@@ -1783,6 +1937,7 @@ impl Coordinator {
         let mut finished = false;
         if let Some(seg) = guard.segments.iter_mut().find(|s| s.id == segment_id) {
             seg.written += written_len as u64;
+            seg.last_activity = Instant::now();
             if seg.written >= seg.end {
                 seg.written = seg.end;
                 seg.cursor = seg.end;
@@ -1790,12 +1945,13 @@ impl Coordinator {
                 finished = true;
             }
         }
-        self.publish_locked(&guard);
+        guard.dirty_gen = guard.dirty_gen.wrapping_add(1);
+        self.publish_locked(&mut guard, finished);
         finished
     }
 
-    /// Releases a worker's active hold on `segment_id` (marking `Completed` if finished,
-    /// otherwise `Pending` with `cursor` rewound to durable `written`).
+    /// Releases a worker's active hold on `segment_id` (rewinding `cursor` to durable `written`
+    /// and returning incomplete segments to `Pending`).
     fn release_segment(&self, segment_id: u32) {
         let mut guard = self
             .state
@@ -1803,14 +1959,12 @@ impl Coordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(seg) = guard.segments.iter_mut().find(|s| s.id == segment_id) {
             seg.cursor = seg.written;
-            if seg.written >= seg.end {
-                seg.status = SegmentStatus::Completed;
-            } else {
+            if seg.status != SegmentStatus::Completed {
                 seg.status = SegmentStatus::Pending;
             }
         }
         guard.active_workers = guard.active_workers.saturating_sub(1);
-        self.publish_locked(&guard);
+        self.publish_locked(&mut guard, true);
     }
 
     fn current_segment_bounds(&self, segment_id: u32) -> Option<(u64, u64)> {
@@ -1870,38 +2024,39 @@ impl Coordinator {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .segments
-            .iter()
-            .map(|s| SegmentSnapshot {
-                segment_id: s.id,
-                start_byte: s.start,
-                written_byte: s.written,
-                end_byte: s.end,
-                completed: s.status == SegmentStatus::Completed || s.written >= s.end,
-            })
-            .collect()
+        snapshot_segments_locked(&guard)
     }
 
-    fn publish_locked(&self, guard: &CoordinatorInner) {
+    fn snapshot_if_dirty(&self, last_persisted_gen: u64) -> Option<(u64, Vec<SegmentSnapshot>)> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.dirty_gen == last_persisted_gen {
+            return None;
+        }
+        Some((guard.dirty_gen, snapshot_segments_locked(&guard)))
+    }
+
+    fn publish_locked(&self, guard: &mut CoordinatorInner, force: bool) {
+        let now = Instant::now();
+        if !force {
+            if let Some(last) = guard.last_publish {
+                if now.saturating_duration_since(last) < PROGRESS_PUBLISH_INTERVAL {
+                    return;
+                }
+            }
+        }
+        guard.last_publish = Some(now);
+
         let downloaded: u64 = guard
             .segments
             .iter()
             .map(|s| s.written.saturating_sub(s.start))
             .sum();
-        let segments = guard
-            .segments
-            .iter()
-            .map(|s| SegmentSnapshot {
-                segment_id: s.id,
-                start_byte: s.start,
-                written_byte: s.written,
-                end_byte: s.end,
-                completed: s.status == SegmentStatus::Completed || s.written >= s.end,
-            })
-            .collect();
+        let segments = snapshot_segments_locked(guard);
         self.progress_tx.send_replace(DownloadProgress {
-            download_id: self.download_id.clone(),
+            download_id: Arc::clone(&self.download_id),
             downloaded_bytes: downloaded,
             total_bytes: self.total_bytes,
             active_workers: guard.active_workers,
@@ -1910,6 +2065,20 @@ impl Coordinator {
             status: PersistedStatus::Downloading,
         });
     }
+}
+
+fn snapshot_segments_locked(guard: &CoordinatorInner) -> Vec<SegmentSnapshot> {
+    guard
+        .segments
+        .iter()
+        .map(|s| SegmentSnapshot {
+            segment_id: s.id,
+            start_byte: s.start,
+            written_byte: s.written,
+            end_byte: s.end,
+            completed: s.status == SegmentStatus::Completed,
+        })
+        .collect()
 }
 
 struct WorkerContext {
@@ -1925,6 +2094,7 @@ struct WorkerContext {
     coordinator: Arc<Coordinator>,
     throttle: BandwidthThrottle,
     cancel_rx: watch::Receiver<bool>,
+    stall_timeout: Duration,
 }
 
 fn spawn_segment_worker(
@@ -1933,9 +2103,10 @@ fn spawn_segment_worker(
     initial: WorkAssignment,
 ) {
     workers.spawn(async move {
+        let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
         let mut current = Some(initial);
         while let Some(assignment) = current {
-            let outcome = download_segment_loop(&mut ctx, assignment).await;
+            let outcome = download_segment_loop(&mut ctx, assignment, &mut write_buf).await;
             ctx.coordinator.release_segment(assignment.segment_id);
 
             match outcome {
@@ -1963,10 +2134,78 @@ enum SegmentOutcome {
     Paused,
 }
 
+enum ChunkLoopStop {
+    Completed,
+    Eof,
+    StallTimeout,
+    RetryableHttp(reqwest::Error),
+    FatalHttp(reqwest::Error),
+}
+
+async fn flush_write_buf(
+    file: &Arc<File>,
+    buf: &mut Vec<u8>,
+    offset: u64,
+) -> Result<usize, CoreError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let data = std::mem::take(buf);
+    let len = data.len();
+    let write_file = Arc::clone(file);
+    let (res, mut returned) = tokio::task::spawn_blocking(move || {
+        let res = write_all_at(&write_file, &data, offset);
+        (res, data)
+    })
+    .await
+    .map_err(|err| CoreError::WorkerJoin(err.to_string()))?;
+    returned.clear();
+    *buf = returned;
+    res?;
+    Ok(len)
+}
+
+async fn flush_segment_buf(
+    ctx: &WorkerContext,
+    segment_id: u32,
+    write_buf: &mut Vec<u8>,
+    buf_offset: &mut Option<u64>,
+) -> Result<bool, CoreError> {
+    if write_buf.is_empty() {
+        *buf_offset = None;
+        return Ok(false);
+    }
+    let Some(offset) = buf_offset.take() else {
+        write_buf.clear();
+        return Ok(false);
+    };
+    let written = flush_write_buf(&ctx.file, write_buf, offset).await?;
+    Ok(ctx.coordinator.commit_chunk_write(segment_id, written))
+}
+
+fn is_retryable_http_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() || err.is_body() {
+        return true;
+    }
+    // reqwest 0.12 wraps mid-body EOF/reset errors inside Kind::Decode { source: Kind::Body }.
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() || req_err.is_connect() || req_err.is_body() {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
+}
+
 async fn download_segment_loop(
     ctx: &mut WorkerContext,
     assignment: WorkAssignment,
+    write_buf: &mut Vec<u8>,
 ) -> Result<SegmentOutcome, CoreError> {
+    write_buf.clear();
     let mut retries = 0usize;
 
     loop {
@@ -1998,7 +2237,29 @@ async fn download_segment_loop(
         }
 
         let resp = tokio::select! {
-            res = req.send() => res?,
+            res = tokio::time::timeout(ctx.stall_timeout, req.send()) => {
+                match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(err)) if is_retryable_http_error(&err) => {
+                        retries += 1;
+                        if retries > MAX_SEGMENT_RETRIES {
+                            return Err(CoreError::from(err));
+                        }
+                        continue;
+                    }
+                    Ok(Err(err)) => return Err(CoreError::from(err)),
+                    Err(_elapsed) => {
+                        retries += 1;
+                        if retries > MAX_SEGMENT_RETRIES {
+                            return Err(CoreError::InvalidState(format!(
+                                "segment {} timed out connecting after {} retries",
+                                assignment.segment_id, MAX_SEGMENT_RETRIES
+                            )));
+                        }
+                        continue;
+                    }
+                }
+            }
             _ = wait_for_cancel(&mut ctx.cancel_rx) => return Ok(SegmentOutcome::Paused),
         };
 
@@ -2073,26 +2334,43 @@ async fn download_segment_loop(
         }
 
         let mut resp = resp;
-        let mut stream_completed = false;
+        let mut buf_offset: Option<u64> = None;
 
-        loop {
+        let stop = loop {
             if *ctx.cancel_rx.borrow() {
+                flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
                 return Ok(SegmentOutcome::Paused);
             }
 
             let remaining = ctx.coordinator.peek_remaining(assignment.segment_id);
             if remaining == 0 {
-                stream_completed = true;
-                break;
+                break ChunkLoopStop::Completed;
             }
 
             let chunk_opt = tokio::select! {
-                res = resp.chunk() => res?,
-                _ = wait_for_cancel(&mut ctx.cancel_rx) => return Ok(SegmentOutcome::Paused),
+                res = tokio::time::timeout(ctx.stall_timeout, resp.chunk()) => {
+                    match res {
+                        Ok(Ok(opt)) => opt,
+                        Ok(Err(err)) if is_retryable_http_error(&err) => {
+                            break ChunkLoopStop::RetryableHttp(err);
+                        }
+                        Ok(Err(err)) => {
+                            break ChunkLoopStop::FatalHttp(err);
+                        }
+                        Err(_elapsed) => {
+                            break ChunkLoopStop::StallTimeout;
+                        }
+                    }
+                }
+                _ = wait_for_cancel(&mut ctx.cancel_rx) => {
+                    flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset)
+                        .await?;
+                    return Ok(SegmentOutcome::Paused);
+                }
             };
 
             let Some(chunk) = chunk_opt else {
-                break;
+                break ChunkLoopStop::Eof;
             };
 
             if chunk.is_empty() {
@@ -2105,6 +2383,7 @@ async fn download_segment_loop(
                 .acquire_or_cancel(est_len, &ctx.cancel_rx)
                 .await
             {
+                flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
                 return Ok(SegmentOutcome::Paused);
             }
 
@@ -2113,32 +2392,59 @@ async fn download_segment_loop(
                 .claim_chunk_write(assignment.segment_id, chunk.len())
             {
                 ChunkPlan::Done => {
-                    stream_completed = true;
-                    break;
+                    break ChunkLoopStop::Completed;
                 }
                 ChunkPlan::Write { offset, len } => {
-                    let file = ctx.file.clone();
-                    let data: Bytes = chunk;
-                    tokio::task::spawn_blocking(move || write_all_at(&file, &data[..len], offset))
+                    if !write_buf.is_empty()
+                        && (write_buf.len() + len > WRITE_BUFFER_BYTES
+                            || buf_offset.map(|b| b + write_buf.len() as u64) != Some(offset))
+                        && flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset)
+                            .await?
+                    {
+                        break ChunkLoopStop::Completed;
+                    }
+
+                    if write_buf.is_empty() && len >= WRITE_BUFFER_BYTES {
+                        let file = Arc::clone(&ctx.file);
+                        let data: Bytes = chunk;
+                        tokio::task::spawn_blocking(move || {
+                            write_all_at(&file, &data[..len], offset)
+                        })
                         .await
                         .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
 
-                    if ctx
-                        .coordinator
-                        .commit_chunk_write(assignment.segment_id, len)
-                    {
-                        stream_completed = true;
-                        break;
+                        if ctx.coordinator.commit_chunk_write(assignment.segment_id, len) {
+                            break ChunkLoopStop::Completed;
+                        }
+                    } else {
+                        if write_buf.is_empty() {
+                            buf_offset = Some(offset);
+                        }
+                        write_buf.extend_from_slice(&chunk[..len]);
+                        if (write_buf.len() >= WRITE_BUFFER_BYTES || len < chunk.len())
+                            && flush_segment_buf(
+                                ctx,
+                                assignment.segment_id,
+                                write_buf,
+                                &mut buf_offset,
+                            )
+                            .await?
+                        {
+                            break ChunkLoopStop::Completed;
+                        }
                     }
                 }
             }
-        }
+        };
 
-        if stream_completed {
+        // Always flush buffered bytes before finishing, retrying, or returning an error.
+        let flushed_complete =
+            flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
+
+        if flushed_complete || matches!(stop, ChunkLoopStop::Completed) {
             return Ok(SegmentOutcome::Finished);
         }
 
-        // Stream closed early before reaching `end`: retry if bytes remain.
         if let Some((now_written, now_end)) = ctx
             .coordinator
             .current_segment_bounds(assignment.segment_id)
@@ -2148,12 +2454,33 @@ async fn download_segment_loop(
             }
         }
 
-        retries += 1;
-        if retries > MAX_SEGMENT_RETRIES {
-            return Err(CoreError::InvalidState(format!(
-                "segment {} terminated prematurely after {} retries",
-                assignment.segment_id, MAX_SEGMENT_RETRIES
-            )));
+        match stop {
+            ChunkLoopStop::FatalHttp(err) => return Err(CoreError::from(err)),
+            ChunkLoopStop::RetryableHttp(err) => {
+                retries += 1;
+                if retries > MAX_SEGMENT_RETRIES {
+                    return Err(CoreError::from(err));
+                }
+            }
+            ChunkLoopStop::StallTimeout => {
+                retries += 1;
+                if retries > MAX_SEGMENT_RETRIES {
+                    return Err(CoreError::InvalidState(format!(
+                        "segment {} stalled after {} retries",
+                        assignment.segment_id, MAX_SEGMENT_RETRIES
+                    )));
+                }
+            }
+            ChunkLoopStop::Eof => {
+                retries += 1;
+                if retries > MAX_SEGMENT_RETRIES {
+                    return Err(CoreError::InvalidState(format!(
+                        "segment {} terminated prematurely after {} retries",
+                        assignment.segment_id, MAX_SEGMENT_RETRIES
+                    )));
+                }
+            }
+            ChunkLoopStop::Completed => return Ok(SegmentOutcome::Finished),
         }
     }
 }
@@ -2211,7 +2538,7 @@ fn build_initial_segments(
         }];
     }
 
-    let max_by_size = (size / MIN_SPLIT_REMAINING_BYTES).max(1);
+    let max_by_size = (size / MIN_INITIAL_SEGMENT_BYTES).max(1);
     let count = u64::from(max_connections).min(max_by_size).max(1);
     let base_chunk = size / count;
     let remainder = size % count;
@@ -2486,6 +2813,71 @@ fn open_part_file_existing(path: &Path, read: bool, write: bool) -> std::io::Res
     opts.open(path)
 }
 
+fn preallocate_part_file(
+    file: &File,
+    part_path: &Path,
+    size: u64,
+    remove_on_enospc: bool,
+) -> std::io::Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let res = loop {
+            match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, size) {
+                Err(rustix::io::Errno::INTR) => continue,
+                other => break other,
+            }
+        };
+        handle_fallocate_result(res, file, part_path, size, remove_on_enospc)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let res = file.set_len(size);
+        if let Err(ref err) = res {
+            #[cfg(unix)]
+            if remove_on_enospc && err.raw_os_error() == Some(libc::ENOSPC) {
+                let _ = std::fs::remove_file(part_path);
+            }
+            #[cfg(not(unix))]
+            let _ = (part_path, remove_on_enospc);
+        }
+        res
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_fallocate_result(
+    res: Result<(), rustix::io::Errno>,
+    file: &File,
+    part_path: &Path,
+    size: u64,
+    remove_on_enospc: bool,
+) -> std::io::Result<()> {
+    use rustix::io::Errno;
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {
+            let set_res = file.set_len(size);
+            if let Err(ref err) = set_res {
+                if remove_on_enospc && err.raw_os_error() == Some(libc::ENOSPC) {
+                    let _ = std::fs::remove_file(part_path);
+                }
+            }
+            set_res
+        }
+        Err(Errno::NOSPC) => {
+            if remove_on_enospc {
+                let _ = std::fs::remove_file(part_path);
+            }
+            Err(std::io::Error::from(Errno::NOSPC))
+        }
+        Err(err) => Err(std::io::Error::from(err)),
+    }
+}
+
 async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
     if *cancel_rx.borrow() {
         return;
@@ -2533,7 +2925,7 @@ fn unix_timestamp_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_download_id;
+    use super::*;
 
     #[test]
     fn sanitize_download_id_restricts_to_safe_charset() {
@@ -2546,5 +2938,567 @@ mod tests {
         assert_eq!(sanitize_download_id("   "), None);
         let long = "a".repeat(200);
         assert_eq!(sanitize_download_id(&long).map(|s| s.len()), Some(128));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preallocate_part_file_preserves_existing_prefix_and_handles_errors() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use rustix::io::Errno;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Extending an existing .part file preserves written bytes and allocates blocks.
+        let existing_path = dir.path().join("existing.part");
+        {
+            let mut f = open_part_file_create(&existing_path).unwrap();
+            f.write_all(b"header-bytes-intact").unwrap();
+            preallocate_part_file(&f, &existing_path, 128 * 1024, false).unwrap();
+            let meta = f.metadata().unwrap();
+            assert_eq!(meta.len(), 128 * 1024);
+            assert!(meta.blocks() * 512 >= 128 * 1024);
+        }
+        let data = std::fs::read(&existing_path).unwrap();
+        assert_eq!(&data[..19], b"header-bytes-intact");
+
+        // 2. OPNOTSUPP / NOSYS / INVAL fall back cleanly to file.set_len(size).
+        for errno in [Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL] {
+            let p = dir.path().join(format!("fallback-{}.part", errno.raw_os_error()));
+            let f = open_part_file_create(&p).unwrap();
+            handle_fallocate_result(Err(errno), &f, &p, 64 * 1024, true).unwrap();
+            assert_eq!(f.metadata().unwrap().len(), 64 * 1024);
+            assert!(p.exists());
+        }
+
+        // 3. ENOSPC removes newly created 0-byte .part file when remove_on_enospc = true.
+        let new_path = dir.path().join("enospc-new.part");
+        {
+            let f = open_part_file_create(&new_path).unwrap();
+            let err = handle_fallocate_result(Err(Errno::NOSPC), &f, &new_path, 64 * 1024, true)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        }
+        assert!(
+            !new_path.exists(),
+            "newly created 0-byte .part file must be removed on ENOSPC"
+        );
+
+        // 4. ENOSPC preserves existing .part file when remove_on_enospc = false.
+        let keep_path = dir.path().join("enospc-existing.part");
+        {
+            let mut f = open_part_file_create(&keep_path).unwrap();
+            f.write_all(b"resume-data").unwrap();
+            let err = handle_fallocate_result(Err(Errno::NOSPC), &f, &keep_path, 64 * 1024, false)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        }
+        assert_eq!(std::fs::read(&keep_path).unwrap(), b"resume-data");
+    }
+
+    #[test]
+    fn publish_locked_throttles_routine_commits_and_flushes_state_transitions() {
+        let initial = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 0,
+            end_byte: 1024 * 1024,
+            completed: false,
+        }];
+        let (tx, mut rx) = watch::channel(DownloadProgress {
+            download_id: "dl-throttle-pub".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(1024 * 1024),
+            active_workers: 0,
+            segment_count: 1,
+            segments: initial.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord = Coordinator::new("dl-throttle-pub".into(), Some(1024 * 1024), &initial, tx);
+
+        // State transition (Pending -> Active) publishes immediately.
+        let work = coord.acquire_work().unwrap();
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+
+        // Immediate routine commit within < 50ms must be throttled.
+        assert!(!coord.commit_chunk_write(work.segment_id, 4096));
+        assert!(
+            !rx.has_changed().unwrap(),
+            "routine commit within 50ms of previous publish should be throttled"
+        );
+
+        // Completion state transition must publish immediately even within < 50ms.
+        assert!(coord.commit_chunk_write(work.segment_id, 1024 * 1024 - 4096));
+        assert!(
+            rx.has_changed().unwrap(),
+            "segment completion transition must publish immediately"
+        );
+        assert_eq!(rx.borrow_and_update().downloaded_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn claim_chunk_write_does_not_mark_completed_before_commit() {
+        let initial = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 0,
+            end_byte: 64 * 1024,
+            completed: false,
+        }];
+        let (tx, _rx) = watch::channel(DownloadProgress {
+            download_id: "dl-claim".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(64 * 1024),
+            active_workers: 0,
+            segment_count: 1,
+            segments: initial.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord = Coordinator::new("dl-claim".into(), Some(64 * 1024), &initial, tx);
+        let work = coord.acquire_work().unwrap();
+
+        match coord.claim_chunk_write(work.segment_id, 64 * 1024) {
+            ChunkPlan::Write { offset: 0, len: 65536 } => {}
+            _ => panic!("expected full write plan"),
+        }
+        // Calling claim_chunk_write once cursor == end returns Done,
+        // but segment must NOT be marked Completed before commit_chunk_write!
+        assert!(matches!(
+            coord.claim_chunk_write(work.segment_id, 1024),
+            ChunkPlan::Done
+        ));
+        assert!(
+            !coord.is_all_complete(),
+            "claim_chunk_write must not mark segment Completed before pwrite commits"
+        );
+        assert!(!coord.snapshot_segments()[0].completed);
+
+        assert!(coord.commit_chunk_write(work.segment_id, 64 * 1024));
+        assert!(coord.is_all_complete());
+        assert!(coord.snapshot_segments()[0].completed);
+    }
+
+    #[test]
+    fn work_stealing_uses_2mb_threshold_and_page_aligns_midpoint() {
+        // 1.5 MiB active segment must NOT be stolen under default 2 MiB threshold.
+        let small = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 0,
+            end_byte: 1536 * 1024,
+            completed: false,
+        }];
+        let (tx1, _rx1) = watch::channel(DownloadProgress {
+            download_id: "dl-small".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(1536 * 1024),
+            active_workers: 0,
+            segment_count: 1,
+            segments: small.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord1 = Coordinator::new("dl-small".into(), Some(1536 * 1024), &small, tx1);
+        let _w0 = coord1.acquire_work().unwrap();
+        assert!(
+            coord1.acquire_work().is_none(),
+            "segment with 1.5 MiB remaining must not be stolen when threshold is 2 MiB"
+        );
+
+        // 5 MiB active segment with unaligned cursor (1234 bytes) must steal at page-aligned midpoint > cursor.
+        let large = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 0,
+            end_byte: 5 * 1024 * 1024,
+            completed: false,
+        }];
+        let (tx2, _rx2) = watch::channel(DownloadProgress {
+            download_id: "dl-large".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(5 * 1024 * 1024),
+            active_workers: 0,
+            segment_count: 1,
+            segments: large.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord2 = Coordinator::new("dl-large".into(), Some(5 * 1024 * 1024), &large, tx2);
+        let w0 = coord2.acquire_work().unwrap();
+        let _ = coord2.claim_chunk_write(w0.segment_id, 1234);
+
+        let stolen = coord2.acquire_work().expect("expected 5 MiB segment to be stolen");
+        let snaps = coord2.snapshot_segments();
+        let stolen_seg = snaps.iter().find(|s| s.segment_id == stolen.segment_id).unwrap();
+        assert_eq!(
+            stolen_seg.start_byte % 4096,
+            0,
+            "stolen midpoint {} must be 4096-byte page-aligned",
+            stolen_seg.start_byte
+        );
+        assert!(stolen_seg.start_byte > 1234);
+    }
+
+    #[test]
+    fn coordinator_dirty_gen_tracks_mutations_and_skips_unchanged() {
+        let initial = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 0,
+            end_byte: 4 * 1024 * 1024,
+            completed: false,
+        }];
+        let (tx, _rx) = watch::channel(DownloadProgress {
+            download_id: "dl-dirty".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(4 * 1024 * 1024),
+            active_workers: 0,
+            segment_count: 1,
+            segments: initial.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord = Coordinator::with_steal_config(
+            "dl-dirty".into(),
+            Some(4 * 1024 * 1024),
+            &initial,
+            tx,
+            1024 * 1024,
+            Duration::from_secs(2),
+        );
+
+        // Fresh coordinator has gen 0 -> skipped when last_persisted_gen == 0.
+        assert!(coord.snapshot_if_dirty(0).is_none());
+
+        // Claiming initial Pending segment does not mutate durable byte ranges.
+        let w0 = coord.acquire_work().unwrap();
+        assert!(coord.snapshot_if_dirty(0).is_none());
+
+        // Committing a chunk bumps dirty_gen.
+        let _ = coord.claim_chunk_write(w0.segment_id, 4096);
+        assert!(!coord.commit_chunk_write(w0.segment_id, 4096));
+        let (gen1, snaps1) = coord.snapshot_if_dirty(0).expect("commit must dirty state");
+        assert_eq!(snaps1[0].written_byte, 4096);
+        assert!(coord.snapshot_if_dirty(gen1).is_none());
+
+        // Work-stealing mutates victim.end and adds a segment -> must dirty state.
+        let _w1 = coord.acquire_work().expect("steal should succeed");
+        let (gen2, snaps2) = coord
+            .snapshot_if_dirty(gen1)
+            .expect("steal must dirty state");
+        assert_ne!(gen2, gen1);
+        assert_eq!(snaps2.len(), 2);
+        assert!(coord.snapshot_if_dirty(gen2).is_none());
+    }
+
+    #[test]
+    fn save_segments_and_status_upserts_existing_and_stolen_segments() {
+        let store = CheckpointStore::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rec = PersistedDownload {
+            id: "dl-upsert".to_string(),
+            url: "http://example.test/file.bin".to_string(),
+            final_url: "http://example.test/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            dest_path: dir.path().join("file.bin"),
+            part_path: dir.path().join("dl-upsert.part"),
+            total_size: Some(4 * 1024 * 1024),
+            accept_ranges: true,
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+            category: None,
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            status: PersistedStatus::Downloading,
+            segments: vec![SegmentSnapshot {
+                segment_id: 0,
+                start_byte: 0,
+                written_byte: 0,
+                end_byte: 4 * 1024 * 1024,
+                completed: false,
+            }],
+        };
+        store.save_download(&rec).unwrap();
+
+        // Update seg 0 (shrunk + advanced) and insert newly stolen seg 1 via UPSERT.
+        let updated = vec![
+            SegmentSnapshot {
+                segment_id: 0,
+                start_byte: 0,
+                written_byte: 256 * 1024,
+                end_byte: 2 * 1024 * 1024,
+                completed: false,
+            },
+            SegmentSnapshot {
+                segment_id: 1,
+                start_byte: 2 * 1024 * 1024,
+                written_byte: 2 * 1024 * 1024 + 4096,
+                end_byte: 4 * 1024 * 1024,
+                completed: false,
+            },
+        ];
+        store
+            .save_segments_and_status("dl-upsert", PersistedStatus::Downloading, &updated)
+            .unwrap();
+
+        let loaded = store.load_download("dl-upsert").unwrap();
+        assert_eq!(loaded.segments, updated);
+    }
+
+    #[test]
+    fn build_initial_segments_decoupled_from_steal_threshold() {
+        // 1 MiB with 4 connections produces two 512 KiB segments (MIN_INITIAL_SEGMENT_BYTES),
+        // even though MIN_STEAL_REMAINING_BYTES is 2 MiB.
+        let segs = build_initial_segments(Some(1024 * 1024), true, 4, SpawnMode::AllAtOnce);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].end_byte - segs[0].start_byte, MIN_INITIAL_SEGMENT_BYTES);
+        assert_eq!(segs[1].end_byte - segs[1].start_byte, MIN_INITIAL_SEGMENT_BYTES);
+    }
+
+    #[test]
+    fn work_stealing_prioritizes_longest_idle_stalled_segment_and_clamps_concurrent_shrink() {
+        let initial = vec![
+            SegmentSnapshot {
+                segment_id: 0,
+                start_byte: 0,
+                written_byte: 0,
+                end_byte: 8 * 1024 * 1024,
+                completed: false,
+            },
+            SegmentSnapshot {
+                segment_id: 1,
+                start_byte: 8 * 1024 * 1024,
+                written_byte: 8 * 1024 * 1024,
+                end_byte: 12 * 1024 * 1024,
+                completed: false,
+            },
+            SegmentSnapshot {
+                segment_id: 2,
+                start_byte: 12 * 1024 * 1024,
+                written_byte: 12 * 1024 * 1024,
+                end_byte: 13 * 1024 * 1024 + 512 * 1024,
+                completed: false,
+            },
+        ];
+        let (tx, _rx) = watch::channel(DownloadProgress {
+            download_id: "dl-stall-prio".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(13 * 1024 * 1024 + 512 * 1024),
+            active_workers: 0,
+            segment_count: 3,
+            segments: initial.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord = Coordinator::with_steal_config(
+            "dl-stall-prio".into(),
+            Some(13 * 1024 * 1024 + 512 * 1024),
+            &initial,
+            tx,
+            1024 * 1024,
+            Duration::from_secs(2),
+        );
+
+        let w0 = coord.acquire_work().unwrap();
+        let w1 = coord.acquire_work().unwrap();
+        let w2 = coord.acquire_work().unwrap();
+        assert_eq!((w0.segment_id, w1.segment_id, w2.segment_id), (0, 1, 2));
+
+        // Age seg 1 by 3s and seg 2 by 6s while seg 0 stays fresh (even though seg 0 is largest).
+        {
+            let mut guard = coord.state.lock().unwrap();
+            let now = Instant::now();
+            guard.segments[0].last_activity = now;
+            guard.segments[1].last_activity = now - Duration::from_secs(3);
+            guard.segments[2].last_activity = now - Duration::from_secs(6);
+        }
+
+        // Longest-idle stalled segment (seg 2, 6s idle, 1.5 MiB) must be stolen first,
+        // leaving seg 2 with ~768 KiB (< 1 MiB threshold).
+        let steal1 = coord.acquire_work().unwrap();
+        let snaps = coord.snapshot_segments();
+        let s1 = snaps.iter().find(|s| s.segment_id == steal1.segment_id).unwrap();
+        assert!(
+            s1.start_byte > 12 * 1024 * 1024 && s1.end_byte == 13 * 1024 * 1024 + 512 * 1024,
+            "expected steal from longest-idle seg 2, got {s1:?}"
+        );
+
+        // Next steal must pick second longest-idle stalled segment (seg 1, 3s idle) over fresh seg 0.
+        let steal2 = coord.acquire_work().unwrap();
+        let snaps = coord.snapshot_segments();
+        let s2 = snaps.iter().find(|s| s.segment_id == steal2.segment_id).unwrap();
+        assert!(
+            s2.start_byte > 8 * 1024 * 1024 && s2.end_byte == 12 * 1024 * 1024,
+            "expected steal from second longest-idle seg 1, got {s2:?}"
+        );
+
+        // Concurrent shrink clamping: advance seg 2 cursor near its new end, verify claim clamps.
+        let seg2_end = snaps.iter().find(|s| s.segment_id == 2).unwrap().end_byte;
+        let near_end_len = (seg2_end - 12 * 1024 * 1024 - 100) as usize;
+        assert!(matches!(
+            coord.claim_chunk_write(2, near_end_len),
+            ChunkPlan::Write { len, .. } if len == near_end_len
+        ));
+        assert!(matches!(
+            coord.claim_chunk_write(2, 4096),
+            ChunkPlan::Write { len: 100, .. }
+        ));
+        assert!(matches!(coord.claim_chunk_write(2, 4096), ChunkPlan::Done));
+    }
+
+    #[tokio::test]
+    async fn flush_write_buf_reuses_capacity_via_mem_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buf.part");
+        let file = Arc::new(open_part_file_create(&path).unwrap());
+
+        let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+        buf.extend_from_slice(&[0xABu8; 4096]);
+        let initial_cap = buf.capacity();
+
+        let written = flush_write_buf(&file, &mut buf, 0).await.unwrap();
+        assert_eq!(written, 4096);
+        assert!(buf.is_empty());
+        assert_eq!(
+            buf.capacity(),
+            initial_cap,
+            "buffer capacity must be returned intact for reuse"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xABu8; 4096]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_segment_loop_flushes_buffer_and_retries_on_stall_timeout() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let total_size = 64 * 1024usize;
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retry_start = Arc::new(AtomicU64::new(u64::MAX));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        let attempts_srv = attempts.clone();
+        let retry_start_srv = retry_start.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = payload_srv.clone();
+                let attempts = attempts_srv.clone();
+                let retry_start = retry_start_srv.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 2048];
+                    let mut n = 0usize;
+                    while n < req_buf.len() {
+                        let Ok(r) = stream.read(&mut req_buf[n..]).await else {
+                            return;
+                        };
+                        if r == 0 {
+                            return;
+                        }
+                        n += r;
+                        if req_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req_buf[..n]);
+                    let range = text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("range").then(|| v.trim())
+                        })
+                        .unwrap();
+                    let spec = range.strip_prefix("bytes=").unwrap();
+                    let (s_str, e_str) = spec.split_once('-').unwrap();
+                    let start: usize = s_str.parse().unwrap();
+                    let end: usize = e_str.parse().unwrap();
+                    let len = end - start + 1;
+
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total_size}\r\nETag: \"stall-v1\"\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Send 16 KiB (< 256 KiB buffer) then stall well past 150ms timeout.
+                        let _ = stream.write_all(&payload[start..start + 16 * 1024]).await;
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        return;
+                    }
+                    retry_start.store(start as u64, Ordering::SeqCst);
+                    let _ = stream.write_all(&payload[start..=end]).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("stall.part");
+        let file = Arc::new(open_part_file_create(&part_path).unwrap());
+        preallocate_part_file(&file, &part_path, total_size as u64, true).unwrap();
+
+        let initial = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 0,
+            end_byte: total_size as u64,
+            completed: false,
+        }];
+        let (tx, _rx) = watch::channel(DownloadProgress {
+            download_id: "dl-stall".into(),
+            downloaded_bytes: 0,
+            total_bytes: Some(total_size as u64),
+            active_workers: 0,
+            segment_count: 1,
+            segments: initial.clone(),
+            status: PersistedStatus::Downloading,
+        });
+        let coord = Arc::new(Coordinator::new(
+            "dl-stall".into(),
+            Some(total_size as u64),
+            &initial,
+            tx,
+        ));
+        let work = coord.acquire_work().unwrap();
+        let settings = Settings::default();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let url = format!("http://{addr}/stall.bin");
+        let mut ctx = WorkerContext {
+            client: build_http_client(&settings).unwrap(),
+            settings,
+            options: ProbeOptions::default(),
+            origin_url: url.clone(),
+            url,
+            expected_total_size: Some(total_size as u64),
+            expected_etag: Some("\"stall-v1\"".to_string()),
+            if_range: Some("\"stall-v1\"".to_string()),
+            file,
+            coordinator: coord.clone(),
+            throttle: BandwidthThrottle::unlimited(),
+            cancel_rx,
+            stall_timeout: Duration::from_millis(150),
+        };
+        let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+
+        let outcome = download_segment_loop(&mut ctx, work, &mut write_buf)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SegmentOutcome::Finished));
+        assert!(coord.is_all_complete());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            retry_start.load(Ordering::SeqCst),
+            16 * 1024,
+            "buffered 16 KiB must be flushed before stall-timeout retry"
+        );
+        assert_eq!(std::fs::read(&part_path).unwrap(), payload);
+
+        srv.abort();
     }
 }
