@@ -29,3 +29,129 @@ jobs:
 
       - name: Test core and daemon
         run: cargo test -p lindm-core -p lindm-daemon -- --test-threads=2
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows packages
+        shell: pwsh
+        run: pwsh -File packaging/windows/build-windows.ps1
+
+      - name: Smoke-test Windows installer
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $installer = @(Get-ChildItem -Path "dist\windows\LinDM-Setup-*-x64.exe")
+          if ($installer.Count -ne 1) {
+            throw "Expected exactly one installer in dist\windows, found $($installer.Count)"
+          }
+          $smokeDir = Join-Path $env:TEMP "lindm-smoke"
+          if (Test-Path -LiteralPath $smokeDir) {
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force
+          }
+
+          $installProc = Start-Process -FilePath $installer[0].FullName `
+            -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$smokeDir`"" `
+            -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "Silent install failed with exit code $($installProc.ExitCode)"
+          }
+
+          foreach ($name in @("lindm-daemon.exe", "lindm-native-host.exe", "com.lindm.host.firefox.json")) {
+            $path = Join-Path $smokeDir $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing installed file: $path"
+            }
+          }
+
+          if (Get-Process -Name "lindm-daemon" -ErrorAction SilentlyContinue) {
+            throw "lindm-daemon.exe should not auto-launch during silent install"
+          }
+
+          $firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.lindm.host"
+          $expectedManifest = Join-Path $smokeDir "com.lindm.host.firefox.json"
+          $actualManifest = (Get-ItemProperty -Path $firefoxKey -Name "(Default)")."(Default)"
+          if ($actualManifest -ne $expectedManifest) {
+            throw "Firefox manifest registry mismatch: expected '$expectedManifest', got '$actualManifest'"
+          }
+
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $expectedRun = "`"$(Join-Path $smokeDir 'lindm-daemon.exe')`""
+          $actualRun = (Get-ItemProperty -Path $runKey -Name "LinDM").LinDM
+          if ($actualRun -ne $expectedRun) {
+            throw "Run\LinDM mismatch: expected '$expectedRun', got '$actualRun'"
+          }
+
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = Join-Path $smokeDir "lindm-native-host.exe"
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+
+          $hostProc = [System.Diagnostics.Process]::Start($psi)
+          $reqBytes = [System.Text.Encoding]::UTF8.GetBytes('{"type":"get_token"}')
+          $lenBytes = [System.BitConverter]::GetBytes([uint32]$reqBytes.Length)
+          $hostProc.StandardInput.BaseStream.Write($lenBytes, 0, 4)
+          $hostProc.StandardInput.BaseStream.Write($reqBytes, 0, $reqBytes.Length)
+          $hostProc.StandardInput.BaseStream.Flush()
+          $hostProc.StandardInput.Close()
+
+          $ms = New-Object System.IO.MemoryStream
+          $hostProc.StandardOutput.BaseStream.CopyTo($ms)
+          $stderr = $hostProc.StandardError.ReadToEnd()
+          $hostProc.WaitForExit()
+
+          if ($hostProc.ExitCode -ne 0) {
+            throw "lindm-native-host.exe exited with $($hostProc.ExitCode): $stderr"
+          }
+          $outBytes = $ms.ToArray()
+          if ($outBytes.Length -lt 4) {
+            throw "Native host output shorter than 4 bytes ($($outBytes.Length))"
+          }
+          $respLen = [System.BitConverter]::ToUInt32($outBytes, 0)
+          if ($outBytes.Length -ne (4 + $respLen)) {
+            throw "Native host frame length mismatch: header=$respLen total=$($outBytes.Length)"
+          }
+          $respJson = [System.Text.Encoding]::UTF8.GetString($outBytes, 4, [int]$respLen)
+          $resp = $respJson | ConvertFrom-Json
+          if ($resp.ok -ne $true -or [string]::IsNullOrWhiteSpace($resp.token)) {
+            throw "Unexpected native host response: $respJson"
+          }
+
+          $uninstaller = Join-Path $smokeDir "unins000.exe"
+          $uninstallProc = Start-Process -FilePath $uninstaller `
+            -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" `
+            -Wait -PassThru
+          if ($uninstallProc.ExitCode -ne 0) {
+            throw "Silent uninstall failed with exit code $($uninstallProc.ExitCode)"
+          }
+
+          for ($i = 0; $i -lt 10; $i++) {
+            $firefoxExists = Test-Path -Path $firefoxKey
+            $runProps = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
+            $runExists = ($null -ne $runProps -and $runProps.PSObject.Properties.Name -contains "LinDM")
+            if (-not $firefoxExists -and -not $runExists) {
+              break
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -Path $firefoxKey) {
+            throw "Firefox native messaging registry key was not removed on uninstall"
+          }
+          $runProps = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
+          if ($null -ne $runProps -and $runProps.PSObject.Properties.Name -contains "LinDM") {
+            throw "Run\LinDM registry value was not removed on uninstall"
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lindm-windows-x64
+          path: dist/windows/*
+          retention-days: 14
+          if-no-files-found: error

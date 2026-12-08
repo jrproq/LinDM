@@ -6,6 +6,7 @@ extension/dist/
 extension/dist-test/
 extension/*.tsbuildinfo
 
+dist/
 packaging/out/
 release-assets/
 *.deb

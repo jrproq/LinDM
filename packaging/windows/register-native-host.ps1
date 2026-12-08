@@ -3,9 +3,11 @@ param(
     [string]$ManifestDir = (Join-Path $env:LOCALAPPDATA "lindm\native-messaging"),
     [string]$ChromeExtensionId = "",
     [string]$EdgeExtensionId = "",
-    [switch]$Unregister
+    [Alias("Unregister")]
+    [switch]$Uninstall
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $FirefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.lindm.host"
@@ -18,38 +20,75 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
+function Resolve-ExistingHostExe {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "HostExePath must not be empty."
+    }
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        $resolved = [System.IO.Path]::GetFullPath($Path)
+    } else {
+        $sibling = Join-Path $PSScriptRoot $Path
+        if (Test-Path -LiteralPath $sibling -PathType Leaf) {
+            $resolved = [System.IO.Path]::GetFullPath($sibling)
+        } else {
+            $resolved = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
+        }
+    }
+    if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        throw "Native host executable not found: $resolved"
+    }
+    return $resolved
+}
+
+function Resolve-AbsoluteDir {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "ManifestDir must not be empty."
+    }
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
+}
+
 function Register-HostKey {
     param([string]$RegPath, [string]$ManifestPath)
+    if (-not [System.IO.Path]::IsPathRooted($ManifestPath) -or -not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        throw "Native messaging manifest must be an existing absolute path: $ManifestPath"
+    }
     New-Item -Path $RegPath -Force | Out-Null
     Set-ItemProperty -Path $RegPath -Name "(Default)" -Value $ManifestPath
 }
 
 function Assert-ChromiumExtensionId {
     param([string]$Name, [string]$Value)
-    if ($Value -notmatch '^[a-p]{32}$') {
+    if ($Value -cnotmatch '^[a-p]{32}$') {
         throw "$Name must be a 32-character lowercase extension ID (a-p)."
     }
 }
 
-if ($Unregister) {
+$ResolvedManifestDir = Resolve-AbsoluteDir -Path $ManifestDir
+
+if ($Uninstall) {
     foreach ($key in @($FirefoxKey, $ChromeKey, $EdgeKey)) {
         if (Test-Path $key) {
             Remove-Item -Path $key -Recurse -Force
         }
     }
     foreach ($name in @("com.lindm.host.firefox.json", "com.lindm.host.chrome.json", "com.lindm.host.edge.json")) {
-        $file = Join-Path $ManifestDir $name
-        if (Test-Path $file) {
-            Remove-Item -Path $file -Force
+        $file = Join-Path $ResolvedManifestDir $name
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            Remove-Item -LiteralPath $file -Force
         }
     }
     exit 0
 }
 
-$ResolvedHostExe = [System.IO.Path]::GetFullPath($HostExePath)
-New-Item -ItemType Directory -Path $ManifestDir -Force | Out-Null
+$ResolvedHostExe = Resolve-ExistingHostExe -Path $HostExePath
+New-Item -ItemType Directory -Path $ResolvedManifestDir -Force | Out-Null
 
-$FirefoxManifestPath = Join-Path $ManifestDir "com.lindm.host.firefox.json"
+$FirefoxManifestPath = Join-Path $ResolvedManifestDir "com.lindm.host.firefox.json"
 $FirefoxManifest = [ordered]@{
     name = "com.lindm.host"
     description = "LinDM extension token bootstrap"
@@ -62,7 +101,7 @@ Register-HostKey -RegPath $FirefoxKey -ManifestPath $FirefoxManifestPath
 
 if (-not [string]::IsNullOrWhiteSpace($ChromeExtensionId)) {
     Assert-ChromiumExtensionId -Name "ChromeExtensionId" -Value $ChromeExtensionId
-    $ChromeManifestPath = Join-Path $ManifestDir "com.lindm.host.chrome.json"
+    $ChromeManifestPath = Join-Path $ResolvedManifestDir "com.lindm.host.chrome.json"
     $ChromeManifest = [ordered]@{
         name = "com.lindm.host"
         description = "LinDM extension token bootstrap"
@@ -76,7 +115,7 @@ if (-not [string]::IsNullOrWhiteSpace($ChromeExtensionId)) {
 
 if (-not [string]::IsNullOrWhiteSpace($EdgeExtensionId)) {
     Assert-ChromiumExtensionId -Name "EdgeExtensionId" -Value $EdgeExtensionId
-    $EdgeManifestPath = Join-Path $ManifestDir "com.lindm.host.edge.json"
+    $EdgeManifestPath = Join-Path $ResolvedManifestDir "com.lindm.host.edge.json"
     $EdgeManifest = [ordered]@{
         name = "com.lindm.host"
         description = "LinDM extension token bootstrap"
