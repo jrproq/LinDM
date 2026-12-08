@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -175,6 +176,7 @@ struct MainWindowApp {
     shutting_down: bool,
     allow_close: bool,
     tray_bootstrapped: bool,
+    refresh_in_flight: Arc<AtomicBool>,
     connected: bool,
     status_text: String,
 }
@@ -203,6 +205,11 @@ impl MainWindowApp {
             while let Some(ev) = daemon_rx.recv().await {
                 if bridge_tx.send(UiMessage::Daemon(ev)).is_err() {
                     break;
+                }
+                while let Ok(next_ev) = daemon_rx.try_recv() {
+                    if bridge_tx.send(UiMessage::Daemon(next_ev)).is_err() {
+                        return;
+                    }
                 }
                 bridge_ctx.request_repaint();
             }
@@ -233,6 +240,7 @@ impl MainWindowApp {
             shutting_down: false,
             allow_close: false,
             tray_bootstrapped: false,
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
             connected: false,
             status_text: "Connecting to lindm-daemon…".to_string(),
         }
@@ -264,7 +272,7 @@ impl MainWindowApp {
                     match res {
                         Ok(saved) => {
                             if saved.general.close_to_tray {
-                                spawn_tray_if_needed(&self.endpoint);
+                                self.spawn_tray_async();
                             }
                             self.settings_draft = SettingsDraft::from_settings(&saved);
                             self.settings = saved;
@@ -325,7 +333,7 @@ impl MainWindowApp {
             DaemonEvent::SettingsLoaded(settings) => {
                 if !self.tray_bootstrapped && settings.general.close_to_tray {
                     self.tray_bootstrapped = true;
-                    spawn_tray_if_needed(&self.endpoint);
+                    self.spawn_tray_async();
                 }
                 if !self.show_settings {
                     self.settings_draft = SettingsDraft::from_settings(&settings);
@@ -375,14 +383,31 @@ impl MainWindowApp {
         });
     }
 
+    fn spawn_tray_async(&self) {
+        let endpoint = self.endpoint.clone();
+        self.rt.spawn_blocking(move || {
+            spawn_tray_if_needed(&endpoint);
+        });
+    }
+
     fn refresh_downloads(&self, ctx: &egui::Context) {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
+        let in_flight = Arc::clone(&self.refresh_in_flight);
         self.rt.spawn(async move {
-            if let Ok(items) = client.list_downloads().await {
+            let res = client.list_downloads().await;
+            in_flight.store(false, Ordering::Release);
+            if let Ok(items) = res {
                 let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
                 repaint_ctx.request_repaint();
             }
@@ -643,15 +668,15 @@ impl MainWindowApp {
 
     fn render_downloads_view(&mut self, ctx: &egui::Context) {
         let mut pending_action: Option<(String, RowAction)> = None;
+        let filter_tab = self.filter_tab;
+        let model = &self.model;
         egui::CentralPanel::default().show(ctx, |ui| {
-            let views: Vec<_> = self
-                .model
+            let mut filtered = model
                 .iter()
-                .filter(|v| self.filter_tab.matches(v.item.status))
-                .cloned()
-                .collect();
+                .filter(|v| filter_tab.matches(v.item.status))
+                .peekable();
 
-            if views.is_empty() {
+            if filtered.peek().is_none() {
                 ui.centered_and_justified(|ui| {
                     ui.label("No downloads to show. Click \"+ Add URL\" to start a download.");
                 });
@@ -659,7 +684,7 @@ impl MainWindowApp {
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for view in views {
+                for view in filtered {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let name_resp =
@@ -707,7 +732,7 @@ impl MainWindowApp {
                         });
 
                         let frac = view.progress_fraction().unwrap_or(0.0) as f32;
-                        let status_label = format_status_label(&view);
+                        let status_label = format_status_label(view);
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .desired_width(ui.available_width())

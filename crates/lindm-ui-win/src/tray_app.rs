@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -36,7 +37,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .context("failed to initialize tray async runtime")?,
@@ -82,6 +83,8 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         model: DownloadTableModel::default(),
         settings: Settings::default(),
         tray: None,
+        last_tooltip_active: Some(0),
+        refresh_in_flight: Arc::new(AtomicBool::new(false)),
         open_id: None,
         pause_all_id: None,
         resume_all_id: None,
@@ -103,6 +106,8 @@ struct TrayApp {
     model: DownloadTableModel,
     settings: Settings,
     tray: Option<TrayIcon>,
+    last_tooltip_active: Option<usize>,
+    refresh_in_flight: Arc<AtomicBool>,
     open_id: Option<MenuId>,
     pause_all_id: Option<MenuId>,
     resume_all_id: Option<MenuId>,
@@ -117,11 +122,15 @@ impl TrayApp {
         }
     }
 
-    fn update_tooltip(&self) {
+    fn update_tooltip(&mut self) {
         let Some(tray) = &self.tray else {
             return;
         };
         let active = self.model.active_count();
+        if self.last_tooltip_active == Some(active) {
+            return;
+        }
+        self.last_tooltip_active = Some(active);
         let text = if active == 0 {
             "LinDM".to_string()
         } else {
@@ -208,9 +217,19 @@ impl TrayApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let proxy = self.proxy.clone();
+        let in_flight = Arc::clone(&self.refresh_in_flight);
         self.rt.spawn(async move {
-            if let Ok(items) = client.list_downloads().await {
+            let res = client.list_downloads().await;
+            in_flight.store(false, Ordering::Release);
+            if let Ok(items) = res {
                 let _ =
                     proxy.send_event(TrayUserEvent::Daemon(DaemonEvent::DownloadsLoaded(items)));
             }

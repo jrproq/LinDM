@@ -27,6 +27,7 @@ async function buildTarget(target) {
     entryPoints: ENTRY_POINTS.map((entry) => path.join(rootDir, entry)),
     outdir: outDir,
     bundle: true,
+    minify: true,
     format: "iife",
     platform: "browser",
     target: target === "firefox" ? ["firefox140"] : ["chrome116"],

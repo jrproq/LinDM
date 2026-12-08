@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,7 @@ fn rate_and_capacity(limit_kbps: u64) -> (f64, f64) {
 
 #[derive(Debug)]
 struct ThrottleInner {
+    limit_kbps: AtomicU64,
     state: Mutex<BucketState>,
     config_notify: Notify,
 }
@@ -68,6 +70,7 @@ impl BandwidthThrottle {
     pub fn new(limit_kbps: u64) -> Self {
         Self {
             inner: Arc::new(ThrottleInner {
+                limit_kbps: AtomicU64::new(limit_kbps),
                 state: Mutex::new(BucketState::new(limit_kbps)),
                 config_notify: Notify::new(),
             }),
@@ -86,7 +89,7 @@ impl BandwidthThrottle {
     }
 
     pub fn limit_kbps(&self) -> u64 {
-        self.lock_state().limit_kbps
+        self.inner.limit_kbps.load(Ordering::Acquire)
     }
 
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
@@ -103,11 +106,15 @@ impl BandwidthThrottle {
             guard.tokens.min(capacity)
         };
         guard.last_refill = now;
+        self.inner.limit_kbps.store(limit_kbps, Ordering::Release);
         drop(guard);
         self.inner.config_notify.notify_waiters();
     }
 
     pub async fn acquire(&self, bytes: usize) {
+        if bytes == 0 || self.inner.limit_kbps.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let notified = self.inner.config_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -128,6 +135,9 @@ impl BandwidthThrottle {
     pub async fn acquire_or_cancel(&self, bytes: usize, cancel: &watch::Receiver<bool>) -> bool {
         if *cancel.borrow() {
             return false;
+        }
+        if bytes == 0 || self.inner.limit_kbps.load(Ordering::Acquire) == 0 {
+            return true;
         }
 
         let notified = self.inner.config_notify.notified();
@@ -287,5 +297,25 @@ mod tests {
             start.elapsed() < Duration::from_millis(250),
             "cancel should interrupt re-evaluated wait immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn unlimited_fast_path_and_live_enable_work() {
+        let throttle = BandwidthThrottle::unlimited();
+        assert_eq!(throttle.limit_kbps(), 0);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        throttle.acquire(1024 * 1024).await;
+        assert!(throttle.acquire_or_cancel(1024 * 1024, &cancel_rx).await);
+
+        throttle.set_limit_kbps(200);
+        assert_eq!(throttle.limit_kbps(), 200);
+        let start = Instant::now();
+        assert!(throttle.acquire_or_cancel(64 * 1024, &cancel_rx).await);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+
+        let _ = cancel_tx.send(true);
+        throttle.set_limit_kbps(0);
+        assert!(!throttle.acquire_or_cancel(1024, &cancel_rx).await);
     }
 }

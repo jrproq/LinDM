@@ -29,7 +29,7 @@ use lindm_core::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Notify};
 
 use crate::auth::{
     constant_time_eq, default_config_dir, enforce_private_permissions, ensure_private_dir,
@@ -212,7 +212,8 @@ struct AppState {
     pairing_ttl: Duration,
     store: CheckpointStore,
     inner: Arc<Mutex<DaemonInner>>,
-    events_tx: broadcast::Sender<WsEvent>,
+    active_notify: Arc<Notify>,
+    events_tx: broadcast::Sender<Arc<str>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -309,6 +310,7 @@ pub async fn start_server_with_pairing_ttl(
             pairings: HashMap::new(),
             pair_request_times: VecDeque::new(),
         })),
+        active_notify: Arc::new(Notify::new()),
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
     };
@@ -330,8 +332,23 @@ pub async fn start_server_with_pairing_ttl(
     let ticker_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(PROGRESS_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
         loop {
+            if *ticker_stop_rx.borrow() {
+                break;
+            }
+            if ticker_state.lock_inner().active.is_empty() {
+                let notified = ticker_state.active_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ticker_state.lock_inner().active.is_empty() {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = ticker_stop_rx.changed() => break,
+                    }
+                    interval.reset();
+                    continue;
+                }
+            }
             tokio::select! {
                 _ = interval.tick() => {
                     emit_progress_tick(&ticker_state);
@@ -440,9 +457,12 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn shutdown_server(State(state): State<AppState>) -> Response {
-    let _ = state.events_tx.send(WsEvent::Shutdown(ShutdownWsEvent {
-        kind: "shutdown".to_string(),
-    }));
+    publish_ws_event(
+        &state,
+        &WsEvent::Shutdown(ShutdownWsEvent {
+            kind: "shutdown".to_string(),
+        }),
+    );
     let shutdown_tx = state.shutdown_tx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -933,16 +953,13 @@ async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
     )
 }
 
-async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<WsEvent>) {
+async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<str>>) {
     loop {
         tokio::select! {
             recv = rx.recv() => {
                 match recv {
-                    Ok(frame) => {
-                        let Ok(payload) = serde_json::to_string(&frame) else {
-                            continue;
-                        };
-                        if !send_ws_message(&mut socket, Message::Text(payload)).await {
+                    Ok(payload) => {
+                        if !send_ws_message(&mut socket, Message::Text(payload.to_string())).await {
                             break;
                         }
                     }
@@ -1132,15 +1149,18 @@ async fn request_pairing(
         );
     }
 
-    let _ = state
-        .events_tx
-        .send(WsEvent::PairingRequested(PairingRequestedEvent {
-            kind: "pairing_requested".to_string(),
-            request_id: request_id.clone(),
-            code: code.clone(),
-            client_name,
-            origin: origin.clone(),
-        }));
+    if state.events_tx.receiver_count() > 0 {
+        publish_ws_event(
+            &state,
+            &WsEvent::PairingRequested(PairingRequestedEvent {
+                kind: "pairing_requested".to_string(),
+                request_id: request_id.clone(),
+                code: code.clone(),
+                client_name,
+                origin: origin.clone(),
+            }),
+        );
+    }
 
     with_extension_cors(
         (
@@ -1245,21 +1265,36 @@ fn resolve_pairing(
         .into_response()
 }
 
+fn publish_ws_event(state: &AppState, event: &WsEvent) {
+    if state.events_tx.receiver_count() == 0 {
+        return;
+    }
+    if let Ok(payload) = serde_json::to_string(event) {
+        let _ = state.events_tx.send(Arc::<str>::from(payload));
+    }
+}
+
 fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str) {
-    let _ = state.events_tx.send(WsEvent::Progress(ProgressFrame {
-        download_id: record.id.clone(),
-        status: status.to_string(),
-        downloaded_bytes: sum_segment_bytes(&record.segments),
-        total_bytes: record.total_size,
-        total_speed_bps: 0,
-        eta_seconds: None,
-        segments: record.segments.clone(),
-        last_error: if status == "failed" {
-            record.last_error.clone()
-        } else {
-            None
-        },
-    }));
+    if state.events_tx.receiver_count() == 0 {
+        return;
+    }
+    publish_ws_event(
+        state,
+        &WsEvent::Progress(ProgressFrame {
+            download_id: record.id.clone(),
+            status: status.to_string(),
+            downloaded_bytes: sum_segment_bytes(&record.segments),
+            total_bytes: record.total_size,
+            total_speed_bps: 0,
+            eta_seconds: None,
+            segments: record.segments.clone(),
+            last_error: if status == "failed" {
+                record.last_error.clone()
+            } else {
+                None
+            },
+        }),
+    );
 }
 
 fn emit_status_frame(state: &AppState, record: &PersistedDownload, status: PersistedStatus) {
@@ -1384,10 +1419,12 @@ async fn register_active_or_abort(
         return false;
     }
 
+    state.active_notify.notify_one();
+
     let watcher_state = state.clone();
     tokio::spawn(async move {
         let outcome = join_handle.await;
-        let progress = handle.progress();
+        let has_subscribers = watcher_state.events_tx.receiver_count() > 0;
         let (status, last_error) = match outcome {
             Ok(Ok(DownloadOutcome::Completed(_))) => (PersistedStatus::Completed, None),
             Ok(Ok(DownloadOutcome::Paused(_))) => (PersistedStatus::Paused, None),
@@ -1403,34 +1440,38 @@ async fn register_active_or_abort(
             guard.active.remove(&id)
         };
 
-        let total_speed_bps = match removed {
-            Some(entry) => completion_speed_bps(
-                entry.last_speed_bps,
-                progress.downloaded_bytes,
-                entry.initial_bytes,
-                entry.started_at.elapsed().as_secs_f64(),
-            ),
-            None => 0,
-        };
+        if has_subscribers {
+            let progress = handle.progress();
+            let total_speed_bps = match removed {
+                Some(entry) => completion_speed_bps(
+                    entry.last_speed_bps,
+                    progress.downloaded_bytes,
+                    entry.initial_bytes,
+                    entry.started_at.elapsed().as_secs_f64(),
+                ),
+                None => 0,
+            };
 
-        let eta_seconds = if status == PersistedStatus::Completed {
-            Some(0)
-        } else {
-            None
-        };
+            let eta_seconds = if status == PersistedStatus::Completed {
+                Some(0)
+            } else {
+                None
+            };
 
-        let _ = watcher_state
-            .events_tx
-            .send(WsEvent::Progress(ProgressFrame {
-                download_id: id,
-                status: status.as_str().to_string(),
-                downloaded_bytes: progress.downloaded_bytes,
-                total_bytes: progress.total_bytes,
-                total_speed_bps,
-                eta_seconds,
-                segments: progress.segments,
-                last_error,
-            }));
+            publish_ws_event(
+                &watcher_state,
+                &WsEvent::Progress(ProgressFrame {
+                    download_id: id,
+                    status: status.as_str().to_string(),
+                    downloaded_bytes: progress.downloaded_bytes,
+                    total_bytes: progress.total_bytes,
+                    total_speed_bps,
+                    eta_seconds,
+                    segments: progress.segments,
+                    last_error,
+                }),
+            );
+        }
 
         promote_queued(&watcher_state);
         let _ = done_tx.send(true);
@@ -1497,19 +1538,18 @@ fn emit_progress_tick(state: &AppState) {
         };
 
         for (id, entry) in guard.active.iter_mut() {
-            let progress = entry.handle.progress();
             let elapsed = now.duration_since(entry.last_sample).as_secs_f64();
-            if elapsed >= EWMA_MIN_DT_SECS {
-                let delta = progress.downloaded_bytes.saturating_sub(entry.last_bytes);
-                let (ewma, speed_bps) = update_ewma_speed(entry.ewma_speed_bps, delta, elapsed);
-                entry.ewma_speed_bps = ewma;
-                entry.last_speed_bps = speed_bps;
-                entry.last_bytes = progress.downloaded_bytes;
-                entry.last_sample = now;
-            }
-            let speed_bps = entry.last_speed_bps;
-
             if has_subscribers {
+                let progress = entry.handle.progress();
+                if elapsed >= EWMA_MIN_DT_SECS {
+                    let delta = progress.downloaded_bytes.saturating_sub(entry.last_bytes);
+                    let (ewma, speed_bps) = update_ewma_speed(entry.ewma_speed_bps, delta, elapsed);
+                    entry.ewma_speed_bps = ewma;
+                    entry.last_speed_bps = speed_bps;
+                    entry.last_bytes = progress.downloaded_bytes;
+                    entry.last_sample = now;
+                }
+                let speed_bps = entry.last_speed_bps;
                 let eta_seconds =
                     compute_eta(progress.downloaded_bytes, progress.total_bytes, speed_bps);
 
@@ -1527,13 +1567,21 @@ fn emit_progress_tick(state: &AppState) {
                     segments: progress.segments,
                     last_error: None,
                 });
+            } else if elapsed >= EWMA_MIN_DT_SECS {
+                let downloaded_bytes = entry.handle.downloaded_bytes();
+                let delta = downloaded_bytes.saturating_sub(entry.last_bytes);
+                let (ewma, speed_bps) = update_ewma_speed(entry.ewma_speed_bps, delta, elapsed);
+                entry.ewma_speed_bps = ewma;
+                entry.last_speed_bps = speed_bps;
+                entry.last_bytes = downloaded_bytes;
+                entry.last_sample = now;
             }
         }
         out
     };
 
     for frame in frames {
-        let _ = state.events_tx.send(WsEvent::Progress(frame));
+        publish_ws_event(state, &WsEvent::Progress(frame));
     }
 }
 

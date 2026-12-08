@@ -363,8 +363,7 @@ mod windows_impl {
         } else {
             exec_path.trim()
         };
-        let exec = format_unix_desktop_exec(raw_exec)?;
-        let quoted = format_windows_run_command(exec)?;
+        let quoted = format_windows_run_command(raw_exec)?;
         let output = reg_command()
             .args([
                 "add",

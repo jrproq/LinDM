@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -254,6 +255,9 @@ struct DownloadRowWidgets {
     speed: Label,
     eta: Label,
     connections: Label,
+    last_filename: RefCell<String>,
+    last_dest_path: RefCell<PathBuf>,
+    last_error_tip: RefCell<Option<String>>,
 }
 
 struct SegmentRowWidgets {
@@ -272,6 +276,8 @@ struct UiController {
     rt: Arc<tokio::runtime::Runtime>,
     client: RefCell<Option<DaemonClient>>,
     tray_handle: RefCell<Option<ksni::Handle<LindmTray>>>,
+    last_tray_active_count: Cell<Option<usize>>,
+    refresh_in_flight: Cell<bool>,
     model: RefCell<DownloadTableModel>,
     settings: RefCell<Settings>,
     selected_ids: RefCell<Vec<String>>,
@@ -488,6 +494,8 @@ impl UiController {
             rt,
             client: RefCell::new(None),
             tray_handle: RefCell::new(None),
+            last_tray_active_count: Cell::new(Some(0)),
+            refresh_in_flight: Cell::new(false),
             model: RefCell::new(DownloadTableModel::default()),
             settings: RefCell::new(Settings::default()),
             selected_ids: RefCell::new(Vec::new()),
@@ -1005,14 +1013,19 @@ impl UiController {
                 }
             }
             DaemonEvent::Progress(frame) => {
-                let (needs_refresh, newly_completed) =
-                    self.model.borrow_mut().apply_progress(&frame);
+                let (prev_status, needs_refresh, newly_completed, next_status) = {
+                    let mut model = self.model.borrow_mut();
+                    let prev = model.get(&frame.download_id).map(|v| v.item.status);
+                    let (needs_refresh, newly_completed) = model.apply_progress(&frame);
+                    let next = model.get(&frame.download_id).map(|v| v.item.status);
+                    (prev, needs_refresh, newly_completed, next)
+                };
                 if frame.status == "cancelled" {
                     self.remove_row_widget(&frame.download_id);
                 } else if needs_refresh {
                     self.refresh_downloads_async();
                 } else {
-                    self.update_single_row(&frame.download_id);
+                    self.update_single_row(&frame.download_id, prev_status != next_status);
                 }
                 if let Some(completed) = newly_completed {
                     self.on_download_completed(&completed);
@@ -1174,53 +1187,64 @@ impl UiController {
     }
 
     fn refresh_downloads_async(self: &Rc<Self>) {
+        if self.refresh_in_flight.get() {
+            return;
+        }
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
+        self.refresh_in_flight.set(true);
         let rt = self.rt.clone();
         let ctrl = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            if let Ok(Ok(items)) = rt.spawn(async move { client.list_downloads().await }).await {
+            let res = rt.spawn(async move { client.list_downloads().await }).await;
+            ctrl.refresh_in_flight.set(false);
+            if let Ok(Ok(items)) = res {
                 ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(items));
             }
         });
     }
 
     fn rebuild_or_update_table(&self) {
-        let views: Vec<DownloadView> = self.model.borrow().iter().cloned().collect();
-        let valid_ids: HashMap<&str, ()> = views.iter().map(|v| (v.item.id.as_str(), ())).collect();
-
+        let model = self.model.borrow();
+        let valid_ids: HashSet<&str> = model.iter().map(|v| v.item.id.as_str()).collect();
         let stale: Vec<String> = self
             .row_widgets
             .borrow()
             .keys()
-            .filter(|id| !valid_ids.contains_key(id.as_str()))
+            .filter(|id| !valid_ids.contains(id.as_str()))
             .cloned()
             .collect();
+        drop(model);
+
         for id in stale {
             self.remove_row_widget(&id);
         }
 
-        for (idx, view) in views.iter().enumerate() {
-            if !self.row_widgets.borrow().contains_key(&view.item.id) {
-                let widgets = create_download_row(&self.cols, view);
-                self.list_box.insert(&widgets.row, idx as i32);
-                self.row_widgets
-                    .borrow_mut()
-                    .insert(view.item.id.clone(), widgets);
-            } else if let Some(widgets) = self.row_widgets.borrow().get(&view.item.id) {
-                apply_view_to_row(widgets, view);
+        let is_empty = {
+            let model = self.model.borrow();
+            for (idx, view) in model.iter().enumerate() {
+                if !self.row_widgets.borrow().contains_key(&view.item.id) {
+                    let widgets = create_download_row(&self.cols, view);
+                    self.list_box.insert(&widgets.row, idx as i32);
+                    self.row_widgets
+                        .borrow_mut()
+                        .insert(view.item.id.clone(), widgets);
+                } else if let Some(widgets) = self.row_widgets.borrow().get(&view.item.id) {
+                    apply_view_to_row(widgets, view);
+                }
             }
-        }
+            model.is_empty()
+        };
 
         self.apply_search_filter();
-        self.empty_label.set_visible(views.is_empty());
+        self.empty_label.set_visible(is_empty);
         self.refresh_toolbar_sensitivity();
         self.refresh_drawer();
         self.sync_tray_badge();
     }
 
-    fn update_single_row(&self, id: &str) {
+    fn update_single_row(&self, id: &str, status_changed: bool) {
         let model = self.model.borrow();
         let Some(view) = model.get(id) else {
             return;
@@ -1231,7 +1255,9 @@ impl UiController {
         drop(model);
 
         if self.selected_ids.borrow().iter().any(|s| s == id) {
-            self.refresh_toolbar_sensitivity();
+            if status_changed {
+                self.refresh_toolbar_sensitivity();
+            }
             self.refresh_drawer();
         }
     }
@@ -1275,12 +1301,12 @@ impl UiController {
             self.clear_segment_rows();
             return;
         }
-        let selected_view = ids
-            .first()
-            .and_then(|id| self.model.borrow().get(id).cloned());
+        let selected_id = ids.first().cloned();
         drop(ids);
 
-        let Some(view) = selected_view else {
+        let model = self.model.borrow();
+        let Some(view) = selected_id.as_deref().and_then(|id| model.get(id)) else {
+            drop(model);
             self.drawer_title.set_text("Connection Segments");
             self.drawer_subtitle
                 .set_text("Select a download to inspect live byte ranges.");
@@ -1327,7 +1353,11 @@ impl UiController {
 
     fn sync_tray_badge(&self) {
         let active = self.model.borrow().active_count();
+        if self.last_tray_active_count.get() == Some(active) {
+            return;
+        }
         if let Some(handle) = self.tray_handle.borrow().clone() {
+            self.last_tray_active_count.set(Some(active));
             self.rt.spawn(async move {
                 handle
                     .update(move |tray: &mut LindmTray| {
@@ -1927,15 +1957,30 @@ fn create_download_row(cols: &ColumnGroups, view: &DownloadView) -> DownloadRowW
         speed,
         eta,
         connections,
+        last_filename: RefCell::new(String::new()),
+        last_dest_path: RefCell::new(PathBuf::new()),
+        last_error_tip: RefCell::new(None),
     };
     apply_view_to_row(&widgets, view);
     widgets
 }
 
 fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
-    w.filename.set_text(&view.item.filename);
-    w.filename
-        .set_tooltip_text(Some(&view.item.dest_path.to_string_lossy()));
+    {
+        let mut last_name = w.last_filename.borrow_mut();
+        if *last_name != view.item.filename {
+            w.filename.set_text(&view.item.filename);
+            last_name.clone_from(&view.item.filename);
+        }
+    }
+    {
+        let mut last_dest = w.last_dest_path.borrow_mut();
+        if *last_dest != view.item.dest_path {
+            w.filename
+                .set_tooltip_text(Some(&view.item.dest_path.to_string_lossy()));
+            last_dest.clone_from(&view.item.dest_path);
+        }
+    }
 
     let size_text = match view.item.total_bytes {
         Some(total) => format_bytes(total),
@@ -1952,8 +1997,14 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
     let error_tip = (view.item.status == PersistedStatus::Failed)
         .then_some(view.item.last_error.as_deref())
         .flatten();
-    w.row.set_tooltip_text(error_tip);
-    w.status.set_tooltip_text(error_tip);
+    {
+        let mut last_tip = w.last_error_tip.borrow_mut();
+        if last_tip.as_deref() != error_tip {
+            w.row.set_tooltip_text(error_tip);
+            w.status.set_tooltip_text(error_tip);
+            *last_tip = error_tip.map(ToOwned::to_owned);
+        }
+    }
 
     let speed_text = if view.item.status == PersistedStatus::Downloading {
         format_speed(view.speed_bps)

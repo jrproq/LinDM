@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context};
 use lindm_daemon::{run_native_host, start_server, ServerConfig, DEFAULT_PORT};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let (config, native_host) = parse_cli_config()?;
     if native_host {
         return run_native_host(
@@ -13,10 +12,15 @@ async fn main() -> anyhow::Result<()> {
             &mut std::io::stdout().lock(),
         );
     }
-    let daemon = start_server(config).await?;
-    println!("lindm-daemon listening on http://{}", daemon.addr);
-
-    daemon.wait_until(wait_for_shutdown_signal()).await
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize daemon async runtime")?;
+    rt.block_on(async move {
+        let daemon = start_server(config).await?;
+        println!("lindm-daemon listening on http://{}", daemon.addr);
+        daemon.wait_until(wait_for_shutdown_signal()).await
+    })
 }
 
 fn parse_cli_config() -> anyhow::Result<(ServerConfig, bool)> {

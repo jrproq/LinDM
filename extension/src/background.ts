@@ -746,9 +746,14 @@ function getExtensionApi(): typeof chrome | undefined {
   return g.browser ?? g.chrome;
 }
 
+let cachedRuntimeDeps: BackgroundDependencies | null = null;
+
 function getRuntimeDependencies(): BackgroundDependencies {
+  if (cachedRuntimeDeps) {
+    return cachedRuntimeDeps;
+  }
   const api = getExtensionApi()!;
-  return {
+  cachedRuntimeDeps = {
     storage: {
       local: api.storage.local,
       session: api.storage.session,
@@ -843,6 +848,7 @@ function getRuntimeDependencies(): BackgroundDependencies {
         }
       : {}),
   };
+  return cachedRuntimeDeps;
 }
 
 function registerContextMenu(api: typeof chrome): void {
@@ -994,6 +1000,9 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
 
   runtimeApi.webRequest?.onHeadersReceived.addListener(
     (details) => {
+      if (details.tabId < 0) {
+        return;
+      }
       const payload: HeadersReceivedDetails = {
         url: details.url,
         tabId: details.tabId,

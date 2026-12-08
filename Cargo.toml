@@ -42,4 +42,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
 strip = "symbols"

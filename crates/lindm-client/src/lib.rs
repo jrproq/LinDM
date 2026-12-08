@@ -14,7 +14,7 @@ use lindm_core::{
 pub use lindm_core::{
     CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
 };
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -236,6 +236,7 @@ pub enum DaemonEvent {
 pub struct DaemonClient {
     endpoint: DaemonEndpoint,
     token: String,
+    auth_header: HeaderValue,
     http: reqwest::Client,
 }
 
@@ -268,12 +269,14 @@ impl DaemonClient {
         if !check_health(&probe_http, &health_url).await {
             return Ok(None);
         }
-        let raw = fs::read_to_string(endpoint.token_path()).with_context(|| {
-            format!(
-                "failed to read daemon auth token at {}",
-                endpoint.token_path().display()
-            )
-        })?;
+        let raw = tokio::fs::read_to_string(endpoint.token_path())
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to read daemon auth token at {}",
+                    endpoint.token_path().display()
+                )
+            })?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             bail!("daemon auth token is empty");
@@ -282,10 +285,13 @@ impl DaemonClient {
     }
 
     pub fn with_token(endpoint: DaemonEndpoint, token: String) -> anyhow::Result<Self> {
+        let auth_header = HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("invalid Bearer auth header value")?;
         let http = build_http_client(HTTP_TIMEOUT)?;
         Ok(Self {
             endpoint,
             token,
+            auth_header,
             http,
         })
     }
@@ -314,7 +320,7 @@ impl DaemonClient {
         let resp = self
             .http
             .get(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("GET {url} failed"))?;
@@ -329,7 +335,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .json(req)
             .send()
             .await
@@ -343,7 +349,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -356,7 +362,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -377,7 +383,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .json(&CancelDownloadRequest { delete_file })
             .send()
             .await
@@ -390,7 +396,7 @@ impl DaemonClient {
         let resp = self
             .http
             .get(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("GET {url} failed"))?;
@@ -402,7 +408,7 @@ impl DaemonClient {
         let resp = self
             .http
             .put(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .json(settings)
             .send()
             .await
@@ -419,7 +425,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -433,7 +439,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -446,7 +452,7 @@ impl DaemonClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.auth_headers()?)
+            .header(AUTHORIZATION, self.auth_header.clone())
             .send()
             .await
             .with_context(|| format!("POST {url} failed"))?;
@@ -515,9 +521,8 @@ impl DaemonClient {
         let mut req = ws_url
             .into_client_request()
             .context("failed to build WebSocket request")?;
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", self.token))
-            .context("invalid auth token header value")?;
-        req.headers_mut().insert(AUTHORIZATION, auth_val);
+        req.headers_mut()
+            .insert(AUTHORIZATION, self.auth_header.clone());
 
         let (mut ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
@@ -574,14 +579,6 @@ impl DaemonClient {
         }
 
         Ok(false)
-    }
-
-    fn auth_headers(&self) -> anyhow::Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        let val = HeaderValue::from_str(&format!("Bearer {}", self.token))
-            .context("invalid Bearer auth header value")?;
-        headers.insert(AUTHORIZATION, val);
-        Ok(headers)
     }
 }
 
@@ -965,7 +962,7 @@ async fn wait_for_health(
 async fn wait_for_token(token_path: &Path, timeout: Duration) -> anyhow::Result<String> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(raw) = fs::read_to_string(token_path) {
+        if let Ok(raw) = tokio::fs::read_to_string(token_path).await {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return Ok(trimmed.to_string());

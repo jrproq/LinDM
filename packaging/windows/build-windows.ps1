@@ -58,7 +58,7 @@ if ($ManifestObj.path -ne "lindm-native-host.exe" -or
 
 Push-Location $RepoRoot
 try {
-    & cargo build --release -p lindm-daemon --bin lindm-daemon --bin lindm-native-host -p lindm-ui-win --bin lindm-ui-win --bin lindm-tray
+    & cargo build --release --locked -p lindm-daemon --bin lindm-daemon --bin lindm-native-host -p lindm-ui-win --bin lindm-ui-win --bin lindm-tray
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
