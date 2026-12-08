@@ -28,7 +28,6 @@ pub fn format_windows_run_command(exec_path: &str) -> anyhow::Result<String> {
     Ok(format!("\"{trimmed}\""))
 }
 
-#[cfg(any(unix, test))]
 pub fn format_unix_desktop_exec(exec_path: &str) -> anyhow::Result<String> {
     let trimmed = exec_path.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
