@@ -142,7 +142,8 @@ pub enum PersistedStatus {
 }
 
 impl PersistedStatus {
-    fn as_str(self) -> &'static str {
+    /// Returns the canonical lowercase wire/database label for this status.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Downloading => "downloading",
@@ -367,12 +368,13 @@ impl CheckpointStore {
         })
     }
 
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Persists or updates a complete download record and all its segments atomically.
     pub fn save_download(&self, record: &PersistedDownload) -> Result<(), CoreError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
         upsert_download_tx(&tx, record, unix_timestamp_secs())?;
         tx.commit()?;
@@ -386,10 +388,7 @@ impl CheckpointStore {
         record: &mut PersistedDownload,
         target_dir: &Path,
     ) -> Result<(), CoreError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
 
         let reserved = query_reserved_dest_paths(&tx, &record.id)?;
@@ -405,20 +404,14 @@ impl CheckpointStore {
 
     /// Returns destination paths currently reserved by non-completed downloads.
     fn reserved_dest_paths(&self, exclude_id: &str) -> Result<HashSet<String>, CoreError> {
-        let guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_conn();
         query_reserved_dest_paths(&guard, exclude_id)
     }
 
     /// Resets stale `downloading` rows left behind by an unclean shutdown to `paused`.
     pub fn reset_stale_downloading(&self) -> Result<usize, CoreError> {
         let now = unix_timestamp_secs();
-        let guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_conn();
         let updated = guard.execute(
             "UPDATE downloads SET status = 'paused', updated_at = ?1 WHERE status = 'downloading'",
             params![now],
@@ -436,28 +429,21 @@ impl CheckpointStore {
         segments: &[SegmentSnapshot],
     ) -> Result<(), CoreError> {
         let now = unix_timestamp_secs();
-        let mut guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
 
-        if status == PersistedStatus::Completed {
-            tx.execute(
-                "UPDATE downloads SET status = ?1, cookies = NULL, last_error = NULL, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, download_id],
-            )?;
-        } else if matches!(status, PersistedStatus::Queued | PersistedStatus::Downloading) {
-            tx.execute(
-                "UPDATE downloads SET status = ?1, last_error = NULL, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, download_id],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE downloads SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, download_id],
-            )?;
-        }
+        let sql = match status {
+            PersistedStatus::Completed => {
+                "UPDATE downloads SET status = ?1, cookies = NULL, last_error = NULL, updated_at = ?2 WHERE id = ?3"
+            }
+            PersistedStatus::Queued | PersistedStatus::Downloading => {
+                "UPDATE downloads SET status = ?1, last_error = NULL, updated_at = ?2 WHERE id = ?3"
+            }
+            PersistedStatus::Paused | PersistedStatus::Failed => {
+                "UPDATE downloads SET status = ?1, updated_at = ?2 WHERE id = ?3"
+            }
+        };
+        tx.execute(sql, params![status.as_str(), now, download_id])?;
 
         upsert_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
@@ -471,7 +457,7 @@ impl CheckpointStore {
         segments: &[SegmentSnapshot],
         error: &str,
     ) -> Result<(), CoreError> {
-        let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
         tx.execute(
             "UPDATE downloads SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3",
@@ -492,10 +478,7 @@ impl CheckpointStore {
         segments: &[SegmentSnapshot],
     ) -> Result<(), CoreError> {
         let now = unix_timestamp_secs();
-        let mut guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
 
         tx.execute(
@@ -514,10 +497,7 @@ impl CheckpointStore {
 
     /// Loads a persisted download and its segments from SQLite.
     pub fn load_download(&self, download_id: &str) -> Result<PersistedDownload, CoreError> {
-        let guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_conn();
 
         let row_opt = guard
             .query_row(
@@ -573,10 +553,7 @@ impl CheckpointStore {
     /// Lists all persisted downloads ordered by most recently created first using 2 bulk queries
     /// under a single SQLite lock.
     pub fn list_downloads(&self) -> Result<Vec<PersistedDownload>, CoreError> {
-        let guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_conn();
 
         let mut dl_stmt = guard.prepare(
             "
@@ -636,7 +613,7 @@ impl CheckpointStore {
 
     /// Lists persisted `queued` download IDs in FIFO order (`created_at ASC, id ASC`).
     pub fn list_queued_ids(&self) -> Result<Vec<String>, CoreError> {
-        let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.lock_conn();
         let mut stmt = guard.prepare(
             "SELECT id FROM downloads WHERE status = 'queued' ORDER BY created_at ASC, id ASC",
         )?;
@@ -648,10 +625,7 @@ impl CheckpointStore {
 
     /// Deletes a persisted download and its segments from SQLite, returning `true` if removed.
     pub fn delete_download(&self, download_id: &str) -> Result<bool, CoreError> {
-        let guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_conn();
         let deleted = guard.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
         Ok(deleted > 0)
     }
@@ -1133,17 +1107,15 @@ impl DownloadEngine {
                     .sum()
             });
             let (cancel_tx, _cancel_rx) = watch::channel(false);
-            let download_id_arc: Arc<str> = Arc::from(record.id.as_str());
-            let initial_progress = DownloadProgress {
-                download_id: Arc::clone(&download_id_arc),
-                downloaded_bytes: total,
-                total_bytes: Some(total),
-                active_workers: 0,
-                segment_count: record.segments.len(),
-                segments: record.segments.clone(),
-                status: PersistedStatus::Completed,
-                verifying: false,
-            };
+            let initial_progress = make_progress(
+                &record.id,
+                total,
+                Some(total),
+                record.segments.clone(),
+                PersistedStatus::Completed,
+                false,
+            );
+            let download_id_arc = Arc::clone(&initial_progress.download_id);
             let (_progress_tx, progress_rx) = watch::channel(initial_progress);
             let handle = DownloadHandle {
                 download_id: download_id_arc,
@@ -1166,7 +1138,7 @@ impl DownloadEngine {
         // Re-probe the original URL so expiring redirect targets are refreshed and validators are verified.
         let fresh_probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
         validate_resume_probe(&record, &fresh_probe)?;
-        record.final_url = fresh_probe.final_url.clone();
+        record.final_url = fresh_probe.final_url;
 
         if !record.accept_ranges {
             // Non-range server: restart cleanly from byte 0.
@@ -1260,17 +1232,15 @@ impl DownloadEngine {
             .map(|s| s.written_byte.saturating_sub(s.start_byte))
             .sum();
 
-        let download_id_arc: Arc<str> = Arc::from(record.id.as_str());
-        let initial_progress = DownloadProgress {
-            download_id: Arc::clone(&download_id_arc),
-            downloaded_bytes: initial_downloaded,
-            total_bytes: record.total_size,
-            active_workers: 0,
-            segment_count: record.segments.len(),
-            segments: record.segments.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        };
+        let initial_progress = make_progress(
+            &record.id,
+            initial_downloaded,
+            record.total_size,
+            record.segments.clone(),
+            PersistedStatus::Downloading,
+            false,
+        );
+        let download_id_arc = Arc::clone(&initial_progress.download_id);
         let (progress_tx, progress_rx) = watch::channel(initial_progress);
         let throttle = BandwidthThrottle::new(limit_kbps);
 

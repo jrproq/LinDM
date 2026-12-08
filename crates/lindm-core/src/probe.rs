@@ -257,6 +257,31 @@ pub(crate) fn exponential_backoff_with_jitter(attempt: u32, seed: u64) -> Durati
     Duration::from_millis((base_ms * permille) / 1_000)
 }
 
+async fn wait_probe_rate_limit(
+    method: &str,
+    resp: &reqwest::Response,
+    attempt: usize,
+    seed_offset: u64,
+) -> Result<(), CoreError> {
+    let url = resp.url().as_str();
+    let retry_after = retry_after_from_headers(resp.headers(), url)?;
+    if attempt == MAX_PROBE_RATE_LIMIT_RETRIES {
+        return Err(CoreError::RateLimited {
+            url: url.to_string(),
+            retry_after,
+            reason: format!(
+                "HTTP {} on {method} probe after {MAX_PROBE_RATE_LIMIT_RETRIES} retries",
+                resp.status().as_u16(),
+            ),
+        });
+    }
+    let delay = retry_after.unwrap_or_else(|| {
+        exponential_backoff_with_jitter(attempt as u32, attempt as u64 + seed_offset)
+    });
+    tokio::time::sleep(delay).await;
+    Ok(())
+}
+
 /// Probes `raw_url` using `HEAD` with automatic fallback to `GET` + `Range: bytes=0-0`.
 ///
 /// Extracts `Content-Length`, `Accept-Ranges`, `ETag`, `Last-Modified`, and
@@ -280,23 +305,7 @@ pub async fn probe_url(
         };
         let status = resp.status();
         if is_rate_limit_status(status) {
-            let url = resp.url().as_str().to_string();
-            let retry_after = retry_after_from_headers(resp.headers(), &url)?;
-            if attempt == MAX_PROBE_RATE_LIMIT_RETRIES {
-                return Err(CoreError::RateLimited {
-                    url,
-                    retry_after,
-                    reason: format!(
-                        "HTTP {} on HEAD probe after {} retries",
-                        status.as_u16(),
-                        MAX_PROBE_RATE_LIMIT_RETRIES
-                    ),
-                });
-            }
-            let delay = retry_after.unwrap_or_else(|| {
-                exponential_backoff_with_jitter(attempt as u32, attempt as u64 + 1)
-            });
-            tokio::time::sleep(delay).await;
+            wait_probe_rate_limit("HEAD", &resp, attempt, 1).await?;
             continue;
         }
         if status.is_success() {
@@ -324,25 +333,8 @@ pub async fn probe_url(
                 options,
             );
             let resp = get_req.send().await?;
-            let status = resp.status();
-            if is_rate_limit_status(status) {
-                let url = resp.url().as_str().to_string();
-                let retry_after = retry_after_from_headers(resp.headers(), &url)?;
-                if attempt == MAX_PROBE_RATE_LIMIT_RETRIES {
-                    return Err(CoreError::RateLimited {
-                        url,
-                        retry_after,
-                        reason: format!(
-                            "HTTP {} on GET probe after {} retries",
-                            status.as_u16(),
-                            MAX_PROBE_RATE_LIMIT_RETRIES
-                        ),
-                    });
-                }
-                let delay = retry_after.unwrap_or_else(|| {
-                    exponential_backoff_with_jitter(attempt as u32, attempt as u64 + 17)
-                });
-                tokio::time::sleep(delay).await;
+            if is_rate_limit_status(resp.status()) {
+                wait_probe_rate_limit("GET", &resp, attempt, 17).await?;
                 attempt += 1;
                 continue;
             }
@@ -350,45 +342,24 @@ pub async fn probe_url(
         }
     };
     let status = resp.status();
-    let final_url = resp.url().as_str().to_string();
-    let headers = resp.headers().clone();
+    let final_url = resp.url().as_str();
+    let headers = resp.headers();
 
     if status == StatusCode::PARTIAL_CONTENT {
         let total_from_range = headers
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_total);
-        let fallback_len = parse_content_length(&headers);
-
-        return Ok(merge_probe_results(
-            ProbeResult {
-                final_url,
-                status_code: status.as_u16(),
-                content_length: total_from_range.or(fallback_len),
-                accept_ranges: true,
-                etag: header_string(&headers, ETAG),
-                last_modified: header_string(&headers, LAST_MODIFIED),
-                filename: header_string(&headers, CONTENT_DISPOSITION)
-                    .as_deref()
-                    .and_then(parse_content_disposition),
-            },
-            head_partial,
-        ));
+        let mut result = extract_from_headers(final_url, status.as_u16(), headers);
+        result.content_length = total_from_range.or(result.content_length);
+        result.accept_ranges = true;
+        return Ok(merge_probe_results(result, head_partial));
     }
 
     if status.is_success() {
-        let result = ProbeResult {
-            final_url,
-            status_code: status.as_u16(),
-            content_length: parse_content_length(&headers),
-            // Server ignored `Range: bytes=0-0` and responded with 200 OK.
-            accept_ranges: false,
-            etag: header_string(&headers, ETAG),
-            last_modified: header_string(&headers, LAST_MODIFIED),
-            filename: header_string(&headers, CONTENT_DISPOSITION)
-                .as_deref()
-                .and_then(parse_content_disposition),
-        };
+        let mut result = extract_from_headers(final_url, status.as_u16(), headers);
+        // Server ignored `Range: bytes=0-0` and responded with 200 OK.
+        result.accept_ranges = false;
         return Ok(merge_probe_results(result, head_partial));
     }
 
@@ -398,20 +369,10 @@ pub async fn probe_url(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_total);
         if total == Some(0) {
-            return Ok(merge_probe_results(
-                ProbeResult {
-                    final_url,
-                    status_code: status.as_u16(),
-                    content_length: Some(0),
-                    accept_ranges: false,
-                    etag: header_string(&headers, ETAG),
-                    last_modified: header_string(&headers, LAST_MODIFIED),
-                    filename: header_string(&headers, CONTENT_DISPOSITION)
-                        .as_deref()
-                        .and_then(parse_content_disposition),
-                },
-                head_partial,
-            ));
+            let mut result = extract_from_headers(final_url, status.as_u16(), headers);
+            result.content_length = Some(0);
+            result.accept_ranges = false;
+            return Ok(merge_probe_results(result, head_partial));
         }
     }
 
@@ -420,7 +381,7 @@ pub async fn probe_url(
     }
 
     Err(CoreError::HttpStatus {
-        url: final_url,
+        url: final_url.to_string(),
         status: status.as_u16(),
     })
 }

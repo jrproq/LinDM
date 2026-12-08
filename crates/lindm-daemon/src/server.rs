@@ -477,10 +477,7 @@ async fn list_downloads(State(state): State<AppState>) -> Response {
     };
 
     let items: Vec<DownloadItem> = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = state.lock_inner();
         records
             .into_iter()
             .map(|rec| {
@@ -691,14 +688,7 @@ async fn cancel_download(
 }
 
 async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
-    let settings = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.settings.clone()
-    };
-    Json(settings)
+    Json(state.lock_inner().settings.clone())
 }
 
 async fn update_settings(
@@ -728,13 +718,7 @@ async fn update_settings(
     let autostart_path = state.autostart_path.clone();
     let exec_path = state.exec_path.clone();
     let autostart_enabled = new_settings.general.autostart;
-    let prev_autostart = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.settings.general.autostart
-    };
+    let prev_autostart = state.lock_inner().settings.general.autostart;
 
     let persist_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         write_private_file(&settings_path, &serialized)?;
@@ -771,10 +755,7 @@ async fn update_settings(
     }
 
     {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
         let limit = new_settings.general.bandwidth_limit_kbps;
         for active in guard.active.values() {
             active.handle.set_bandwidth_limit_kbps(limit);
@@ -949,10 +930,7 @@ async fn request_pairing(
     let now = Instant::now();
     let expires_at = now + state.pairing_ttl;
     {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
         prune_expired_pairings(&mut guard.pairings, now);
         let origin_pending = guard
             .pairings
@@ -1006,10 +984,7 @@ async fn pairing_status(
 
     let now = Instant::now();
     let outcome = {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
         prune_expired_pairings(&mut guard.pairings, now);
         match guard.pairings.get(&request_id) {
             None => Ok(PairStatusResponse {
@@ -1068,10 +1043,7 @@ fn resolve_pairing(
     status_label: &str,
 ) -> Response {
     let now = Instant::now();
-    let mut guard = state
-        .inner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = state.lock_inner();
     prune_expired_pairings(&mut guard.pairings, now);
 
     let Some(entry) = guard.pairings.get_mut(&request_id) else {
@@ -1113,7 +1085,7 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
 }
 
 fn emit_status_frame(state: &AppState, record: &PersistedDownload, status: PersistedStatus) {
-    emit_record_frame(state, record, status_to_str(status));
+    emit_record_frame(state, record, status.as_str());
 }
 
 fn promote_queued(state: &AppState) {
@@ -1207,10 +1179,7 @@ fn register_active_download(
         };
 
         let removed = {
-            let mut guard = watcher_state
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = watcher_state.lock_inner();
             if status == PersistedStatus::Completed {
                 guard.extra_headers.remove(&id);
             }
@@ -1235,7 +1204,7 @@ fn register_active_download(
 
         let _ = watcher_state.events_tx.send(WsEvent::Progress(ProgressFrame {
             download_id: id,
-            status: status_to_str(status).to_string(),
+            status: status.as_str().to_string(),
             downloaded_bytes: progress.downloaded_bytes,
             total_bytes: progress.total_bytes,
             total_speed_bps,
@@ -1296,10 +1265,7 @@ fn emit_progress_tick(state: &AppState) {
     let has_subscribers = state.events_tx.receiver_count() > 0;
 
     let frames: Vec<ProgressFrame> = {
-        let mut guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = state.lock_inner();
         if guard.active.is_empty() {
             return;
         }
@@ -1332,7 +1298,7 @@ fn emit_progress_tick(state: &AppState) {
                     status: if progress.verifying {
                         "verifying".to_string()
                     } else {
-                        status_to_str(progress.status).to_string()
+                        progress.status.as_str().to_string()
                     },
                     downloaded_bytes: progress.downloaded_bytes,
                     total_bytes: progress.total_bytes,
@@ -1406,17 +1372,11 @@ fn build_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
 ) -> DownloadItem {
-    let speed_bps = {
-        let guard = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .active
-            .get(&record.id)
-            .map(|a| a.last_speed_bps)
-            .unwrap_or(0)
-    };
+    let speed_bps = state
+        .lock_inner()
+        .active
+        .get(&record.id)
+        .map_or(0, |a| a.last_speed_bps);
     merge_download_item(record, live, speed_bps)
 }
 
@@ -1479,16 +1439,6 @@ fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
         .iter()
         .map(|s| s.written_byte.saturating_sub(s.start_byte))
         .sum()
-}
-
-fn status_to_str(status: PersistedStatus) -> &'static str {
-    match status {
-        PersistedStatus::Queued => "queued",
-        PersistedStatus::Downloading => "downloading",
-        PersistedStatus::Paused => "paused",
-        PersistedStatus::Completed => "completed",
-        PersistedStatus::Failed => "failed",
-    }
 }
 
 fn load_settings(path: &Path, fallback: Option<Settings>) -> anyhow::Result<Settings> {

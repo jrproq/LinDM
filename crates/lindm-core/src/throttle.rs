@@ -84,23 +84,21 @@ impl BandwidthThrottle {
         Self::new(0)
     }
 
-    /// Returns the current configured limit in KB/s (`0` = unlimited).
-    pub fn limit_kbps(&self) -> u64 {
-        let guard = self
-            .inner
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, BucketState> {
+        self.inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.limit_kbps
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns the current configured limit in KB/s (`0` = unlimited).
+    pub fn limit_kbps(&self) -> u64 {
+        self.lock_state().limit_kbps
     }
 
     /// Dynamically updates the bandwidth limit in KB/s (`0` = unlimited).
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_state();
         let now = Instant::now();
         guard.refill(now);
         let (rate, capacity) = rate_and_capacity(limit_kbps);
@@ -189,42 +187,20 @@ impl BandwidthThrottle {
         if bytes == 0 {
             return Duration::ZERO;
         }
-
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if guard.rate_bytes_per_sec <= 0.0 {
-            return Duration::ZERO;
-        }
-
-        let now = Instant::now();
-        guard.refill(now);
-        guard.tokens -= bytes as f64;
-
-        if guard.tokens >= 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64((-guard.tokens) / guard.rate_bytes_per_sec)
-        }
+        self.wait_after_deduct(bytes)
     }
 
     fn remaining_wait(&self) -> Duration {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.wait_after_deduct(0)
+    }
 
+    fn wait_after_deduct(&self, bytes: usize) -> Duration {
+        let mut guard = self.lock_state();
         if guard.rate_bytes_per_sec <= 0.0 {
             return Duration::ZERO;
         }
-
-        let now = Instant::now();
-        guard.refill(now);
-
+        guard.refill(Instant::now());
+        guard.tokens -= bytes as f64;
         if guard.tokens >= 0.0 {
             Duration::ZERO
         } else {

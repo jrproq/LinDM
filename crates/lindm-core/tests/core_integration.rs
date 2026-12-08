@@ -168,30 +168,24 @@ fn parse_retry_after_delta_seconds_http_date_clamp_and_fail_fast() {
         );
     }
 
-    // Deterministic HTTP-date parsing relative to a fixed `now` (2026-01-01 00:00:00 GMT).
+    // Deterministic HTTP-date parsing relative to 2026-01-01 00:00:00 GMT.
     let base = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
-    // +15s -> Delay(15s)
     assert_eq!(
         parse_retry_after_at("Thu, 01 Jan 2026 00:00:15 GMT", base),
         Some(RetryAfter::Delay(Duration::from_secs(15)))
     );
-    // +200s -> clamped to Delay(120s)
     assert_eq!(
         parse_retry_after_at("Thu, 01 Jan 2026 00:03:20 GMT", base),
         Some(RetryAfter::Delay(Duration::from_secs(120)))
     );
-    // +360s -> TooLong(360s)
     assert_eq!(
         parse_retry_after_at("Thu, 01 Jan 2026 00:06:00 GMT", base),
         Some(RetryAfter::TooLong(Duration::from_secs(360)))
     );
-    // Past HTTP-date -> Delay(0s)
     assert_eq!(
         parse_retry_after_at("Wed, 31 Dec 2025 23:59:00 GMT", base),
         Some(RetryAfter::Delay(Duration::ZERO))
     );
-
-    // Live wall-clock check against SystemTime::now() for a past date -> Delay(0s).
     assert_eq!(
         parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
         Some(RetryAfter::Delay(Duration::ZERO))

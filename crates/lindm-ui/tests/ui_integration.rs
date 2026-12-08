@@ -11,6 +11,16 @@ use lindm_ui::{
 };
 use tempfile::TempDir;
 
+fn test_server_config(dir: &TempDir, port: u16) -> ServerConfig {
+    ServerConfig {
+        port,
+        config_dir: dir.path().to_path_buf(),
+        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
+        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        initial_settings: None,
+    }
+}
+
 #[test]
 fn table_model_tracks_segments_completion_and_cancel() {
     let mut model = DownloadTableModel::default();
@@ -204,14 +214,7 @@ fn formatters_render_compact_values() {
 #[tokio::test]
 async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
-    let daemon = start_server(ServerConfig {
-        port: 0,
-        config_dir: dir.path().to_path_buf(),
-        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
-        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
-        initial_settings: None,
-    })
-    .await?;
+    let daemon = start_server(test_server_config(&dir, 0)).await?;
 
     let endpoint = DaemonEndpoint {
         port: daemon.addr.port(),
@@ -263,14 +266,7 @@ async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::
 #[tokio::test]
 async fn ui_binary_check_connects_to_running_daemon() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
-    let daemon = start_server(ServerConfig {
-        port: 0,
-        config_dir: dir.path().to_path_buf(),
-        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
-        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
-        initial_settings: None,
-    })
-    .await?;
+    let daemon = start_server(test_server_config(&dir, 0)).await?;
 
     let port = daemon.addr.port();
     let cfg_dir = dir.path().to_path_buf();
@@ -349,14 +345,7 @@ fn pairing_queue_preserves_fifo_order_and_skips_expired() {
 #[tokio::test]
 async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
-    let daemon1 = start_server(ServerConfig {
-        port: 0,
-        config_dir: dir.path().to_path_buf(),
-        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
-        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
-        initial_settings: None,
-    })
-    .await?;
+    let daemon1 = start_server(test_server_config(&dir, 0)).await?;
 
     let port = daemon1.addr.port();
     let token1 = daemon1.token.clone();
@@ -390,14 +379,7 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
     // Shut down daemon1, rotate auth.token, and restart daemon2 on the same port.
     daemon1.shutdown().await?;
     std::fs::remove_file(&token_path)?;
-    let daemon2 = start_server(ServerConfig {
-        port,
-        config_dir: dir.path().to_path_buf(),
-        autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
-        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
-        initial_settings: None,
-    })
-    .await?;
+    let daemon2 = start_server(test_server_config(&dir, port)).await?;
     let token2 = daemon2.token.clone();
     assert_ne!(token1, token2, "expected rotated daemon token");
 
@@ -450,25 +432,21 @@ fn selection_summary_and_clipboard_url_validation() {
         })
     };
 
-    // 0 selected
     let empty = SelectionSummary::from_views(&[]);
     assert_eq!(empty, SelectionSummary::default());
     assert!(!empty.single_openable);
 
-    // 1 completed -> single_openable = true
     let done = make_view("d1", PersistedStatus::Completed);
     let single_done = SelectionSummary::from_views(&[&done]);
     assert_eq!(single_done.total, 1);
     assert_eq!(single_done.completed, 1);
     assert!(single_done.single_openable);
 
-    // 1 downloading -> single_openable = false, pausable = 1
     let active = make_view("a1", PersistedStatus::Downloading);
     let single_active = SelectionSummary::from_views(&[&active]);
     assert_eq!(single_active.pausable, 1);
     assert!(!single_active.single_openable);
 
-    // Mixed multi-select -> counts accurate and single_openable disabled
     let queued = make_view("q1", PersistedStatus::Queued);
     let paused = make_view("p1", PersistedStatus::Paused);
     let failed = make_view("f1", PersistedStatus::Failed);
@@ -479,11 +457,9 @@ fn selection_summary_and_clipboard_url_validation() {
     assert_eq!(multi.completed, 1);
     assert!(!multi.single_openable);
 
-    // Two completed items still disable single_openable
     let done2 = make_view("d2", PersistedStatus::Completed);
     assert!(!SelectionSummary::from_views(&[&done, &done2]).single_openable);
 
-    // Clipboard URL validation helper
     assert_eq!(
         clipboard_download_url("  https://example.com/archive.tar.gz\n"),
         Some("https://example.com/archive.tar.gz".to_string())

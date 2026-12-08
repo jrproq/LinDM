@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE,
-    ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, REFERER,
+    ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, REFERER, RETRY_AFTER,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -18,8 +18,9 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use lindm_core::{
-    build_http_client, probe_url, CheckpointStore, CoreError, DownloadEngine, DownloadOutcome,
-    DownloadTaskSpec, PersistedStatus, ProbeOptions, Settings, SpawnMode, BYTES_PER_KB,
+    build_http_client, probe_url, CheckpointStore, CompletedDownload, CoreError, DownloadEngine,
+    DownloadOutcome, DownloadTaskSpec, PersistedStatus, ProbeOptions, Settings, SpawnMode,
+    BYTES_PER_KB,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -245,6 +246,47 @@ fn build_router(state: ServerState) -> Router {
         .with_state(state)
 }
 
+async fn spawn_router(app: Router) -> std::io::Result<(SocketAddr, oneshot::Sender<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    Ok((addr, shutdown_tx))
+}
+
+fn head_response(len: usize, accept_ranges: Option<&'static str>, etag: Option<&'static str>) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::OK;
+    insert_header(resp.headers_mut(), CONTENT_LENGTH, &len.to_string());
+    if let Some(ar) = accept_ranges {
+        resp.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static(ar));
+    }
+    if let Some(et) = etag {
+        resp.headers_mut().insert(ETAG, HeaderValue::from_static(et));
+    }
+    resp
+}
+
+fn status_with_retry_after(status: StatusCode, retry_after: &'static str) -> Response {
+    let mut resp = status.into_response();
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
+    resp
+}
+
+fn expect_completed(outcome: DownloadOutcome) -> CompletedDownload {
+    match outcome {
+        DownloadOutcome::Completed(c) => c,
+        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
+    }
+}
+
 async fn spawn_test_server(
     payload: Bytes,
 ) -> std::io::Result<(SocketAddr, Arc<ServerMetrics>, oneshot::Sender<()>)> {
@@ -253,19 +295,7 @@ async fn spawn_test_server(
         payload,
         metrics: metrics.clone(),
     };
-    let app = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
-
+    let (addr, shutdown_tx) = spawn_router(build_router(state)).await?;
     Ok((addr, metrics, shutdown_tx))
 }
 
@@ -299,10 +329,7 @@ async fn eight_connection_segmented_download_matches_sha256() {
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
 
     assert!(completed.segmented, "expected segmented download");
     assert_eq!(completed.total_bytes, PAYLOAD_SIZE as u64);
@@ -455,13 +482,7 @@ fn pause_at_40_percent_drop_runtime_resume_from_sqlite_matches_sha256() {
         let done = runtime2.block_on(async {
             let settings = make_settings(&temp, 8, 0);
             let engine = DownloadEngine::new(settings, &db_path).unwrap();
-            let outcome = engine.resume(&download_id).await.unwrap();
-            match outcome {
-                DownloadOutcome::Completed(c) => c,
-                DownloadOutcome::Paused(p) => {
-                    panic!("expected resumed download to complete, got paused: {p:?}")
-                }
-            }
+            expect_completed(engine.resume(&download_id).await.unwrap())
         });
 
         drop(runtime2);
@@ -513,10 +534,7 @@ async fn bandwidth_throttling_500_kbps_within_15_percent() {
         .unwrap();
     let elapsed = start.elapsed();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
 
     assert_eq!(completed.total_bytes, PAYLOAD_SIZE as u64);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
@@ -554,10 +572,7 @@ async fn fallback_to_single_connection_when_accept_ranges_omitted() {
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
 
     assert!(!completed.segmented, "expected single-connection fallback");
     assert_eq!(completed.peak_connections, 1);
@@ -603,10 +618,7 @@ async fn probe_falls_back_to_get_range_and_one_by_one_spawn_matches_sha256() {
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
 
     assert!(completed.segmented);
     assert_eq!(completed.total_bytes, PAYLOAD_SIZE as u64);
@@ -636,10 +648,7 @@ async fn dynamic_work_stealing_splits_slow_segment_and_matches_sha256() {
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
 
     assert!(
         completed.work_steals > 0,
@@ -738,28 +747,12 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
                         }
                     }
                 }
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::OK;
-                insert_header(resp.headers_mut(), CONTENT_LENGTH, &cdn_head_len.to_string());
-                resp.headers_mut()
-                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                resp.headers_mut()
-                    .insert(ETAG, HeaderValue::from_static("\"cdn-v1\""));
-                resp
+                head_response(cdn_head_len, Some("bytes"), Some("\"cdn-v1\""))
             }
         }),
     );
 
-    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cdn_addr = cdn_listener.local_addr().unwrap();
-    let (cdn_stop_tx, cdn_stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(cdn_listener, cdn_app)
-            .with_graceful_shutdown(async move {
-                let _ = cdn_stop_rx.await;
-            })
-            .await;
-    });
+    let (cdn_addr, cdn_stop_tx) = spawn_router(cdn_app).await.unwrap();
 
     // Spawn Origin server on a different port that redirects to CDN server.
     let redirect_target = format!("http://{cdn_addr}/cdn.bin");
@@ -808,16 +801,7 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
         }),
     );
 
-    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin_listener.local_addr().unwrap();
-    let (origin_stop_tx, origin_stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(origin_listener, origin_app)
-            .with_graceful_shutdown(async move {
-                let _ = origin_stop_rx.await;
-            })
-            .await;
-    });
+    let (origin_addr, origin_stop_tx) = spawn_router(origin_app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let settings = make_settings(&temp, 4, 0);
@@ -846,10 +830,7 @@ async fn cross_origin_redirect_strips_cookies_and_authorization_and_dedups_heade
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
 
     // Temp dir must be created with 0700 permissions.
@@ -946,10 +927,7 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
         })
         .await
         .unwrap();
-    let completed2 = match outcome2 {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed2 = expect_completed(outcome2);
     assert_eq!(
         completed2.final_path,
         settings.general.download_dir.join("report (2).bin")
@@ -961,10 +939,7 @@ async fn unique_filename_collision_avoidance_disk_sqlite_and_finalize() {
     std::fs::write(&external_path, b"external-created-while-paused").unwrap();
 
     let resumed = engine.resume(handle1.download_id()).await.unwrap();
-    let completed1 = match resumed {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion on resume, got paused: {p:?}"),
-    };
+    let completed1 = expect_completed(resumed);
     // External files must NEVER be overwritten.
     assert_eq!(std::fs::read(&existing_disk).unwrap(), b"existing-disk-file");
     assert_eq!(
@@ -1011,27 +986,11 @@ async fn content_range_mismatch_rejected_and_aborts_sibling_workers_fast() {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })
         .head(move || async move {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::OK;
-            insert_header(resp.headers_mut(), CONTENT_LENGTH, &total_size.to_string());
-            resp.headers_mut()
-                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            resp.headers_mut()
-                .insert(ETAG, HeaderValue::from_static("\"bad-range-v1\""));
-            resp
+            head_response(total_size, Some("bytes"), Some("\"bad-range-v1\""))
         }),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let settings = make_settings(&temp, 4, 0);
@@ -1200,16 +1159,7 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
         )
         .with_state(state.clone());
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let slow_settings = make_settings(&temp, 2, 128);
@@ -1259,10 +1209,7 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
     // refreshes record.final_url, and completes cleanly!
     state.use_v2_redirect.store(true, Ordering::SeqCst);
     let outcome = fast_engine.resume(&id).await.unwrap();
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
 
     // Cookies must be cleared on completion, and list_downloads returns the updated record.
@@ -1430,10 +1377,7 @@ async fn transient_body_error_flushes_buffer_and_retries_without_aborting_siblin
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
     assert_eq!(completed.total_bytes, total_size as u64);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
     assert_eq!(seg0_attempts.load(Ordering::SeqCst), 2);
@@ -1532,10 +1476,7 @@ async fn single_stream_buffered_and_zero_copy_pwrite_matches_sha256() {
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
     assert!(!completed.segmented);
     assert_eq!(completed.total_bytes, total_size as u64);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
@@ -1571,10 +1512,7 @@ async fn live_lowering_bandwidth_limit_slows_active_download() {
     let outcome = join.await.unwrap().unwrap();
     let elapsed = started.elapsed();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
     assert_eq!(completed.total_bytes, payload_size as u64);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
     assert!(
@@ -1587,8 +1525,6 @@ async fn live_lowering_bandwidth_limit_slows_active_download() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_url_retries_head_429_and_503_without_falling_back_to_get() {
-    use axum::http::header::RETRY_AFTER;
-
     #[derive(Clone)]
     struct ProbeRateLimitState {
         head_calls: Arc<AtomicUsize>,
@@ -1596,29 +1532,10 @@ async fn probe_url_retries_head_429_and_503_without_falling_back_to_get() {
     }
 
     async fn head_flaky(State(st): State<ProbeRateLimitState>) -> Response {
-        let call = st.head_calls.fetch_add(1, Ordering::SeqCst);
-        match call {
-            0 => {
-                let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
-                resp.headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
-                resp
-            }
-            1 => {
-                let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
-                resp.headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
-                resp
-            }
-            _ => {
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::OK;
-                resp.headers_mut()
-                    .insert(CONTENT_LENGTH, HeaderValue::from_static("4096"));
-                resp.headers_mut()
-                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                resp
-            }
+        match st.head_calls.fetch_add(1, Ordering::SeqCst) {
+            0 => status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "0"),
+            1 => status_with_retry_after(StatusCode::SERVICE_UNAVAILABLE, "0"),
+            _ => head_response(4096, Some("bytes"), None),
         }
     }
 
@@ -1638,16 +1555,7 @@ async fn probe_url_retries_head_429_and_503_without_falling_back_to_get() {
     let app = Router::new()
         .route("/probe.bin", get(get_unexpected).head(head_flaky))
         .with_state(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let settings = Settings::default();
     let client = build_http_client(&settings).unwrap();
@@ -1678,8 +1586,6 @@ async fn probe_url_retries_head_429_and_503_without_falling_back_to_get() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
-    use axum::http::header::RETRY_AFTER;
-
     struct InFlightGuard(Arc<AtomicUsize>);
     impl Drop for InFlightGuard {
         fn drop(&mut self) {
@@ -1697,18 +1603,7 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
     }
 
     async fn head_ok(State(st): State<RateLimitServerState>) -> Response {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::OK;
-        insert_header(
-            resp.headers_mut(),
-            CONTENT_LENGTH,
-            &st.payload.len().to_string(),
-        );
-        resp.headers_mut()
-            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        resp.headers_mut()
-            .insert(ETAG, HeaderValue::from_static("\"aimd-v1\""));
-        resp
+        head_response(st.payload.len(), Some("bytes"), Some("\"aimd-v1\""))
     }
 
     async fn get_rate_limited(
@@ -1723,10 +1618,7 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
             if st.accepted_206.load(Ordering::SeqCst) >= 4 {
                 st.post_convergence_429.fetch_add(1, Ordering::SeqCst);
             }
-            let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
-            resp.headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
-            return resp;
+            return status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "1");
         }
 
         // Hold the slot briefly so concurrent requests overlap and trigger the >2 ceiling.
@@ -1774,16 +1666,7 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
     let app = Router::new()
         .route("/limited.bin", get(get_rate_limited).head(head_ok))
         .with_state(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let settings = make_settings(&temp, 8, 0);
@@ -1800,10 +1683,7 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
         .unwrap();
     let elapsed = started.elapsed();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
 
     assert_eq!(completed.total_bytes, total_size as u64);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
@@ -1826,47 +1706,26 @@ async fn aimd_halves_concurrency_on_429_respects_cooldown_and_matches_sha256() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aimd_pauses_promptly_mid_cooldown() {
-    use axum::http::header::RETRY_AFTER;
-
     #[derive(Clone)]
     struct CooldownState {
         got_429: Arc<AtomicBool>,
     }
 
-    async fn head_ok() -> Response {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::OK;
-        resp.headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from_static("1048576"));
-        resp.headers_mut()
-            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        resp
-    }
-
     async fn get_long_429(State(st): State<CooldownState>) -> Response {
         st.got_429.store(true, Ordering::SeqCst);
-        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
-        resp.headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from_static("30"));
-        resp
+        status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "30")
     }
 
     let state = CooldownState {
         got_429: Arc::new(AtomicBool::new(false)),
     };
     let app = Router::new()
-        .route("/cooldown.bin", get(get_long_429).head(head_ok))
+        .route(
+            "/cooldown.bin",
+            get(get_long_429).head(|| async { head_response(1_048_576, Some("bytes"), None) }),
+        )
         .with_state(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let settings = make_settings(&temp, 2, 0);
@@ -1912,8 +1771,6 @@ async fn aimd_pauses_promptly_mid_cooldown() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_stream_recovers_from_429_and_503_via_host_gate() {
-    use axum::http::header::RETRY_AFTER;
-
     #[derive(Clone)]
     struct SingleStreamRlState {
         payload: Bytes,
@@ -1921,33 +1778,13 @@ async fn single_stream_recovers_from_429_and_503_via_host_gate() {
     }
 
     async fn head_no_range(State(st): State<SingleStreamRlState>) -> Response {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::OK;
-        insert_header(
-            resp.headers_mut(),
-            CONTENT_LENGTH,
-            &st.payload.len().to_string(),
-        );
-        resp.headers_mut()
-            .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
-        resp
+        head_response(st.payload.len(), Some("none"), None)
     }
 
     async fn get_flaky_single(State(st): State<SingleStreamRlState>) -> Response {
-        let call = st.get_calls.fetch_add(1, Ordering::SeqCst);
-        match call {
-            0 => {
-                let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
-                resp.headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
-                resp
-            }
-            1 => {
-                let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
-                resp.headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from_static("0"));
-                resp
-            }
+        match st.get_calls.fetch_add(1, Ordering::SeqCst) {
+            0 => status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "0"),
+            1 => status_with_retry_after(StatusCode::SERVICE_UNAVAILABLE, "0"),
             _ => {
                 let mut resp = Response::new(Body::from(st.payload.clone()));
                 *resp.status_mut() = StatusCode::OK;
@@ -1970,16 +1807,7 @@ async fn single_stream_recovers_from_429_and_503_via_host_gate() {
     let app = Router::new()
         .route("/single.bin", get(get_flaky_single).head(head_no_range))
         .with_state(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let settings = make_settings(&temp, 4, 0);
@@ -1994,10 +1822,7 @@ async fn single_stream_recovers_from_429_and_503_via_host_gate() {
         .await
         .unwrap();
 
-    let completed = match outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got paused: {p:?}"),
-    };
+    let completed = expect_completed(outcome);
     assert!(!completed.segmented);
     assert_eq!(sha256_file(&completed.final_path).unwrap(), expected_sha);
     assert_eq!(state.get_calls.load(Ordering::SeqCst), 3);
@@ -2007,8 +1832,6 @@ async fn single_stream_recovers_from_429_and_503_via_host_gate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
-    use axum::http::header::RETRY_AFTER;
-
     #[derive(Clone)]
     struct ProbeExhaustState {
         head_calls: Arc<AtomicUsize>,
@@ -2017,18 +1840,12 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
 
     async fn head_too_long(State(st): State<ProbeExhaustState>) -> Response {
         st.head_calls.fetch_add(1, Ordering::SeqCst);
-        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
-        resp.headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from_static("301"));
-        resp
+        status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "301")
     }
 
     async fn head_always_429(State(st): State<ProbeExhaustState>) -> Response {
         st.head_calls.fetch_add(1, Ordering::SeqCst);
-        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
-        resp.headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from_static("0"));
-        resp
+        status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "0")
     }
 
     async fn get_never(State(st): State<ProbeExhaustState>) -> Response {
@@ -2055,16 +1872,7 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
                 .head(head_always_429)
                 .with_state(state_exhaust.clone()),
         );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
+    let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let settings = Settings::default();
     let client = build_http_client(&settings).unwrap();
@@ -2158,10 +1966,7 @@ async fn checksum_verification_succeeds_and_fails_cleanly_with_persisted_last_er
         })
         .await
         .unwrap();
-    let completed = match ok_outcome {
-        DownloadOutcome::Completed(c) => c,
-        DownloadOutcome::Paused(p) => panic!("expected completion, got {p:?}"),
-    };
+    let completed = expect_completed(ok_outcome);
     assert!(completed.final_path.is_file());
     let ok_rec = engine.store().load_download("dl-sha-ok").unwrap();
     assert_eq!(ok_rec.status, PersistedStatus::Completed);

@@ -667,7 +667,6 @@ impl UiController {
             });
         }
 
-        // Inline search filter
         {
             let ctrl = self.clone();
             self.search_entry
@@ -734,27 +733,24 @@ impl UiController {
 
     fn wire_context_menu(self: &Rc<Self>) {
         let group = gio::SimpleActionGroup::new();
-        let add_act = |name: &str, f: Box<dyn Fn()>| {
+        let add_act = |name: &str, f: fn(&Rc<Self>)| {
             let act = gio::SimpleAction::new(name, None);
-            act.connect_activate(move |_, _| f());
+            let ctrl = self.clone();
+            act.connect_activate(move |_, _| f(&ctrl));
             group.add_action(&act);
             act
         };
-        let (c1, c2, c3, c4, c5, c6, c7) = (
-            self.clone(), self.clone(), self.clone(), self.clone(),
-            self.clone(), self.clone(), self.clone(),
-        );
-        let act_pause = add_act("pause", Box::new(move || c1.run_batch_action(true)));
-        let act_resume = add_act("resume", Box::new(move || c2.run_batch_action(false)));
-        let act_open_file = add_act("open_file", Box::new(move || c3.open_selected_path(false)));
-        let act_open_folder = add_act("open_folder", Box::new(move || c4.open_selected_path(true)));
-        let act_copy_url = add_act("copy_url", Box::new(move || c5.copy_selected_url()));
-        let act_inspect = add_act("inspect_segments", Box::new(move || {
-            c6.details_btn.set_active(true);
-            c6.drawer_revealer.set_reveal_child(true);
-            c6.refresh_drawer();
-        }));
-        let act_delete = add_act("delete", Box::new(move || c7.open_delete_confirm_dialog(false)));
+        let act_pause = add_act("pause", |c| c.run_batch_action(true));
+        let act_resume = add_act("resume", |c| c.run_batch_action(false));
+        let act_open_file = add_act("open_file", |c| c.open_selected_path(false));
+        let act_open_folder = add_act("open_folder", |c| c.open_selected_path(true));
+        let act_copy_url = add_act("copy_url", |c| c.copy_selected_url());
+        let act_inspect = add_act("inspect_segments", |c| {
+            c.details_btn.set_active(true);
+            c.drawer_revealer.set_reveal_child(true);
+            c.refresh_drawer();
+        });
+        let act_delete = add_act("delete", |c| c.open_delete_confirm_dialog(false));
         self.list_box.insert_action_group("row", Some(&group));
 
         let menu = gio::Menu::new();
