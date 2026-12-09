@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lindm_dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/lindm_light.svg" />
-    <img alt="LinDM logo" src="docs/assets/lindm_light.svg" width="128" height="128" />
+    <img alt="LinDM logo" src="docs/assets/lindm_light.svg" width="192" height="192" />
   </picture>
   <h1>LinDM</h1>
 </div>
