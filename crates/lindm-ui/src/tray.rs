@@ -144,3 +144,17 @@ pub async fn open_with_default_app(path: &Path) {
         .status()
         .await;
 }
+
+pub async fn open_http_url(raw_url: &str) {
+    let trimmed = raw_url.trim();
+    if lindm_core::validate_download_url(trimmed).is_err() {
+        return;
+    }
+    let _ = tokio::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}

@@ -173,6 +173,7 @@ struct GeneralTab {
     create_category_folders: CheckButton,
     temp_dir: Entry,
     preserve_server_mtime: CheckButton,
+    show_progress_window: CheckButton,
     show_completion_dialog: CheckButton,
     autostart: CheckButton,
     close_to_tray: Rc<Cell<bool>>,
@@ -198,6 +199,7 @@ impl GeneralTab {
         self.temp_dir.set_text(&g.temp_dir.to_string_lossy());
         self.preserve_server_mtime
             .set_active(g.preserve_server_mtime);
+        self.show_progress_window.set_active(g.show_progress_window);
         self.show_completion_dialog
             .set_active(g.show_completion_dialog);
         self.autostart.set_active(g.autostart);
@@ -228,6 +230,7 @@ impl GeneralTab {
             temp_dir: PathBuf::from(self.temp_dir.text().trim()),
             preserve_server_mtime: self.preserve_server_mtime.is_active(),
             show_completion_dialog: self.show_completion_dialog.is_active(),
+            show_progress_window: self.show_progress_window.is_active(),
             autostart: self.autostart.is_active(),
             close_to_tray: self.close_to_tray.get(),
         }
@@ -277,6 +280,8 @@ fn build_general_tab(
     let temp_dir_row = make_dir_picker_row(parent, &temp_dir, "Select Temporary Folder");
 
     let preserve_server_mtime = CheckButton::with_label("Preserve server Last-Modified timestamp");
+    let show_progress_window =
+        CheckButton::with_label("Show compact progress window when download starts");
     let show_completion_dialog = CheckButton::with_label("Show completion dialog when finished");
     let autostart = CheckButton::with_label("Start lindm-daemon automatically on login");
 
@@ -320,9 +325,10 @@ fn build_general_tab(
     grid.attach(&create_category_folders, 1, 7, 1, 1);
     attach_row(&grid, 8, "Temporary folder:", &temp_dir_row);
     grid.attach(&preserve_server_mtime, 1, 9, 1, 1);
-    grid.attach(&show_completion_dialog, 1, 10, 1, 1);
-    grid.attach(&autostart, 1, 11, 1, 1);
-    attach_row(&grid, 12, "Browser extension:", &token_row);
+    grid.attach(&show_progress_window, 1, 10, 1, 1);
+    grid.attach(&show_completion_dialog, 1, 11, 1, 1);
+    grid.attach(&autostart, 1, 12, 1, 1);
+    attach_row(&grid, 13, "Browser extension:", &token_row);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -341,6 +347,7 @@ fn build_general_tab(
         create_category_folders,
         temp_dir,
         preserve_server_mtime,
+        show_progress_window,
         show_completion_dialog,
         autostart,
         close_to_tray: Rc::new(Cell::new(initial.close_to_tray)),

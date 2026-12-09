@@ -12,18 +12,19 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CallbackAction, CheckButton,
-    CssProvider, Entry, EventControllerKey, GestureClick, Grid, HeaderBar, Label, ListBox,
-    ListBoxRow, Orientation, PolicyType, PopoverMenu, ProgressBar, PropagationPhase, Revealer,
-    RevealerTransitionType, ScrolledWindow, SearchEntry, SelectionMode, Separator, Shortcut,
-    ShortcutController, ShortcutScope, ShortcutTrigger, SizeGroup, SizeGroupMode, ToggleButton,
-    Window,
+    CssProvider, DrawingArea, Entry, EventControllerKey, GestureClick, Grid, HeaderBar, Label,
+    ListBox, ListBoxRow, Orientation, PolicyType, PopoverMenu, ProgressBar, PropagationPhase,
+    Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry, SelectionMode, Separator,
+    Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SizeGroup, SizeGroupMode,
+    ToggleButton, Window,
 };
 pub use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, format_pairing_banner_label,
     persist_disable_completion_dialog, PairingQueue,
 };
 use lindm_client::{
-    format_bytes, format_eta, format_speed, format_status_label, segment_fraction,
+    format_bytes, format_bytes_precise, format_eta, format_eta_verbose, format_exact_bytes,
+    format_progress_window_title, format_speed_precise, format_status_label, segment_fraction,
     CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
     DownloadTableModel, DownloadView, PairingRequest,
 };
@@ -32,7 +33,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::settings_dialog::open_settings_dialog;
 use crate::tray::{
-    open_with_default_app, send_completion_notification, spawn_tray, LindmTray, TrayCommand,
+    open_http_url, open_with_default_app, send_completion_notification, spawn_tray, LindmTray,
+    TrayCommand,
 };
 
 const APP_ID: &str = "io.github.lindm.ui";
@@ -173,6 +175,17 @@ const COMPACT_CSS: &str = r#"
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.08em;
 }
+.lindm-kv-key {
+    font-weight: 600;
+}
+.lindm-mono {
+    font-family: monospace;
+    font-variant-numeric: tabular-nums;
+}
+.lindm-prop-title {
+    font-weight: 700;
+    font-size: 1.05em;
+}
 "#;
 
 pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32> {
@@ -268,6 +281,24 @@ struct SegmentRowWidgets {
     detail_label: Label,
 }
 
+#[derive(Clone)]
+struct ProgressWindowState {
+    window: Window,
+    url_label: Label,
+    status_label: Label,
+    size_label: Label,
+    downloaded_label: Label,
+    speed_label: Label,
+    eta_label: Label,
+    resumable_label: Label,
+    progress_bar: ProgressBar,
+    segments_label: Label,
+    segment_strip: DrawingArea,
+    segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>>,
+    pause_resume_btn: Button,
+    current_status: Rc<Cell<PersistedStatus>>,
+}
+
 struct UiController {
     app: Application,
     hold_guard: RefCell<Option<ApplicationHoldGuard>>,
@@ -314,6 +345,7 @@ struct UiController {
 
     status_label: Label,
     connection_label: Label,
+    progress_windows: RefCell<HashMap<String, ProgressWindowState>>,
 }
 
 impl UiController {
@@ -529,6 +561,7 @@ impl UiController {
             pairing_expiry_source: RefCell::new(None),
             status_label,
             connection_label,
+            progress_windows: RefCell::new(HashMap::new()),
         });
 
         controller.wire_signals(&drawer_close);
@@ -568,23 +601,10 @@ impl UiController {
 
         {
             let ctrl = self.clone();
-            self.list_box.connect_row_activated(move |_, _| {
-                let ids = ctrl.selected_ids.borrow();
-                if ids.len() != 1 {
-                    return;
-                }
-                let item = ctrl.model.borrow().get(&ids[0]).map(|v| v.item.clone());
-                drop(ids);
-                let Some(item) = item else { return };
-                if item.status == PersistedStatus::Completed {
-                    let path = item.dest_path;
-                    ctrl.rt.spawn(async move {
-                        open_with_default_app(&path).await;
-                    });
-                } else {
-                    ctrl.details_btn.set_active(true);
-                    ctrl.drawer_revealer.set_reveal_child(true);
-                    ctrl.refresh_drawer();
+            self.list_box.connect_row_activated(move |_, row| {
+                let id = row.widget_name().to_string();
+                if !id.is_empty() {
+                    ctrl.open_properties_dialog(&id);
                 }
             });
         }
@@ -665,6 +685,7 @@ impl UiController {
         let act_open_file = add_act("open_file", |c| c.open_selected_path(false));
         let act_open_folder = add_act("open_folder", |c| c.open_selected_path(true));
         let act_copy_url = add_act("copy_url", |c| c.copy_selected_url());
+        let act_properties = add_act("properties", |c| c.open_selected_properties());
         let act_inspect = add_act("inspect_segments", |c| {
             c.details_btn.set_active(true);
             c.drawer_revealer.set_reveal_child(true);
@@ -681,8 +702,9 @@ impl UiController {
                 ("Open Folder", "row.open_folder"),
                 ("Copy URL", "row.copy_url"),
                 ("Inspect Segments", "row.inspect_segments"),
+                ("Properties", "row.properties"),
             ],
-            &[("Delete…", "row.delete")],
+            &[("Delete...", "row.delete")],
         ] {
             let sub = gio::Menu::new();
             for &(label, action) in section {
@@ -717,6 +739,7 @@ impl UiController {
             act_open_folder.set_enabled(single);
             act_copy_url.set_enabled(single);
             act_inspect.set_enabled(single);
+            act_properties.set_enabled(single);
             act_delete.set_enabled(s.total > 0);
             popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             popover.popup();
@@ -1036,8 +1059,36 @@ impl UiController {
                     .set_text(&format!("Daemon disconnected ({reason}); retrying…"));
             }
             DaemonEvent::DownloadsLoaded(items) => {
+                let (was_initialized, prev_ids): (bool, HashSet<String>) = {
+                    let model = self.model.borrow();
+                    (
+                        model.is_initialized(),
+                        model.iter().map(|v| v.item.id.clone()).collect(),
+                    )
+                };
+                let newly_started: Vec<String> = if was_initialized {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            !prev_ids.contains(&item.id)
+                                && matches!(
+                                    item.status,
+                                    PersistedStatus::Downloading | PersistedStatus::Queued
+                                )
+                        })
+                        .map(|item| item.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let newly_completed = self.model.borrow_mut().sync_downloads(items);
                 self.rebuild_or_update_table();
+                self.sync_all_progress_windows();
+                if self.settings.borrow().general.show_progress_window {
+                    for id in newly_started {
+                        self.open_or_focus_progress_window(&id);
+                    }
+                }
                 for completed in newly_completed {
                     self.on_download_completed(&completed);
                 }
@@ -1051,11 +1102,13 @@ impl UiController {
                     (prev, needs_refresh, newly_completed, next)
                 };
                 if frame.status == "cancelled" {
+                    self.close_progress_window(&frame.download_id);
                     self.remove_row_widget(&frame.download_id);
                 } else if needs_refresh {
                     self.refresh_downloads_async();
                 } else {
                     self.update_single_row(&frame.download_id, prev_status != next_status);
+                    self.update_progress_window(&frame.download_id);
                 }
                 if let Some(completed) = newly_completed {
                     self.on_download_completed(&completed);
@@ -1325,7 +1378,7 @@ impl UiController {
         if ids.len() > 1 {
             self.drawer_title.set_text("Connection Segments");
             self.drawer_subtitle.set_text(&format!(
-                "{} downloads selected — select a single download to inspect segments.",
+                "{} downloads selected. Select a single download to inspect segments.",
                 ids.len()
             ));
             self.clear_segment_rows();
@@ -1346,7 +1399,7 @@ impl UiController {
 
         let seg_count = view.item.segments.len();
         self.drawer_title.set_text(&format!(
-            "{} — {} segment{}",
+            "{} ({} segment{})",
             view.item.filename,
             seg_count,
             if seg_count == 1 { "" } else { "s" }
@@ -1515,6 +1568,7 @@ impl UiController {
                 match res {
                     Ok(Ok(item)) => {
                         let id = item.id.clone();
+                        let started_active = item.status != PersistedStatus::Completed;
                         let completed = ctrl_done.model.borrow_mut().upsert_item(item);
                         ctrl_done.rebuild_or_update_table();
                         ctrl_done.list_box.unselect_all();
@@ -1523,6 +1577,10 @@ impl UiController {
                         }
                         if let Some(done_item) = completed {
                             ctrl_done.on_download_completed(&done_item);
+                        } else if started_active
+                            && ctrl_done.settings.borrow().general.show_progress_window
+                        {
+                            ctrl_done.open_or_focus_progress_window(&id);
                         }
                         ctrl_done.status_label.set_text("Download started");
                         dlg_done.close();
@@ -1860,6 +1918,7 @@ impl UiController {
     }
 
     fn on_download_completed(self: &Rc<Self>, item: &DownloadItem) {
+        self.close_progress_window(&item.id);
         let filename = item.filename.clone();
         let dest_path = item.dest_path.clone();
         self.rt.spawn(async move {
@@ -1878,6 +1937,696 @@ impl UiController {
             );
         }
     }
+
+    fn open_or_focus_progress_window(self: &Rc<Self>, id: &str) {
+        if let Some(existing) = self.progress_windows.borrow().get(id).cloned() {
+            if let Some(view) = self.model.borrow().get(id) {
+                apply_view_to_progress_window(&existing, view);
+            }
+            existing.window.present();
+            return;
+        }
+        let Some(view) = self.model.borrow().get(id).cloned() else {
+            return;
+        };
+
+        let win = Window::builder()
+            .title(format_progress_window_title(&view))
+            .default_width(510)
+            .resizable(false)
+            .build();
+
+        let root = GtkBox::new(Orientation::Vertical, 10);
+        root.set_margin_top(14);
+        root.set_margin_bottom(14);
+        root.set_margin_start(14);
+        root.set_margin_end(14);
+
+        let grid = Grid::new();
+        grid.set_row_spacing(6);
+        grid.set_column_spacing(12);
+
+        let url_row = GtkBox::new(Orientation::Horizontal, 6);
+        url_row.set_hexpand(true);
+        let url_label = Label::new(Some(&view.item.url));
+        url_label.set_halign(Align::Start);
+        url_label.set_hexpand(true);
+        url_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        url_label.set_tooltip_text(Some(&view.item.url));
+        let copy_url_btn = Button::with_label("Copy");
+        copy_url_btn.add_css_class("flat");
+        url_row.append(&url_label);
+        url_row.append(&copy_url_btn);
+
+        let make_val_label = |mono: bool| {
+            let lbl = Label::new(None);
+            lbl.set_halign(Align::Start);
+            lbl.set_hexpand(true);
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            if mono {
+                lbl.add_css_class("lindm-mono");
+            }
+            lbl
+        };
+
+        let status_label = make_val_label(false);
+        let size_label = make_val_label(true);
+        let downloaded_label = make_val_label(true);
+        let speed_label = make_val_label(true);
+        let eta_label = make_val_label(true);
+        let resumable_label = make_val_label(false);
+
+        attach_kv_row(&grid, 0, "Download URL:", &url_row);
+        attach_kv_row(&grid, 1, "Status:", &status_label);
+        attach_kv_row(&grid, 2, "File Size:", &size_label);
+        attach_kv_row(&grid, 3, "Downloaded:", &downloaded_label);
+        attach_kv_row(&grid, 4, "Speed:", &speed_label);
+        attach_kv_row(&grid, 5, "Remaining Time:", &eta_label);
+        attach_kv_row(&grid, 6, "Resumable:", &resumable_label);
+        root.append(&grid);
+
+        let progress_bar = ProgressBar::new();
+        progress_bar.add_css_class("lindm-seg-progress");
+        progress_bar.set_hexpand(true);
+        root.append(&progress_bar);
+
+        let segments_label = Label::new(Some("Segments: 0"));
+        segments_label.set_halign(Align::Start);
+        segments_label.add_css_class("dim-label");
+        segments_label.add_css_class("lindm-numeric");
+        root.append(&segments_label);
+
+        let segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>> = Rc::new(
+            RefCell::new((view.item.segments.clone(), view.item.total_bytes)),
+        );
+        let segment_strip = DrawingArea::new();
+        segment_strip.set_content_height(14);
+        segment_strip.set_hexpand(true);
+        let strip_data = segments_data.clone();
+        segment_strip.set_draw_func(move |_, cr, width, height| {
+            let (ref segs, total_opt) = *strip_data.borrow();
+            let w = f64::from(width.max(1));
+            let h = f64::from(height.max(1));
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.2);
+            cr.rectangle(0.0, 0.0, w, h);
+            let _ = cr.fill();
+
+            if !segs.is_empty() {
+                let total_span = total_opt
+                    .filter(|&t| t > 0)
+                    .or_else(|| segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0));
+                let seg_count = segs.len() as f64;
+                for (i, seg) in segs.iter().enumerate() {
+                    let (x0, span_w) = match total_span {
+                        Some(total) if seg.end_byte > seg.start_byte => {
+                            let sx = (seg.start_byte as f64 / total as f64) * w;
+                            let sw = ((seg.end_byte - seg.start_byte) as f64 / total as f64) * w;
+                            (sx, sw)
+                        }
+                        _ => ((i as f64 / seg_count) * w, w / seg_count),
+                    };
+                    let frac = segment_fraction(seg);
+                    let fill_w = (span_w * frac).max(0.0);
+                    if seg.completed {
+                        cr.set_source_rgba(0.18, 0.62, 0.36, 0.92);
+                    } else {
+                        cr.set_source_rgba(0.21, 0.52, 0.89, 0.92);
+                    }
+                    if fill_w > 0.0 {
+                        cr.rectangle(x0, 0.0, fill_w, h);
+                        let _ = cr.fill();
+                    }
+                    if i > 0 {
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.25);
+                        cr.set_line_width(1.0);
+                        cr.move_to(x0, 0.0);
+                        cr.line_to(x0, h);
+                        let _ = cr.stroke();
+                    }
+                }
+            }
+
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.45);
+            cr.set_line_width(1.0);
+            cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
+            let _ = cr.stroke();
+        });
+        root.append(&segment_strip);
+
+        root.append(&Separator::new(Orientation::Horizontal));
+
+        let actions = GtkBox::new(Orientation::Horizontal, 8);
+        actions.set_halign(Align::End);
+        let pause_resume_btn = Button::with_label("Pause");
+        let cancel_btn = Button::with_label("Cancel");
+        cancel_btn.add_css_class("destructive-action");
+        actions.append(&pause_resume_btn);
+        actions.append(&cancel_btn);
+        root.append(&actions);
+
+        win.set_child(Some(&root));
+
+        let current_status = Rc::new(Cell::new(view.item.status));
+        let state = ProgressWindowState {
+            window: win.clone(),
+            url_label: url_label.clone(),
+            status_label,
+            size_label,
+            downloaded_label,
+            speed_label,
+            eta_label,
+            resumable_label,
+            progress_bar,
+            segments_label,
+            segment_strip,
+            segments_data,
+            pause_resume_btn: pause_resume_btn.clone(),
+            current_status: current_status.clone(),
+        };
+        apply_view_to_progress_window(&state, &view);
+
+        {
+            let url_lbl = url_label.clone();
+            let ctrl = self.clone();
+            copy_url_btn.connect_clicked(move |_| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&url_lbl.text());
+                    ctrl.status_label.set_text("URL copied to clipboard");
+                }
+            });
+        }
+
+        {
+            let ctrl = self.clone();
+            let dl_id = id.to_string();
+            let status_cell = current_status.clone();
+            pause_resume_btn.connect_clicked(move |_| {
+                let pause = matches!(
+                    status_cell.get(),
+                    PersistedStatus::Downloading | PersistedStatus::Queued
+                );
+                ctrl.run_single_pause_resume(&dl_id, pause);
+            });
+        }
+
+        {
+            let ctrl = self.clone();
+            let dl_id = id.to_string();
+            let win_cancel = win.clone();
+            cancel_btn.connect_clicked(move |_| {
+                win_cancel.close();
+                ctrl.execute_delete_selected(vec![(dl_id.clone(), false)]);
+            });
+        }
+
+        {
+            let ctrl = self.clone();
+            let dl_id = id.to_string();
+            win.connect_close_request(move |_| {
+                ctrl.progress_windows.borrow_mut().remove(&dl_id);
+                glib::Propagation::Proceed
+            });
+        }
+
+        attach_escape_close(&win);
+        self.progress_windows
+            .borrow_mut()
+            .insert(id.to_string(), state);
+        win.present();
+    }
+
+    fn update_progress_window(&self, id: &str) {
+        let state = self.progress_windows.borrow().get(id).cloned();
+        let Some(state) = state else {
+            return;
+        };
+        if let Some(view) = self.model.borrow().get(id) {
+            apply_view_to_progress_window(&state, view);
+        }
+    }
+
+    fn sync_all_progress_windows(&self) {
+        let open_ids: Vec<String> = self.progress_windows.borrow().keys().cloned().collect();
+        for id in open_ids {
+            let view_opt = self.model.borrow().get(&id).cloned();
+            match view_opt {
+                Some(view) if view.item.status != PersistedStatus::Completed => {
+                    if let Some(state) = self.progress_windows.borrow().get(&id).cloned() {
+                        apply_view_to_progress_window(&state, &view);
+                    }
+                }
+                _ => {
+                    self.close_progress_window(&id);
+                }
+            }
+        }
+    }
+
+    fn close_progress_window(&self, id: &str) {
+        if let Some(state) = self.progress_windows.borrow_mut().remove(id) {
+            state.window.close();
+        }
+    }
+
+    fn run_single_pause_resume(self: &Rc<Self>, id: &str, pause: bool) {
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let dl_id = id.to_string();
+        let ctrl = self.clone();
+        let rt = self.rt.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move {
+                    if pause {
+                        client.pause_download(&dl_id).await
+                    } else {
+                        client.resume_download(&dl_id).await
+                    }
+                })
+                .await;
+            if let Ok(Ok(item)) = res {
+                let updated_id = item.id.clone();
+                let completed = ctrl.model.borrow_mut().upsert_item(item);
+                ctrl.rebuild_or_update_table();
+                ctrl.update_progress_window(&updated_id);
+                if let Some(done) = completed {
+                    ctrl.on_download_completed(&done);
+                }
+            }
+        });
+    }
+
+    fn open_selected_properties(self: &Rc<Self>) {
+        let id = {
+            let ids = self.selected_ids.borrow();
+            if ids.len() != 1 {
+                return;
+            }
+            ids[0].clone()
+        };
+        self.open_properties_dialog(&id);
+    }
+
+    fn open_properties_dialog(self: &Rc<Self>, id: &str) {
+        let Some(view) = self.model.borrow().get(id).cloned() else {
+            return;
+        };
+        let item = view.item;
+
+        let dialog = Window::builder()
+            .title("Download Properties")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(540)
+            .resizable(true)
+            .build();
+
+        let root = GtkBox::new(Orientation::Vertical, 10);
+        root.set_margin_top(14);
+        root.set_margin_bottom(14);
+        root.set_margin_start(14);
+        root.set_margin_end(14);
+
+        let header_lbl = Label::new(Some(&item.filename));
+        header_lbl.set_halign(Align::Start);
+        header_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        header_lbl.set_tooltip_text(Some(&item.filename));
+        header_lbl.add_css_class("lindm-prop-title");
+        root.append(&header_lbl);
+        root.append(&Separator::new(Orientation::Horizontal));
+
+        let grid = Grid::new();
+        grid.set_row_spacing(8);
+        grid.set_column_spacing(12);
+
+        let size_text = match item.total_bytes {
+            Some(total) => format_exact_bytes(total),
+            None if item.downloaded_bytes > 0 => {
+                format!(
+                    "Unknown ({} downloaded)",
+                    format_exact_bytes(item.downloaded_bytes)
+                )
+            }
+            None => "Unknown".to_string(),
+        };
+        let size_lbl = Label::new(Some(&size_text));
+        size_lbl.set_halign(Align::Start);
+        size_lbl.set_selectable(true);
+        size_lbl.add_css_class("lindm-mono");
+
+        let status_box = GtkBox::new(Orientation::Vertical, 2);
+        let status_text = match item.status {
+            PersistedStatus::Completed => "Completed",
+            PersistedStatus::Downloading => "Downloading",
+            PersistedStatus::Queued => "Queued",
+            PersistedStatus::Paused => "Paused",
+            PersistedStatus::Failed => "Failed",
+        };
+        let status_lbl = Label::new(Some(status_text));
+        status_lbl.set_halign(Align::Start);
+        status_box.append(&status_lbl);
+        if item.status == PersistedStatus::Failed {
+            if let Some(err) = &item.last_error {
+                let err_lbl = Label::new(Some(err));
+                err_lbl.set_halign(Align::Start);
+                err_lbl.set_wrap(true);
+                err_lbl.add_css_class("error");
+                status_box.append(&err_lbl);
+            }
+        }
+
+        let saved_row = GtkBox::new(Orientation::Horizontal, 6);
+        saved_row.set_hexpand(true);
+        let saved_entry = Entry::new();
+        saved_entry.set_text(&item.dest_path.to_string_lossy());
+        saved_entry.set_editable(false);
+        saved_entry.set_hexpand(true);
+        let open_folder_btn = Button::with_label("Open Folder");
+        saved_row.append(&saved_entry);
+        saved_row.append(&open_folder_btn);
+        if item.status == PersistedStatus::Completed {
+            let open_file_btn = Button::with_label("Open File");
+            let file_path = item.dest_path.clone();
+            let rt_file = self.rt.clone();
+            open_file_btn.connect_clicked(move |_| {
+                let path = file_path.clone();
+                rt_file.spawn(async move {
+                    open_with_default_app(&path).await;
+                });
+            });
+            saved_row.append(&open_file_btn);
+        }
+        {
+            let folder_path = item
+                .dest_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| item.dest_path.clone());
+            let rt_folder = self.rt.clone();
+            open_folder_btn.connect_clicked(move |_| {
+                let path = folder_path.clone();
+                rt_folder.spawn(async move {
+                    open_with_default_app(&path).await;
+                });
+            });
+        }
+
+        let mut row_idx = 0;
+        attach_kv_row(&grid, row_idx, "File Size:", &size_lbl);
+        row_idx += 1;
+        attach_kv_row(&grid, row_idx, "Status:", &status_box);
+        row_idx += 1;
+        attach_kv_row(&grid, row_idx, "Saved To:", &saved_row);
+        row_idx += 1;
+
+        if let Some(temp_path) = &item.temp_path {
+            let temp_entry = Entry::new();
+            temp_entry.set_text(&temp_path.to_string_lossy());
+            temp_entry.set_editable(false);
+            temp_entry.set_hexpand(true);
+            attach_kv_row(&grid, row_idx, "Temp Path:", &temp_entry);
+            row_idx += 1;
+        }
+
+        let url_editable = matches!(
+            item.status,
+            PersistedStatus::Paused | PersistedStatus::Failed
+        );
+        let url_row = GtkBox::new(Orientation::Horizontal, 6);
+        url_row.set_hexpand(true);
+        let url_entry = Entry::new();
+        url_entry.set_text(&item.url);
+        url_entry.set_editable(url_editable);
+        url_entry.set_hexpand(true);
+        url_row.append(&url_entry);
+        if !url_editable {
+            let copy_btn = Button::with_label("Copy");
+            let url_copy = item.url.clone();
+            let ctrl_copy = self.clone();
+            copy_btn.connect_clicked(move |_| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&url_copy);
+                    ctrl_copy.status_label.set_text("URL copied to clipboard");
+                }
+            });
+            url_row.append(&copy_btn);
+        }
+        attach_kv_row(&grid, row_idx, "URL:", &url_row);
+        row_idx += 1;
+
+        let url_err_lbl = Label::new(None);
+        url_err_lbl.set_halign(Align::Start);
+        url_err_lbl.set_wrap(true);
+        url_err_lbl.add_css_class("error");
+        url_err_lbl.set_visible(false);
+        if url_editable {
+            grid.attach(&url_err_lbl, 1, row_idx, 1, 1);
+            row_idx += 1;
+        }
+
+        let referer_val = item
+            .referer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let referer_row = GtkBox::new(Orientation::Horizontal, 6);
+        referer_row.set_hexpand(true);
+        let referer_entry = Entry::new();
+        referer_entry.set_text(referer_val.unwrap_or("-"));
+        referer_entry.set_editable(false);
+        referer_entry.set_hexpand(true);
+        referer_row.append(&referer_entry);
+        if let Some(ref_url) = referer_val {
+            if validate_download_url(ref_url).is_ok() {
+                let show_page_btn = Button::with_label("Show Page");
+                let ref_owned = ref_url.to_string();
+                let rt_ref = self.rt.clone();
+                show_page_btn.connect_clicked(move |_| {
+                    let target = ref_owned.clone();
+                    rt_ref.spawn(async move {
+                        open_http_url(&target).await;
+                    });
+                });
+                referer_row.append(&show_page_btn);
+            }
+        }
+        attach_kv_row(&grid, row_idx, "Page URL:", &referer_row);
+        row_idx += 1;
+
+        let added_lbl = Label::new(Some(&format_local_timestamp(item.created_at)));
+        added_lbl.set_halign(Align::Start);
+        added_lbl.add_css_class("lindm-mono");
+        attach_kv_row(&grid, row_idx, "Added On:", &added_lbl);
+        row_idx += 1;
+
+        let updated_lbl = Label::new(Some(&format_local_timestamp(item.updated_at)));
+        updated_lbl.set_halign(Align::Start);
+        updated_lbl.add_css_class("lindm-mono");
+        attach_kv_row(&grid, row_idx, "Last Try / Updated:", &updated_lbl);
+
+        root.append(&grid);
+        root.append(&Separator::new(Orientation::Horizontal));
+
+        let footer = GtkBox::new(Orientation::Horizontal, 8);
+        footer.set_halign(Align::End);
+
+        let save_btn = Button::with_label("Save");
+        save_btn.add_css_class("suggested-action");
+        if url_editable {
+            save_btn.set_sensitive(false);
+            footer.append(&save_btn);
+
+            let orig_url = item.url.clone();
+            let err_lbl_chg = url_err_lbl.clone();
+            let save_btn_chg = save_btn.clone();
+            url_entry.connect_changed(move |entry| {
+                let text = entry.text().trim().to_string();
+                if text == orig_url {
+                    err_lbl_chg.set_visible(false);
+                    save_btn_chg.set_sensitive(false);
+                } else if let Err(err) = validate_download_url(&text) {
+                    err_lbl_chg.set_text(&err.to_string());
+                    err_lbl_chg.set_visible(true);
+                    save_btn_chg.set_sensitive(false);
+                } else {
+                    err_lbl_chg.set_visible(false);
+                    save_btn_chg.set_sensitive(true);
+                }
+            });
+
+            let ctrl_save = self.clone();
+            let dl_id = item.id.clone();
+            let entry_save = url_entry.clone();
+            let err_save = url_err_lbl.clone();
+            let dlg_save = dialog.clone();
+            let save_btn_click = save_btn.clone();
+            save_btn.connect_clicked(move |_| {
+                let new_url = entry_save.text().trim().to_string();
+                if let Err(err) = validate_download_url(&new_url) {
+                    err_save.set_text(&err.to_string());
+                    err_save.set_visible(true);
+                    return;
+                }
+                let Some(client) = ctrl_save.client.borrow().clone() else {
+                    err_save.set_text("Not connected to lindm-daemon.");
+                    err_save.set_visible(true);
+                    return;
+                };
+                save_btn_click.set_sensitive(false);
+                let rt_save = ctrl_save.rt.clone();
+                let ctrl_done = ctrl_save.clone();
+                let dl_id_req = dl_id.clone();
+                let err_done = err_save.clone();
+                let dlg_done = dlg_save.clone();
+                let btn_done = save_btn_click.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let res = rt_save
+                        .spawn(
+                            async move { client.update_download_url(&dl_id_req, &new_url).await },
+                        )
+                        .await;
+                    match res {
+                        Ok(Ok(updated)) => {
+                            let updated_id = updated.id.clone();
+                            ctrl_done.model.borrow_mut().upsert_item(updated);
+                            ctrl_done.rebuild_or_update_table();
+                            ctrl_done.update_progress_window(&updated_id);
+                            ctrl_done.status_label.set_text("Download URL updated");
+                            dlg_done.close();
+                        }
+                        Ok(Err(err)) => {
+                            err_done.set_text(&err.to_string());
+                            err_done.set_visible(true);
+                            btn_done.set_sensitive(true);
+                        }
+                        Err(err) => {
+                            err_done.set_text(&format!("Update task failed: {err}"));
+                            err_done.set_visible(true);
+                            btn_done.set_sensitive(true);
+                        }
+                    }
+                });
+            });
+        }
+
+        let ok_btn = Button::with_label("OK");
+        let dlg_ok = dialog.clone();
+        ok_btn.connect_clicked(move |_| dlg_ok.close());
+        footer.append(&ok_btn);
+        root.append(&footer);
+
+        dialog.set_child(Some(&root));
+        attach_escape_close(&dialog);
+        dialog.present();
+    }
+}
+
+fn attach_kv_row(grid: &Grid, row: i32, key: &str, widget: &impl IsA<gtk4::Widget>) {
+    let key_lbl = Label::new(Some(key));
+    key_lbl.set_halign(Align::End);
+    key_lbl.set_valign(Align::Start);
+    key_lbl.add_css_class("lindm-kv-key");
+    key_lbl.add_css_class("dim-label");
+    grid.attach(&key_lbl, 0, row, 1, 1);
+    grid.attach(widget, 1, row, 1, 1);
+}
+
+fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadView) {
+    state
+        .window
+        .set_title(Some(&format_progress_window_title(view)));
+    state.url_label.set_text(&view.item.url);
+    state.url_label.set_tooltip_text(Some(&view.item.url));
+
+    let status_text = if view.verifying {
+        "Verifying...".to_string()
+    } else {
+        match view.item.status {
+            PersistedStatus::Downloading => "Downloading...".to_string(),
+            PersistedStatus::Queued => "Queued".to_string(),
+            PersistedStatus::Paused => "Paused".to_string(),
+            PersistedStatus::Completed => "Completed".to_string(),
+            PersistedStatus::Failed => match &view.item.last_error {
+                Some(err) => format!("Error: {err}"),
+                None => "Error".to_string(),
+            },
+        }
+    };
+    state.status_label.set_text(&status_text);
+
+    let size_text = match view.item.total_bytes {
+        Some(total) => format_bytes_precise(total),
+        None => "Unknown".to_string(),
+    };
+    state.size_label.set_text(&size_text);
+
+    let downloaded_text = match view.progress_fraction() {
+        Some(frac) => format!(
+            "{} ({:.2}%)",
+            format_bytes_precise(view.item.downloaded_bytes),
+            (frac * 100.0).clamp(0.0, 100.0)
+        ),
+        None => format_bytes_precise(view.item.downloaded_bytes),
+    };
+    state.downloaded_label.set_text(&downloaded_text);
+
+    let speed_text = if view.item.status == PersistedStatus::Downloading {
+        format_speed_precise(view.speed_bps)
+    } else {
+        "-".to_string()
+    };
+    state.speed_label.set_text(&speed_text);
+
+    let eta_text = if view.item.status == PersistedStatus::Downloading {
+        format_eta_verbose(view.eta_seconds)
+    } else {
+        "-".to_string()
+    };
+    state.eta_label.set_text(&eta_text);
+
+    state
+        .resumable_label
+        .set_text(if view.item.resumable { "Yes" } else { "No" });
+
+    match view.progress_fraction() {
+        Some(frac) => state.progress_bar.set_fraction(frac),
+        None => state.progress_bar.pulse(),
+    }
+
+    state
+        .segments_label
+        .set_text(&format!("Segments: {}", view.item.segments.len()));
+    *state.segments_data.borrow_mut() = (view.item.segments.clone(), view.item.total_bytes);
+    state.segment_strip.queue_draw();
+
+    state.current_status.set(view.item.status);
+    match view.item.status {
+        PersistedStatus::Downloading | PersistedStatus::Queued => {
+            state.pause_resume_btn.set_label("Pause");
+            state.pause_resume_btn.set_sensitive(true);
+        }
+        PersistedStatus::Paused | PersistedStatus::Failed => {
+            state.pause_resume_btn.set_label("Resume");
+            state.pause_resume_btn.set_sensitive(true);
+        }
+        PersistedStatus::Completed => {
+            state.pause_resume_btn.set_label("Completed");
+            state.pause_resume_btn.set_sensitive(false);
+        }
+    }
+}
+
+fn format_local_timestamp(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_string();
+    }
+    if let Ok(dt) = glib::DateTime::from_unix_local(unix_secs) {
+        if let Ok(formatted) = dt.format("%Y-%m-%d %H:%M:%S") {
+            return formatted.to_string();
+        }
+    }
+    lindm_client::format_timestamp_utc(unix_secs)
 }
 
 fn build_table_header(cols: &ColumnGroups) -> GtkBox {
@@ -2034,16 +2783,20 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
     }
 
     let speed_text = if view.item.status == PersistedStatus::Downloading {
-        format_speed(view.speed_bps)
+        format_speed_precise(view.speed_bps)
     } else {
-        "—".to_string()
+        "-".to_string()
     };
     w.speed.set_text(&speed_text);
 
     let eta_text = if view.item.status == PersistedStatus::Downloading {
-        format_eta(view.eta_seconds)
+        if view.eta_seconds.is_some() {
+            format_eta(view.eta_seconds)
+        } else {
+            "-".to_string()
+        }
     } else {
-        "—".to_string()
+        "-".to_string()
     };
     w.eta.set_text(&eta_text);
 
@@ -2054,7 +2807,7 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
     } else if !view.item.segments.is_empty() {
         format!("0/{}", view.item.segments.len())
     } else {
-        "—".to_string()
+        "-".to_string()
     };
     w.connections.set_text(&conn_text);
 }

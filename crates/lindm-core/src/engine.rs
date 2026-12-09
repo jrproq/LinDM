@@ -193,6 +193,10 @@ pub struct PersistedDownload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub status: PersistedStatus,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
     pub segments: Vec<SegmentSnapshot>,
 }
 
@@ -343,6 +347,14 @@ impl CheckpointStore {
                 conn.execute(&format!("ALTER TABLE downloads ADD COLUMN {col} TEXT"), [])?;
             }
         }
+        for col in ["created_at", "updated_at"] {
+            if !existing_cols.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE downloads ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
+                    [],
+                )?;
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -374,8 +386,11 @@ impl CheckpointStore {
             pick_unique_dest_path(target_dir, &record.filename, &reserved)?;
         record.filename = unique_name;
         record.dest_path = unique_path;
+        let now = unix_timestamp_secs();
+        record.created_at = now;
+        record.updated_at = now;
 
-        upsert_download_tx(&tx, record, unix_timestamp_secs())?;
+        upsert_download_tx(&tx, record, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -474,7 +489,7 @@ impl CheckpointStore {
                 SELECT id, url, final_url, filename, dest_path, part_path,
                        total_size, accept_ranges, etag, last_modified,
                        category, referer, user_agent, cookies,
-                       expected_checksum, last_error, status
+                       expected_checksum, last_error, status, created_at, updated_at
                 FROM downloads
                 WHERE id = ?1
                 ",
@@ -527,7 +542,7 @@ impl CheckpointStore {
             SELECT id, url, final_url, filename, dest_path, part_path,
                    total_size, accept_ranges, etag, last_modified,
                    category, referer, user_agent, cookies,
-                   expected_checksum, last_error, status
+                   expected_checksum, last_error, status, created_at, updated_at
             FROM downloads
             ORDER BY created_at DESC, id ASC
             ",
@@ -594,6 +609,45 @@ impl CheckpointStore {
         let deleted = guard.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
         Ok(deleted > 0)
     }
+
+    pub fn update_download_url(
+        &self,
+        download_id: &str,
+        new_url: &str,
+    ) -> Result<PersistedDownload, CoreError> {
+        let trimmed = new_url.trim();
+        validate_download_url(trimmed)?;
+        {
+            let mut guard = self.lock_conn();
+            let tx = guard.transaction()?;
+            let status_raw: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM downloads WHERE id = ?1",
+                    params![download_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status_raw) = status_raw else {
+                return Err(CoreError::DownloadNotFound(download_id.to_string()));
+            };
+            let status = PersistedStatus::parse(&status_raw)?;
+            if !matches!(status, PersistedStatus::Paused | PersistedStatus::Failed) {
+                return Err(CoreError::InvalidState(
+                    "URL can only be edited when download is paused or failed".to_string(),
+                ));
+            }
+            tx.execute(
+                "
+                UPDATE downloads
+                SET url = ?1, final_url = ?1, etag = NULL, last_modified = NULL, last_error = NULL, updated_at = ?2
+                WHERE id = ?3
+                ",
+                params![trimmed, unix_timestamp_secs(), download_id],
+            )?;
+            tx.commit()?;
+        }
+        self.load_download(download_id)
+    }
 }
 
 struct DownloadRowRecord {
@@ -614,6 +668,8 @@ struct DownloadRowRecord {
     expected_checksum: Option<String>,
     last_error: Option<String>,
     status_raw: String,
+    created_at: i64,
+    updated_at: i64,
 }
 
 impl DownloadRowRecord {
@@ -636,6 +692,8 @@ impl DownloadRowRecord {
             expected_checksum: row.get(14)?,
             last_error: row.get(15)?,
             status_raw: row.get(16)?,
+            created_at: row.get(17)?,
+            updated_at: row.get(18)?,
         })
     }
 
@@ -661,6 +719,8 @@ impl DownloadRowRecord {
             expected_checksum: self.expected_checksum,
             last_error: self.last_error,
             status: PersistedStatus::parse(&self.status_raw)?,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
             segments,
         })
     }
@@ -888,6 +948,8 @@ impl DownloadEngine {
             expected_checksum,
             last_error: None,
             status,
+            created_at: 0,
+            updated_at: 0,
             segments,
         };
         (target_dir, record)
@@ -4287,6 +4349,8 @@ mod tests {
             expected_checksum: None,
             last_error: None,
             status: PersistedStatus::Downloading,
+            created_at: 0,
+            updated_at: 0,
             segments: vec![SegmentSnapshot {
                 segment_id: 0,
                 start_byte: 0,
@@ -4831,6 +4895,67 @@ mod tests {
             content,
             "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://downloads.example.org/file.binZoneId=0\r\nReferrerUrl=https://ref.example.org/page\r\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_migration_adds_missing_columns_and_url_update_enforces_state() -> Result<(), CoreError>
+    {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    final_url TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    dest_path TEXT NOT NULL,
+                    part_path TEXT NOT NULL,
+                    total_size INTEGER,
+                    accept_ranges INTEGER NOT NULL,
+                    etag TEXT,
+                    last_modified TEXT,
+                    status TEXT NOT NULL
+                );
+                INSERT INTO downloads (
+                    id, url, final_url, filename, dest_path, part_path,
+                    total_size, accept_ranges, etag, last_modified, status
+                ) VALUES (
+                    'dl-legacy', 'https://old.example.com/a.bin', 'https://old.example.com/a.bin',
+                    'a.bin', '/tmp/a.bin', '/tmp/dl-legacy.part',
+                    1024, 1, '\"etag1\"', 'Mon, 01 Jan 2024 00:00:00 GMT', 'paused'
+                );
+                ",
+            )?;
+        }
+
+        let store = CheckpointStore::open(&db_path)?;
+        let loaded = store.load_download("dl-legacy")?;
+        assert_eq!(loaded.id, "dl-legacy");
+        assert!(loaded.accept_ranges);
+        assert_eq!(loaded.created_at, 0);
+        assert_eq!(loaded.updated_at, 0);
+
+        let updated = store.update_download_url("dl-legacy", "https://new.example.com/a.bin")?;
+        assert_eq!(updated.url, "https://new.example.com/a.bin");
+        assert_eq!(updated.final_url, "https://new.example.com/a.bin");
+        assert!(updated.etag.is_none());
+        assert!(updated.last_modified.is_none());
+        assert!(updated.updated_at > 0);
+
+        assert!(matches!(
+            store.update_download_url("dl-legacy", "ftp://bad.example.com/a.bin"),
+            Err(CoreError::InvalidUrl(_))
+        ));
+
+        store.save_segments_and_status("dl-legacy", PersistedStatus::Completed, &[])?;
+        assert!(matches!(
+            store.update_download_url("dl-legacy", "https://again.example.com/a.bin"),
+            Err(CoreError::InvalidState(_))
+        ));
         Ok(())
     }
 }

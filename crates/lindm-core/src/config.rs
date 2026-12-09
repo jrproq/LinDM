@@ -25,6 +25,10 @@ const fn default_close_to_tray() -> bool {
     true
 }
 
+const fn default_show_progress_window() -> bool {
+    true
+}
+
 pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -51,6 +55,8 @@ pub struct GeneralSettings {
     pub temp_dir: PathBuf,
     pub preserve_server_mtime: bool,
     pub show_completion_dialog: bool,
+    #[serde(default = "default_show_progress_window")]
+    pub show_progress_window: bool,
     pub autostart: bool,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
@@ -70,6 +76,7 @@ impl Default for GeneralSettings {
             temp_dir: default_temp_dir(),
             preserve_server_mtime: true,
             show_completion_dialog: true,
+            show_progress_window: true,
             autostart: false,
             close_to_tray: true,
         }
@@ -528,7 +535,9 @@ mod tests {
     }
 
     #[test]
-    fn close_to_tray_defaults_to_true() {
-        assert!(Settings::default().general.close_to_tray);
+    fn close_to_tray_and_progress_window_default_to_true() {
+        let defaults = Settings::default();
+        assert!(defaults.general.close_to_tray);
+        assert!(defaults.general.show_progress_window);
     }
 }

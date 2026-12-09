@@ -18,7 +18,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
@@ -27,7 +27,8 @@ use lindm_core::{
     DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome, DownloadProgress,
     DownloadTaskSpec, ErrorBody, HealthResponse, PairDecisionResponse, PairRequestBody,
     PairRequestResponse, PairStatusResponse, PairingRequestedEvent, PersistedDownload,
-    PersistedStatus, ProgressFrame, SegmentSnapshot, Settings,
+    PersistedStatus, ProgressFrame, SegmentProgress, SegmentSnapshot, Settings,
+    UpdateDownloadUrlRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -410,6 +411,10 @@ fn build_router(state: AppState) -> Router {
             get(get_settings)
                 .put(update_settings)
                 .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/api/v1/downloads/:id/url",
+            patch(update_download_url).layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
         )
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
         .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
@@ -912,6 +917,43 @@ async fn cancel_download(
         .into_response()
 }
 
+async fn update_download_url(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateDownloadUrlRequest>,
+) -> Response {
+    let trimmed = req.url.trim().to_string();
+    if let Err(err) = validate_download_url(&trimmed) {
+        return api_error(StatusCode::BAD_REQUEST, err.to_string());
+    }
+    let busy = {
+        let guard = state.lock_inner();
+        guard.active.contains_key(&id)
+            || guard.starting.contains(&id)
+            || guard.queue.iter().any(|q| q == &id)
+    };
+    if busy {
+        return api_error(
+            StatusCode::CONFLICT,
+            "URL cannot be edited while download is active or queued",
+        );
+    }
+    let store = state.store.clone();
+    let id_owned = id.clone();
+    match tokio::task::spawn_blocking(move || store.update_download_url(&id_owned, &trimmed)).await
+    {
+        Ok(Ok(record)) => {
+            let item = build_download_item(&state, record, None);
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Ok(Err(err)) => core_error_response(err),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to update download URL: {err}"),
+        ),
+    }
+}
+
 async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
     Json(state.lock_inner().settings.clone())
 }
@@ -1348,6 +1390,14 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
     if state.events_tx.receiver_count() == 0 {
         return;
     }
+    let seg_status = match status {
+        "queued" => PersistedStatus::Queued,
+        "downloading" | "verifying" => PersistedStatus::Downloading,
+        "paused" => PersistedStatus::Paused,
+        "completed" => PersistedStatus::Completed,
+        _ => PersistedStatus::Failed,
+    };
+    let segment_progress = build_segment_progress(&record.segments, seg_status);
     publish_ws_event(
         state,
         &WsEvent::Progress(ProgressFrame {
@@ -1358,6 +1408,7 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
             total_speed_bps: 0,
             eta_seconds: None,
             segments: record.segments.clone(),
+            segment_progress,
             last_error: if status == "failed" {
                 record.last_error.clone()
             } else {
@@ -1533,6 +1584,7 @@ async fn register_active_or_abort(
                 None
             };
 
+            let segment_progress = build_segment_progress(&progress.segments, status);
             publish_ws_event(
                 &watcher_state,
                 &WsEvent::Progress(ProgressFrame {
@@ -1543,6 +1595,7 @@ async fn register_active_or_abort(
                     total_speed_bps,
                     eta_seconds,
                     segments: progress.segments,
+                    segment_progress,
                     last_error,
                 }),
             );
@@ -1634,6 +1687,7 @@ fn emit_progress_tick(state: &AppState) {
                 let eta_seconds =
                     compute_eta(progress.downloaded_bytes, progress.total_bytes, speed_bps);
 
+                let segment_progress = build_segment_progress(&progress.segments, progress.status);
                 out.push(ProgressFrame {
                     download_id: id.clone(),
                     status: if progress.verifying {
@@ -1646,6 +1700,7 @@ fn emit_progress_tick(state: &AppState) {
                     total_speed_bps: speed_bps,
                     eta_seconds,
                     segments: progress.segments,
+                    segment_progress,
                     last_error: None,
                 });
             } else if elapsed >= EWMA_MIN_DT_SECS {
@@ -1723,34 +1778,63 @@ fn build_download_item(
     merge_download_item(record, live, speed_bps)
 }
 
+fn build_segment_progress(
+    segments: &[SegmentSnapshot],
+    status: PersistedStatus,
+) -> Vec<SegmentProgress> {
+    segments
+        .iter()
+        .map(|seg| SegmentProgress::from_snapshot(seg, status))
+        .collect()
+}
+
+fn temp_path_for(record: &PersistedDownload, status: PersistedStatus) -> Option<PathBuf> {
+    if status == PersistedStatus::Completed || record.part_path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(record.part_path.clone())
+    }
+}
+
 fn merge_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
     speed_bps: u64,
 ) -> DownloadItem {
     match live {
-        Some(progress) => DownloadItem {
-            id: record.id,
-            url: record.url,
-            filename: record.filename,
-            dest_path: record.dest_path,
-            category: record.category,
-            status: progress.status,
-            downloaded_bytes: progress.downloaded_bytes,
-            total_bytes: progress.total_bytes.or(record.total_size),
-            speed_bps,
-            active_workers: progress.active_workers,
-            segments: if progress.segments.is_empty() {
-                record.segments
+        Some(progress) => {
+            let segments = if progress.segments.is_empty() {
+                record.segments.clone()
             } else {
                 progress.segments
-            },
-            last_error: if progress.status == PersistedStatus::Failed {
-                record.last_error
-            } else {
-                None
-            },
-        },
+            };
+            let segment_progress = build_segment_progress(&segments, progress.status);
+            let temp_path = temp_path_for(&record, progress.status);
+            DownloadItem {
+                id: record.id,
+                url: record.url,
+                filename: record.filename,
+                dest_path: record.dest_path,
+                category: record.category,
+                referer: record.referer,
+                resumable: record.accept_ranges,
+                temp_path,
+                created_at: record.created_at,
+                updated_at: record.updated_at,
+                status: progress.status,
+                downloaded_bytes: progress.downloaded_bytes,
+                total_bytes: progress.total_bytes.or(record.total_size),
+                speed_bps,
+                active_workers: progress.active_workers,
+                segments,
+                segment_progress,
+                last_error: if progress.status == PersistedStatus::Failed {
+                    record.last_error
+                } else {
+                    None
+                },
+            }
+        }
         None => {
             let downloaded_bytes = if record.status == PersistedStatus::Completed {
                 record
@@ -1759,18 +1843,26 @@ fn merge_download_item(
             } else {
                 sum_segment_bytes(&record.segments)
             };
+            let segment_progress = build_segment_progress(&record.segments, record.status);
+            let temp_path = temp_path_for(&record, record.status);
             DownloadItem {
                 id: record.id,
                 url: record.url,
                 filename: record.filename,
                 dest_path: record.dest_path,
                 category: record.category,
+                referer: record.referer,
+                resumable: record.accept_ranges,
+                temp_path,
+                created_at: record.created_at,
+                updated_at: record.updated_at,
                 status: record.status,
                 downloaded_bytes,
                 total_bytes: record.total_size,
                 speed_bps: 0,
                 active_workers: 0,
                 segments: record.segments,
+                segment_progress,
                 last_error: record.last_error,
             }
         }

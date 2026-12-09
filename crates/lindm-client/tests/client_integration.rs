@@ -49,6 +49,7 @@ fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     });
     assert!(needs_refresh);
@@ -152,10 +153,91 @@ async fn client_redacts_token_in_debug_reads_extension_token_and_validates_ids(
         assert!(client.pause_download(bad_id).await.is_err());
         assert!(client.resume_download(bad_id).await.is_err());
         assert!(client.cancel_download(bad_id).await.is_err());
+        assert!(client
+            .update_download_url(bad_id, "https://example.com/ok.bin")
+            .await
+            .is_err());
         assert!(client.approve_pairing(bad_id).await.is_err());
         assert!(client.deny_pairing(bad_id).await.is_err());
     }
 
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result<()> {
+    use lindm_client::{
+        format_eta_verbose, format_exact_bytes, format_progress_window_title, format_speed_precise,
+        format_timestamp_utc, DownloadItem, DownloadView, SegmentProgress, SegmentState,
+    };
+    use lindm_core::{PersistedStatus, SegmentSnapshot};
+    use std::path::PathBuf;
+
+    assert_eq!(format_exact_bytes(132_819), "132,819 bytes (129.71 KB)");
+    assert_eq!(format_speed_precise(0), "-");
+    assert_eq!(format_eta_verbose(None), "-");
+    assert_eq!(format_eta_verbose(Some(184)), "3 min 4 sec");
+    assert_eq!(format_eta_verbose(Some(3660)), "1 hr 1 min");
+    assert_eq!(format_timestamp_utc(0), "-");
+    assert_eq!(
+        format_timestamp_utc(1_700_000_000),
+        "2023-11-14 22:13:20 UTC"
+    );
+
+    let snap = SegmentSnapshot {
+        segment_id: 2,
+        start_byte: 1000,
+        written_byte: 1500,
+        end_byte: 2000,
+        completed: false,
+    };
+    let seg_prog = SegmentProgress::from_snapshot(&snap, PersistedStatus::Downloading);
+    assert_eq!(seg_prog.index, 2);
+    assert_eq!(seg_prog.start_byte, 1000);
+    assert_eq!(seg_prog.end_byte, 2000);
+    assert_eq!(seg_prog.downloaded_bytes, 500);
+    assert_eq!(seg_prog.state, SegmentState::Active);
+
+    let json = serde_json::to_string(&seg_prog)?;
+    assert!(json.contains("\"index\":2"));
+    assert!(json.contains("\"downloaded_bytes\":500"));
+    assert!(json.contains("\"state\":\"active\""));
+    let decoded: SegmentProgress = serde_json::from_str(&json)?;
+    assert_eq!(decoded, seg_prog);
+
+    let view = DownloadView::from_item(DownloadItem {
+        id: "dl-t".to_string(),
+        url: "https://example.com/os.iso".to_string(),
+        filename: "Zorin-OS-18.1-Core-64-bit.iso".to_string(),
+        dest_path: PathBuf::from("/tmp/os.iso"),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_001,
+        status: PersistedStatus::Downloading,
+        downloaded_bytes: 12,
+        total_bytes: Some(100),
+        speed_bps: 0,
+        active_workers: 1,
+        segments: vec![],
+        segment_progress: vec![],
+        last_error: None,
+    });
+    assert_eq!(
+        format_progress_window_title(&view),
+        "12% Zorin-OS-18.1-Core-64-bit.iso"
+    );
+
+    let defaults = Settings::default();
+    assert!(defaults.general.show_progress_window);
+    let mut json = serde_json::to_value(&defaults)?;
+    if let Some(gen_obj) = json.get_mut("general").and_then(|v| v.as_object_mut()) {
+        gen_obj.remove("show_progress_window");
+    }
+    let decoded: Settings = serde_json::from_value(json)?;
+    assert!(decoded.general.show_progress_window);
     Ok(())
 }

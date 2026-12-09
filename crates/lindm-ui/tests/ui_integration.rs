@@ -31,12 +31,18 @@ fn table_model_tracks_segments_completion_and_cancel() {
         filename: "old.iso".to_string(),
         dest_path: PathBuf::from("/tmp/old.iso"),
         category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_100,
         status: PersistedStatus::Completed,
         downloaded_bytes: 1024,
         total_bytes: Some(1024),
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     };
     let active = DownloadItem {
@@ -45,6 +51,11 @@ fn table_model_tracks_segments_completion_and_cancel() {
         filename: "new.bin".to_string(),
         dest_path: PathBuf::from("/tmp/new.bin"),
         category: None,
+        referer: Some("https://example.com/page".to_string()),
+        resumable: true,
+        temp_path: Some(PathBuf::from("/tmp/dl-2.part")),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_050,
         status: PersistedStatus::Downloading,
         downloaded_bytes: 0,
         total_bytes: Some(2000),
@@ -66,6 +77,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
                 completed: false,
             },
         ],
+        segment_progress: vec![],
         last_error: None,
     };
 
@@ -97,6 +109,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
                 completed: false,
             },
         ],
+        segment_progress: vec![],
         last_error: None,
     });
     assert!(!needs_refresh);
@@ -118,6 +131,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     });
     assert_eq!(
@@ -133,6 +147,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: Some(0),
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     });
     assert_eq!(completed.map(|c| c.id).as_deref(), Some("dl-2"));
@@ -144,12 +159,18 @@ fn table_model_tracks_segments_completion_and_cancel() {
         filename: "queued.bin".to_string(),
         dest_path: PathBuf::from("/tmp/queued.bin"),
         category: None,
+        referer: None,
+        resumable: false,
+        temp_path: None,
+        created_at: 0,
+        updated_at: 0,
         status: PersistedStatus::Queued,
         downloaded_bytes: 0,
         total_bytes: None,
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     });
     if let Some(q) = model.get("q-1") {
@@ -164,6 +185,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 999,
         eta_seconds: Some(10),
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     });
     assert_eq!(
@@ -181,6 +203,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
+        segment_progress: vec![],
         last_error: Some("checksum mismatch".to_string()),
     });
     assert_eq!(
@@ -196,6 +219,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     });
     assert!(model.get("done-1").is_none());
@@ -430,12 +454,18 @@ fn selection_summary_and_clipboard_url_validation() {
             filename: format!("{id}.bin"),
             dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
             category: None,
+            referer: None,
+            resumable: false,
+            temp_path: None,
+            created_at: 0,
+            updated_at: 0,
             status,
             downloaded_bytes: 0,
             total_bytes: Some(100),
             speed_bps: 0,
             active_workers: 0,
             segments: vec![],
+            segment_progress: vec![],
             last_error: None,
         })
     };

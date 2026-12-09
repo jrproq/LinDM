@@ -13,6 +13,7 @@ use lindm_core::{
 };
 pub use lindm_core::{
     CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
+    SegmentProgress, SegmentState, UpdateDownloadUrlRequest,
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -391,6 +392,27 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
+    pub async fn update_download_url(
+        &self,
+        id: &str,
+        new_url: &str,
+    ) -> anyhow::Result<DownloadItem> {
+        validate_path_segment("download id", id)?;
+        validate_download_url(new_url)?;
+        let url = format!("{}/api/v1/downloads/{id}/url", self.endpoint.base_url());
+        let resp = self
+            .http
+            .patch(&url)
+            .header(AUTHORIZATION, self.auth_header.clone())
+            .json(&UpdateDownloadUrlRequest {
+                url: new_url.trim().to_string(),
+            })
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url} failed"))?;
+        parse_json_response(resp).await
+    }
+
     pub async fn get_settings(&self) -> anyhow::Result<Settings> {
         let url = format!("{}/api/v1/settings", self.endpoint.base_url());
         let resp = self
@@ -735,6 +757,19 @@ impl DownloadTableModel {
         if !frame.segments.is_empty() {
             view.item.segments = frame.segments.clone();
         }
+        if !frame.segment_progress.is_empty() {
+            view.item.segment_progress = frame.segment_progress.clone();
+        } else if !view.item.segments.is_empty() {
+            view.item.segment_progress = view
+                .item
+                .segments
+                .iter()
+                .map(|seg| SegmentProgress::from_snapshot(seg, view.item.status))
+                .collect();
+        }
+        if view.item.status == PersistedStatus::Completed {
+            view.item.temp_path = None;
+        }
         view.item.active_workers = view.active_connections();
         if view.item.status == PersistedStatus::Failed {
             if frame.last_error.is_some() {
@@ -786,6 +821,10 @@ impl DownloadTableModel {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
 }
 
 pub fn segment_fraction(seg: &SegmentSnapshot) -> f64 {
@@ -814,6 +853,101 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+pub fn format_bytes_precise(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.2} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_with_commas(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn format_exact_bytes(bytes: u64) -> String {
+    format!(
+        "{} bytes ({})",
+        format_with_commas(bytes),
+        format_bytes_precise(bytes)
+    )
+}
+
+pub fn format_speed_precise(bps: u64) -> String {
+    if bps == 0 {
+        "-".to_string()
+    } else {
+        format!("{}/s", format_bytes_precise(bps))
+    }
+}
+
+pub fn format_eta_verbose(eta_seconds: Option<u64>) -> String {
+    let Some(secs) = eta_seconds else {
+        return "-".to_string();
+    };
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours} hr {mins} min")
+    } else if mins > 0 {
+        format!("{mins} min {rem} sec")
+    } else {
+        format!("{rem} sec")
+    }
+}
+
+pub fn format_progress_window_title(view: &DownloadView) -> String {
+    match view.progress_fraction() {
+        Some(frac) => format!(
+            "{:.0}% {}",
+            (frac * 100.0).clamp(0.0, 100.0),
+            view.item.filename
+        ),
+        None => view.item.filename.clone(),
+    }
+}
+
+pub fn format_timestamp_utc(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_string();
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 pub fn format_speed(bps: u64) -> String {

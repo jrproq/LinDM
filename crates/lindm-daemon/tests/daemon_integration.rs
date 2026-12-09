@@ -271,6 +271,8 @@ fn seed_download(
         expected_checksum: None,
         last_error: None,
         status,
+        created_at: 0,
+        updated_at: 0,
         segments: Vec::new(),
     }
 }
@@ -2074,6 +2076,116 @@ async fn daemon_hardening_body_limits_headers_ws_origin_and_autostart_order() ->
 
     let legacy_settings: Settings = serde_json::from_str(r#"{"tls_backend":"rustls"}"#)?;
     assert_eq!(legacy_settings, Settings::default());
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn patch_download_url_validates_scheme_and_state_and_exposes_metadata() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let config = test_server_config(&temp, 0);
+    let db_path = config.config_dir.join("state.sqlite");
+
+    {
+        let store = CheckpointStore::open(&db_path)?;
+        let mut paused = seed_download(
+            "dl-paused",
+            "https://expired.example.com/archive.tar.gz".to_string(),
+            "archive.tar.gz",
+            temp.path().join("downloads").join("archive.tar.gz"),
+            temp.path().join("tmp").join("dl-paused.part"),
+            PersistedStatus::Paused,
+        );
+        paused.accept_ranges = true;
+        paused.referer = Some("https://releases.example.com/download".to_string());
+        paused.total_size = Some(4096);
+        paused.segments = vec![SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 1024,
+            end_byte: 4096,
+            completed: false,
+        }];
+        store.save_download(&paused)?;
+
+        let completed = seed_download(
+            "dl-done",
+            "https://cdn.example.com/done.bin".to_string(),
+            "done.bin",
+            temp.path().join("downloads").join("done.bin"),
+            temp.path().join("tmp").join("dl-done.part"),
+            PersistedStatus::Completed,
+        );
+        store.save_download(&completed)?;
+    }
+
+    let daemon = start_server(config).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::builder().no_proxy().build()?;
+
+    let list: Vec<DownloadItem> = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let paused_item = list
+        .iter()
+        .find(|d| d.id == "dl-paused")
+        .ok_or_else(|| anyhow::anyhow!("missing dl-paused"))?;
+    assert_eq!(
+        paused_item.referer.as_deref(),
+        Some("https://releases.example.com/download")
+    );
+    assert!(paused_item.resumable);
+    assert!(paused_item.temp_path.is_some());
+    assert!(paused_item.created_at > 0);
+    assert!(paused_item.updated_at > 0);
+    assert_eq!(paused_item.segment_progress.len(), 1);
+    assert_eq!(paused_item.segment_progress[0].downloaded_bytes, 1024);
+
+    let done_item = list
+        .iter()
+        .find(|d| d.id == "dl-done")
+        .ok_or_else(|| anyhow::anyhow!("missing dl-done"))?;
+    assert!(done_item.temp_path.is_none());
+
+    let bad_scheme = client
+        .patch(format!("{base}/api/v1/downloads/dl-paused/url"))
+        .bearer_auth(&daemon.token)
+        .json(&serde_json::json!({ "url": "javascript:alert(1)" }))
+        .send()
+        .await?;
+    assert_eq!(bad_scheme.status(), StatusCode::BAD_REQUEST);
+
+    let ext_forbidden = client
+        .patch(format!("{base}/api/v1/downloads/dl-paused/url"))
+        .bearer_auth(&daemon.extension_token)
+        .json(&serde_json::json!({ "url": "https://mirror.example.com/archive.tar.gz" }))
+        .send()
+        .await?;
+    assert_eq!(ext_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let done_conflict = client
+        .patch(format!("{base}/api/v1/downloads/dl-done/url"))
+        .bearer_auth(&daemon.token)
+        .json(&serde_json::json!({ "url": "https://mirror.example.com/done.bin" }))
+        .send()
+        .await?;
+    assert_eq!(done_conflict.status(), StatusCode::CONFLICT);
+
+    let ok_resp = client
+        .patch(format!("{base}/api/v1/downloads/dl-paused/url"))
+        .bearer_auth(&daemon.token)
+        .json(&serde_json::json!({ "url": "https://mirror.example.com/archive.tar.gz" }))
+        .send()
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let updated: DownloadItem = ok_resp.json().await?;
+    assert_eq!(updated.url, "https://mirror.example.com/archive.tar.gz");
 
     daemon.shutdown().await?;
     Ok(())

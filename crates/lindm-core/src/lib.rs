@@ -12,7 +12,7 @@ pub mod throttle;
 pub use api::{
     CancelResponse, CreateDownloadRequest, DownloadItem, ErrorBody, HealthResponse,
     PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
-    PairingRequestedEvent, ProgressFrame,
+    PairingRequestedEvent, ProgressFrame, SegmentProgress, SegmentState, UpdateDownloadUrlRequest,
 };
 pub use config::{
     default_config_dir, try_default_config_dir, DomainCredential, GeneralSettings, PasswordStore,
