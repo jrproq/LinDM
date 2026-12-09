@@ -2190,3 +2190,39 @@ async fn patch_download_url_validates_scheme_and_state_and_exposes_metadata() ->
     daemon.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn ws_events_replays_pending_pairings_on_late_ui_connect() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let base = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    let ext_origin = "chrome-extension://abcdefghijklmnop";
+    let pair_resp = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", ext_origin)
+        .json(&PairRequestBody {
+            client_name: Some("Edge Extension".to_string()),
+        })
+        .send()
+        .await?;
+    assert_eq!(pair_resp.status(), StatusCode::OK);
+    let created: PairRequestResponse = pair_resp.json().await?;
+
+    let api = TestApi::new(&daemon);
+    let mut late_ws = api.connect_ws().await?;
+    let ws_msg = tokio::time::timeout(Duration::from_secs(3), late_ws.next()).await?;
+    let Some(Ok(WsMessage::Text(text))) = ws_msg else {
+        anyhow::bail!("expected replayed PairingRequested WS text message");
+    };
+    let event: PairingRequestedEvent = serde_json::from_str(&text)?;
+    assert_eq!(event.kind, "pairing_requested");
+    assert_eq!(event.request_id, created.request_id);
+    assert_eq!(event.code, created.code);
+    assert_eq!(event.client_name, "Edge Extension");
+    assert_eq!(event.origin, ext_origin);
+
+    daemon.shutdown().await?;
+    Ok(())
+}

@@ -117,6 +117,10 @@ jobs:
         shell: pwsh
         run: pwsh -File packaging/windows/build-windows.ps1
 
+      - name: Smoke-test Windows installer
+        shell: pwsh
+        run: pwsh -File packaging/windows/smoke-test.ps1
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:

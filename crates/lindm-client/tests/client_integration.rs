@@ -239,5 +239,17 @@ fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result
     }
     let decoded: Settings = serde_json::from_value(json)?;
     assert!(decoded.general.show_progress_window);
+
+    let mut queue = lindm_client::PairingQueue::default();
+    let req = lindm_client::PairingRequest {
+        request_id: "req-dup".to_string(),
+        code: "123456".to_string(),
+        client_name: "Chrome".to_string(),
+        origin: "chrome-extension://abc".to_string(),
+    };
+    let now = std::time::Instant::now();
+    assert!(queue.enqueue(req.clone(), now).is_some());
+    assert!(queue.enqueue(req.clone(), now).is_none());
+    assert_eq!(queue.queued_len(), 0);
     Ok(())
 }

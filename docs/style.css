@@ -378,7 +378,7 @@ h1 {
   margin-bottom: 1rem;
 }
 
-.os-tabs label {
+.os-tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -386,36 +386,31 @@ h1 {
   min-width: 6.75rem;
   padding: 0.5rem 1rem;
   border-radius: var(--radius-sm);
+  font-family: inherit;
   font-size: 0.9375rem;
   font-weight: 500;
+  background: transparent;
   color: var(--muted);
   border: 1px solid transparent;
   user-select: none;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.os-tabs label:hover {
+.os-tab:hover {
   color: var(--text);
 }
 
-.os-tabs label:active {
+.os-tab:active {
   background: var(--hairline);
 }
 
-#os-linux:checked ~ .os-tabs label[for="os-linux"],
-#os-windows:checked ~ .os-tabs label[for="os-windows"] {
+.os-tab.is-active,
+.os-tab[aria-selected="true"] {
   background: var(--surface);
   color: var(--text);
   font-weight: 600;
   border-color: var(--border);
   box-shadow: inset 0 -3px 0 var(--tab-mark);
-}
-
-/* Keep keyboard focus visible when navigating the visually hidden radio group */
-#os-linux:focus-visible ~ .os-tabs label[for="os-linux"],
-#os-windows:focus-visible ~ .os-tabs label[for="os-windows"] {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
 }
 
 .os-panel {
@@ -424,8 +419,11 @@ h1 {
   text-align: center;
 }
 
-#os-linux:checked ~ .os-panel-linux,
-#os-windows:checked ~ .os-panel-windows {
+.os-panel[hidden] {
+  display: none;
+}
+
+.os-panel.is-active {
   display: block;
 }
 
@@ -637,7 +635,7 @@ h1 {
   }
 
   .btn,
-  .os-tabs label,
+  .os-tab,
   .theme-toggle {
     transition: none;
   }

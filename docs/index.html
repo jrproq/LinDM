@@ -40,14 +40,14 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="container hero-inner">
         <img class="hero-logo logo-light" src="assets/lindm_light.svg" alt="LinDM logo" width="192" height="192" fetchpriority="high">
-        <img class="hero-logo logo-dark" src="assets/lindm_dark.svg" alt="" width="192" height="192" fetchpriority="high">
+        <img class="hero-logo logo-dark" src="assets/lindm_dark.svg" alt="LinDM logo" width="192" height="192" fetchpriority="high">
         <h1 id="hero-title">Fast, lightweight downloads.</h1>
         <p class="hero-lead">
           LinDM is a native download manager for Linux and Windows with a Firefox and Chromium extension.
           Built to stay quick and light, with no Electron bloat.
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/jrproq/LinDM/releases/latest">Download Latest</a>
+          <a class="btn btn-primary" id="hero-download-cta" href="#download" data-os="linux">Download for Linux</a>
           <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM">GitHub</a>
         </div>
       </div>
@@ -57,16 +57,13 @@
       <div class="container install-inner">
         <h2 id="install-title" class="sr-only">Install LinDM</h2>
 
-        <div class="os-switcher">
-          <input class="sr-only" type="radio" name="os-tab" id="os-linux" checked>
-          <input class="sr-only" type="radio" name="os-tab" id="os-windows">
-
-          <div class="os-tabs" aria-label="Choose platform">
-            <label for="os-linux">Linux</label>
-            <label for="os-windows">Windows</label>
+        <div class="os-switcher" data-os="linux">
+          <div class="os-tabs" role="tablist" aria-label="Choose platform">
+            <button type="button" class="os-tab is-active" id="tab-linux" role="tab" aria-selected="true" aria-controls="panel-linux" data-os="linux" tabindex="0">Linux</button>
+            <button type="button" class="os-tab" id="tab-windows" role="tab" aria-selected="false" aria-controls="panel-windows" data-os="windows" tabindex="-1">Windows</button>
           </div>
 
-          <div class="os-panel os-panel-linux">
+          <div class="os-panel os-panel-linux is-active" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux" aria-hidden="false">
             <pre class="install-cmd"><code>curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
             <p class="install-note">
               Installs the .deb package for Debian, Ubuntu, Zorin, and Kali, and sets up browser integration.
@@ -74,9 +71,9 @@
             </p>
           </div>
 
-          <div class="os-panel os-panel-windows">
+          <div class="os-panel os-panel-windows" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows" aria-hidden="true" hidden>
             <p class="windows-download">
-              <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">Get Windows Installer or Portable ZIP</a>
+              <a class="btn btn-secondary" id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">Get Windows Installer or Portable ZIP</a>
             </p>
             <p class="install-note">
               Choose the per-user Setup .exe (no admin rights required) or the Portable .zip.
@@ -124,33 +121,122 @@
 
   <script>
     (function () {
-      var btn = document.getElementById("theme-toggle"), root = document.documentElement;
-      var mq = window.matchMedia("(prefers-color-scheme: dark)");
-      var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
-      var sync = function () {
-        btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
-      };
-      btn.addEventListener("click", function () {
-        var next = isDark() ? "light" : "dark";
-        root.dataset.theme = next;
-        try { localStorage.setItem("lindm-theme", next); } catch (e) {}
-        sync();
-      });
-      mq.addEventListener("change", sync);
-      sync();
+      function detectPlatform(nav) {
+        var uad = nav && nav.userAgentData && typeof nav.userAgentData.platform === "string"
+          ? nav.userAgentData.platform.trim()
+          : "";
+        var ua = nav && typeof nav.userAgent === "string" ? nav.userAgent : "";
+        var plat = nav && typeof nav.platform === "string" ? nav.platform : "";
+        var isWin = function (s) { return /win/i.test(s) && !/darwin/i.test(s); };
+        var isDesktopLinux = function (s) { return /linux/i.test(s) && !/android/i.test(s); };
 
-      var uad = navigator.userAgentData && navigator.userAgentData.platform;
-      var platform = uad || navigator.platform || "";
-      var ua = navigator.userAgent || "";
-      var osId = null;
-      if (/win/i.test(platform) || (!uad && /windows/i.test(ua))) {
-        osId = "os-windows";
-      } else if ((/linux/i.test(platform) || (!uad && /linux/i.test(ua))) && !/android/i.test(platform) && !/android/i.test(ua)) {
-        osId = "os-linux";
+        if (uad) {
+          if (isWin(uad)) return "windows";
+          if (/android/i.test(uad)) return null;
+          if (isDesktopLinux(uad)) return "linux";
+        }
+        if (/android/i.test(ua) || /android/i.test(plat)) return null;
+        if (isWin(ua) || isWin(plat)) return "windows";
+        if (isDesktopLinux(ua) || isDesktopLinux(plat)) return "linux";
+        return null;
       }
-      if (osId) {
-        var radio = document.getElementById(osId);
-        if (radio) radio.checked = true;
+
+      function init() {
+        var btn = document.getElementById("theme-toggle"), root = document.documentElement;
+        var mq = window.matchMedia("(prefers-color-scheme: dark)");
+        var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
+        var syncTheme = function () {
+          if (btn) btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
+        };
+        if (btn) {
+          btn.addEventListener("click", function () {
+            var next = isDark() ? "light" : "dark";
+            root.dataset.theme = next;
+            try { localStorage.setItem("lindm-theme", next); } catch (e) {}
+            syncTheme();
+          });
+        }
+        if (mq && mq.addEventListener) mq.addEventListener("change", syncTheme);
+        syncTheme();
+
+        var switcher = document.querySelector(".os-switcher");
+        var tabs = Array.prototype.slice.call(document.querySelectorAll(".os-tab[data-os]"));
+        var panels = {
+          linux: document.getElementById("panel-linux"),
+          windows: document.getElementById("panel-windows")
+        };
+        var heroCta = document.getElementById("hero-download-cta");
+        var activeOs = "linux";
+        var manualOverride = false;
+
+        function setPlatform(os, userTriggered) {
+          if (os !== "linux" && os !== "windows") return;
+          activeOs = os;
+          if (userTriggered) manualOverride = true;
+          if (switcher) switcher.dataset.os = os;
+
+          tabs.forEach(function (tab) {
+            var selected = tab.dataset.os === os;
+            tab.classList.toggle("is-active", selected);
+            tab.setAttribute("aria-selected", selected ? "true" : "false");
+            tab.setAttribute("tabindex", selected ? "0" : "-1");
+          });
+
+          Object.keys(panels).forEach(function (key) {
+            var panel = panels[key];
+            if (!panel) return;
+            var selected = key === os;
+            panel.classList.toggle("is-active", selected);
+            panel.setAttribute("aria-hidden", selected ? "false" : "true");
+            panel.hidden = !selected;
+          });
+
+          if (heroCta) {
+            heroCta.textContent = os === "windows" ? "Download for Windows" : "Download for Linux";
+            heroCta.dataset.os = os;
+          }
+        }
+
+        tabs.forEach(function (tab, index) {
+          tab.addEventListener("click", function () {
+            setPlatform(tab.dataset.os, true);
+          });
+          tab.addEventListener("keydown", function (ev) {
+            var nextIdx = -1;
+            if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+              nextIdx = (index + 1) % tabs.length;
+            } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+              nextIdx = (index - 1 + tabs.length) % tabs.length;
+            } else if (ev.key === "Home") {
+              nextIdx = 0;
+            } else if (ev.key === "End") {
+              nextIdx = tabs.length - 1;
+            }
+            if (nextIdx >= 0) {
+              ev.preventDefault();
+              var target = tabs[nextIdx];
+              setPlatform(target.dataset.os, true);
+              if (typeof target.focus === "function") target.focus();
+            }
+          });
+        });
+
+        var detected = detectPlatform(navigator);
+        setPlatform(detected || "linux", false);
+
+        window.addEventListener("pageshow", function () {
+          if (manualOverride) {
+            setPlatform(activeOs, false);
+          } else {
+            setPlatform(detectPlatform(navigator) || "linux", false);
+          }
+        });
+      }
+
+      if (document.getElementById("panel-windows") && document.getElementById("hero-download-cta")) {
+        init();
+      } else {
+        document.addEventListener("DOMContentLoaded", init);
       }
     })();
   </script>

@@ -188,6 +188,8 @@ enum PairingState {
 
 struct PairingRequest {
     origin: String,
+    code: String,
+    client_name: String,
     status: PairingState,
     expires_at: Instant,
 }
@@ -1052,9 +1054,34 @@ async fn events_ws(
         Err(rejection) => return rejection.into_response(),
     };
     let rx = state.events_tx.subscribe();
+    let pending_pairings = {
+        let now = Instant::now();
+        let mut guard = state.lock_inner();
+        prune_expired_pairings(&mut guard.pairings, now);
+        let mut pending: Vec<(Instant, String, &PairingRequest)> = guard
+            .pairings
+            .iter()
+            .filter(|(_, entry)| entry.status == PairingState::Pending)
+            .map(|(id, entry)| (entry.expires_at, id.clone(), entry))
+            .collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        pending
+            .into_iter()
+            .filter_map(|(_, request_id, entry)| {
+                serde_json::to_string(&WsEvent::PairingRequested(PairingRequestedEvent {
+                    kind: "pairing_requested".to_string(),
+                    request_id,
+                    code: entry.code.clone(),
+                    client_name: entry.client_name.clone(),
+                    origin: entry.origin.clone(),
+                }))
+                .ok()
+            })
+            .collect::<Vec<_>>()
+    };
     ws.max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_ws(socket, rx))
+        .on_upgrade(move |socket| serve_ws(socket, rx, pending_pairings))
 }
 
 async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
@@ -1064,7 +1091,16 @@ async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
     )
 }
 
-async fn serve_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<str>>) {
+async fn serve_ws(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<Arc<str>>,
+    pending_pairings: Vec<String>,
+) {
+    for payload in pending_pairings {
+        if !send_ws_message(&mut socket, Message::Text(payload)).await {
+            return;
+        }
+    }
     loop {
         tokio::select! {
             recv = rx.recv() => {
@@ -1206,6 +1242,11 @@ async fn request_pairing(
         return api_error(StatusCode::FORBIDDEN, "extension Origin required");
     };
 
+    let parsed_body = (!body.is_empty())
+        .then(|| serde_json::from_slice::<PairRequestBody>(&body).ok())
+        .flatten();
+    let client_name = sanitize_client_name(parsed_body.and_then(|b| b.client_name), &origin);
+
     let now = Instant::now();
     let expires_at = now + state.pairing_ttl;
     let (request_id, code) = {
@@ -1249,17 +1290,14 @@ async fn request_pairing(
             request_id.clone(),
             PairingRequest {
                 origin: origin.clone(),
+                code: code.clone(),
+                client_name: client_name.clone(),
                 status: PairingState::Pending,
                 expires_at,
             },
         );
         (request_id, code)
     };
-
-    let parsed_body = (!body.is_empty())
-        .then(|| serde_json::from_slice::<PairRequestBody>(&body).ok())
-        .flatten();
-    let client_name = sanitize_client_name(parsed_body.and_then(|b| b.client_name), &origin);
 
     if state.events_tx.receiver_count() > 0 {
         publish_ws_event(

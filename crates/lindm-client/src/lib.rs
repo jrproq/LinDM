@@ -113,6 +113,14 @@ pub struct PairingQueue {
 
 impl PairingQueue {
     pub fn enqueue(&mut self, request: PairingRequest, now: Instant) -> Option<PairingRequest> {
+        if self.active_id() == Some(request.request_id.as_str())
+            || self
+                .queued
+                .iter()
+                .any(|entry| entry.request.request_id == request.request_id)
+        {
+            return None;
+        }
         if self.active.is_none() {
             self.active = Some(QueuedPairing {
                 request: request.clone(),
