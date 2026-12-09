@@ -712,7 +712,7 @@ describe("Passive media sniffer and popup actions", () => {
     };
     const rt = createMockRuntime(storage, async (url, init) => {
       if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.4.0" });
+        return jsonResponse({ status: "ok", version: "0.4.1" });
       }
       if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
         return jsonResponse({ id: "dl-ok", url: "https://notyoutube.com/file.mp4", filename: "file.mp4", status: "downloading" }, 201);
