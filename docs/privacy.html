@@ -42,18 +42,18 @@
       <p class="policy-meta">Effective and last updated: December 9, 2026</p>
       <p>
         LinDM Companion is a browser extension for the LinDM desktop download manager.
-        It hands off browser downloads, right-click links, and detected media streams to the
-        LinDM app running on your own computer.
+        It sends browser downloads, right-click links, and detected media streams to the
+        LinDM app running on your computer.
       </p>
 
       <section class="policy-section" aria-labelledby="data-accessed">
         <h2 id="data-accessed">Data the extension accesses</h2>
-        <p>When you use LinDM Companion, the extension accesses only the data needed to hand off downloads:</p>
+        <p>When you use LinDM Companion, it accesses only the data needed to send a download to LinDM:</p>
         <ul class="policy-list">
-          <li>Download URLs and filenames for downloads intercepted by your rules or sent from the popup or right-click menu.</li>
-          <li>Session cookies scoped strictly to the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
-          <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for the handed-off download.</li>
-          <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on your active tabs.</li>
+          <li>Download URLs and filenames for downloads caught by your rules or sent from the popup or right-click menu.</li>
+          <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
+          <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for that download.</li>
+          <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on active tabs.</li>
           <li>Your local extension settings and pairing bearer token.</li>
         </ul>
       </section>
@@ -61,14 +61,14 @@
       <section class="policy-section" aria-labelledby="local-transmission">
         <h2 id="local-transmission">Local-only transmission</h2>
         <p>
-          LinDM Companion sends download handoff data strictly to your locally running LinDM daemon
-          at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>) on your own machine.
+          LinDM Companion sends download data only to the local LinDM daemon
+          at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>).
           On Firefox, if you installed the optional local native messaging host (<code>com.lindm.host</code>),
-          the extension also talks to that local process on your machine to read the pairing token.
+          the extension also talks to that local process to read the pairing token.
         </p>
         <p>
-          The extension never transmits data to the developer or any third-party server.
-          It contains no analytics, telemetry, crash reporting, or advertising code.
+          The extension never sends data to the developer or any third-party server.
+          It has no analytics, telemetry, crash reporting, or advertising code.
         </p>
       </section>
 
@@ -81,13 +81,13 @@
             data or uninstall the extension.
           </li>
           <li>
-            <code>storage.session</code> holds per-tab detected media links, recent handoff summaries,
-            temporary pairing state, and daemon reachability status. Your browser clears this data on tab
-            navigation, tab close, or browser exit.
+            <code>storage.session</code> holds per-tab detected media links, recent download summaries,
+            temporary pairing state, and daemon reachability status. Your browser clears this data when you
+            navigate away, close the tab, or close the browser.
           </li>
           <li>
-            The extension forwards session cookies in memory only during download handoff and never writes
-            them to browser storage or disk.
+            Session cookies stay in memory only while sending a download and are never written
+            to browser storage or disk.
           </li>
         </ul>
       </section>
@@ -95,9 +95,9 @@
       <section class="policy-section" aria-labelledby="limited-use">
         <h2 id="limited-use">Chrome Web Store Limited Use</h2>
         <p>
-          LinDM Companion adheres to the Chrome Web Store User Data Policy, including the Limited Use
-          requirements. The extension uses data strictly to hand off downloads to your local LinDM desktop
-          application. We do not sell user data, transfer it to third parties, or use it for advertising,
+          LinDM Companion follows the Chrome Web Store User Data Policy, including the Limited Use
+          requirements. The extension uses data only to send downloads to your local LinDM desktop
+          app. We do not sell user data, transfer it to third parties, or use it for advertising,
           profiling, or any unrelated purpose.
         </p>
       </section>
