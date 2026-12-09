@@ -3,10 +3,17 @@ use std::path::PathBuf;
 use anyhow::{bail, Context};
 use lindm_client::{default_config_dir, DaemonEndpoint, DEFAULT_DAEMON_PORT};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupAction {
+    AddUrl,
+    Settings,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiCliOptions {
     pub endpoint: DaemonEndpoint,
     pub completed_id: Option<String>,
+    pub startup_action: Option<StartupAction>,
     pub check_only: bool,
 }
 
@@ -40,6 +47,7 @@ where
     let mut port = env_port()?;
     let mut config_dir = env_config_dir();
     let mut completed_id = None;
+    let mut startup_action = None;
     let mut check_only = false;
 
     let mut iter = args.into_iter();
@@ -67,6 +75,12 @@ where
                 }
                 completed_id = Some(trimmed.to_string());
             }
+            "--add-url" => {
+                startup_action = Some(StartupAction::AddUrl);
+            }
+            "--settings" => {
+                startup_action = Some(StartupAction::Settings);
+            }
             "--check" => {
                 check_only = true;
             }
@@ -86,6 +100,7 @@ where
             daemon_bin: None,
         },
         completed_id,
+        startup_action,
         check_only,
     })
 }

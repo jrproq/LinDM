@@ -12,13 +12,13 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use crate::cli::TrayCliOptions;
+use crate::cli::{StartupAction, TrayCliOptions};
 use crate::icon::{generate_rgba_icon, ICON_SIZE};
 use crate::instance::{
-    bind_instance, focus_existing_ui, is_instance_running, InstanceGuard, TRAY_INSTANCE_FILE,
-    UI_INSTANCE_FILE,
+    bind_instance, focus_existing_ui, is_instance_running, send_ui_command, InstanceCommand,
+    InstanceGuard, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
-use crate::shell::{ensure_daemon_running, spawn_ui};
+use crate::shell::{ensure_daemon_running, spawn_ui, spawn_ui_with_action};
 use crate::state::{should_tray_spawn_completion, AtomicFlagGuard};
 
 enum TrayUserEvent {
@@ -89,6 +89,8 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         last_tooltip_active: Some(0),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
         open_id: None,
+        add_url_id: None,
+        settings_id: None,
         pause_all_id: None,
         resume_all_id: None,
         quit_id: None,
@@ -112,6 +114,8 @@ struct TrayApp {
     last_tooltip_active: Option<usize>,
     refresh_in_flight: Arc<AtomicBool>,
     open_id: Option<MenuId>,
+    add_url_id: Option<MenuId>,
+    settings_id: Option<MenuId>,
     pause_all_id: Option<MenuId>,
     resume_all_id: Option<MenuId>,
     quit_id: Option<MenuId>,
@@ -122,6 +126,16 @@ impl TrayApp {
     fn open_or_focus_ui(&self) {
         if !focus_existing_ui(&self.endpoint.config_dir) {
             let _ = spawn_ui(&self.endpoint, None);
+        }
+    }
+
+    fn open_ui_with_action(&self, action: StartupAction) {
+        let cmd = match action {
+            StartupAction::AddUrl => InstanceCommand::OpenAddUrl,
+            StartupAction::Settings => InstanceCommand::OpenSettings,
+        };
+        if !send_ui_command(&self.endpoint.config_dir, cmd) {
+            let _ = spawn_ui_with_action(&self.endpoint, None, Some(action));
         }
     }
 
@@ -244,6 +258,8 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
 
         let menu = Menu::new();
         let open_item = MenuItem::new("Open LinDM", true, None);
+        let add_url_item = MenuItem::new("Add URL...", true, None);
+        let settings_item = MenuItem::new("Settings...", true, None);
         let pause_item = MenuItem::new("Pause All", true, None);
         let resume_item = MenuItem::new("Resume All", true, None);
         let quit_item = MenuItem::new("Quit LinDM", true, None);
@@ -253,6 +269,8 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
         if menu
             .append_items(&[
                 &open_item,
+                &add_url_item,
+                &settings_item,
                 &sep1,
                 &pause_item,
                 &resume_item,
@@ -266,6 +284,8 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
         }
 
         self.open_id = Some(open_item.id().clone());
+        self.add_url_id = Some(add_url_item.id().clone());
+        self.settings_id = Some(settings_item.id().clone());
         self.pause_all_id = Some(pause_item.id().clone());
         self.resume_all_id = Some(resume_item.id().clone());
         self.quit_id = Some(quit_item.id().clone());
@@ -312,6 +332,10 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
                 let id = menu_ev.id();
                 if self.open_id.as_ref() == Some(id) {
                     self.open_or_focus_ui();
+                } else if self.add_url_id.as_ref() == Some(id) {
+                    self.open_ui_with_action(StartupAction::AddUrl);
+                } else if self.settings_id.as_ref() == Some(id) {
+                    self.open_ui_with_action(StartupAction::Settings);
                 } else if self.pause_all_id.as_ref() == Some(id) {
                     self.pause_all();
                 } else if self.resume_all_id.as_ref() == Some(id) {
@@ -348,9 +372,10 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
                     self.tray = None;
                     event_loop.exit();
                 }
-                DaemonEvent::Connected
-                | DaemonEvent::Disconnected(_)
-                | DaemonEvent::PairingRequested(_) => {}
+                DaemonEvent::PairingRequested(_) => {
+                    self.open_or_focus_ui();
+                }
+                DaemonEvent::Connected | DaemonEvent::Disconnected(_) => {}
             },
             TrayUserEvent::Exit => {
                 self.tray = None;

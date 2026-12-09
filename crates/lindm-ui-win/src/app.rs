@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -7,33 +7,56 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use eframe::egui;
 use lindm_client::{
-    apply_never_show_completion_dialog, format_bytes, format_eta, format_pairing_banner_label,
-    format_speed, format_status_label, persist_disable_completion_dialog, CreateDownloadRequest,
-    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, PairingQueue,
+    apply_never_show_completion_dialog, clipboard_download_url, format_bytes, format_status_label,
+    persist_disable_completion_dialog, CreateDownloadRequest, DaemonClient, DaemonEndpoint,
+    DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
 };
+use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
-    validate_download_url, PersistedStatus, Settings, MAX_CONNECTIONS, MIN_CONNECTIONS,
+    validate_download_url, PersistedStatus, ProxyMode, Settings, SpawnMode, MAX_CONNECTIONS,
+    MIN_CONNECTIONS,
 };
 use tokio::sync::mpsc;
 
-use crate::cli::UiCliOptions;
+use crate::cli::{StartupAction, UiCliOptions};
 use crate::icon::{generate_rgba_icon, ICON_SIZE};
-use crate::instance::{bind_instance, focus_existing_ui, InstanceGuard, UI_INSTANCE_FILE};
+use crate::instance::{
+    bind_instance_with_commands, send_ui_command, InstanceCommand, InstanceGuard, UI_INSTANCE_FILE,
+};
 use crate::shell::{open_file, open_folder, spawn_tray_if_needed};
 use crate::state::{
-    completion_dialog_subtitle, decide_close_action, AtomicFlagGuard, CloseAction, FilterTab,
-    SettingsDraft,
+    completion_dialog_subtitle, count_label, decide_close_action, format_batch_status,
+    format_conns, format_eta_clean, format_pairing_label_clean, format_speed_clean, matches_search,
+    should_delete_file_for, snapshot_completed_ids, AtomicFlagGuard, CloseAction, FilterTab,
+    SelectionState, SelectionSummary, SettingsDraft, SettingsTab,
 };
+use crate::theme::egui_theme::{
+    apply_theme, banner_frame, chrome_frame, primary_button, resolve_system_dark, secondary_button,
+    status_bar_frame, tab_button,
+};
+use crate::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 
 const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
 const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
+
+const COL_SIZE_W: f32 = 132.0;
+const COL_PROGRESS_W: f32 = 176.0;
+const COL_SPEED_W: f32 = 96.0;
+const COL_ETA_W: f32 = 70.0;
+const COL_CONNS_W: f32 = 54.0;
+const COL_GAP: f32 = 10.0;
 
 pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     if let Some(completed_id) = opts.completed_id {
         return run_completed_dialog(opts.endpoint, completed_id);
     }
 
-    if focus_existing_ui(&opts.endpoint.config_dir) {
+    let instance_cmd = match opts.startup_action {
+        Some(StartupAction::AddUrl) => InstanceCommand::OpenAddUrl,
+        Some(StartupAction::Settings) => InstanceCommand::OpenSettings,
+        None => InstanceCommand::Focus,
+    };
+    if send_ui_command(&opts.endpoint.config_dir, instance_cmd) {
         return Ok(());
     }
 
@@ -46,6 +69,7 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     );
 
     let endpoint = opts.endpoint;
+    let startup_action = opts.startup_action;
     let icon = Arc::new(egui::IconData {
         rgba: generate_rgba_icon(),
         width: ICON_SIZE,
@@ -53,8 +77,8 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     });
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 560.0])
-            .with_min_inner_size([680.0, 420.0])
+            .with_inner_size([980.0, 600.0])
+            .with_min_inner_size([740.0, 440.0])
             .with_icon(icon),
         ..Default::default()
     };
@@ -67,6 +91,7 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
                 cc.egui_ctx.clone(),
                 endpoint,
                 rt,
+                startup_action,
             )))
         }),
     )
@@ -108,7 +133,7 @@ fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow
     });
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 210.0])
+            .with_inner_size([480.0, 210.0])
             .with_resizable(false)
             .with_icon(icon),
         ..Default::default()
@@ -117,12 +142,14 @@ fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow
     eframe::run_native(
         "Download Complete",
         native_options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            let (_resolved, palette) = apply_theme(&cc.egui_ctx, ThemePreference::System);
             Ok(Box::new(StandaloneCompletionApp {
                 rt,
                 client,
                 item,
                 settings,
+                palette,
                 never_show: false,
                 persisted_never_show: false,
             }))
@@ -131,13 +158,25 @@ fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow
     .map_err(|err| anyhow::anyhow!("eframe completion dialog error: {err}"))
 }
 
+#[derive(Clone, Copy)]
+enum FolderPickTarget {
+    DownloadDir,
+    TempDir,
+}
+
 enum UiMessage {
     Daemon(DaemonEvent),
     Status(String),
     AddDownloadResult(Result<DownloadItem, String>),
+    SettingsRefreshed(Result<Settings, String>),
     SettingsSaved(Result<Settings, String>),
-    DownloadDirPicked(Option<PathBuf>),
-    PairingResolved(Result<(), String>),
+    FolderPicked(FolderPickTarget, Option<PathBuf>),
+    PairingResolved {
+        approve: bool,
+        result: Result<(), String>,
+    },
+    OpenAddUrl,
+    OpenSettings,
     ShutdownComplete,
 }
 
@@ -149,12 +188,20 @@ struct CompletionPopup {
 #[derive(Default)]
 struct AddUrlModal {
     open: bool,
+    focus_url: bool,
     url: String,
     filename: String,
     referer: String,
     checksum: String,
     error: Option<String>,
     submitting: bool,
+}
+
+struct RemoveModal {
+    ids: Vec<String>,
+    first_filename: String,
+    completed_snapshot: HashSet<String>,
+    delete_files: bool,
 }
 
 struct MainWindowApp {
@@ -165,14 +212,22 @@ struct MainWindowApp {
     tx: mpsc::UnboundedSender<UiMessage>,
     rx: mpsc::UnboundedReceiver<UiMessage>,
     model: DownloadTableModel,
+    selection: SelectionState,
     settings: Settings,
     settings_draft: SettingsDraft,
+    settings_tab: SettingsTab,
     settings_error: Option<String>,
+    settings_loading: bool,
     settings_saving: bool,
-    picking_download_dir: bool,
+    token_copy_feedback: Option<String>,
+    picking_folder: bool,
     show_settings: bool,
     filter_tab: FilterTab,
+    search_open: bool,
+    focus_search: bool,
+    search_query: String,
     add_modal: AddUrlModal,
+    remove_modal: Option<RemoveModal>,
     pairing_queue: PairingQueue,
     pairing_in_flight: bool,
     completion_popups: VecDeque<CompletionPopup>,
@@ -183,20 +238,45 @@ struct MainWindowApp {
     refresh_in_flight: Arc<AtomicBool>,
     connected: bool,
     status_text: String,
+    theme_pref: ThemePreference,
+    resolved_theme: ResolvedTheme,
+    palette: ThemePalette,
+    last_system_dark: bool,
 }
 
 impl MainWindowApp {
-    fn new(ctx: egui::Context, endpoint: DaemonEndpoint, rt: Arc<tokio::runtime::Runtime>) -> Self {
-        let focus_ctx = ctx.clone();
-        let instance_guard = bind_instance(&endpoint.config_dir, UI_INSTANCE_FILE, move || {
-            focus_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            focus_ctx.request_repaint();
-        })
-        .ok();
+    fn new(
+        ctx: egui::Context,
+        endpoint: DaemonEndpoint,
+        rt: Arc<tokio::runtime::Runtime>,
+        startup_action: Option<StartupAction>,
+    ) -> Self {
+        let last_system_dark = resolve_system_dark(&ctx);
+        let theme_pref = ThemePreference::System;
+        let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
 
         let (tx, rx) = mpsc::unbounded_channel();
+
+        let focus_ctx = ctx.clone();
+        let ipc_tx = tx.clone();
+        let instance_guard =
+            bind_instance_with_commands(&endpoint.config_dir, UI_INSTANCE_FILE, move |cmd| {
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match cmd {
+                    InstanceCommand::OpenAddUrl => {
+                        let _ = ipc_tx.send(UiMessage::OpenAddUrl);
+                    }
+                    InstanceCommand::OpenSettings => {
+                        let _ = ipc_tx.send(UiMessage::OpenSettings);
+                    }
+                    InstanceCommand::Focus | InstanceCommand::Ping => {}
+                }
+                focus_ctx.request_repaint();
+            })
+            .ok();
+
         let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
         let loop_endpoint = endpoint.clone();
         rt.spawn(async move {
@@ -221,6 +301,18 @@ impl MainWindowApp {
 
         let settings = Settings::default();
         let settings_draft = SettingsDraft::from_settings(&settings);
+        let mut add_modal = AddUrlModal::default();
+        let mut show_settings = false;
+        match startup_action {
+            Some(StartupAction::AddUrl) => {
+                add_modal.open = true;
+                add_modal.focus_url = true;
+            }
+            Some(StartupAction::Settings) => {
+                show_settings = true;
+            }
+            None => {}
+        }
 
         Self {
             endpoint,
@@ -230,14 +322,22 @@ impl MainWindowApp {
             tx,
             rx,
             model: DownloadTableModel::default(),
+            selection: SelectionState::default(),
             settings,
             settings_draft,
+            settings_tab: SettingsTab::General,
             settings_error: None,
+            settings_loading: show_settings,
             settings_saving: false,
-            picking_download_dir: false,
-            show_settings: false,
+            token_copy_feedback: None,
+            picking_folder: false,
+            show_settings,
             filter_tab: FilterTab::All,
-            add_modal: AddUrlModal::default(),
+            search_open: false,
+            focus_search: false,
+            search_query: String::new(),
+            add_modal,
+            remove_modal: None,
             pairing_queue: PairingQueue::default(),
             pairing_in_flight: false,
             completion_popups: VecDeque::new(),
@@ -247,8 +347,60 @@ impl MainWindowApp {
             tray_bootstrapped: false,
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             connected: false,
-            status_text: "Connecting to lindm-daemon…".to_string(),
+            status_text: "Connecting to lindm-daemon...".to_string(),
+            theme_pref,
+            resolved_theme,
+            palette,
+            last_system_dark,
         }
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let system_dark = resolve_system_dark(ctx);
+        if self.theme_pref == ThemePreference::System && system_dark != self.last_system_dark {
+            self.last_system_dark = system_dark;
+            let (resolved, palette) = apply_theme(ctx, self.theme_pref);
+            self.resolved_theme = resolved;
+            self.palette = palette;
+        }
+    }
+
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.theme_pref = self.theme_pref.toggle(self.resolved_theme);
+        let (resolved, palette) = apply_theme(ctx, self.theme_pref);
+        self.resolved_theme = resolved;
+        self.palette = palette;
+    }
+
+    fn open_add_url_modal(&mut self, prefill_url: Option<String>) {
+        self.add_modal.open = true;
+        self.add_modal.focus_url = true;
+        self.add_modal.error = None;
+        if let Some(url) = prefill_url {
+            self.add_modal.url = url;
+        }
+    }
+
+    fn open_settings_view(&mut self, ctx: &egui::Context) {
+        self.show_settings = true;
+        self.settings_draft = SettingsDraft::from_settings(&self.settings);
+        self.settings_error = None;
+        self.token_copy_feedback = None;
+        self.refresh_settings(ctx);
+    }
+
+    fn refresh_settings(&mut self, ctx: &egui::Context) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.settings_loading = true;
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let res = client.get_settings().await.map_err(|err| err.to_string());
+            let _ = tx.send(UiMessage::SettingsRefreshed(res));
+            repaint_ctx.request_repaint();
+        });
     }
 
     fn drain_messages(&mut self, ctx: &egui::Context) {
@@ -272,6 +424,20 @@ impl MainWindowApp {
                         }
                     }
                 }
+                UiMessage::SettingsRefreshed(res) => {
+                    self.settings_loading = false;
+                    match res {
+                        Ok(fresh) => {
+                            self.settings_draft = SettingsDraft::from_settings(&fresh);
+                            self.settings = fresh;
+                            self.settings_error = None;
+                        }
+                        Err(err) => {
+                            self.settings_error =
+                                Some(format!("Could not refresh settings: {err}"));
+                        }
+                    }
+                }
                 UiMessage::SettingsSaved(res) => {
                     self.settings_saving = false;
                     match res {
@@ -290,20 +456,44 @@ impl MainWindowApp {
                         }
                     }
                 }
-                UiMessage::DownloadDirPicked(picked) => {
-                    self.picking_download_dir = false;
+                UiMessage::FolderPicked(target, picked) => {
+                    self.picking_folder = false;
                     if let Some(dir) = picked {
-                        self.settings_draft.download_dir = dir.to_string_lossy().into_owned();
+                        let text = dir.to_string_lossy().into_owned();
+                        match target {
+                            FolderPickTarget::DownloadDir => {
+                                self.settings_draft.download_dir = text;
+                            }
+                            FolderPickTarget::TempDir => {
+                                self.settings_draft.temp_dir = text;
+                            }
+                        }
                     }
                 }
-                UiMessage::PairingResolved(res) => {
+                UiMessage::PairingResolved { approve, result } => {
                     self.pairing_in_flight = false;
                     let _ = self
                         .pairing_queue
                         .finish_active_and_next(Instant::now(), PAIRING_BANNER_TTL);
-                    if let Err(err) = res {
-                        self.status_text = format!("Pairing decision failed: {err}");
+                    match result {
+                        Ok(()) => {
+                            self.status_text = if approve {
+                                "Extension pairing approved".to_string()
+                            } else {
+                                "Extension pairing denied".to_string()
+                            };
+                        }
+                        Err(err) => {
+                            self.status_text = format!("Pairing decision failed: {err}");
+                        }
                     }
+                }
+                UiMessage::OpenAddUrl => {
+                    self.show_settings = false;
+                    self.open_add_url_modal(None);
+                }
+                UiMessage::OpenSettings => {
+                    self.open_settings_view(ctx);
                 }
                 UiMessage::ShutdownComplete => {
                     self.allow_close = true;
@@ -321,19 +511,30 @@ impl MainWindowApp {
             }
             DaemonEvent::ClientUpdated(client) => {
                 self.client = Some(client);
+                if self.show_settings {
+                    self.refresh_settings(ctx);
+                }
             }
             DaemonEvent::Disconnected(reason) => {
                 self.connected = false;
-                self.status_text = format!("Daemon disconnected ({reason}); retrying…");
+                self.status_text = format!("Daemon disconnected ({reason}); retrying...");
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let completed = self.model.sync_downloads(items);
+                let existing: HashSet<String> =
+                    self.model.iter().map(|v| v.item.id.clone()).collect();
+                self.selection.retain_existing(&existing);
                 for item in completed {
                     self.enqueue_completion_popup(item);
                 }
             }
             DaemonEvent::Progress(frame) => {
                 let (needs_refresh, completed) = self.model.apply_progress(&frame);
+                if frame.status == "cancelled" {
+                    let existing: HashSet<String> =
+                        self.model.iter().map(|v| v.item.id.clone()).collect();
+                    self.selection.retain_existing(&existing);
+                }
                 if needs_refresh {
                     self.refresh_downloads(ctx);
                 }
@@ -355,12 +556,29 @@ impl MainWindowApp {
                 if self.pairing_queue.enqueue(req, Instant::now()).is_some() {
                     ctx.request_repaint_after(PAIRING_APPROVE_DELAY);
                 }
+                self.status_text = "Browser extension pairing requested".to_string();
             }
             DaemonEvent::Shutdown => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+    }
+
+    fn visible_ids(&self) -> Vec<String> {
+        let query_lower = self.search_query.trim().to_lowercase();
+        self.model
+            .iter()
+            .filter(|v| self.filter_tab.matches(v.item.status) && matches_search(v, &query_lower))
+            .map(|v| v.item.id.clone())
+            .collect()
+    }
+
+    fn selected_views(&self) -> Vec<&DownloadView> {
+        self.model
+            .iter()
+            .filter(|v| self.selection.is_selected(&v.item.id))
+            .collect()
     }
 
     fn enqueue_completion_popup(&mut self, item: DownloadItem) {
@@ -421,36 +639,127 @@ impl MainWindowApp {
         });
     }
 
-    fn run_download_action(&self, ctx: &egui::Context, id: String, action: RowAction) {
+    fn run_batch_pause(&self, ctx: &egui::Context, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
-            let result = match action {
-                RowAction::Pause => client
-                    .pause_download(&id)
-                    .await
-                    .map(|_| "Download paused".to_string()),
-                RowAction::Resume => client
-                    .resume_download(&id)
-                    .await
-                    .map(|_| "Download resumed".to_string()),
-                RowAction::Cancel => client
-                    .cancel_download_with_options(&id, false)
-                    .await
-                    .map(|_| "Download removed".to_string()),
-            };
-            let msg = match result {
-                Ok(text) => text,
-                Err(err) => format!("Action failed: {err}"),
-            };
-            let _ = tx.send(UiMessage::Status(msg));
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for id in ids {
+                if client.pause_download(&id).await.is_ok() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let _ = tx.send(UiMessage::Status(format_batch_status(
+                "Paused", ok, failed, "",
+            )));
             if let Ok(items) = client.list_downloads().await {
                 let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
             }
             repaint_ctx.request_repaint();
+        });
+    }
+
+    fn run_batch_resume(&self, ctx: &egui::Context, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for id in ids {
+                if client.resume_download(&id).await.is_ok() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let _ = tx.send(UiMessage::Status(format_batch_status(
+                "Resumed", ok, failed, "",
+            )));
+            if let Ok(items) = client.list_downloads().await {
+                let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn run_batch_remove(
+        &self,
+        ctx: &egui::Context,
+        ids: Vec<String>,
+        delete_files: bool,
+        completed_snapshot: HashSet<String>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for id in ids {
+                let delete_disk = should_delete_file_for(&id, delete_files, &completed_snapshot);
+                if client
+                    .cancel_download_with_options(&id, delete_disk)
+                    .await
+                    .is_ok()
+                {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let suffix = if delete_files {
+                " (and deleted files)"
+            } else {
+                ""
+            };
+            let _ = tx.send(UiMessage::Status(format_batch_status(
+                "Removed", ok, failed, suffix,
+            )));
+            if let Ok(items) = client.list_downloads().await {
+                let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn open_remove_modal_for_ids(&mut self, ids: Vec<String>, delete_files: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let views: Vec<&DownloadView> = ids.iter().filter_map(|id| self.model.get(id)).collect();
+        if views.is_empty() {
+            return;
+        }
+        let first_filename = views
+            .first()
+            .map(|v| v.item.filename.clone())
+            .unwrap_or_default();
+        let completed_snapshot = snapshot_completed_ids(&views);
+        self.remove_modal = Some(RemoveModal {
+            ids,
+            first_filename,
+            completed_snapshot,
+            delete_files,
         });
     }
 
@@ -485,21 +794,30 @@ impl MainWindowApp {
         });
     }
 
-    fn pick_download_dir(&mut self, ctx: &egui::Context) {
-        if self.picking_download_dir {
+    fn pick_folder(&mut self, ctx: &egui::Context, target: FolderPickTarget) {
+        if self.picking_folder {
             return;
         }
-        self.picking_download_dir = true;
-        let initial = self.settings_draft.download_dir.trim().to_string();
+        self.picking_folder = true;
+        let (title, initial) = match target {
+            FolderPickTarget::DownloadDir => (
+                "Select Downloads Folder",
+                self.settings_draft.download_dir.trim().to_string(),
+            ),
+            FolderPickTarget::TempDir => (
+                "Select Temporary Folder",
+                self.settings_draft.temp_dir.trim().to_string(),
+            ),
+        };
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn_blocking(move || {
-            let mut dialog = rfd::FileDialog::new().set_title("Select Downloads Folder");
+            let mut dialog = rfd::FileDialog::new().set_title(title);
             if !initial.is_empty() && Path::new(&initial).is_dir() {
                 dialog = dialog.set_directory(&initial);
             }
             let picked = dialog.pick_folder();
-            let _ = tx.send(UiMessage::DownloadDirPicked(picked));
+            let _ = tx.send(UiMessage::FolderPicked(target, picked));
             repaint_ctx.request_repaint();
         });
     }
@@ -541,13 +859,13 @@ impl MainWindowApp {
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
-            let res = if approve {
+            let result = if approve {
                 client.approve_pairing(&request_id).await
             } else {
                 client.deny_pairing(&request_id).await
             }
             .map_err(|err| err.to_string());
-            let _ = tx.send(UiMessage::PairingResolved(res));
+            let _ = tx.send(UiMessage::PairingResolved { approve, result });
             repaint_ctx.request_repaint();
         });
     }
@@ -558,7 +876,7 @@ impl MainWindowApp {
         }
         self.shutting_down = true;
         self.confirm_quit_active = false;
-        self.status_text = "Shutting down LinDM…".to_string();
+        self.status_text = "Shutting down LinDM...".to_string();
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
         let tx = self.tx.clone();
@@ -590,55 +908,358 @@ impl MainWindowApp {
         ) {
             let elapsed = now.saturating_duration_since(received_at);
             if elapsed >= PAIRING_BANNER_TTL {
-                let _ = self
+                if self
                     .pairing_queue
-                    .expire_active_and_next(&id, now, PAIRING_BANNER_TTL);
+                    .expire_active_and_next(&id, now, PAIRING_BANNER_TTL)
+                    .is_some()
+                {
+                    self.status_text = "Extension pairing request expired".to_string();
+                }
             } else if elapsed < PAIRING_APPROVE_DELAY {
                 ctx.request_repaint_after(PAIRING_APPROVE_DELAY.saturating_sub(elapsed));
             }
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("+ Add URL").clicked() {
-                    self.add_modal.open = true;
-                    self.add_modal.error = None;
+    fn has_active_modal(&self) -> bool {
+        self.add_modal.open
+            || self.remove_modal.is_some()
+            || self.confirm_quit_active
+            || !self.completion_popups.is_empty()
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.remove_modal.is_some() {
+                self.remove_modal = None;
+                return;
+            }
+            if self.confirm_quit_active {
+                self.confirm_quit_active = false;
+                return;
+            }
+            if self.add_modal.open {
+                self.add_modal.open = false;
+                return;
+            }
+            if let Some(popped) = self.completion_popups.pop_front() {
+                if popped.never_show {
+                    self.disable_completion_dialog(ctx);
                 }
-                ui.separator();
-                for (tab, label) in [
-                    (FilterTab::All, "All"),
-                    (FilterTab::Active, "Active"),
-                    (FilterTab::Paused, "Paused"),
-                    (FilterTab::Completed, "Completed"),
-                ] {
+                return;
+            }
+            if self.search_open {
+                self.search_query.clear();
+                self.search_open = false;
+                return;
+            }
+            if self.show_settings {
+                self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_error = None;
+                self.show_settings = false;
+                return;
+            }
+        }
+
+        if self.has_active_modal() {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.show_settings = false;
+            self.open_add_url_modal(None);
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.show_settings = false;
+            self.search_open = true;
+            self.focus_search = true;
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            if self.show_settings {
+                self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_error = None;
+                self.show_settings = false;
+            } else {
+                self.open_settings_view(ctx);
+            }
+            return;
+        }
+
+        if !wants_kb {
+            let pasted_url = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Paste(text) => clipboard_download_url(text),
+                    _ => None,
+                })
+            });
+            if let Some(url) = pasted_url {
+                self.show_settings = false;
+                self.open_add_url_modal(Some(url));
+                return;
+            }
+        }
+
+        if self.show_settings || wants_kb {
+            return;
+        }
+
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::A,
+            )
+        }) {
+            self.selection.clear();
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            let visible = self.visible_ids();
+            self.selection.select_all(&visible);
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            let views = self.selected_views();
+            let summary = SelectionSummary::from_views(&views);
+            if summary.pausable > 0 {
+                let ids: Vec<String> = views
+                    .iter()
+                    .filter(|v| {
+                        matches!(
+                            v.item.status,
+                            PersistedStatus::Downloading | PersistedStatus::Queued
+                        )
+                    })
+                    .map(|v| v.item.id.clone())
+                    .collect();
+                self.run_batch_pause(ctx, ids);
+            } else if summary.resumable > 0 {
+                let ids: Vec<String> = views
+                    .iter()
+                    .filter(|v| {
+                        matches!(
+                            v.item.status,
+                            PersistedStatus::Paused | PersistedStatus::Failed
+                        )
+                    })
+                    .map(|v| v.item.id.clone())
+                    .collect();
+                self.run_batch_resume(ctx, ids);
+            }
+            return;
+        }
+
+        let shift_delete =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete));
+        let plain_delete = !shift_delete
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+        if shift_delete || plain_delete {
+            let visible = self.visible_ids();
+            let ids = self.selection.ids_in_order(&visible);
+            if !ids.is_empty() {
+                self.open_remove_modal_for_ids(ids, shift_delete);
+            }
+        }
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context) {
+        let mut open_add = false;
+        let mut toggle_settings = false;
+        let mut toggle_theme = false;
+        let mut batch_pause_ids: Option<Vec<String>> = None;
+        let mut batch_resume_ids: Option<Vec<String>> = None;
+        let mut batch_delete_ids: Option<Vec<String>> = None;
+
+        let selected_views = self.selected_views();
+        let summary = SelectionSummary::from_views(&selected_views);
+        let pause_ids: Vec<String> = selected_views
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.item.status,
+                    PersistedStatus::Downloading | PersistedStatus::Queued
+                )
+            })
+            .map(|v| v.item.id.clone())
+            .collect();
+        let resume_ids: Vec<String> = selected_views
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.item.status,
+                    PersistedStatus::Paused | PersistedStatus::Failed
+                )
+            })
+            .map(|v| v.item.id.clone())
+            .collect();
+        let visible_selected_ids = self.selection.ids_in_order(&self.visible_ids());
+        let palette = self.palette;
+
+        egui::TopBottomPanel::top("toolbar")
+            .frame(chrome_frame(&palette))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
                     if ui
-                        .selectable_label(!self.show_settings && self.filter_tab == tab, label)
+                        .add(primary_button("+ Add URL", &palette))
+                        .on_hover_text("Add download URL (Ctrl+N)")
                         .clicked()
                     {
-                        self.show_settings = false;
-                        self.filter_tab = tab;
+                        open_add = true;
                     }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let settings_label = if self.show_settings {
-                        "Downloads"
-                    } else {
-                        "Settings"
-                    };
-                    if ui.button(settings_label).clicked() {
-                        self.show_settings = !self.show_settings;
-                        if self.show_settings {
-                            self.settings_draft = SettingsDraft::from_settings(&self.settings);
-                            self.settings_error = None;
+
+                    ui.separator();
+
+                    for (tab, label) in [
+                        (FilterTab::All, "All"),
+                        (FilterTab::Active, "Active"),
+                        (FilterTab::Paused, "Paused"),
+                        (FilterTab::Completed, "Completed"),
+                    ] {
+                        let active = !self.show_settings && self.filter_tab == tab;
+                        if ui.add(tab_button(label, active, &palette)).clicked() {
+                            self.show_settings = false;
+                            self.filter_tab = tab;
                         }
+                    }
+
+                    if !self.show_settings && summary.total > 0 {
+                        ui.separator();
+                        let pause_lbl = count_label("Pause", summary.pausable, summary.total);
+                        if ui
+                            .add_enabled(summary.pausable > 0, secondary_button(&pause_lbl))
+                            .on_hover_text("Pause selected downloads (Space)")
+                            .clicked()
+                        {
+                            batch_pause_ids = Some(pause_ids.clone());
+                        }
+
+                        let resume_lbl = count_label("Resume", summary.resumable, summary.total);
+                        if ui
+                            .add_enabled(summary.resumable > 0, secondary_button(&resume_lbl))
+                            .on_hover_text("Resume selected downloads (Space)")
+                            .clicked()
+                        {
+                            batch_resume_ids = Some(resume_ids.clone());
+                        }
+
+                        let delete_lbl = count_label("Delete", summary.total, summary.total);
+                        if ui
+                            .add(secondary_button(&delete_lbl))
+                            .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
+                            .clicked()
+                        {
+                            batch_delete_ids = Some(visible_selected_ids.clone());
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings_label = if self.show_settings {
+                            "Downloads"
+                        } else {
+                            "Settings"
+                        };
+                        if ui
+                            .add(secondary_button(settings_label))
+                            .on_hover_text("Toggle Settings (Ctrl+,)")
+                            .clicked()
+                        {
+                            toggle_settings = true;
+                        }
+
+                        let next_theme_hint = match self.resolved_theme {
+                            ResolvedTheme::Dark => "Switch to Light theme",
+                            ResolvedTheme::Light => "Switch to Dark theme",
+                        };
+                        if ui
+                            .add(secondary_button(self.theme_pref.label(self.resolved_theme)))
+                            .on_hover_text(next_theme_hint)
+                            .clicked()
+                        {
+                            toggle_theme = true;
+                        }
+
+                        if !self.show_settings {
+                            let search_btn = tab_button("Search", self.search_open, &palette);
+                            if ui
+                                .add(search_btn)
+                                .on_hover_text("Filter downloads (Ctrl+F)")
+                                .clicked()
+                            {
+                                self.search_open = !self.search_open;
+                                if self.search_open {
+                                    self.focus_search = true;
+                                } else {
+                                    self.search_query.clear();
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        if open_add {
+            self.show_settings = false;
+            self.open_add_url_modal(None);
+        }
+        if toggle_theme {
+            self.toggle_theme(ctx);
+        }
+        if toggle_settings {
+            if self.show_settings {
+                self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_error = None;
+                self.show_settings = false;
+            } else {
+                self.open_settings_view(ctx);
+            }
+        }
+        if let Some(ids) = batch_pause_ids {
+            self.run_batch_pause(ctx, ids);
+        }
+        if let Some(ids) = batch_resume_ids {
+            self.run_batch_resume(ctx, ids);
+        }
+        if let Some(ids) = batch_delete_ids {
+            self.open_remove_modal_for_ids(ids, false);
+        }
+    }
+
+    fn render_search_bar(&mut self, ctx: &egui::Context) {
+        if !self.search_open || self.show_settings {
+            return;
+        }
+        let palette = self.palette;
+        egui::TopBottomPanel::top("search_bar")
+            .frame(chrome_frame(&palette))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Filter:").color(palette.text_muted.to_color32()));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .desired_width((ui.available_width() - 150.0).max(200.0))
+                            .hint_text("Search by filename or URL (Esc to close)"),
+                    );
+                    if self.focus_search {
+                        resp.request_focus();
+                        self.focus_search = false;
+                    }
+                    if !self.search_query.is_empty() && ui.add(secondary_button("Clear")).clicked()
+                    {
+                        self.search_query.clear();
+                    }
+                    if ui.add(secondary_button("Close")).clicked() {
+                        self.search_query.clear();
+                        self.search_open = false;
                     }
                 });
             });
-            ui.add_space(4.0);
-        });
     }
 
     fn render_pairing_banner(&mut self, ctx: &egui::Context) {
@@ -648,127 +1269,247 @@ impl MainWindowApp {
         let approve_ready = self.pairing_queue.active_received_at().is_some_and(|at| {
             Instant::now().saturating_duration_since(at) >= PAIRING_APPROVE_DELAY
         });
+        let palette = self.palette;
         let mut decision = None;
-        egui::TopBottomPanel::top("pairing_banner").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(format_pairing_banner_label(&req));
-                ui.monospace(egui::RichText::new(&req.code).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            approve_ready && !self.pairing_in_flight,
-                            egui::Button::new("Approve"),
-                        )
-                        .clicked()
-                    {
-                        decision = Some(true);
-                    }
-                    if ui
-                        .add_enabled(!self.pairing_in_flight, egui::Button::new("Deny"))
-                        .clicked()
-                    {
-                        decision = Some(false);
-                    }
+        egui::TopBottomPanel::top("pairing_banner")
+            .frame(banner_frame(&palette))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format_pairing_label_clean(&req));
+                    ui.label(
+                        egui::RichText::new(&req.code)
+                            .monospace()
+                            .strong()
+                            .size(15.0)
+                            .color(palette.accent_link.to_color32()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                approve_ready && !self.pairing_in_flight,
+                                primary_button("Approve", &palette),
+                            )
+                            .clicked()
+                        {
+                            decision = Some(true);
+                        }
+                        if ui
+                            .add_enabled(!self.pairing_in_flight, secondary_button("Deny"))
+                            .clicked()
+                        {
+                            decision = Some(false);
+                        }
+                    });
                 });
             });
-            ui.add_space(4.0);
-        });
         if let Some(approve) = decision {
             self.respond_to_pairing(ctx, approve);
         }
     }
 
     fn render_status_bar(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status_text);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let conn = if self.connected {
-                        format!("Connected • 127.0.0.1:{}", self.endpoint.port)
-                    } else {
-                        format!("127.0.0.1:{}", self.endpoint.port)
-                    };
-                    ui.label(conn);
+        let palette = self.palette;
+        let total = self.model.len();
+        let active = self.model.active_count();
+        let selected = self.selection.len();
+
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(status_bar_frame(&palette))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&self.status_text);
+                    if selected > 0 && !self.show_settings {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("{selected} selected"))
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let conn_color = if self.connected {
+                            palette.success.to_color32()
+                        } else {
+                            palette.text_muted.to_color32()
+                        };
+                        let conn_text = if self.connected {
+                            format!("Connected | 127.0.0.1:{}", self.endpoint.port)
+                        } else {
+                            format!("Disconnected | 127.0.0.1:{}", self.endpoint.port)
+                        };
+                        ui.label(egui::RichText::new(conn_text).monospace().color(conn_color));
+                        ui.separator();
+                        let summary_text = format!("{active} active / {total} total");
+                        ui.label(
+                            egui::RichText::new(summary_text)
+                                .monospace()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    });
                 });
             });
-        });
     }
 
     fn render_downloads_view(&mut self, ctx: &egui::Context) {
-        let mut pending_action: Option<(String, RowAction)> = None;
-        let filter_tab = self.filter_tab;
-        let model = &self.model;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut filtered = model
-                .iter()
-                .filter(|v| filter_tab.matches(v.item.status))
-                .peekable();
+        let palette = self.palette;
+        let visible_ids = self.visible_ids();
+        let total_downloads = self.model.len();
+        let mut click_event: Option<(String, bool, bool)> = None;
+        let mut context_pause: Option<Vec<String>> = None;
+        let mut context_resume: Option<Vec<String>> = None;
+        let mut context_delete: Option<Vec<String>> = None;
+        let mut open_add_clicked = false;
+        let mut reset_filter_clicked = false;
+        let mut copied_url: Option<String> = None;
 
-            if filtered.peek().is_none() {
-                ui.centered_and_justified(|ui| {
-                    ui.label("No downloads to show. Click \"+ Add URL\" to start a download.");
-                });
-                return;
-            }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.canvas.to_color32())
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                if visible_ids.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(40.0);
+                            if total_downloads == 0 {
+                                ui.label(
+                                    egui::RichText::new("No downloads yet")
+                                        .size(18.0)
+                                        .strong(),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Click + Add URL or press Ctrl+N to start a download, or press Ctrl+V with a URL copied.",
+                                    )
+                                    .color(palette.text_muted.to_color32()),
+                                );
+                                ui.add_space(14.0);
+                                if ui.add(primary_button("+ Add URL", &palette)).clicked() {
+                                    open_add_clicked = true;
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("No matching downloads")
+                                        .size(18.0)
+                                        .strong(),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No downloads match the current status tab or search query.",
+                                    )
+                                    .color(palette.text_muted.to_color32()),
+                                );
+                                ui.add_space(14.0);
+                                if ui.add(secondary_button("Show All Downloads")).clicked() {
+                                    reset_filter_clicked = true;
+                                }
+                            }
+                        });
+                    });
+                    return;
+                }
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for view in filtered {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let fixed_w = COL_SIZE_W
+                    + COL_PROGRESS_W
+                    + COL_SPEED_W
+                    + COL_ETA_W
+                    + COL_CONNS_W
+                    + COL_GAP * 5.0
+                    + 24.0;
+                let name_w = (avail_w - fixed_w).max(160.0);
+
+                egui::Frame::NONE
+                    .fill(palette.chrome.to_color32())
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .stroke(egui::Stroke::new(1.0, palette.border_subtle.to_color32()))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let name_resp =
-                                ui.label(egui::RichText::new(&view.item.filename).strong());
-                            name_resp
-                                .on_hover_text(view.item.dest_path.to_string_lossy().into_owned());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
+                            ui.spacing_mut().item_spacing.x = COL_GAP;
+                            header_cell(ui, "Filename", name_w, egui::Align::Min, &palette);
+                            header_cell(ui, "Size", COL_SIZE_W, egui::Align::Max, &palette);
+                            header_cell(ui, "Progress", COL_PROGRESS_W, egui::Align::Min, &palette);
+                            header_cell(ui, "Speed", COL_SPEED_W, egui::Align::Max, &palette);
+                            header_cell(ui, "ETA", COL_ETA_W, egui::Align::Max, &palette);
+                            header_cell(ui, "Conns", COL_CONNS_W, egui::Align::Max, &palette);
+                        });
+                    });
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (idx, id) in visible_ids.iter().enumerate() {
+                            let Some(view) = self.model.get(id) else {
+                                continue;
+                            };
+                            let is_selected = self.selection.is_selected(id);
+                            let has_error = view.item.status == PersistedStatus::Failed
+                                && view.item.last_error.is_some();
+                            let row_h = if has_error { 48.0 } else { 36.0 };
+
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), row_h),
+                                egui::Sense::click(),
+                            );
+
+                            let row_bg = if is_selected {
+                                palette.row_selected.to_color32()
+                            } else if row_resp.hovered() {
+                                palette.row_hover.to_color32()
+                            } else if idx % 2 == 1 {
+                                palette.row_alt.to_color32()
+                            } else {
+                                palette.canvas.to_color32()
+                            };
+
+                            ui.painter().rect_filled(row_rect, 0.0, row_bg);
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(row_rect.left(), row_rect.bottom()),
+                                    egui::pos2(row_rect.right(), row_rect.bottom()),
+                                ],
+                                egui::Stroke::new(1.0, palette.border_subtle.to_color32()),
+                            );
+
+                            let inner_rect = row_rect.shrink2(egui::vec2(12.0, 5.0));
+                            let mut child_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            child_ui.spacing_mut().item_spacing.x = COL_GAP;
+
+                            child_ui.allocate_ui_with_layout(
+                                egui::vec2(name_w, inner_rect.height()),
+                                egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    let remove_label =
-                                        if view.item.status == PersistedStatus::Completed {
-                                            "Remove"
-                                        } else {
-                                            "Cancel"
-                                        };
-                                    if ui.button(remove_label).clicked() {
-                                        pending_action =
-                                            Some((view.item.id.clone(), RowAction::Cancel));
-                                    }
-                                    if ui.button("Open Folder").clicked() {
-                                        open_folder(&view.item.dest_path);
-                                    }
-                                    if view.item.status == PersistedStatus::Completed
-                                        && ui.button("Open File").clicked()
-                                    {
-                                        open_file(&view.item.dest_path);
-                                    }
-                                    match view.item.status {
-                                        PersistedStatus::Downloading | PersistedStatus::Queued => {
-                                            if ui.button("Pause").clicked() {
-                                                pending_action =
-                                                    Some((view.item.id.clone(), RowAction::Pause));
-                                            }
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&view.item.filename).strong(),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                    if has_error {
+                                        if let Some(err) = &view.item.last_error {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(err)
+                                                        .small()
+                                                        .color(palette.error.to_color32()),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
                                         }
-                                        PersistedStatus::Paused | PersistedStatus::Failed => {
-                                            if ui.button("Resume").clicked() {
-                                                pending_action =
-                                                    Some((view.item.id.clone(), RowAction::Resume));
-                                            }
-                                        }
-                                        PersistedStatus::Completed => {}
                                     }
                                 },
                             );
-                        });
 
-                        let frac = view.progress_fraction().unwrap_or(0.0) as f32;
-                        let status_label = format_status_label(view);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(ui.available_width())
-                                .text(status_label),
-                        );
-
-                        ui.horizontal(|ui| {
                             let size_text = match view.item.total_bytes {
                                 Some(total) => format!(
                                     "{} / {}",
@@ -777,117 +1518,559 @@ impl MainWindowApp {
                                 ),
                                 None => format_bytes(view.item.downloaded_bytes),
                             };
-                            ui.label(size_text);
-                            ui.separator();
-                            ui.label(format!("Speed: {}", format_speed(view.speed_bps)));
-                            ui.separator();
-                            ui.label(format!("ETA: {}", format_eta(view.eta_seconds)));
-                        });
+                            mono_cell(
+                                &mut child_ui,
+                                &size_text,
+                                COL_SIZE_W,
+                                egui::Align::Max,
+                                palette.text.to_color32(),
+                            );
 
-                        if view.item.status == PersistedStatus::Failed {
-                            if let Some(err) = &view.item.last_error {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(220, 70, 70),
-                                    format!("Error: {err}"),
-                                );
+                            render_progress_cell(&mut child_ui, view, COL_PROGRESS_W, &palette);
+
+                            let speed_text = format_speed_clean(view.speed_bps);
+                            let speed_color = if view.speed_bps > 0 {
+                                palette.text.to_color32()
+                            } else {
+                                palette.text_muted.to_color32()
+                            };
+                            mono_cell(
+                                &mut child_ui,
+                                &speed_text,
+                                COL_SPEED_W,
+                                egui::Align::Max,
+                                speed_color,
+                            );
+
+                            let eta_text = format_eta_clean(view.eta_seconds);
+                            let eta_color = if view.eta_seconds.is_some() {
+                                palette.text.to_color32()
+                            } else {
+                                palette.text_muted.to_color32()
+                            };
+                            mono_cell(
+                                &mut child_ui,
+                                &eta_text,
+                                COL_ETA_W,
+                                egui::Align::Max,
+                                eta_color,
+                            );
+
+                            let conns_text = format_conns(view);
+                            mono_cell(
+                                &mut child_ui,
+                                &conns_text,
+                                COL_CONNS_W,
+                                egui::Align::Max,
+                                palette.text_muted.to_color32(),
+                            );
+
+                            if row_resp.clicked() {
+                                let (ctrl, shift) =
+                                    ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+                                click_event = Some((id.clone(), ctrl, shift));
                             }
+
+                            let hover_path = view.item.dest_path.to_string_lossy().into_owned();
+                            let status = view.item.status;
+                            let url = view.item.url.clone();
+                            let dest_path = view.item.dest_path.clone();
+                            let row_id = id.clone();
+
+                            row_resp
+                                .on_hover_text(hover_path)
+                                .context_menu(|ui| {
+                                    if matches!(
+                                        status,
+                                        PersistedStatus::Downloading | PersistedStatus::Queued
+                                    ) && ui.button("Pause").clicked()
+                                    {
+                                        context_pause = Some(vec![row_id.clone()]);
+                                        ui.close_menu();
+                                    }
+                                    if matches!(
+                                        status,
+                                        PersistedStatus::Paused | PersistedStatus::Failed
+                                    ) && ui.button("Resume").clicked()
+                                    {
+                                        context_resume = Some(vec![row_id.clone()]);
+                                        ui.close_menu();
+                                    }
+                                    if status == PersistedStatus::Completed
+                                        && ui.button("Open File").clicked()
+                                    {
+                                        open_file(&dest_path);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Open Folder").clicked() {
+                                        open_folder(&dest_path);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Copy URL").clicked() {
+                                        copied_url = Some(url.clone());
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Delete...").clicked() {
+                                        context_delete = Some(vec![row_id.clone()]);
+                                        ui.close_menu();
+                                    }
+                                });
                         }
                     });
-                    ui.add_space(4.0);
-                }
             });
-        });
 
-        if let Some((id, action)) = pending_action {
-            self.run_download_action(ctx, id, action);
+        if let Some((id, ctrl, shift)) = click_event {
+            self.selection.click_row(&id, &visible_ids, ctrl, shift);
+        }
+        if let Some(ids) = context_pause {
+            self.run_batch_pause(ctx, ids);
+        }
+        if let Some(ids) = context_resume {
+            self.run_batch_resume(ctx, ids);
+        }
+        if let Some(ids) = context_delete {
+            if let Some(first) = ids.first() {
+                if !self.selection.is_selected(first) {
+                    self.selection.select_single(first);
+                }
+            }
+            let target_ids = self.selection.ids_in_order(&visible_ids);
+            self.open_remove_modal_for_ids(
+                if target_ids.is_empty() {
+                    ids
+                } else {
+                    target_ids
+                },
+                false,
+            );
+        }
+        if let Some(url) = copied_url {
+            ctx.copy_text(url);
+            self.status_text = "URL copied to clipboard".to_string();
+        }
+        if open_add_clicked {
+            self.open_add_url_modal(None);
+        }
+        if reset_filter_clicked {
+            self.filter_tab = FilterTab::All;
+            self.search_query.clear();
+            self.search_open = false;
         }
     }
 
     fn render_settings_view(&mut self, ctx: &egui::Context) {
         let mut trigger_save = false;
-        let mut trigger_pick_dir = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Settings");
-            ui.add_space(8.0);
-            egui::Grid::new("settings_grid")
-                .num_columns(2)
-                .spacing([12.0, 10.0])
-                .show(ui, |ui| {
-                    ui.label("Downloads directory:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings_draft.download_dir)
-                                .desired_width(384.0),
+        let mut trigger_cancel = false;
+        let mut pick_target: Option<FolderPickTarget> = None;
+        let mut copy_token = false;
+        let palette = self.palette;
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.canvas.to_color32())
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Settings").size(18.0).strong());
+                    if self.settings_loading {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Refreshing...")
+                                .color(palette.text_muted.to_color32()),
                         );
+                    }
+                });
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (SettingsTab::General, "General"),
+                        (SettingsTab::Proxy, "Proxy / Socks"),
+                        (SettingsTab::Passwords, "Passwords"),
+                    ] {
                         if ui
-                            .add_enabled(!self.picking_download_dir, egui::Button::new("..."))
-                            .on_hover_text("Browse for Downloads folder")
+                            .add(tab_button(label, self.settings_tab == tab, &palette))
                             .clicked()
                         {
-                            trigger_pick_dir = true;
+                            self.settings_tab = tab;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                let footer_h = 56.0;
+                let scroll_h = (ui.available_height() - footer_h).max(160.0);
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.settings_tab {
+                        SettingsTab::General => {
+                            self.render_settings_general_tab(ui, &mut pick_target, &mut copy_token);
+                        }
+                        SettingsTab::Proxy => {
+                            self.render_settings_proxy_tab(ui);
+                        }
+                        SettingsTab::Passwords => {
+                            self.render_settings_passwords_tab(ui, &palette);
                         }
                     });
-                    ui.end_row();
 
-                    ui.label("Max connections:");
-                    ui.add(
-                        egui::DragValue::new(&mut self.settings_draft.max_connections)
-                            .range(MIN_CONNECTIONS..=MAX_CONNECTIONS),
-                    );
-                    ui.end_row();
-
-                    ui.label("Speed limit (KB/s, 0 = unlimited):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.settings_draft.bandwidth_limit_kbps)
-                            .range(0..=1_000_000),
-                    );
-                    ui.end_row();
-                });
-
-            ui.add_space(10.0);
-            ui.checkbox(
-                &mut self.settings_draft.autostart,
-                "Start at Windows sign-in",
-            );
-            ui.checkbox(
-                &mut self.settings_draft.close_to_tray,
-                "Keep running in background when closed",
-            );
-            ui.checkbox(
-                &mut self.settings_draft.show_completion_dialog,
-                "Show completion dialog when finished",
-            );
-
-            if let Some(err) = &self.settings_error {
                 ui.add_space(8.0);
-                ui.colored_label(egui::Color32::from_rgb(220, 70, 70), err);
-            }
+                ui.separator();
+                ui.add_space(8.0);
 
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.settings_saving, egui::Button::new("Save"))
-                    .clicked()
-                {
-                    trigger_save = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    self.settings_draft = SettingsDraft::from_settings(&self.settings);
-                    self.settings_error = None;
-                    self.show_settings = false;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.settings_saving, primary_button("Save", &palette))
+                        .clicked()
+                    {
+                        trigger_save = true;
+                    }
+                    if ui.add(secondary_button("Cancel")).clicked() {
+                        trigger_cancel = true;
+                    }
+                    if let Some(err) = &self.settings_error {
+                        ui.add_space(8.0);
+                        ui.colored_label(palette.error.to_color32(), err);
+                    }
+                });
             });
-        });
 
-        if trigger_pick_dir {
-            self.pick_download_dir(ctx);
+        if let Some(target) = pick_target {
+            self.pick_folder(ctx, target);
+        }
+        if copy_token {
+            match self.endpoint.read_extension_token() {
+                Ok(token) => {
+                    ctx.copy_text(token);
+                    self.token_copy_feedback = Some("Copied to clipboard".to_string());
+                }
+                Err(_) => {
+                    self.token_copy_feedback = Some("Extension token unavailable".to_string());
+                }
+            }
         }
         if trigger_save {
             self.save_settings(ctx);
         }
+        if trigger_cancel {
+            self.settings_draft = SettingsDraft::from_settings(&self.settings);
+            self.settings_error = None;
+            self.show_settings = false;
+        }
+    }
+
+    fn render_settings_general_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        pick_target: &mut Option<FolderPickTarget>,
+        copy_token: &mut bool,
+    ) {
+        let palette = self.palette;
+        egui::Grid::new("settings_general_grid")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Download folder:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_draft.download_dir)
+                            .desired_width(380.0),
+                    );
+                    if ui
+                        .add_enabled(!self.picking_folder, secondary_button("..."))
+                        .on_hover_text("Browse for Download folder")
+                        .clicked()
+                    {
+                        *pick_target = Some(FolderPickTarget::DownloadDir);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Temporary folder:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_draft.temp_dir)
+                            .desired_width(380.0),
+                    );
+                    if ui
+                        .add_enabled(!self.picking_folder, secondary_button("..."))
+                        .on_hover_text("Browse for Temporary folder")
+                        .clicked()
+                    {
+                        *pick_target = Some(FolderPickTarget::TempDir);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Max connections:");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.max_connections)
+                        .range(MIN_CONNECTIONS..=MAX_CONNECTIONS),
+                );
+                ui.end_row();
+
+                ui.label("Max concurrent downloads:");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.max_concurrent_downloads)
+                        .range(MIN_CONCURRENT_DOWNLOADS..=MAX_CONCURRENT_DOWNLOADS),
+                );
+                ui.end_row();
+
+                ui.label("Connection spawn:");
+                let spawn_label = match self.settings_draft.spawn_mode {
+                    SpawnMode::AllAtOnce => "All at once",
+                    SpawnMode::OneByOne => "One by one",
+                };
+                egui::ComboBox::from_id_salt("spawn_mode_combo")
+                    .selected_text(spawn_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings_draft.spawn_mode,
+                            SpawnMode::AllAtOnce,
+                            "All at once",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings_draft.spawn_mode,
+                            SpawnMode::OneByOne,
+                            "One by one",
+                        );
+                    });
+                ui.end_row();
+
+                ui.label("Speed limit (KB/s, 0 = unlimited):");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.bandwidth_limit_kbps)
+                        .range(0..=1_000_000),
+                );
+                ui.end_row();
+
+                ui.label("Default User-Agent:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.default_ua)
+                        .desired_width(380.0),
+                );
+                ui.end_row();
+
+                ui.label("Browser extension:");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(secondary_button("Copy Extension Token"))
+                        .on_hover_text(
+                            "Copy scoped extension Bearer token for browser extension Options",
+                        )
+                        .clicked()
+                    {
+                        *copy_token = true;
+                    }
+                    if let Some(feedback) = &self.token_copy_feedback {
+                        ui.label(
+                            egui::RichText::new(feedback).color(palette.text_muted.to_color32()),
+                        );
+                    }
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(12.0);
+        ui.checkbox(
+            &mut self.settings_draft.create_category_folders,
+            "Sort downloads into category subfolders",
+        );
+        ui.checkbox(
+            &mut self.settings_draft.preserve_server_mtime,
+            "Preserve server Last-Modified timestamp",
+        );
+        ui.checkbox(
+            &mut self.settings_draft.force_default_ua,
+            "Force default User-Agent on all downloads",
+        );
+        ui.checkbox(
+            &mut self.settings_draft.autostart,
+            "Start at Windows sign-in",
+        );
+        ui.checkbox(
+            &mut self.settings_draft.close_to_tray,
+            "Keep running in background when closed",
+        );
+        ui.checkbox(
+            &mut self.settings_draft.show_completion_dialog,
+            "Show completion dialog when finished",
+        );
+    }
+
+    fn render_settings_proxy_tab(&mut self, ui: &mut egui::Ui) {
+        let proxy_enabled = self.settings_draft.proxy_mode != ProxyMode::None;
+        let auth_enabled = proxy_enabled && self.settings_draft.proxy_use_auth;
+
+        egui::Grid::new("settings_proxy_grid")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Proxy type:");
+                let mode_label = match self.settings_draft.proxy_mode {
+                    ProxyMode::None => "None",
+                    ProxyMode::Http => "HTTP",
+                    ProxyMode::Socks5 => "SOCKS5",
+                };
+                egui::ComboBox::from_id_salt("proxy_mode_combo")
+                    .selected_text(mode_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings_draft.proxy_mode,
+                            ProxyMode::None,
+                            "None",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings_draft.proxy_mode,
+                            ProxyMode::Http,
+                            "HTTP",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings_draft.proxy_mode,
+                            ProxyMode::Socks5,
+                            "SOCKS5",
+                        );
+                    });
+                ui.end_row();
+
+                ui.label("Host:");
+                ui.add_enabled(
+                    proxy_enabled,
+                    egui::TextEdit::singleline(&mut self.settings_draft.proxy_host)
+                        .desired_width(280.0)
+                        .hint_text("127.0.0.1"),
+                );
+                ui.end_row();
+
+                ui.label("Port:");
+                ui.add_enabled(
+                    proxy_enabled,
+                    egui::DragValue::new(&mut self.settings_draft.proxy_port).range(0..=65535),
+                );
+                ui.end_row();
+
+                ui.label("");
+                ui.add_enabled(
+                    proxy_enabled,
+                    egui::Checkbox::new(
+                        &mut self.settings_draft.proxy_use_auth,
+                        "Proxy requires authentication",
+                    ),
+                );
+                ui.end_row();
+
+                ui.label("Username:");
+                ui.add_enabled(
+                    auth_enabled,
+                    egui::TextEdit::singleline(&mut self.settings_draft.proxy_username)
+                        .desired_width(280.0),
+                );
+                ui.end_row();
+
+                ui.label("Password:");
+                ui.add_enabled(
+                    auth_enabled,
+                    egui::TextEdit::singleline(&mut self.settings_draft.proxy_password)
+                        .password(true)
+                        .desired_width(280.0),
+                );
+                ui.end_row();
+            });
+    }
+
+    fn render_settings_passwords_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        ui.label(
+            egui::RichText::new("HTTP Basic Auth credentials matched automatically by domain:")
+                .color(palette.text_muted.to_color32()),
+        );
+        ui.add_space(8.0);
+
+        let mut remove_domain: Option<String> = None;
+        if self.settings_draft.passwords.entries.is_empty() {
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .stroke(egui::Stroke::new(1.0, palette.border_subtle.to_color32()))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("No saved domain credentials.")
+                            .color(palette.text_muted.to_color32()),
+                    );
+                });
+        } else {
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .stroke(egui::Stroke::new(1.0, palette.border_subtle.to_color32()))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    for entry in &self.settings_draft.passwords.entries {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&entry.domain).strong());
+                            ui.label(
+                                egui::RichText::new(&entry.username)
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(
+                                egui::RichText::new("******")
+                                    .monospace()
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(secondary_button("Remove")).clicked() {
+                                        remove_domain = Some(entry.domain.clone());
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+        }
+
+        if let Some(domain) = remove_domain {
+            self.settings_draft.remove_credential(&domain);
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_draft.new_cred_domain)
+                    .desired_width(220.0)
+                    .hint_text("Domain (e.g. files.example.com)"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_draft.new_cred_username)
+                    .desired_width(140.0)
+                    .hint_text("Username"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_draft.new_cred_password)
+                    .password(true)
+                    .desired_width(140.0)
+                    .hint_text("Password"),
+            );
+            let can_add = !self.settings_draft.new_cred_domain.trim().is_empty();
+            if ui
+                .add_enabled(can_add, primary_button("Add", palette))
+                .clicked()
+            {
+                self.settings_draft.add_credential();
+            }
+        });
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
+        let palette = self.palette;
+
         if self.add_modal.open {
             let mut open = self.add_modal.open;
             let mut submit = false;
@@ -895,18 +2078,23 @@ impl MainWindowApp {
             egui::Window::new("Add Download URL")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     egui::Grid::new("add_url_grid")
                         .num_columns(2)
-                        .spacing([10.0, 8.0])
+                        .spacing([12.0, 8.0])
                         .show(ui, |ui| {
                             ui.label("URL:");
                             let url_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.add_modal.url)
-                                    .desired_width(360.0)
+                                    .desired_width(380.0)
                                     .hint_text("https://example.com/file.iso"),
                             );
+                            if self.add_modal.focus_url {
+                                url_resp.request_focus();
+                                self.add_modal.focus_url = false;
+                            }
                             if url_resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
@@ -917,7 +2105,7 @@ impl MainWindowApp {
                             ui.label("Save as:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.add_modal.filename)
-                                    .desired_width(360.0)
+                                    .desired_width(380.0)
                                     .hint_text("Optional filename override"),
                             );
                             ui.end_row();
@@ -925,7 +2113,7 @@ impl MainWindowApp {
                             ui.label("Referer:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.add_modal.referer)
-                                    .desired_width(360.0)
+                                    .desired_width(380.0)
                                     .hint_text("Optional HTTP Referer"),
                             );
                             ui.end_row();
@@ -933,7 +2121,7 @@ impl MainWindowApp {
                             ui.label("Checksum:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.add_modal.checksum)
-                                    .desired_width(360.0)
+                                    .desired_width(380.0)
                                     .hint_text("Optional sha256:... or sha512:..."),
                             );
                             ui.end_row();
@@ -941,18 +2129,21 @@ impl MainWindowApp {
 
                     if let Some(err) = &self.add_modal.error {
                         ui.add_space(6.0);
-                        ui.colored_label(egui::Color32::from_rgb(220, 70, 70), err);
+                        ui.colored_label(palette.error.to_color32(), err);
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!self.add_modal.submitting, egui::Button::new("Download"))
+                            .add_enabled(
+                                !self.add_modal.submitting,
+                                primary_button("Download", &palette),
+                            )
                             .clicked()
                         {
                             submit = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(secondary_button("Cancel")).clicked() {
                             cancel = true;
                         }
                     });
@@ -963,6 +2154,61 @@ impl MainWindowApp {
             self.add_modal.open = open;
             if submit && !self.add_modal.submitting {
                 self.submit_add_url(ctx);
+            }
+        }
+
+        if let Some(modal) = &mut self.remove_modal {
+            let mut confirm = false;
+            let mut cancel = false;
+            let count = modal.ids.len();
+            let title = if count == 1 {
+                "Remove Download"
+            } else {
+                "Remove Downloads"
+            };
+            let message = if count == 1 {
+                format!("Remove \"{}\" from LinDM?", modal.first_filename)
+            } else {
+                format!("Remove {count} selected downloads from LinDM?")
+            };
+            let has_completed = !modal.completed_snapshot.is_empty();
+
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label(message);
+                    ui.add_space(8.0);
+                    ui.add_enabled(
+                        has_completed,
+                        egui::Checkbox::new(
+                            &mut modal.delete_files,
+                            "Also delete downloaded file(s) from disk",
+                        ),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(primary_button("Remove", &palette)).clicked() {
+                            confirm = true;
+                        }
+                        if ui.add(secondary_button("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            if confirm {
+                if let Some(taken) = self.remove_modal.take() {
+                    self.run_batch_remove(
+                        ctx,
+                        taken.ids,
+                        taken.delete_files,
+                        taken.completed_snapshot,
+                    );
+                }
+            } else if cancel {
+                self.remove_modal = None;
             }
         }
 
@@ -978,24 +2224,25 @@ impl MainWindowApp {
             egui::Window::new("Download Complete")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.label(egui::RichText::new(&filename).strong());
                     ui.add_space(4.0);
-                    ui.label(subtitle);
+                    ui.label(egui::RichText::new(subtitle).color(palette.text_muted.to_color32()));
                     ui.add_space(8.0);
                     ui.checkbox(&mut front.never_show, "Never show this again");
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Open File").clicked() {
+                        if ui.add(primary_button("Open File", &palette)).clicked() {
                             do_open_file = true;
                             dismissed = true;
                         }
-                        if ui.button("Open Folder").clicked() {
+                        if ui.add(secondary_button("Open Folder")).clicked() {
                             do_open_folder = true;
                             dismissed = true;
                         }
-                        if ui.button("Close").clicked() {
+                        if ui.add(secondary_button("Close")).clicked() {
                             dismissed = true;
                         }
                     });
@@ -1025,6 +2272,7 @@ impl MainWindowApp {
             egui::Window::new("Active Downloads in Progress")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     let noun = if active_count == 1 {
                         "download is"
@@ -1036,10 +2284,10 @@ impl MainWindowApp {
                     ));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Quit LinDM").clicked() {
+                        if ui.add(primary_button("Quit LinDM", &palette)).clicked() {
                             confirm_quit = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(secondary_button("Cancel")).clicked() {
                             cancel_quit = true;
                         }
                     });
@@ -1055,6 +2303,7 @@ impl MainWindowApp {
 
 impl eframe::App for MainWindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
         self.drain_messages(ctx);
         self.prune_expired_pairing(ctx);
 
@@ -1075,7 +2324,9 @@ impl eframe::App for MainWindowApp {
             }
         }
 
+        self.handle_shortcuts(ctx);
         self.render_top_bar(ctx);
+        self.render_search_bar(ctx);
         self.render_pairing_banner(ctx);
         self.render_status_bar(ctx);
         if self.show_settings {
@@ -1092,6 +2343,7 @@ struct StandaloneCompletionApp {
     client: DaemonClient,
     item: DownloadItem,
     settings: Settings,
+    palette: ThemePalette,
     never_show: bool,
     persisted_never_show: bool,
 }
@@ -1113,34 +2365,45 @@ impl eframe::App for StandaloneCompletionApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.persist_never_show_if_checked();
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.persist_never_show_if_checked();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         let subtitle = completion_dialog_subtitle(&self.item);
+        let palette = self.palette;
         let mut close_now = false;
         let mut do_open_file = false;
         let mut do_open_folder = false;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(&self.item.filename).strong());
-            ui.add_space(4.0);
-            ui.label(subtitle);
-            ui.add_space(10.0);
-            ui.checkbox(&mut self.never_show, "Never show this again");
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if ui.button("Open File").clicked() {
-                    do_open_file = true;
-                    close_now = true;
-                }
-                if ui.button("Open Folder").clicked() {
-                    do_open_folder = true;
-                    close_now = true;
-                }
-                if ui.button("Close").clicked() {
-                    close_now = true;
-                }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.surface.to_color32())
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(&self.item.filename).strong().size(15.0));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(subtitle).color(palette.text_muted.to_color32()));
+                ui.add_space(12.0);
+                ui.checkbox(&mut self.never_show, "Never show this again");
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Open File", &palette)).clicked() {
+                        do_open_file = true;
+                        close_now = true;
+                    }
+                    if ui.add(secondary_button("Open Folder")).clicked() {
+                        do_open_folder = true;
+                        close_now = true;
+                    }
+                    if ui.add(secondary_button("Close")).clicked() {
+                        close_now = true;
+                    }
+                });
             });
-        });
 
         if close_now {
             self.persist_never_show_if_checked();
@@ -1154,11 +2417,109 @@ impl eframe::App for StandaloneCompletionApp {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RowAction {
-    Pause,
-    Resume,
-    Cancel,
+fn header_cell(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    align: egui::Align,
+    palette: &ThemePalette,
+) {
+    let layout = if align == egui::Align::Max {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    ui.allocate_ui_with_layout(egui::vec2(width, 18.0), layout, |ui| {
+        ui.label(
+            egui::RichText::new(text)
+                .small()
+                .strong()
+                .color(palette.text_muted.to_color32()),
+        );
+    });
+}
+
+fn mono_cell(ui: &mut egui::Ui, text: &str, width: f32, align: egui::Align, color: egui::Color32) {
+    let layout = if align == egui::Align::Max {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    ui.allocate_ui_with_layout(egui::vec2(width, 20.0), layout, |ui| {
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).monospace().color(color))
+                .truncate()
+                .selectable(false),
+        );
+    });
+}
+
+fn render_progress_cell(
+    ui: &mut egui::Ui,
+    view: &DownloadView,
+    width: f32,
+    palette: &ThemePalette,
+) {
+    let label_w = 78.0;
+    let bar_w = (width - label_w - 8.0).max(56.0);
+    let label_text = format_status_label(view);
+    let indeterminate = view.item.status == PersistedStatus::Downloading
+        && view.item.total_bytes.is_none()
+        && !view.verifying;
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 20.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let (bar_rect, _) =
+                ui.allocate_exact_size(egui::vec2(bar_w, 7.0), egui::Sense::hover());
+            let radius = egui::CornerRadius::same(3);
+            ui.painter()
+                .rect_filled(bar_rect, radius, palette.progress_track.to_color32());
+
+            let fill_color = match view.item.status {
+                PersistedStatus::Completed => palette.success.to_color32(),
+                PersistedStatus::Failed => palette.error.to_color32(),
+                PersistedStatus::Downloading | PersistedStatus::Queued => {
+                    palette.accent.to_color32()
+                }
+                PersistedStatus::Paused => palette.text_muted.to_color32(),
+            };
+
+            if indeterminate {
+                let t = (ui.input(|i| i.time) as f32 * 0.75) % 1.0;
+                let seg_w = bar_rect.width() * 0.34;
+                let travel = bar_rect.width() - seg_w;
+                let offset = if t < 0.5 {
+                    (t * 2.0) * travel
+                } else {
+                    (1.0 - (t - 0.5) * 2.0) * travel
+                };
+                let fill_rect = egui::Rect::from_min_size(
+                    egui::pos2(bar_rect.left() + offset, bar_rect.top()),
+                    egui::vec2(seg_w, bar_rect.height()),
+                );
+                ui.painter().rect_filled(fill_rect, radius, fill_color);
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            } else {
+                let frac = view.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                if frac > 0.0 {
+                    let fill_rect = egui::Rect::from_min_size(
+                        bar_rect.min,
+                        egui::vec2(bar_rect.width() * frac, bar_rect.height()),
+                    );
+                    ui.painter().rect_filled(fill_rect, radius, fill_color);
+                }
+            }
+
+            let label_color = match view.item.status {
+                PersistedStatus::Failed => palette.error.to_color32(),
+                PersistedStatus::Completed => palette.success.to_color32(),
+                _ => palette.text_muted.to_color32(),
+            };
+            mono_cell(ui, &label_text, label_w, egui::Align::Max, label_color);
+        },
+    );
 }
 
 fn non_empty(raw: &str) -> Option<String> {

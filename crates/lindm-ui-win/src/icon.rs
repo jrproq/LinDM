@@ -14,10 +14,23 @@ pub fn generate_rgba_icon() -> Vec<u8> {
                 && ((x as isize - 15).unsigned_abs() <= (22 - y)
                     || (x as isize - 16).unsigned_abs() <= (22 - y));
             let is_bar = (7..=24).contains(&x) && (24..=26).contains(&y);
-            let pixel = if is_shaft || is_head || is_bar {
+            let is_inner = is_inside_rounded_box(
+                x.saturating_sub(1),
+                y.saturating_sub(1),
+                size.saturating_sub(2),
+                5,
+            ) && x > 0
+                && y > 0
+                && x + 1 < size
+                && y + 1 < size;
+            let pixel = if is_shaft || is_head {
                 [255u8, 255, 255, 255]
+            } else if is_bar {
+                [131u8, 215, 234, 255]
+            } else if is_inner {
+                [48u8, 75, 142, 255]
             } else {
-                [13u8, 110, 110, 255]
+                [30u8, 47, 87, 255]
             };
             let idx = (y * size + x) * 4;
             rgba[idx..idx + 4].copy_from_slice(&pixel);

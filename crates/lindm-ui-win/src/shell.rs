@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use lindm_client::{DaemonClient, DaemonEndpoint};
 
+use crate::cli::StartupAction;
 use crate::instance::{is_instance_running, TRAY_INSTANCE_FILE};
 
 const DAEMON_BOOT_ATTEMPTS: usize = 3;
@@ -76,6 +77,14 @@ pub fn resolve_sibling_binary(name: &str) -> PathBuf {
 }
 
 pub fn spawn_ui(endpoint: &DaemonEndpoint, completed_id: Option<&str>) -> anyhow::Result<()> {
+    spawn_ui_with_action(endpoint, completed_id, None)
+}
+
+pub fn spawn_ui_with_action(
+    endpoint: &DaemonEndpoint,
+    completed_id: Option<&str>,
+    action: Option<StartupAction>,
+) -> anyhow::Result<()> {
     let bin = resolve_sibling_binary(ui_binary_name());
     let mut cmd = Command::new(&bin);
     cmd.arg("--port")
@@ -87,6 +96,15 @@ pub fn spawn_ui(endpoint: &DaemonEndpoint, completed_id: Option<&str>) -> anyhow
         .stderr(Stdio::null());
     if let Some(id) = completed_id {
         cmd.arg("--completed").arg(id);
+    }
+    match action {
+        Some(StartupAction::AddUrl) => {
+            cmd.arg("--add-url");
+        }
+        Some(StartupAction::Settings) => {
+            cmd.arg("--settings");
+        }
+        None => {}
     }
     #[cfg(windows)]
     {

@@ -3,19 +3,23 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use lindm_client::DownloadItem;
-use lindm_core::{PersistedStatus, ProxyMode, Settings};
+use lindm_client::{DownloadItem, DownloadView, PairingRequest};
+use lindm_core::{PersistedStatus, ProxyMode, SegmentSnapshot, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
-use lindm_ui_win::cli::{parse_tray_args, parse_ui_args};
+use lindm_ui_win::cli::{parse_tray_args, parse_ui_args, StartupAction};
 use lindm_ui_win::icon::{generate_rgba_icon, ICON_SIZE};
 use lindm_ui_win::instance::{
-    bind_instance, focus_existing_ui, is_instance_running, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
+    bind_instance, bind_instance_with_commands, focus_existing_ui, is_instance_running,
+    send_ui_command, InstanceCommand, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
 use lindm_ui_win::shell::{ensure_daemon_running, is_safe_open_path, retry_connect_daemon};
 use lindm_ui_win::state::{
-    completion_dialog_subtitle, decide_close_action, should_tray_spawn_completion, AtomicFlagGuard,
-    CloseAction, FilterTab, SettingsDraft,
+    completion_dialog_subtitle, count_label, decide_close_action, format_batch_status,
+    format_conns, format_eta_clean, format_pairing_label_clean, format_speed_clean, matches_search,
+    should_delete_file_for, should_tray_spawn_completion, snapshot_completed_ids, AtomicFlagGuard,
+    CloseAction, FilterTab, SelectionState, SelectionSummary, SettingsDraft,
 };
+use lindm_ui_win::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 use tempfile::TempDir;
 
 #[test]
@@ -31,7 +35,13 @@ fn cli_parsers_handle_completed_and_check_flags() -> anyhow::Result<()> {
     assert_eq!(ui.endpoint.port, 49123);
     assert_eq!(ui.endpoint.config_dir, PathBuf::from("custom-cfg"));
     assert_eq!(ui.completed_id.as_deref(), Some("dl-123"));
+    assert_eq!(ui.startup_action, None);
     assert!(!ui.check_only);
+
+    let add_ui = parse_ui_args(["--add-url".to_string()])?;
+    assert_eq!(add_ui.startup_action, Some(StartupAction::AddUrl));
+    let settings_ui = parse_ui_args(["--settings".to_string()])?;
+    assert_eq!(settings_ui.startup_action, Some(StartupAction::Settings));
 
     assert!(parse_ui_args(["--completed".to_string(), "   ".to_string()]).is_err());
     assert!(parse_ui_args(["--unknown".to_string()]).is_err());
@@ -100,7 +110,9 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
 
     let rgba = generate_rgba_icon();
     assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
-    assert!(rgba.iter().any(|&b| b != 0));
+    assert!(rgba.chunks_exact(4).any(|px| px == [48, 75, 142, 255]));
+    assert!(rgba.chunks_exact(4).any(|px| px == [131, 215, 234, 255]));
+    assert!(!rgba.chunks_exact(4).any(|px| px == [13, 110, 110, 255]));
 
     let temp = TempDir::new().unwrap();
     let existing = temp.path().join("archive.zip");
@@ -304,5 +316,180 @@ async fn ensure_daemon_running_connects_and_retries_transient_failures() -> anyh
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn settings_draft_supports_all_three_tabs_and_credentials() -> anyhow::Result<()> {
+    let base = Settings::default();
+    let mut draft = SettingsDraft::from_settings(&base);
+    draft.download_dir = "C:\\Downloads".to_string();
+    draft.temp_dir = "C:\\Temp".to_string();
+    draft.create_category_folders = true;
+    draft.preserve_server_mtime = false;
+    draft.max_concurrent_downloads = 5;
+    draft.spawn_mode = SpawnMode::OneByOne;
+    draft.default_ua = "LinDM-Win/1.0".to_string();
+    draft.force_default_ua = true;
+    draft.proxy_mode = ProxyMode::Http;
+    draft.proxy_host = "127.0.0.1".to_string();
+    draft.proxy_port = 8080;
+    draft.proxy_use_auth = true;
+    draft.proxy_username = "alice".to_string();
+    draft.proxy_password = "secret".to_string();
+
+    draft.new_cred_domain = "files.example.com".to_string();
+    draft.new_cred_username = "bob".to_string();
+    draft.new_cred_password = "pw".to_string();
+    assert!(draft.add_credential());
+    assert!(draft.new_cred_domain.is_empty());
+    assert_eq!(draft.passwords.entries.len(), 1);
+
+    let updated = draft
+        .apply_to(&base)
+        .map_err(|err| anyhow::anyhow!("unexpected validation error: {err}"))?;
+    assert_eq!(updated.general.temp_dir, PathBuf::from("C:\\Temp"));
+    assert!(updated.general.create_category_folders);
+    assert!(!updated.general.preserve_server_mtime);
+    assert_eq!(updated.general.max_concurrent_downloads, 5);
+    assert_eq!(updated.general.spawn_mode, SpawnMode::OneByOne);
+    assert_eq!(updated.general.default_ua, "LinDM-Win/1.0");
+    assert!(updated.general.force_default_ua);
+    assert_eq!(updated.proxy.mode, ProxyMode::Http);
+    assert_eq!(updated.proxy.host, "127.0.0.1");
+    assert_eq!(updated.proxy.port, 8080);
+    assert_eq!(
+        updated.proxy.auth.as_ref().map(|a| a.username.as_str()),
+        Some("alice")
+    );
+    assert_eq!(updated.passwords.entries.len(), 1);
+
+    assert!(draft.remove_credential("files.example.com"));
+    assert!(draft.passwords.entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn selection_state_search_and_clean_formatters_work() {
+    let order = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let mut sel = SelectionState::default();
+    sel.click_row("a", &order, false, false);
+    assert_eq!(sel.ids_in_order(&order), vec!["a"]);
+
+    sel.click_row("c", &order, false, true);
+    assert_eq!(sel.ids_in_order(&order), vec!["a", "b", "c"]);
+
+    sel.click_row("b", &order, true, false);
+    assert_eq!(sel.ids_in_order(&order), vec!["a", "c"]);
+
+    sel.clear();
+    assert!(sel.is_empty());
+    sel.select_all(&order);
+    assert_eq!(sel.len(), 3);
+
+    let item_dl = DownloadItem {
+        id: "a".to_string(),
+        url: "https://cdn.example.com/archive.tar.gz".to_string(),
+        filename: "archive.tar.gz".to_string(),
+        dest_path: PathBuf::from("/tmp/archive.tar.gz"),
+        category: None,
+        status: PersistedStatus::Downloading,
+        downloaded_bytes: 1024,
+        total_bytes: Some(4096),
+        speed_bps: 2048,
+        active_workers: 2,
+        segments: vec![
+            SegmentSnapshot {
+                segment_id: 0,
+                start_byte: 0,
+                end_byte: 2048,
+                written_byte: 1024,
+                completed: false,
+            },
+            SegmentSnapshot {
+                segment_id: 1,
+                start_byte: 2048,
+                end_byte: 4096,
+                written_byte: 4096,
+                completed: true,
+            },
+        ],
+        last_error: None,
+    };
+    let item_done = DownloadItem {
+        id: "b".to_string(),
+        status: PersistedStatus::Completed,
+        filename: "done.iso".to_string(),
+        ..item_dl.clone()
+    };
+    let v_dl = DownloadView::from_item(item_dl);
+    let v_done = DownloadView::from_item(item_done);
+
+    assert!(matches_search(&v_dl, "archive"));
+    assert!(matches_search(&v_dl, "cdn.example.com"));
+    assert!(!matches_search(&v_dl, "missing"));
+
+    let summary = SelectionSummary::from_views(&[&v_dl, &v_done]);
+    assert_eq!(summary.total, 2);
+    assert_eq!(summary.pausable, 1);
+    assert_eq!(summary.completed, 1);
+    assert!(!summary.single_openable);
+
+    let completed = snapshot_completed_ids(&[&v_dl, &v_done]);
+    assert!(!should_delete_file_for("a", true, &completed));
+    assert!(should_delete_file_for("b", true, &completed));
+    assert!(!should_delete_file_for("b", false, &completed));
+
+    assert_eq!(format_speed_clean(0), "-");
+    assert_eq!(format_eta_clean(None), "-");
+    assert_eq!(format_eta_clean(Some(65)), "01:05");
+    assert_eq!(format_conns(&v_dl), "1/2");
+    assert_eq!(count_label("Pause", 2, 3), "Pause (2)");
+    assert_eq!(
+        format_batch_status("Removed", 2, 0, " (and deleted files)"),
+        "Removed 2 downloads (and deleted files)"
+    );
+
+    let req = PairingRequest {
+        request_id: "r1".to_string(),
+        code: "123456".to_string(),
+        client_name: "Firefox".to_string(),
+        origin: "moz-extension://abc".to_string(),
+    };
+    let banner = format_pairing_label_clean(&req);
+    assert!(!banner.contains('—'));
+    assert!(banner.contains("Firefox"));
+}
+
+#[test]
+fn theme_preferences_and_ipc_startup_commands_work() -> anyhow::Result<()> {
+    assert_eq!(ThemePreference::System.resolve(true), ResolvedTheme::Dark);
+    assert_eq!(ThemePreference::System.resolve(false), ResolvedTheme::Light);
+    assert_eq!(
+        ThemePreference::System.toggle(ResolvedTheme::Dark),
+        ThemePreference::Light
+    );
+    assert_ne!(ThemePalette::DARK.canvas, ThemePalette::LIGHT.canvas);
+    assert_ne!(ThemePalette::DARK.accent, ThemePalette::LIGHT.accent);
+
+    let dir = TempDir::new()?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let _guard = bind_instance_with_commands(dir.path(), UI_INSTANCE_FILE, move |cmd| {
+        if let Ok(mut lock) = seen_cb.lock() {
+            lock.push(cmd);
+        }
+    })?;
+
+    assert!(send_ui_command(dir.path(), InstanceCommand::OpenAddUrl));
+    assert!(send_ui_command(dir.path(), InstanceCommand::OpenSettings));
+    let recorded = seen
+        .lock()
+        .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+        .clone();
+    assert_eq!(
+        recorded,
+        vec![InstanceCommand::OpenAddUrl, InstanceCommand::OpenSettings]
+    );
     Ok(())
 }

@@ -21,6 +21,8 @@ const MAX_REPLY_LINE_BYTES: u64 = 64;
 pub enum InstanceCommand {
     Ping,
     Focus,
+    OpenAddUrl,
+    OpenSettings,
 }
 
 impl InstanceCommand {
@@ -28,6 +30,18 @@ impl InstanceCommand {
         match self {
             Self::Ping => "PING",
             Self::Focus => "FOCUS",
+            Self::OpenAddUrl => "OPEN_ADD_URL",
+            Self::OpenSettings => "OPEN_SETTINGS",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "PING" => Some(Self::Ping),
+            "FOCUS" => Some(Self::Focus),
+            "OPEN_ADD_URL" => Some(Self::OpenAddUrl),
+            "OPEN_SETTINGS" => Some(Self::OpenSettings),
+            _ => None,
         }
     }
 }
@@ -96,6 +110,10 @@ pub fn focus_existing_ui(config_dir: &Path) -> bool {
     send_instance_command(config_dir, UI_INSTANCE_FILE, InstanceCommand::Focus)
 }
 
+pub fn send_ui_command(config_dir: &Path, cmd: InstanceCommand) -> bool {
+    send_instance_command(config_dir, UI_INSTANCE_FILE, cmd)
+}
+
 pub fn bind_instance<F>(
     config_dir: &Path,
     filename: &str,
@@ -103,6 +121,21 @@ pub fn bind_instance<F>(
 ) -> anyhow::Result<InstanceGuard>
 where
     F: Fn() + Send + 'static,
+{
+    bind_instance_with_commands(config_dir, filename, move |cmd| {
+        if cmd == InstanceCommand::Focus {
+            on_focus();
+        }
+    })
+}
+
+pub fn bind_instance_with_commands<F>(
+    config_dir: &Path,
+    filename: &str,
+    on_command: F,
+) -> anyhow::Result<InstanceGuard>
+where
+    F: Fn(InstanceCommand) + Send + 'static,
 {
     lindm_core::ensure_private_dir(config_dir).with_context(|| {
         format!(
@@ -151,15 +184,15 @@ where
             if !constant_time_eq(got_nonce.as_bytes(), expected_nonce.as_bytes()) {
                 continue;
             }
-            match cmd {
-                "PING" => {
+            match InstanceCommand::from_wire(cmd) {
+                Some(InstanceCommand::Ping) => {
                     let _ = conn.write_all(b"OK\n");
                 }
-                "FOCUS" => {
-                    on_focus();
+                Some(other) => {
+                    on_command(other);
                     let _ = conn.write_all(b"OK\n");
                 }
-                _ => {}
+                None => {}
             }
         }
     });
