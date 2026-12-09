@@ -353,7 +353,14 @@ fn resolve_unix_config_dir(xdg_config_home: Option<&str>, home: Option<&str>) ->
 }
 
 #[cfg(any(windows, test))]
-fn resolve_windows_download_dir(user_profile: Option<&str>, home: Option<&str>) -> PathBuf {
+fn resolve_windows_download_dir(
+    known_downloads: Option<PathBuf>,
+    user_profile: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = known_downloads.filter(|p| !p.as_os_str().is_empty()) {
+        return dir;
+    }
     if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(profile).join("Downloads");
     }
@@ -396,6 +403,7 @@ fn default_download_dir() -> PathBuf {
     #[cfg(windows)]
     {
         resolve_windows_download_dir(
+            dirs::download_dir(),
             std::env::var("USERPROFILE").ok().as_deref(),
             std::env::var("HOME").ok().as_deref(),
         )
@@ -498,11 +506,23 @@ mod tests {
         );
         assert_eq!(resolve_unix_config_dir(None, None), None);
         assert_eq!(
-            resolve_windows_download_dir(Some(r"C:\Users\alice"), None),
+            resolve_windows_download_dir(
+                Some(PathBuf::from(r"D:\Downloads")),
+                Some(r"C:\Users\alice"),
+                None,
+            ),
+            PathBuf::from(r"D:\Downloads")
+        );
+        assert_eq!(
+            resolve_windows_download_dir(Some(PathBuf::new()), Some(r"C:\Users\alice"), None),
             PathBuf::from(r"C:\Users\alice").join("Downloads")
         );
         assert_eq!(
-            resolve_windows_download_dir(None, None),
+            resolve_windows_download_dir(None, Some(r"C:\Users\alice"), None),
+            PathBuf::from(r"C:\Users\alice").join("Downloads")
+        );
+        assert_eq!(
+            resolve_windows_download_dir(None, None, None),
             PathBuf::from("Downloads")
         );
     }

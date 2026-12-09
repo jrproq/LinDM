@@ -32,7 +32,7 @@ CloseApplications=yes
 RestartApplications=no
 
 [Tasks]
-Name: "autostart"; Description: "Start LinDM daemon automatically at sign-in"
+Name: "autostart"; Description: "Start LinDM automatically at sign-in"
 
 [Files]
 Source: "..\..\target\release\lindm-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -47,11 +47,10 @@ Name: "{autoprograms}\LinDM"; Filename: "{app}\lindm-ui-win.exe"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.lindm.host"; ValueType: string; ValueName: ""; ValueData: "{app}\com.lindm.host.firefox.json"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LinDM"; ValueData: """{app}\lindm-daemon.exe"""; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LinDM"; ValueData: """{app}\lindm-tray.exe"""; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\lindm-daemon.exe"; Description: "Launch LinDM daemon"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\lindm-tray.exe"; Description: "Launch LinDM system tray"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\lindm-tray.exe"; Description: "Launch LinDM"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure StopLinDMProcesses;

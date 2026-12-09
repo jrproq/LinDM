@@ -18,7 +18,7 @@ use crate::instance::{
     bind_instance, focus_existing_ui, is_instance_running, InstanceGuard, TRAY_INSTANCE_FILE,
     UI_INSTANCE_FILE,
 };
-use crate::shell::spawn_ui;
+use crate::shell::{ensure_daemon_running, spawn_ui};
 use crate::state::{should_tray_spawn_completion, AtomicFlagGuard};
 
 enum TrayUserEvent {
@@ -43,6 +43,8 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
             .context("failed to initialize tray async runtime")?,
     );
 
+    let initial_client = rt.block_on(ensure_daemon_running(&opts.endpoint));
+
     let event_loop = EventLoop::<TrayUserEvent>::with_user_event()
         .build()
         .context("failed to create Win32 event loop")?;
@@ -62,8 +64,9 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
 
     let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
     let loop_endpoint = opts.endpoint.clone();
+    let loop_client = initial_client.clone();
     rt.spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, None, daemon_tx).await;
+        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, loop_client, daemon_tx).await;
     });
 
     let daemon_proxy = proxy.clone();
@@ -79,7 +82,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         endpoint: opts.endpoint,
         rt,
         proxy,
-        client: None,
+        client: initial_client,
         model: DownloadTableModel::default(),
         settings: Settings::default(),
         tray: None,

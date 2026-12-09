@@ -79,6 +79,15 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     pub fn with_default_paths(port: u16) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        let exec_path = {
+            let current = std::env::current_exe().ok();
+            let tray_exists = current
+                .as_deref()
+                .is_some_and(|p| p.with_file_name("lindm-tray.exe").is_file());
+            crate::autostart::resolve_windows_autostart_exec(current.as_deref(), tray_exists)
+        };
+        #[cfg(not(windows))]
         let exec_path = std::env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(ToOwned::to_owned))

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -135,6 +136,7 @@ enum UiMessage {
     Status(String),
     AddDownloadResult(Result<DownloadItem, String>),
     SettingsSaved(Result<Settings, String>),
+    DownloadDirPicked(Option<PathBuf>),
     PairingResolved(Result<(), String>),
     ShutdownComplete,
 }
@@ -167,6 +169,7 @@ struct MainWindowApp {
     settings_draft: SettingsDraft,
     settings_error: Option<String>,
     settings_saving: bool,
+    picking_download_dir: bool,
     show_settings: bool,
     filter_tab: FilterTab,
     add_modal: AddUrlModal,
@@ -231,6 +234,7 @@ impl MainWindowApp {
             settings_draft,
             settings_error: None,
             settings_saving: false,
+            picking_download_dir: false,
             show_settings: false,
             filter_tab: FilterTab::All,
             add_modal: AddUrlModal::default(),
@@ -284,6 +288,12 @@ impl MainWindowApp {
                         Err(err) => {
                             self.settings_error = Some(err);
                         }
+                    }
+                }
+                UiMessage::DownloadDirPicked(picked) => {
+                    self.picking_download_dir = false;
+                    if let Some(dir) = picked {
+                        self.settings_draft.download_dir = dir.to_string_lossy().into_owned();
                     }
                 }
                 UiMessage::PairingResolved(res) => {
@@ -471,6 +481,25 @@ impl MainWindowApp {
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(UiMessage::AddDownloadResult(res));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn pick_download_dir(&mut self, ctx: &egui::Context) {
+        if self.picking_download_dir {
+            return;
+        }
+        self.picking_download_dir = true;
+        let initial = self.settings_draft.download_dir.trim().to_string();
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Select Downloads Folder");
+            if !initial.is_empty() && Path::new(&initial).is_dir() {
+                dialog = dialog.set_directory(&initial);
+            }
+            let picked = dialog.pick_folder();
+            let _ = tx.send(UiMessage::DownloadDirPicked(picked));
             repaint_ctx.request_repaint();
         });
     }
@@ -776,6 +805,7 @@ impl MainWindowApp {
 
     fn render_settings_view(&mut self, ctx: &egui::Context) {
         let mut trigger_save = false;
+        let mut trigger_pick_dir = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Settings");
             ui.add_space(8.0);
@@ -784,10 +814,19 @@ impl MainWindowApp {
                 .spacing([12.0, 10.0])
                 .show(ui, |ui| {
                     ui.label("Downloads directory:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft.download_dir)
-                            .desired_width(420.0),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.download_dir)
+                                .desired_width(384.0),
+                        );
+                        if ui
+                            .add_enabled(!self.picking_download_dir, egui::Button::new("..."))
+                            .on_hover_text("Browse for Downloads folder")
+                            .clicked()
+                        {
+                            trigger_pick_dir = true;
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Max connections:");
@@ -840,6 +879,9 @@ impl MainWindowApp {
             });
         });
 
+        if trigger_pick_dir {
+            self.pick_download_dir(ctx);
+        }
         if trigger_save {
             self.save_settings(ctx);
         }

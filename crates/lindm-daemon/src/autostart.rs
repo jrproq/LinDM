@@ -12,7 +12,26 @@ pub const WINDOWS_RUN_VALUE: &str = "LinDM";
 pub const DEFAULT_DAEMON_EXEC: &str = "/usr/bin/lindm-daemon";
 
 #[cfg(windows)]
-pub const DEFAULT_DAEMON_EXEC: &str = "lindm-daemon.exe";
+pub const DEFAULT_DAEMON_EXEC: &str = "lindm-tray.exe";
+
+#[cfg(any(windows, test))]
+pub fn resolve_windows_autostart_exec(
+    current_exe: Option<&std::path::Path>,
+    tray_exists: bool,
+) -> String {
+    if let Some(exe) = current_exe {
+        if tray_exists {
+            let tray = exe.with_file_name("lindm-tray.exe");
+            if let Some(s) = tray.to_str() {
+                return s.to_string();
+            }
+        }
+        if let Some(s) = exe.to_str() {
+            return s.to_string();
+        }
+    }
+    "lindm-tray.exe".to_string()
+}
 
 #[cfg(all(not(unix), not(windows)))]
 pub const DEFAULT_DAEMON_EXEC: &str = "lindm-daemon";
@@ -387,7 +406,7 @@ mod windows_impl {
         fn reg_exe_sets_queries_and_removes_quoted_run_value() -> anyhow::Result<()> {
             let key = format!(r"HKCU\Software\LinDMTest_{}", std::process::id());
             let key_path = PathBuf::from(&key);
-            let exec = r"C:\Program Files\LinDM\lindm-daemon.exe";
+            let exec = r"C:\Program Files\LinDM\lindm-tray.exe";
 
             set_autostart_at(&key_path, true, exec)?;
             assert!(is_autostart_enabled_at(&key_path));
@@ -480,5 +499,20 @@ mod common_tests {
             Some(r#""/opt/a\\\\b/c\\"d/\\$e/\\`f/lindm""#.to_string())
         );
         assert!(format_unix_desktop_exec("/usr/bin/lindm\nExec=evil").is_err());
+
+        let daemon = std::path::PathBuf::from("LinDM").join("lindm-daemon.exe");
+        let tray = std::path::PathBuf::from("LinDM").join("lindm-tray.exe");
+        assert_eq!(
+            resolve_windows_autostart_exec(Some(&daemon), true),
+            tray.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_windows_autostart_exec(Some(&daemon), false),
+            daemon.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_windows_autostart_exec(None, false),
+            "lindm-tray.exe"
+        );
     }
 }

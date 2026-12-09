@@ -11,7 +11,7 @@ use lindm_ui_win::icon::{generate_rgba_icon, ICON_SIZE};
 use lindm_ui_win::instance::{
     bind_instance, focus_existing_ui, is_instance_running, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
-use lindm_ui_win::shell::is_safe_open_path;
+use lindm_ui_win::shell::{ensure_daemon_running, is_safe_open_path, retry_connect_daemon};
 use lindm_ui_win::state::{
     completion_dialog_subtitle, decide_close_action, should_tray_spawn_completion, AtomicFlagGuard,
     CloseAction, FilterTab, SettingsDraft,
@@ -261,4 +261,48 @@ fn atomic_flag_guard_resets_on_drop_and_panic() {
     });
     assert!(panicked.is_err());
     assert!(!flag.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn ensure_daemon_running_connects_and_retries_transient_failures() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let daemon = start_server(ServerConfig {
+        port: 0,
+        config_dir: dir.path().to_path_buf(),
+        autostart_path: Some(dir.path().join("autostart-test")),
+        exec_path: Some("lindm-daemon".to_string()),
+        initial_settings: None,
+    })
+    .await?;
+
+    let endpoint = lindm_client::DaemonEndpoint {
+        port: daemon.addr.port(),
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+
+    let client = ensure_daemon_running(&endpoint)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("expected ensure_daemon_running to connect"))?;
+    assert_eq!(client.health().await?.status, "ok");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_cb = Arc::clone(&attempts);
+    let ep_retry = endpoint.clone();
+    let retried = retry_connect_daemon(3, std::time::Duration::from_millis(5), move || {
+        let n = attempts_cb.fetch_add(1, Ordering::SeqCst);
+        let ep = ep_retry.clone();
+        async move {
+            if n == 0 {
+                anyhow::bail!("transient startup error")
+            }
+            lindm_client::DaemonClient::connect_or_spawn(ep).await
+        }
+    })
+    .await;
+    assert!(retried.is_some());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    daemon.shutdown().await?;
+    Ok(())
 }

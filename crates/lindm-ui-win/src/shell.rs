@@ -1,13 +1,45 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::Context;
-use lindm_client::DaemonEndpoint;
+use lindm_client::{DaemonClient, DaemonEndpoint};
 
 use crate::instance::{is_instance_running, TRAY_INSTANCE_FILE};
 
+const DAEMON_BOOT_ATTEMPTS: usize = 3;
+const DAEMON_BOOT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub async fn retry_connect_daemon<F, Fut>(
+    attempts: usize,
+    retry_delay: Duration,
+    mut connect: F,
+) -> Option<DaemonClient>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<DaemonClient>>,
+{
+    let max_attempts = attempts.max(1);
+    for attempt in 0..max_attempts {
+        if let Ok(client) = connect().await {
+            return Some(client);
+        }
+        if attempt + 1 < max_attempts {
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+    None
+}
+
+pub async fn ensure_daemon_running(endpoint: &DaemonEndpoint) -> Option<DaemonClient> {
+    retry_connect_daemon(DAEMON_BOOT_ATTEMPTS, DAEMON_BOOT_RETRY_DELAY, || {
+        DaemonClient::connect_or_spawn(endpoint.clone())
+    })
+    .await
+}
 
 pub fn ui_binary_name() -> &'static str {
     #[cfg(windows)]
