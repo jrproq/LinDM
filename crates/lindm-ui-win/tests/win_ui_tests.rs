@@ -132,12 +132,18 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
         filename: "a.zip".to_string(),
         dest_path: PathBuf::from("/tmp/a.zip"),
         category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_060,
         status: PersistedStatus::Completed,
         downloaded_bytes: 2048,
         total_bytes: Some(2048),
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
+        segment_progress: vec![],
         last_error: None,
     };
     let subtitle = completion_dialog_subtitle(&item);
@@ -393,6 +399,11 @@ fn selection_state_search_and_clean_formatters_work() {
         filename: "archive.tar.gz".to_string(),
         dest_path: PathBuf::from("/tmp/archive.tar.gz"),
         category: None,
+        referer: Some("https://cdn.example.com/downloads".to_string()),
+        resumable: true,
+        temp_path: Some(PathBuf::from("/tmp/a.part")),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_010,
         status: PersistedStatus::Downloading,
         downloaded_bytes: 1024,
         total_bytes: Some(4096),
@@ -414,6 +425,7 @@ fn selection_state_search_and_clean_formatters_work() {
                 completed: true,
             },
         ],
+        segment_progress: vec![],
         last_error: None,
     };
     let item_done = DownloadItem {
@@ -491,5 +503,50 @@ fn theme_preferences_and_ipc_startup_commands_work() -> anyhow::Result<()> {
         recorded,
         vec![InstanceCommand::OpenAddUrl, InstanceCommand::OpenSettings]
     );
+    Ok(())
+}
+
+#[test]
+fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation(
+) -> anyhow::Result<()> {
+    use lindm_ui_win::state::PropertiesDraft;
+
+    let base = Settings::default();
+    assert!(base.general.show_progress_window);
+    let mut draft = SettingsDraft::from_settings(&base);
+    assert!(draft.show_progress_window);
+    draft.show_progress_window = false;
+    let updated = draft
+        .apply_to(&base)
+        .map_err(|err| anyhow::anyhow!("unexpected validation error: {err}"))?;
+    assert!(!updated.general.show_progress_window);
+
+    let item = DownloadItem {
+        id: "dl-prop".to_string(),
+        url: "https://example.com/file.iso".to_string(),
+        filename: "file.iso".to_string(),
+        dest_path: PathBuf::from("/tmp/file.iso"),
+        category: None,
+        referer: Some("https://example.com/page".to_string()),
+        resumable: true,
+        temp_path: Some(PathBuf::from("/tmp/dl-prop.part")),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_020,
+        status: PersistedStatus::Paused,
+        downloaded_bytes: 512,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+        segment_progress: vec![],
+        last_error: None,
+    };
+    let mut prop = PropertiesDraft::from_item(&item);
+    assert!(!prop.is_url_dirty());
+    prop.url = "ftp://example.com/file.iso".to_string();
+    assert!(prop.is_url_dirty());
+    assert!(prop.validate_url().is_err());
+    prop.url = "https://mirror.example.com/file.iso".to_string();
+    assert!(prop.validate_url().is_ok());
     Ok(())
 }

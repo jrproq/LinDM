@@ -183,3 +183,28 @@ pub fn open_folder(dest_path: &Path) {
         .unwrap_or(dest_path);
     open_file(target);
 }
+
+pub fn open_http_url(raw_url: &str) {
+    let trimmed = raw_url.trim();
+    if lindm_core::validate_download_url(trimmed).is_err() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new(resolve_explorer_exe())
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}

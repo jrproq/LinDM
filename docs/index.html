@@ -138,6 +138,20 @@
       });
       mq.addEventListener("change", sync);
       sync();
+
+      var uad = navigator.userAgentData && navigator.userAgentData.platform;
+      var platform = uad || navigator.platform || "";
+      var ua = navigator.userAgent || "";
+      var osId = null;
+      if (/win/i.test(platform) || (!uad && /windows/i.test(ua))) {
+        osId = "os-windows";
+      } else if ((/linux/i.test(platform) || (!uad && /linux/i.test(ua))) && !/android/i.test(platform) && !/android/i.test(ua)) {
+        osId = "os-linux";
+      }
+      if (osId) {
+        var radio = document.getElementById(osId);
+        if (radio) radio.checked = true;
+      }
     })();
   </script>
 </body>

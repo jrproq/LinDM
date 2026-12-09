@@ -76,6 +76,7 @@ pub struct SettingsDraft {
     pub force_default_ua: bool,
     pub autostart: bool,
     pub close_to_tray: bool,
+    pub show_progress_window: bool,
     pub show_completion_dialog: bool,
     pub proxy_mode: ProxyMode,
     pub proxy_host: String,
@@ -108,6 +109,7 @@ impl SettingsDraft {
             force_default_ua: settings.general.force_default_ua,
             autostart: settings.general.autostart,
             close_to_tray: settings.general.close_to_tray,
+            show_progress_window: settings.general.show_progress_window,
             show_completion_dialog: settings.general.show_completion_dialog,
             proxy_mode: settings.proxy.mode,
             proxy_host: settings.proxy.host.clone(),
@@ -156,6 +158,7 @@ impl SettingsDraft {
         next.general.force_default_ua = self.force_default_ua;
         next.general.autostart = self.autostart;
         next.general.close_to_tray = self.close_to_tray;
+        next.general.show_progress_window = self.show_progress_window;
         next.general.show_completion_dialog = self.show_completion_dialog;
 
         let auth = if self.proxy_mode != ProxyMode::None && self.proxy_use_auth {
@@ -403,4 +406,33 @@ pub fn completion_dialog_subtitle(item: &DownloadItem) -> String {
         .map(format_bytes)
         .unwrap_or_else(|| "Unknown size".to_string());
     format!("{size} | Saved to {}", item.dest_path.display())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertiesDraft {
+    pub download_id: String,
+    pub url: String,
+    pub original_url: String,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl PropertiesDraft {
+    pub fn from_item(item: &DownloadItem) -> Self {
+        Self {
+            download_id: item.id.clone(),
+            url: item.url.clone(),
+            original_url: item.url.clone(),
+            saving: false,
+            error: None,
+        }
+    }
+
+    pub fn is_url_dirty(&self) -> bool {
+        self.url.trim() != self.original_url.trim()
+    }
+
+    pub fn validate_url(&self) -> Result<(), String> {
+        lindm_core::validate_download_url(self.url.trim()).map_err(|err| err.to_string())
+    }
 }

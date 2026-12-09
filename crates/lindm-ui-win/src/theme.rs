@@ -176,7 +176,7 @@ pub mod egui_theme {
         visuals.hyperlink_color = palette.accent_link.to_color32();
         visuals.error_fg_color = palette.error.to_color32();
         visuals.warn_fg_color = palette.accent_link.to_color32();
-        visuals.window_stroke = Stroke::new(1.0, border_subtle);
+        visuals.window_stroke = Stroke::new(1.0_f32, border_subtle);
         visuals.window_corner_radius = radius_lg;
         visuals.menu_corner_radius = radius_sm;
         visuals.window_shadow = Shadow {
@@ -199,38 +199,38 @@ pub mod egui_theme {
         };
 
         visuals.selection.bg_fill = palette.row_selected.to_color32();
-        visuals.selection.stroke = Stroke::new(1.5, accent);
+        visuals.selection.stroke = Stroke::new(1.5_f32, accent);
 
         visuals.widgets.noninteractive.bg_fill = palette.chrome.to_color32();
         visuals.widgets.noninteractive.weak_bg_fill = palette.chrome.to_color32();
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border_subtle);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border_subtle);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.noninteractive.corner_radius = radius_sm;
 
         visuals.widgets.inactive.bg_fill = palette.surface.to_color32();
         visuals.widgets.inactive.weak_bg_fill = palette.surface.to_color32();
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.inactive.corner_radius = radius_sm;
 
         visuals.widgets.hovered.bg_fill = palette.surface_hover.to_color32();
         visuals.widgets.hovered.weak_bg_fill = palette.surface_hover.to_color32();
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.hovered.corner_radius = radius_sm;
         visuals.widgets.hovered.expansion = 0.0;
 
         visuals.widgets.active.bg_fill = palette.surface_active.to_color32();
         visuals.widgets.active.weak_bg_fill = palette.surface_active.to_color32();
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5, accent);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, text);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.active.corner_radius = radius_sm;
         visuals.widgets.active.expansion = 0.0;
 
         visuals.widgets.open.bg_fill = palette.surface_hover.to_color32();
         visuals.widgets.open.weak_bg_fill = palette.surface_hover.to_color32();
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0, accent);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0, text);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, accent);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.open.corner_radius = radius_sm;
 
         ctx.set_visuals(visuals);
@@ -252,21 +252,21 @@ pub mod egui_theme {
         egui::Frame::NONE
             .fill(palette.chrome.to_color32())
             .inner_margin(Margin::symmetric(12, 8))
-            .stroke(Stroke::new(1.0, palette.border_subtle.to_color32()))
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
     }
 
     pub fn status_bar_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
             .fill(palette.chrome.to_color32())
             .inner_margin(Margin::symmetric(12, 6))
-            .stroke(Stroke::new(1.0, palette.border_subtle.to_color32()))
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
     }
 
     pub fn banner_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
             .fill(palette.warning_bg.to_color32())
             .inner_margin(Margin::symmetric(12, 8))
-            .stroke(Stroke::new(1.0, palette.warning_border.to_color32()))
+            .stroke(Stroke::new(1.0_f32, palette.warning_border.to_color32()))
     }
 
     pub fn primary_button(label: &str, palette: &ThemePalette) -> egui::Button<'static> {
@@ -276,7 +276,7 @@ pub mod egui_theme {
                 .strong(),
         )
         .fill(palette.accent.to_color32())
-        .stroke(Stroke::new(1.0, palette.accent.to_color32()))
+        .stroke(Stroke::new(1.0_f32, palette.accent.to_color32()))
         .corner_radius(CornerRadius::same(6))
         .min_size(egui::vec2(0.0, 30.0))
     }
@@ -295,7 +295,7 @@ pub mod egui_theme {
                 egui::RichText::new(label.to_string()).color(palette.text.to_color32()),
             )
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, Color32::TRANSPARENT))
+            .stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT))
             .corner_radius(CornerRadius::same(6))
             .min_size(egui::vec2(0.0, 28.0))
         }
