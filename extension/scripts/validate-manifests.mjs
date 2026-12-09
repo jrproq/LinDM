@@ -4,8 +4,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REQUIRED_PERMISSIONS = ["downloads", "cookies", "storage", "webRequest", "activeTab", "contextMenus", "alarms", "nativeMessaging"];
+const REQUIRED_PERMISSIONS = ["downloads", "cookies", "storage", "webRequest", "contextMenus", "alarms"];
 const REQUIRED_HOST_PERMISSIONS = ["http://*/*", "https://*/*"];
+const REQUIRED_ICON_SIZES = ["16", "32", "48", "128"];
 const EXPECTED_GECKO_ID = "lindm@local.dev";
 
 async function assertNonEmptyFile(filePath, label) {
@@ -26,10 +27,24 @@ async function validateCommonManifest(target, distDir, manifest) {
   for (const perm of REQUIRED_PERMISSIONS) {
     assert.ok(manifest.permissions.includes(perm), `${ctx} missing permission "${perm}"`);
   }
+  assert.ok(!manifest.permissions.includes("activeTab"), `${ctx} must not declare redundant permission "activeTab"`);
 
   assert.ok(Array.isArray(manifest.host_permissions), `${ctx} host_permissions must be an array`);
   for (const host of REQUIRED_HOST_PERMISSIONS) {
     assert.ok(manifest.host_permissions.includes(host), `${ctx} missing host_permission "${host}"`);
+  }
+
+  for (const [label, iconMap] of [
+    ["icons", manifest.icons],
+    ["action.default_icon", manifest.action?.default_icon],
+  ]) {
+    assert.ok(iconMap && typeof iconMap === "object", `${ctx} ${label} must be an object`);
+    for (const size of REQUIRED_ICON_SIZES) {
+      const iconPath = iconMap[size];
+      assert.equal(typeof iconPath, "string", `${ctx} ${label}.${size} must be a string`);
+      assert.ok(iconPath.endsWith(".png"), `${ctx} ${label}.${size} must reference a PNG`);
+      await assertNonEmptyFile(path.join(distDir, iconPath), `${ctx} ${label}.${size}`);
+    }
   }
 
   assert.equal(typeof manifest.action?.default_popup, "string", `${ctx} action.default_popup required`);
@@ -50,6 +65,10 @@ async function validateChrome() {
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
 
   await validateCommonManifest("chrome", distDir, manifest);
+  assert.ok(
+    !manifest.permissions.includes("nativeMessaging"),
+    '[chrome] must not declare "nativeMessaging" permission'
+  );
   assert.equal(
     typeof manifest.background?.service_worker,
     "string",
@@ -74,6 +93,10 @@ async function validateFirefox() {
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
 
   await validateCommonManifest("firefox", distDir, manifest);
+  assert.ok(
+    manifest.permissions.includes("nativeMessaging"),
+    '[firefox] missing permission "nativeMessaging"'
+  );
   assert.ok(
     Array.isArray(manifest.background?.scripts) && manifest.background.scripts.length > 0,
     "[firefox] background.scripts must be a non-empty array"

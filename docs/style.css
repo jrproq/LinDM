@@ -489,6 +489,73 @@ h1 {
   color: var(--muted);
 }
 
+.policy-page {
+  padding-block: 2.5rem 3.5rem;
+}
+
+.policy-inner {
+  max-width: 44rem;
+}
+
+.policy-inner h1 {
+  max-width: none;
+  font-size: clamp(1.875rem, 4.5vw, 2.5rem);
+  margin-bottom: 0.5rem;
+}
+
+.policy-meta {
+  margin: 0 0 1.5rem;
+  font-size: 0.9375rem;
+  color: var(--muted);
+}
+
+.policy-section {
+  padding-top: 1.5rem;
+  margin-top: 1.5rem;
+  border-top: 1px solid var(--hairline);
+}
+
+.policy-section h2 {
+  margin: 0 0 0.625rem;
+  font-size: 1.1875rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.policy-inner > p,
+.policy-section p {
+  margin: 0 0 0.875rem;
+}
+
+.policy-section p:last-child,
+.policy-list:last-child {
+  margin-bottom: 0;
+}
+
+.policy-list {
+  margin: 0 0 0.875rem;
+  padding-left: 1.25rem;
+}
+
+.policy-list li {
+  margin-bottom: 0.5rem;
+}
+
+.policy-list li:last-child {
+  margin-bottom: 0;
+}
+
+.policy-inner code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.875em;
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  overflow-wrap: anywhere;
+}
+
 .site-footer {
   border-top: 1px solid var(--hairline);
   padding-block: 1rem;

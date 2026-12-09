@@ -282,6 +282,7 @@ export async function initPopup(): Promise<void> {
   const refreshBtn = document.getElementById("refresh-btn") as HTMLButtonElement | null;
   const optionsBtn = document.getElementById("open-options-btn") as HTMLButtonElement | null;
   const errorBannerEl = document.getElementById("error-banner");
+  const offlinePanelEl = document.getElementById("offline-panel");
 
   const downloadsPanelEl = document.getElementById("downloads-panel");
   const downloadsCountEl = document.getElementById("downloads-count");
@@ -308,6 +309,7 @@ export async function initPopup(): Promise<void> {
     !refreshBtn ||
     !optionsBtn ||
     !errorBannerEl ||
+    !offlinePanelEl ||
     !downloadsPanelEl ||
     !downloadsCountEl ||
     !downloadsEmptyEl ||
@@ -410,6 +412,7 @@ export async function initPopup(): Promise<void> {
     toggleEl.disabled = false;
     handoffCountEl.textContent = String(snapshot.session.activeHandoffs.length);
     filterSummaryEl.textContent = `${snapshot.settings.extensions.length} extensions`;
+    offlinePanelEl.classList.toggle("hidden", reachable);
 
     if (reachable && !connected) {
       pairPanelEl.classList.remove("hidden");
@@ -496,6 +499,7 @@ export async function initPopup(): Promise<void> {
     } catch (err) {
       statusEl.dataset["state"] = "offline";
       statusEl.textContent = "Daemon Offline";
+      offlinePanelEl.classList.remove("hidden");
       mediaLoadingEl.classList.add("hidden");
       mediaErrorEl.textContent =
         err instanceof Error ? err.message : "Could not load extension state.";

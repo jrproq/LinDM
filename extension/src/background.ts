@@ -15,6 +15,7 @@ import {
   HEALTH_TIMEOUT_MS,
   HttpHeader,
   isLoopbackDaemonUrl,
+  isRestrictedMediaUrl,
   isSupportedDownloadUrl,
   matchesExtensionWhitelist,
   pingDaemonHealth,
@@ -365,7 +366,7 @@ export async function handleContextMenuClick(
     return null;
   }
   const targetUrl = info.linkUrl ?? info.srcUrl;
-  if (!targetUrl || !isSupportedDownloadUrl(targetUrl)) {
+  if (!targetUrl || !isSupportedDownloadUrl(targetUrl) || isRestrictedMediaUrl(targetUrl)) {
     return null;
   }
 
@@ -614,7 +615,7 @@ export async function handleHeadersReceived(
   deps: BackgroundDependencies,
   details: HeadersReceivedDetails
 ): Promise<DetectedMediaItem[] | null> {
-  if (details.tabId < 0) {
+  if (details.tabId < 0 || isRestrictedMediaUrl(details.url)) {
     return null;
   }
 
@@ -691,7 +692,7 @@ export async function handleExtensionMessage(
       return { ok: true, item: res.item };
     }
     case "download_media": {
-      if (!isSupportedDownloadUrl(message.url)) {
+      if (!isSupportedDownloadUrl(message.url) || isRestrictedMediaUrl(message.url)) {
         return { ok: false, error: "Unsupported media URL." };
       }
       const settings = await loadSettings(deps.storage);

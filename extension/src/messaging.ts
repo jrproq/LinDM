@@ -120,6 +120,24 @@ export function daemonBaseUrl(port: number): string {
   return `http://127.0.0.1:${port}`;
 }
 
+const RESTRICTED_MEDIA_DOMAINS = [
+  "youtube.com",
+  "youtu.be",
+  "googlevideo.com",
+  "youtube-nocookie.com",
+] as const;
+
+export function isRestrictedMediaUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, "");
+    return RESTRICTED_MEDIA_DOMAINS.some(
+      (domain) => host === domain || host.endsWith(`.${domain}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isSupportedDownloadUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);

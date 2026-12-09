@@ -351,6 +351,18 @@ textarea:disabled {
   gap: 8px;
 }
 
+.offline-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.offline-note {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--text);
+}
+
 .pair-pending {
   text-align: center;
   padding: 6px 4px 2px;

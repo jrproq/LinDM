@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy | LinDM</title>
+  <meta name="description" content="Privacy Policy for the LinDM Companion browser extension. All download data stays on your local machine.">
+  <link rel="icon" type="image/svg+xml" href="assets/lindm_light.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
+  <script>
+    try { var t = localStorage.getItem("lindm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <span>LinDM</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="index.html#download">Download</a>
+        <a href="https://github.com/jrproq/LinDM">GitHub</a>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="policy-page">
+    <article class="container policy-inner">
+      <h1>Privacy Policy</h1>
+      <p class="policy-meta">Effective and last updated: December 9, 2026</p>
+      <p>
+        LinDM Companion is a browser extension for the LinDM desktop download manager.
+        It hands off browser downloads, right-click links, and detected media streams to the
+        LinDM app running on your own computer.
+      </p>
+
+      <section class="policy-section" aria-labelledby="data-accessed">
+        <h2 id="data-accessed">Data the extension accesses</h2>
+        <p>When you use LinDM Companion, the extension accesses only the data needed to hand off downloads:</p>
+        <ul class="policy-list">
+          <li>Download URLs and filenames for downloads intercepted by your rules or sent from the popup or right-click menu.</li>
+          <li>Session cookies scoped strictly to the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
+          <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for the handed-off download.</li>
+          <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on your active tabs.</li>
+          <li>Your local extension settings and pairing bearer token.</li>
+        </ul>
+      </section>
+
+      <section class="policy-section" aria-labelledby="local-transmission">
+        <h2 id="local-transmission">Local-only transmission</h2>
+        <p>
+          LinDM Companion sends download handoff data strictly to your locally running LinDM daemon
+          at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>) on your own machine.
+          On Firefox, if you installed the optional local native messaging host (<code>com.lindm.host</code>),
+          the extension also talks to that local process on your machine to read the pairing token.
+        </p>
+        <p>
+          The extension never transmits data to the developer or any third-party server.
+          It contains no analytics, telemetry, crash reporting, or advertising code.
+        </p>
+      </section>
+
+      <section class="policy-section" aria-labelledby="storage-retention">
+        <h2 id="storage-retention">Storage and retention</h2>
+        <ul class="policy-list">
+          <li>
+            <code>storage.local</code> stores your settings (download interception toggle, local daemon port,
+            local pairing token, file extension filter, and minimum size threshold) until you clear extension
+            data or uninstall the extension.
+          </li>
+          <li>
+            <code>storage.session</code> holds per-tab detected media links, recent handoff summaries,
+            temporary pairing state, and daemon reachability status. Your browser clears this data on tab
+            navigation, tab close, or browser exit.
+          </li>
+          <li>
+            The extension forwards session cookies in memory only during download handoff and never writes
+            them to browser storage or disk.
+          </li>
+        </ul>
+      </section>
+
+      <section class="policy-section" aria-labelledby="limited-use">
+        <h2 id="limited-use">Chrome Web Store Limited Use</h2>
+        <p>
+          LinDM Companion adheres to the Chrome Web Store User Data Policy, including the Limited Use
+          requirements. The extension uses data strictly to hand off downloads to your local LinDM desktop
+          application. We do not sell user data, transfer it to third parties, or use it for advertising,
+          profiling, or any unrelated purpose.
+        </p>
+      </section>
+
+      <section class="policy-section" aria-labelledby="contact">
+        <h2 id="contact">Contact</h2>
+        <p>
+          You can submit privacy questions or reports on the LinDM issue tracker at
+          <a href="https://github.com/jrproq/LinDM/issues">github.com/jrproq/LinDM/issues</a>.
+        </p>
+      </section>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <ul class="footer-links">
+        <li><a href="index.html">Home</a></li>
+        <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
+        <li><a href="https://github.com/jrproq/LinDM/blob/main/LICENSE">MIT License</a></li>
+        <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var btn = document.getElementById("theme-toggle"), root = document.documentElement;
+      var mq = window.matchMedia("(prefers-color-scheme: dark)");
+      var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
+      var sync = function () {
+        btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
+      };
+      btn.addEventListener("click", function () {
+        var next = isDark() ? "light" : "dark";
+        root.dataset.theme = next;
+        try { localStorage.setItem("lindm-theme", next); } catch (e) {}
+        sync();
+      });
+      mq.addEventListener("change", sync);
+      sync();
+    })();
+  </script>
+</body>
+</html>

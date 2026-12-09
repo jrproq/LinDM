@@ -10,6 +10,12 @@ const targets = targetArg === "all" ? ["chrome", "firefox"] : [targetArg];
 const VALID_TARGETS = new Set(["chrome", "firefox"]);
 const ENTRY_POINTS = ["src/background.ts", "src/popup.ts", "src/options.ts"];
 const STATIC_FILES = ["popup.html", "options.html", "styles.css"];
+const ICON_FILES = [
+  "icons/icon-16.png",
+  "icons/icon-32.png",
+  "icons/icon-48.png",
+  "icons/icon-128.png",
+];
 
 for (const target of targets) {
   if (!VALID_TARGETS.has(target)) {
@@ -27,7 +33,7 @@ async function buildTarget(target) {
     entryPoints: ENTRY_POINTS.map((entry) => path.join(rootDir, entry)),
     outdir: outDir,
     bundle: true,
-    minify: true,
+    minify: false,
     format: "iife",
     platform: "browser",
     target: target === "firefox" ? ["firefox140"] : ["chrome116"],
@@ -40,6 +46,10 @@ async function buildTarget(target) {
 
   await cp(path.join(rootDir, `manifest.${target}.json`), path.join(outDir, "manifest.json"));
   for (const file of STATIC_FILES) {
+    await cp(path.join(rootDir, file), path.join(outDir, file));
+  }
+  await mkdir(path.join(outDir, "icons"), { recursive: true });
+  for (const file of ICON_FILES) {
     await cp(path.join(rootDir, file), path.join(outDir, file));
   }
 }

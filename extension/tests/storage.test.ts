@@ -22,7 +22,7 @@ import {
   resumePendingPairingIfPresent,
 } from "../src/background.js";
 import type { FetchLike } from "../src/messaging.js";
-import { NATIVE_HOST_NAME, requestNativeToken } from "../src/messaging.js";
+import { isRestrictedMediaUrl, NATIVE_HOST_NAME, requestNativeToken } from "../src/messaging.js";
 import {
   addTabMedia,
   clearTabMedia,
@@ -680,6 +680,84 @@ describe("Passive media sniffer and popup actions", () => {
     });
     const session = await handlePingDaemon(rt.deps);
     assert.equal(session.daemonReachable, false);
+  });
+
+  test("excludes restricted YouTube and googlevideo URLs from sniffing, context menu, and media handoff", async () => {
+    const blockedUrls = [
+      "https://www.youtube.com/watch?v=abc",
+      "https://youtube.com/watch?v=abc",
+      "https://rr1---sn.googlevideo.com/videoplayback",
+      "https://googlevideo.com/videoplayback",
+      "https://youtu.be/xyz",
+      "https://www.youtube-nocookie.com/embed/1",
+      "https://YOUTUBE.COM./watch?v=abc",
+    ];
+    for (const url of blockedUrls) {
+      assert.equal(isRestrictedMediaUrl(url), true, `expected restricted: ${url}`);
+    }
+
+    const allowedUrls = [
+      "https://notyoutube.com/file.mp4",
+      "https://example.com/youtube.com/file.mp4",
+      "https://cdn.example.net/clip.mp4",
+      "not-a-valid-url",
+    ];
+    for (const url of allowedUrls) {
+      assert.equal(isRestrictedMediaUrl(url), false, `expected allowed: ${url}`);
+    }
+
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: new InMemoryStorageArea(),
+    };
+    const rt = createMockRuntime(storage, async (url, init) => {
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.4.0" });
+      }
+      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+        return jsonResponse({ id: "dl-ok", url: "https://notyoutube.com/file.mp4", filename: "file.mp4", status: "downloading" }, 201);
+      }
+      return jsonResponse({ error: "unexpected" }, 500);
+    });
+    await handleInstalled(rt.deps);
+    await saveSettings(storage, {
+      enabled: true,
+      daemonPort: DEFAULT_DAEMON_PORT,
+      authToken: "paired-token",
+      extensions: ["mp4"],
+      minSizeBytes: 0,
+    });
+
+    const sniffed = await handleHeadersReceived(rt.deps, {
+      tabId: 7,
+      url: "https://rr1---sn.googlevideo.com/videoplayback?mime=video/mp4",
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    });
+    assert.equal(sniffed, null);
+    assert.deepEqual(rt.badges, []);
+    assert.deepEqual(await loadTabMedia(storage, 7), []);
+
+    const ctxRes = await handleContextMenuClick(rt.deps, {
+      menuItemId: CONTEXT_MENU_ID,
+      linkUrl: "https://www.youtube.com/watch?v=abc",
+      pageUrl: "https://www.youtube.com/",
+    });
+    assert.equal(ctxRes, null);
+
+    const mediaRes = await handleExtensionMessage(rt.deps, {
+      kind: "download_media",
+      url: "https://www.youtube-nocookie.com/embed/1",
+    });
+    assert.deepEqual(mediaRes, { ok: false, error: "Unsupported media URL." });
+    assert.equal(rt.requests.length, 0);
+    assert.equal(rt.cookieQueries.length, 0);
+
+    const allowedSniff = await handleHeadersReceived(rt.deps, {
+      tabId: 7,
+      url: "https://notyoutube.com/file.mp4",
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    });
+    assert.equal(allowedSniff?.length, 1);
   });
 });
 
