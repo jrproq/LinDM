@@ -1,4 +1,11 @@
-# LinDM
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lindm_dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/lindm_light.svg" />
+    <img alt="LinDM logo" src="docs/assets/lindm_light.svg" width="128" height="128" />
+  </picture>
+  <h1>LinDM</h1>
+</div>
 
 LinDM is an open-source download manager for Linux and Windows. It pairs a Rust background service with a native desktop window and a Manifest V3 browser extension for Chrome and Firefox. Because it uses `rustls` with no Electron or Node.js runtime, it stays small and installs cleanly across Linux distributions and Windows 10/11.
 
