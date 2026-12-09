@@ -26,7 +26,7 @@ function formatThresholdPreview(kb: number): string {
 function settingsOrThrow(res: unknown): PersistedSettings {
   const failed = res as { ok?: unknown; error?: unknown } | undefined;
   if (!res || failed?.ok === false) {
-    throw new Error(typeof failed?.error === "string" ? failed.error : "Extension background did not respond.");
+    throw new Error(typeof failed?.error === "string" ? failed.error : "Extension did not respond.");
   }
   return res as PersistedSettings;
 }
@@ -34,7 +34,7 @@ function settingsOrThrow(res: unknown): PersistedSettings {
 async function fetchStoredSettings(): Promise<PersistedSettings> {
   const api = getExtensionApi();
   if (!api?.runtime?.sendMessage) {
-    throw new Error("Extension runtime is unavailable.");
+    throw new Error("Extension is unavailable.");
   }
   return settingsOrThrow(await api.runtime.sendMessage({ kind: "get_settings" }));
 }
@@ -42,7 +42,7 @@ async function fetchStoredSettings(): Promise<PersistedSettings> {
 async function persistSettings(settings: PersistedSettings): Promise<PersistedSettings> {
   const api = getExtensionApi();
   if (!api?.runtime?.sendMessage) {
-    throw new Error("Extension runtime is unavailable.");
+    throw new Error("Extension is unavailable.");
   }
   return settingsOrThrow(
     await api.runtime.sendMessage({
@@ -142,7 +142,7 @@ export async function initOptions(): Promise<void> {
 
   resetExtBtn.addEventListener("click", () => {
     extensionsInput.value = DEFAULT_EXTENSIONS.join(", ");
-    saveStatus.textContent = "Default extensions restored. Click Save settings to apply.";
+    saveStatus.textContent = "Default file types restored. Click Save settings to apply.";
     saveStatus.dataset["tone"] = "ok";
   });
 
@@ -157,15 +157,15 @@ export async function initOptions(): Promise<void> {
     testBtn.disabled = true;
     testStatus.classList.remove("hidden");
     testStatus.dataset["tone"] = "";
-    testStatus.textContent = `Pinging 127.0.0.1:${portNum}/health...`;
+    testStatus.textContent = `Checking 127.0.0.1:${portNum}...`;
 
     const health = await pingDaemonHealth((input, init) => fetch(input, init), portNum, 500);
     if (health.ok) {
       testStatus.dataset["tone"] = "ok";
-      testStatus.textContent = `Connected to lindm-daemon${health.version ? ` v${health.version}` : ""}.`;
+      testStatus.textContent = `Connected to LinDM${health.version ? ` v${health.version}` : ""}.`;
     } else {
       testStatus.dataset["tone"] = "error";
-      testStatus.textContent = `No response from 127.0.0.1:${portNum}/health.`;
+      testStatus.textContent = `Could not reach LinDM on port ${portNum}.`;
     }
     testBtn.disabled = false;
   });
@@ -187,7 +187,7 @@ export async function initOptions(): Promise<void> {
     }
 
     if (!Number.isFinite(kbNum) || kbNum < 0) {
-      minSizeError.textContent = "Enter 0 or a positive size threshold in KB.";
+      minSizeError.textContent = "Enter 0 or a positive size in KB.";
       minSizeError.classList.remove("hidden");
       valid = false;
     }
@@ -216,7 +216,7 @@ export async function initOptions(): Promise<void> {
       minSizeInput.value = String(Math.floor(saved.minSizeBytes / 1024));
       updatePreviews();
       saveStatus.dataset["tone"] = "ok";
-      saveStatus.textContent = `Saved (${saved.extensions.length} extensions active).`;
+      saveStatus.textContent = `Saved (${saved.extensions.length} file types active).`;
     } catch (err) {
       saveStatus.dataset["tone"] = "error";
       saveStatus.textContent =

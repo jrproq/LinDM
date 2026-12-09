@@ -350,8 +350,8 @@ async function submitToDaemon(
     const session = await loadSessionState(deps.storage);
     const errorMessage =
       result.status === 401
-        ? "Daemon rejected token (HTTP 401). Click Connect to LinDM in the popup."
-        : `Daemon handoff failed: ${result.error}`;
+        ? "LinDM rejected the connection token. Click Connect to LinDM in the popup."
+        : `Could not send download: ${result.error}`;
     await saveSessionState(deps.storage, { ...session, lastError: errorMessage });
   }
 
@@ -375,17 +375,17 @@ export async function handleContextMenuClick(
     const session = await loadSessionState(deps.storage);
     await saveSessionState(deps.storage, {
       ...session,
-      lastError: "Not paired with LinDM. Click Connect to LinDM in the popup.",
+      lastError: "Not connected to LinDM. Click Connect to LinDM in the popup.",
     });
-    return { ok: false, status: 401, error: "Not paired with LinDM." };
+    return { ok: false, status: 401, error: "Not connected to LinDM." };
   }
   const session = await handlePingDaemon(deps);
   if (!session.daemonReachable) {
     await saveSessionState(deps.storage, {
       ...session,
-      lastError: `LinDM daemon offline on 127.0.0.1:${settings.daemonPort}.`,
+      lastError: `LinDM is not running on port ${settings.daemonPort}.`,
     });
-    return { ok: false, status: 0, error: "Daemon offline" };
+    return { ok: false, status: 0, error: "LinDM is not running." };
   }
 
   const referer = info.pageUrl ?? info.frameUrl;
@@ -411,7 +411,7 @@ export async function handleStartPairing(deps: BackgroundDependencies): Promise<
   const settings = await loadSettings(deps.storage);
   const session = await handlePingDaemon(deps);
   if (!session.daemonReachable) {
-    return { ok: false, error: `LinDM daemon offline on 127.0.0.1:${settings.daemonPort}.` };
+    return { ok: false, error: `LinDM is not running on port ${settings.daemonPort}.` };
   }
 
   const res = await requestDaemonPairing(deps.fetchFn, settings.daemonPort, defaultClientName());
@@ -700,7 +700,7 @@ export async function handleExtensionMessage(
       if (!session.daemonReachable) {
         return {
           ok: false,
-          error: `LinDM daemon offline on 127.0.0.1:${settings.daemonPort}.`,
+          error: `LinDM is not running on port ${settings.daemonPort}.`,
         };
       }
       const resolvedTabId =
@@ -722,7 +722,7 @@ export async function handleExtensionMessage(
           ok: false,
           error:
             result.status === 401
-              ? "Unauthorized: click Connect to LinDM in the popup."
+              ? "Not connected: click Connect to LinDM in the popup."
               : result.error,
         };
       }

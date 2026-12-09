@@ -29,16 +29,16 @@
         </div>
       </section>
 
-      <section class="panel" aria-label="Daemon status and interception">
+      <section class="panel" aria-label="Connection status and download catching">
         <div class="status-row">
           <span id="daemon-status" class="status-indicator" data-state="checking" role="status" aria-live="polite">
-            Checking daemon...
+            Checking connection...
           </span>
           <span id="daemon-endpoint" class="endpoint-text mono">127.0.0.1:47291</span>
         </div>
 
         <label class="toggle-row" for="toggle-enabled">
-          <span>Intercept browser downloads</span>
+          <span>Catch browser downloads</span>
           <input id="toggle-enabled" class="toggle-input" type="checkbox" role="switch" />
         </label>
       </section>
@@ -75,10 +75,10 @@
         </div>
 
         <p id="media-loading" class="state-note" role="status">
-          Loading daemon status and tab media...
+          Checking connection and page media...
         </p>
         <p id="media-empty" class="state-note hidden">
-          No video, audio, or HLS (.m3u8) streams detected on this tab yet.
+          No video or audio streams found on this page yet.
         </p>
         <p id="media-error" class="alert-banner hidden" role="alert"></p>
         <ul id="media-list" class="media-list hidden"></ul>
@@ -86,8 +86,8 @@
     </main>
 
     <footer class="popup-footer">
-      <span>Handoffs: <strong id="handoff-count" class="mono">0</strong></span>
-      <span id="filter-summary" class="mono">0 extensions</span>
+      <span>Sent: <strong id="handoff-count" class="mono">0</strong></span>
+      <span id="filter-summary" class="mono">0 file types</span>
     </footer>
 
     <script src="popup.js" defer></script>

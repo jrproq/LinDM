@@ -266,7 +266,7 @@ fn build_general_tab(
     let default_ua = Entry::new();
     default_ua.set_hexpand(true);
 
-    let force_default_ua = CheckButton::with_label("Force default User-Agent on all downloads");
+    let force_default_ua = CheckButton::with_label("Always use default User-Agent");
 
     let download_dir = Entry::new();
     download_dir.set_hexpand(true);
@@ -279,16 +279,16 @@ fn build_general_tab(
     temp_dir.set_hexpand(true);
     let temp_dir_row = make_dir_picker_row(parent, &temp_dir, "Select Temporary Folder");
 
-    let preserve_server_mtime = CheckButton::with_label("Preserve server Last-Modified timestamp");
+    let preserve_server_mtime = CheckButton::with_label("Keep original file date from server");
     let show_progress_window =
         CheckButton::with_label("Show compact progress window when download starts");
     let show_completion_dialog = CheckButton::with_label("Show completion dialog when finished");
-    let autostart = CheckButton::with_label("Start lindm-daemon automatically on login");
+    let autostart = CheckButton::with_label("Start LinDM automatically on login");
 
     let token_row = GtkBox::new(Orientation::Horizontal, 8);
     let copy_token_btn = Button::with_label("Copy Extension Token");
     copy_token_btn.set_tooltip_text(Some(
-        "Manual fallback: copy scoped extension Bearer token for browser extension Options",
+        "Copy connection token to paste into browser extension Settings",
     ));
     let copy_feedback = Label::new(None);
     copy_feedback.add_css_class("dim-label");
@@ -317,7 +317,7 @@ fn build_general_tab(
         "Max concurrent downloads:",
         &max_concurrent_downloads,
     );
-    attach_row(&grid, 2, "Connection spawn:", &spawn_mode);
+    attach_row(&grid, 2, "Start connections:", &spawn_mode);
     attach_row(&grid, 3, "Speed limit (KB/s):", &bandwidth_limit);
     attach_row(&grid, 4, "Default User-Agent:", &default_ua);
     grid.attach(&force_default_ua, 1, 5, 1, 1);
@@ -497,7 +497,7 @@ impl PasswordsTab {
 
         let entries = self.store.borrow().entries.clone();
         if entries.is_empty() {
-            let empty = Label::new(Some("No saved domain credentials."));
+            let empty = Label::new(Some("No saved site logins."));
             empty.add_css_class("dim-label");
             empty.set_margin_top(16);
             empty.set_margin_bottom(16);
@@ -551,9 +551,7 @@ fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
     container.set_margin_start(12);
     container.set_margin_end(12);
 
-    let hint = Label::new(Some(
-        "HTTP Basic Auth credentials matched automatically by domain:",
-    ));
+    let hint = Label::new(Some("Saved site logins (matched automatically by domain):"));
     hint.set_halign(Align::Start);
     hint.add_css_class("dim-label");
     container.append(&hint);

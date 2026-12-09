@@ -446,7 +446,7 @@ impl UiController {
         list_box.set_activate_on_single_click(false);
 
         let empty_label = Label::new(Some(
-            "No downloads yet. Click \"Add URL\" to start a multi-connection download.",
+            "No downloads yet. Click \"Add URL\" to start a download.",
         ));
         empty_label.add_css_class("dim-label");
         empty_label.set_margin_top(28);
@@ -482,7 +482,7 @@ impl UiController {
         drawer_head.append(&drawer_close);
         drawer_box.append(&drawer_head);
 
-        let drawer_subtitle = Label::new(Some("Select a download to inspect live byte ranges."));
+        let drawer_subtitle = Label::new(Some("Select a download to see active connections."));
         drawer_subtitle.set_halign(Align::Start);
         drawer_subtitle.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         drawer_subtitle.add_css_class("dim-label");
@@ -502,7 +502,7 @@ impl UiController {
 
         let status_bar = GtkBox::new(Orientation::Horizontal, 8);
         status_bar.add_css_class("lindm-status-bar");
-        let status_label = Label::new(Some("Connecting to lindm-daemon…"));
+        let status_label = Label::new(Some("Connecting to LinDM…"));
         status_label.set_halign(Align::Start);
         status_label.set_hexpand(true);
         status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -978,7 +978,7 @@ impl UiController {
             let initial_client = match connect_res {
                 Ok(Ok(client)) => {
                     *ctrl_init.client.borrow_mut() = Some(client.clone());
-                    ctrl_init.status_label.set_text("Connected to lindm-daemon");
+                    ctrl_init.status_label.set_text("Connected");
                     ctrl_init.connection_label.set_text(&format!(
                         "Connected • 127.0.0.1:{}",
                         ctrl_init.endpoint.port
@@ -989,7 +989,7 @@ impl UiController {
                     ctrl_init.connection_label.set_text("Reconnecting…");
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Daemon connection failed: {err}; retrying…"));
+                        .set_text(&format!("Could not connect to LinDM: {err}; retrying…"));
                     None
                 }
                 Err(err) => {
@@ -1048,7 +1048,7 @@ impl UiController {
             DaemonEvent::Connected => {
                 self.connection_label
                     .set_text(&format!("Connected • 127.0.0.1:{}", self.endpoint.port));
-                self.status_label.set_text("Connected to lindm-daemon");
+                self.status_label.set_text("Connected");
             }
             DaemonEvent::ClientUpdated(client) => {
                 *self.client.borrow_mut() = Some(client);
@@ -1056,7 +1056,7 @@ impl UiController {
             DaemonEvent::Disconnected(reason) => {
                 self.connection_label.set_text("Reconnecting…");
                 self.status_label
-                    .set_text(&format!("Daemon disconnected ({reason}); retrying…"));
+                    .set_text(&format!("Disconnected from LinDM ({reason}); retrying…"));
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let (was_initialized, prev_ids): (bool, HashSet<String>) = {
@@ -1153,12 +1153,12 @@ impl UiController {
         self.pair_revealer.set_reveal_child(true);
         self.status_label.set_text(&if req.origin.is_empty() {
             format!(
-                "Pairing requested by {} (code {})",
+                "Connection requested by {} (code {})",
                 req.client_name, req.code
             )
         } else {
             format!(
-                "Pairing requested by {} ({}, code {})",
+                "Connection requested by {} ({}, code {})",
                 req.client_name, req.origin, req.code
             )
         });
@@ -1193,7 +1193,7 @@ impl UiController {
                     ctrl_exp.present_pairing_banner(next_req, remaining);
                 } else {
                     ctrl_exp.pair_revealer.set_reveal_child(false);
-                    ctrl_exp.status_label.set_text("Pairing request expired");
+                    ctrl_exp.status_label.set_text("Connection request expired");
                 }
             }
         });
@@ -1253,17 +1253,17 @@ impl UiController {
             match res {
                 Ok(Ok(())) => {
                     ctrl.status_label.set_text(if approve {
-                        "Browser extension paired"
+                        "Browser extension connected"
                     } else {
-                        "Pairing request denied"
+                        "Connection request denied"
                     });
                 }
                 Ok(Err(err)) => ctrl
                     .status_label
-                    .set_text(&format!("Pairing update failed: {err}")),
+                    .set_text(&format!("Connection update failed: {err}")),
                 Err(err) => ctrl
                     .status_label
-                    .set_text(&format!("Pairing task failed: {err}")),
+                    .set_text(&format!("Connection update failed: {err}")),
             }
             ctrl.advance_pairing_queue();
         });
@@ -1392,7 +1392,7 @@ impl UiController {
             drop(model);
             self.drawer_title.set_text("Connection Segments");
             self.drawer_subtitle
-                .set_text("Select a download to inspect live byte ranges.");
+                .set_text("Select a download to see active connections.");
             self.clear_segment_rows();
             return;
         };
@@ -1537,7 +1537,7 @@ impl UiController {
                 return;
             }
             let Some(client) = ctrl.client.borrow().clone() else {
-                err_label.set_text("Not connected to lindm-daemon yet.");
+                err_label.set_text("Not connected to LinDM yet.");
                 return;
             };
 
@@ -1866,7 +1866,7 @@ impl UiController {
     fn open_settings(self: &Rc<Self>) {
         let Some(client) = self.client.borrow().clone() else {
             self.status_label
-                .set_text("Wait until connected to lindm-daemon before opening Settings.");
+                .set_text("Wait until LinDM is connected before opening Settings.");
             return;
         };
         let current = self.settings.borrow().clone();
@@ -2469,7 +2469,7 @@ impl UiController {
                     return;
                 }
                 let Some(client) = ctrl_save.client.borrow().clone() else {
-                    err_save.set_text("Not connected to lindm-daemon.");
+                    err_save.set_text("Not connected to LinDM.");
                     err_save.set_visible(true);
                     return;
                 };

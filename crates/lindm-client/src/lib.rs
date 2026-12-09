@@ -192,9 +192,9 @@ impl PairingQueue {
 
 pub fn format_pairing_banner_label(req: &PairingRequest) -> String {
     if req.origin.is_empty() {
-        format!("Pair {} — Code:", req.client_name)
+        format!("Connect {} | Code:", req.client_name)
     } else {
-        format!("Pair {} ({}) — Code:", req.client_name, req.origin)
+        format!("Connect {} ({}) | Code:", req.client_name, req.origin)
     }
 }
 

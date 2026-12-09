@@ -10,7 +10,7 @@
     <header class="site-header">
       <div class="options-main" style="padding-top: 0; padding-bottom: 0;">
         <h1 class="brand-title">LinDM Extension Settings</h1>
-        <p class="header-subtitle">Configure daemon connection, auth token, and download interception rules.</p>
+        <p class="header-subtitle">Choose how the extension connects to LinDM and which downloads it catches.</p>
       </div>
     </header>
 
@@ -21,7 +21,7 @@
 
         <form id="options-form" class="form-stack hidden" novalidate>
           <div class="field">
-            <label class="field-label" for="daemon-port">Daemon port</label>
+            <label class="field-label" for="daemon-port">Local port</label>
             <div class="field-row">
               <input
                 id="daemon-port"
@@ -36,14 +36,14 @@
               <button id="test-daemon-btn" class="btn" type="button">Test connection</button>
             </div>
             <p id="daemon-port-help" class="field-help">
-              Loopback address: <span id="endpoint-preview" class="mono">http://127.0.0.1:47291</span>
+              Local address: <span id="endpoint-preview" class="mono">http://127.0.0.1:47291</span>
             </p>
             <p id="daemon-port-error" class="field-error hidden" role="alert"></p>
             <p id="daemon-test-status" class="status-note hidden" role="status" aria-live="polite"></p>
           </div>
 
           <div class="field">
-            <label class="field-label" for="auth-token">Daemon bearer token</label>
+            <label class="field-label" for="auth-token">Connection token</label>
             <div class="field-row">
               <input
                 id="auth-token"
@@ -56,12 +56,12 @@
               <button id="toggle-token-btn" class="btn" type="button" aria-pressed="false">Show</button>
             </div>
             <p id="auth-token-help" class="field-help">
-              Paired automatically via Connect to LinDM in the popup. Manual fallback: click Copy Extension Token in LinDM Settings.
+              Filled in automatically when you click Connect to LinDM in the popup. To enter it manually, click Copy Extension Token in LinDM Settings.
             </p>
           </div>
 
           <div class="field">
-            <label class="field-label" for="extensions">Intercepted file extensions</label>
+            <label class="field-label" for="extensions">File types to catch</label>
             <textarea
               id="extensions"
               class="text-area mono"
@@ -71,14 +71,14 @@
             ></textarea>
             <div class="field-row">
               <p id="extensions-help" class="field-help" style="flex: 1 1 240px;">
-                Comma or space separated, without leading dots. Leave empty to disable automatic interception.
+                Separate with commas or spaces, without dots. Leave empty to stop catching downloads automatically.
               </p>
               <button id="reset-extensions-btn" class="btn" type="button">Reset defaults</button>
             </div>
           </div>
 
           <div class="field">
-            <label class="field-label" for="min-size-kb">Minimum file size threshold (KB)</label>
+            <label class="field-label" for="min-size-kb">Minimum file size (KB)</label>
             <input
               id="min-size-kb"
               class="text-input mono"
@@ -89,7 +89,7 @@
               aria-describedby="min-size-help min-size-error"
             />
             <p id="min-size-help" class="field-help">
-              Downloads smaller than <span id="min-size-preview" class="mono">1.0 MB</span> stay in the browser. Set 0 to intercept all sizes.
+              Downloads smaller than <span id="min-size-preview" class="mono">1.0 MB</span> stay in the browser. Set 0 to catch all sizes.
             </p>
             <p id="min-size-error" class="field-error hidden" role="alert"></p>
           </div>

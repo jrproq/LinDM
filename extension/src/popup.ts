@@ -45,7 +45,7 @@ function progressPercent(item: DownloadItemResponse): number | null {
 async function sendBackgroundMessage(message: ExtensionMessage): Promise<ExtensionMessageResponse> {
   const api = getExtensionApi();
   if (!api?.runtime?.sendMessage) {
-    throw new Error("Extension runtime is unavailable.");
+    throw new Error("Extension is unavailable.");
   }
   return (await api.runtime.sendMessage(message)) as ExtensionMessageResponse;
 }
@@ -249,7 +249,7 @@ function renderMediaList(
         if ("ok" in res && res.ok) {
           actionBtn.textContent = "Sent to LinDM";
         } else {
-          const errText = "error" in res ? res.error : "Download handoff failed.";
+          const errText = "error" in res ? res.error : "Could not send download to LinDM.";
           errorBannerEl.textContent = errText;
           errorBannerEl.classList.remove("hidden");
           actionBtn.textContent = "Download with LinDM";
@@ -257,7 +257,7 @@ function renderMediaList(
         }
       } catch (err) {
         errorBannerEl.textContent =
-          err instanceof Error ? err.message : "Failed to reach background worker.";
+          err instanceof Error ? err.message : "Extension stopped responding. Try again.";
         errorBannerEl.classList.remove("hidden");
         actionBtn.textContent = "Download with LinDM";
         actionBtn.disabled = false;
@@ -376,14 +376,14 @@ export async function initPopup(): Promise<void> {
           pairBtn.classList.remove("hidden");
           pairBtn.disabled = false;
           pairPendingEl.classList.add("hidden");
-          errorBannerEl.textContent = "Pairing request was denied in LinDM.";
+          errorBannerEl.textContent = "Connection was denied in LinDM.";
           errorBannerEl.classList.remove("hidden");
         } else if (res.status === "expired") {
           stopPairingPoll();
           pairBtn.classList.remove("hidden");
           pairBtn.disabled = false;
           pairPendingEl.classList.add("hidden");
-          errorBannerEl.textContent = "Pairing code expired. Click Connect to LinDM to try again.";
+          errorBannerEl.textContent = "Code expired. Click Connect to LinDM to try again.";
           errorBannerEl.classList.remove("hidden");
         }
       } catch {
@@ -398,10 +398,10 @@ export async function initPopup(): Promise<void> {
 
     if (!reachable) {
       statusEl.dataset["state"] = "offline";
-      statusEl.textContent = "Daemon Offline";
+      statusEl.textContent = "LinDM Offline";
     } else if (!connected) {
       statusEl.dataset["state"] = "pair_needed";
-      statusEl.textContent = "Pair Needed";
+      statusEl.textContent = "Not Connected";
     } else {
       statusEl.dataset["state"] = "connected";
       statusEl.textContent = "Connected";
@@ -411,7 +411,7 @@ export async function initPopup(): Promise<void> {
     toggleEl.checked = snapshot.settings.enabled;
     toggleEl.disabled = false;
     handoffCountEl.textContent = String(snapshot.session.activeHandoffs.length);
-    filterSummaryEl.textContent = `${snapshot.settings.extensions.length} extensions`;
+    filterSummaryEl.textContent = `${snapshot.settings.extensions.length} file types`;
     offlinePanelEl.classList.toggle("hidden", reachable);
 
     if (reachable && !connected) {
@@ -498,7 +498,7 @@ export async function initPopup(): Promise<void> {
       applySnapshot(response);
     } catch (err) {
       statusEl.dataset["state"] = "offline";
-      statusEl.textContent = "Daemon Offline";
+      statusEl.textContent = "LinDM Offline";
       offlinePanelEl.classList.remove("hidden");
       mediaLoadingEl.classList.add("hidden");
       mediaErrorEl.textContent =
@@ -514,7 +514,7 @@ export async function initPopup(): Promise<void> {
   pairBtn.addEventListener("click", async () => {
     errorBannerEl.classList.add("hidden");
     pairBtn.disabled = true;
-    pairBtn.textContent = "Requesting pairing...";
+    pairBtn.textContent = "Connecting...";
 
     try {
       const res = (await sendBackgroundMessage({ kind: "start_pairing" })) as PairingPollOutcome;
@@ -526,14 +526,14 @@ export async function initPopup(): Promise<void> {
         await loadState(true);
       } else {
         errorBannerEl.textContent =
-          "error" in res ? res.error : "Could not start pairing with LinDM.";
+          "error" in res ? res.error : "Could not connect to LinDM.";
         errorBannerEl.classList.remove("hidden");
         pairBtn.textContent = "Connect to LinDM";
         pairBtn.disabled = false;
       }
     } catch (err) {
       errorBannerEl.textContent =
-        err instanceof Error ? err.message : "Failed to initiate pairing.";
+        err instanceof Error ? err.message : "Could not connect to LinDM.";
       errorBannerEl.classList.remove("hidden");
       pairBtn.textContent = "Connect to LinDM";
       pairBtn.disabled = false;
@@ -554,7 +554,7 @@ export async function initPopup(): Promise<void> {
     } catch (err) {
       toggleEl.checked = !desired;
       errorBannerEl.textContent =
-        err instanceof Error ? err.message : "Could not update interception toggle.";
+        err instanceof Error ? err.message : "Could not update download setting.";
       errorBannerEl.classList.remove("hidden");
     } finally {
       toggleEl.disabled = false;

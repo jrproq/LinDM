@@ -54,17 +54,17 @@
           <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
           <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for that download.</li>
           <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on active tabs.</li>
-          <li>Your local extension settings and pairing bearer token.</li>
+          <li>Your local extension settings and connection token.</li>
         </ul>
       </section>
 
       <section class="policy-section" aria-labelledby="local-transmission">
         <h2 id="local-transmission">Local-only transmission</h2>
         <p>
-          LinDM Companion sends download data only to the local LinDM daemon
+          LinDM Companion sends download data only to the local LinDM app
           at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>).
           On Firefox, if you installed the optional local native messaging host (<code>com.lindm.host</code>),
-          the extension also talks to that local process to read the pairing token.
+          the extension also talks to that local process to read the connection token.
         </p>
         <p>
           The extension never sends data to the developer or any third-party server.
@@ -76,13 +76,13 @@
         <h2 id="storage-retention">Storage and retention</h2>
         <ul class="policy-list">
           <li>
-            <code>storage.local</code> stores your settings (download interception toggle, local daemon port,
-            local pairing token, file extension filter, and minimum size threshold) until you clear extension
+            <code>storage.local</code> stores your settings (download catching toggle, local port,
+            connection token, file type filter, and minimum file size) until you clear extension
             data or uninstall the extension.
           </li>
           <li>
             <code>storage.session</code> holds per-tab detected media links, recent download summaries,
-            temporary pairing state, and daemon reachability status. Your browser clears this data when you
+            temporary connection state, and whether LinDM is reachable. Your browser clears this data when you
             navigate away, close the tab, or close the browser.
           </li>
           <li>

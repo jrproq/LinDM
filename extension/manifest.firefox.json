@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LinDM Companion",
   "version": "0.4.2",
-  "description": "Intercept browser downloads and detect media streams for the LinDM download manager.",
+  "description": "Send browser downloads and page media to the LinDM download manager.",
   "permissions": [
     "downloads",
     "cookies",

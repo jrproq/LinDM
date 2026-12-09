@@ -354,7 +354,7 @@ impl MainWindowApp {
             tray_bootstrapped: false,
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             connected: false,
-            status_text: "Connecting to lindm-daemon...".to_string(),
+            status_text: "Connecting to LinDM...".to_string(),
             theme_pref,
             resolved_theme,
             palette,
@@ -502,13 +502,13 @@ impl MainWindowApp {
                     match result {
                         Ok(()) => {
                             self.status_text = if approve {
-                                "Extension pairing approved".to_string()
+                                "Browser extension connected".to_string()
                             } else {
-                                "Extension pairing denied".to_string()
+                                "Connection request denied".to_string()
                             };
                         }
                         Err(err) => {
-                            self.status_text = format!("Pairing decision failed: {err}");
+                            self.status_text = format!("Connection update failed: {err}");
                         }
                     }
                 }
@@ -531,7 +531,7 @@ impl MainWindowApp {
         match ev {
             DaemonEvent::Connected => {
                 self.connected = true;
-                self.status_text = "Connected to lindm-daemon".to_string();
+                self.status_text = "Connected".to_string();
             }
             DaemonEvent::ClientUpdated(client) => {
                 self.client = Some(client);
@@ -541,7 +541,7 @@ impl MainWindowApp {
             }
             DaemonEvent::Disconnected(reason) => {
                 self.connected = false;
-                self.status_text = format!("Daemon disconnected ({reason}); retrying...");
+                self.status_text = format!("Disconnected from LinDM ({reason}); retrying...");
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let was_initialized = self.model.is_initialized();
@@ -610,7 +610,7 @@ impl MainWindowApp {
                 if self.pairing_queue.enqueue(req, Instant::now()).is_some() {
                     ctx.request_repaint_after(PAIRING_APPROVE_DELAY);
                 }
-                self.status_text = "Browser extension pairing requested".to_string();
+                self.status_text = "Browser extension wants to connect".to_string();
             }
             DaemonEvent::Shutdown => {
                 self.allow_close = true;
@@ -660,7 +660,7 @@ impl MainWindowApp {
             return;
         }
         let Some(client) = self.client.clone() else {
-            modal.error = Some("Not connected to lindm-daemon yet.".to_string());
+            modal.error = Some("Not connected to LinDM yet.".to_string());
             return;
         };
         let id = modal.download_id.clone();
@@ -869,7 +869,7 @@ impl MainWindowApp {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.add_modal.error = Some("Not connected to lindm-daemon yet.".to_string());
+            self.add_modal.error = Some("Not connected to LinDM yet.".to_string());
             return;
         };
         let req = CreateDownloadRequest {
@@ -930,7 +930,7 @@ impl MainWindowApp {
             }
         };
         let Some(client) = self.client.clone() else {
-            self.settings_error = Some("Not connected to lindm-daemon yet.".to_string());
+            self.settings_error = Some("Not connected to LinDM yet.".to_string());
             return;
         };
         self.settings_saving = true;
@@ -1012,7 +1012,7 @@ impl MainWindowApp {
                     .expire_active_and_next(&id, now, PAIRING_BANNER_TTL)
                     .is_some()
                 {
-                    self.status_text = "Extension pairing request expired".to_string();
+                    self.status_text = "Connection request expired".to_string();
                 }
             } else if elapsed < PAIRING_APPROVE_DELAY {
                 ctx.request_repaint_after(PAIRING_APPROVE_DELAY.saturating_sub(elapsed));
@@ -1938,7 +1938,7 @@ impl MainWindowApp {
                 );
                 ui.end_row();
 
-                ui.label("Connection spawn:");
+                ui.label("Start connections:");
                 let spawn_label = match self.settings_draft.spawn_mode {
                     SpawnMode::AllAtOnce => "All at once",
                     SpawnMode::OneByOne => "One by one",
@@ -1978,7 +1978,7 @@ impl MainWindowApp {
                     if ui
                         .add(secondary_button("Copy Extension Token"))
                         .on_hover_text(
-                            "Copy scoped extension Bearer token for browser extension Options",
+                            "Copy connection token to paste into browser extension Settings",
                         )
                         .clicked()
                     {
@@ -2000,11 +2000,11 @@ impl MainWindowApp {
         );
         ui.checkbox(
             &mut self.settings_draft.preserve_server_mtime,
-            "Preserve server Last-Modified timestamp",
+            "Keep original file date from server",
         );
         ui.checkbox(
             &mut self.settings_draft.force_default_ua,
-            "Force default User-Agent on all downloads",
+            "Always use default User-Agent",
         );
         ui.checkbox(
             &mut self.settings_draft.autostart,
@@ -2106,7 +2106,7 @@ impl MainWindowApp {
 
     fn render_settings_passwords_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
         ui.label(
-            egui::RichText::new("HTTP Basic Auth credentials matched automatically by domain:")
+            egui::RichText::new("Saved site logins (matched automatically by domain):")
                 .color(palette.text_muted.to_color32()),
         );
         ui.add_space(8.0);
