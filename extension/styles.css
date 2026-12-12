@@ -206,6 +206,35 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
+.update-notice {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  font-size: 0.8125rem;
+}
+
+.update-notice-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.update-notice-link:hover {
+  color: var(--accent-hover);
+}
+
+@media (prefers-color-scheme: dark) {
+  .update-notice-link {
+    color: var(--focus);
+  }
+
+  .update-notice-link:hover {
+    color: var(--text);
+  }
+}
+
 .toggle-row {
   display: flex;
   align-items: center;

@@ -23,6 +23,7 @@ import {
 } from "../src/background.js";
 import type { FetchLike } from "../src/messaging.js";
 import { isRestrictedMediaUrl, NATIVE_HOST_NAME, requestNativeToken } from "../src/messaging.js";
+import { isExtensionNewerThanDaemon, parseSemver } from "../src/popup.js";
 import {
   addTabMedia,
   clearTabMedia,
@@ -1406,5 +1407,20 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     assert.equal(snap.settings.authToken, "");
     const clearedSettings = await loadSettings(storageFail);
     assert.equal(clearedSettings.authToken, "");
+  });
+
+  test("desktop update notice only triggers when extension version is strictly newer than daemon version", () => {
+    assert.deepEqual(parseSemver("0.4.2"), [0, 4, 2]);
+    assert.deepEqual(parseSemver("v1.2.3"), [1, 2, 3]);
+    assert.equal(parseSemver("1.2.3-beta.1"), null);
+    assert.equal(parseSemver("1.2"), null);
+
+    assert.equal(isExtensionNewerThanDaemon("0.4.0", "0.3.9"), true);
+    assert.equal(isExtensionNewerThanDaemon("1.0.0", "0.9.9"), true);
+    assert.equal(isExtensionNewerThanDaemon("0.4.0", "0.4.0"), false);
+    assert.equal(isExtensionNewerThanDaemon("0.3.0", "0.4.0"), false);
+    assert.equal(isExtensionNewerThanDaemon("0.4.0-rc.1", "0.3.0"), false);
+    assert.equal(isExtensionNewerThanDaemon("0.4.0", null), false);
+    assert.equal(isExtensionNewerThanDaemon(null, "0.3.0"), false);
   });
 });

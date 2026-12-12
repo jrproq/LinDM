@@ -23,6 +23,7 @@ LinDM is an open-source download manager for Linux and Windows. It pairs a Rust 
 - Pairs automatically with the Firefox and Chromium extensions over Native Messaging, with a pairing popup and manual token copy as fallbacks.
 - Keeps downloads running in the system tray when you close the window (`close_to_tray`, on by default).
 - Shows a completion dialog when a download finishes, with a "Never show this again" checkbox.
+- Includes an optional desktop update check that only fetches public release metadata from GitHub with no user identifiers and can be disabled in Settings.
 
 ## Quick Setup
 

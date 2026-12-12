@@ -11,7 +11,7 @@ use lindm_client::{
     format_eta_verbose, format_exact_bytes, format_progress_window_title, format_speed_precise,
     format_status_label, format_timestamp_utc, persist_disable_completion_dialog, segment_fraction,
     CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
-    DownloadTableModel, DownloadView, PairingQueue,
+    DownloadTableModel, DownloadView, PairingQueue, UpdateCheckResponse,
 };
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
@@ -173,6 +173,12 @@ enum UiMessage {
     UrlUpdated(Result<DownloadItem, String>),
     SettingsRefreshed(Result<Settings, String>),
     SettingsSaved(Result<Settings, String>),
+    HealthLoaded(Result<String, String>),
+    UpdateChecked {
+        manual: bool,
+        result: Result<UpdateCheckResponse, String>,
+    },
+    DismissSaved(Result<Settings, String>),
     FolderPicked(FolderPickTarget, Option<PathBuf>),
     PairingResolved {
         approve: bool,
@@ -232,6 +238,11 @@ struct MainWindowApp {
     token_copy_feedback: Option<String>,
     picking_folder: bool,
     show_settings: bool,
+    daemon_version: Option<String>,
+    update_checking: bool,
+    update_status_text: Option<String>,
+    pending_update: Option<(String, String)>,
+    startup_update_checked: bool,
     filter_tab: FilterTab,
     search_open: bool,
     focus_search: bool,
@@ -344,6 +355,11 @@ impl MainWindowApp {
             token_copy_feedback: None,
             picking_folder: false,
             show_settings,
+            daemon_version: None,
+            update_checking: false,
+            update_status_text: None,
+            pending_update: None,
+            startup_update_checked: false,
             filter_tab: FilterTab::All,
             search_open: false,
             focus_search: false,
@@ -396,11 +412,80 @@ impl MainWindowApp {
     }
 
     fn open_settings_view(&mut self, ctx: &egui::Context) {
+        self.open_settings_tab(ctx, SettingsTab::General);
+    }
+
+    fn open_settings_tab(&mut self, ctx: &egui::Context, tab: SettingsTab) {
         self.show_settings = true;
+        self.settings_tab = tab;
         self.settings_draft = SettingsDraft::from_settings(&self.settings);
         self.settings_error = None;
         self.token_copy_feedback = None;
         self.refresh_settings(ctx);
+        self.refresh_daemon_health(ctx);
+    }
+
+    fn refresh_daemon_health(&self, ctx: &egui::Context) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .health()
+                .await
+                .map(|h| h.version)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiMessage::HealthLoaded(res));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn check_updates_async(&mut self, ctx: &egui::Context, manual: bool) {
+        let Some(client) = self.client.clone() else {
+            if manual {
+                self.update_status_text = Some("Not connected to LinDM yet.".to_string());
+            }
+            return;
+        };
+        if manual {
+            self.update_checking = true;
+            self.update_status_text = Some("Checking for updates...".to_string());
+        }
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .check_updates(manual)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiMessage::UpdateChecked { manual, result });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn dismiss_update_banner(&mut self, ctx: &egui::Context) {
+        let Some((version, _)) = self.pending_update.take() else {
+            return;
+        };
+        self.settings.general.dismissed_update_version = Some(version.clone());
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let fallback = self.settings.clone();
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let mut updated = client.get_settings().await.unwrap_or(fallback);
+            updated.general.dismissed_update_version = Some(version);
+            let res = client
+                .update_settings(&updated)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiMessage::DismissSaved(res));
+            repaint_ctx.request_repaint();
+        });
     }
 
     fn refresh_settings(&mut self, ctx: &egui::Context) {
@@ -487,6 +572,46 @@ impl MainWindowApp {
                         }
                     }
                 }
+                UiMessage::HealthLoaded(res) => {
+                    self.daemon_version = res.ok();
+                }
+                UiMessage::UpdateChecked { manual, result } => {
+                    if manual {
+                        self.update_checking = false;
+                    }
+                    match result {
+                        Ok(info) => {
+                            if info.update_available {
+                                if let Some(latest) = info.latest_version {
+                                    if manual {
+                                        self.update_status_text =
+                                            Some(format!("LinDM v{latest} is available"));
+                                    }
+                                    if self.settings.general.dismissed_update_version.as_deref()
+                                        != Some(latest.as_str())
+                                    {
+                                        self.pending_update = Some((latest, info.release_url));
+                                    }
+                                } else if manual {
+                                    self.update_status_text = Some("Update available".to_string());
+                                }
+                            } else if manual {
+                                self.update_status_text = Some("Up to date".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_status_text =
+                                    Some(format!("Update check failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiMessage::DismissSaved(res) => {
+                    if let Ok(saved) = res {
+                        self.settings = saved;
+                    }
+                }
                 UiMessage::FolderPicked(target, picked) => {
                     self.picking_folder = false;
                     if let Some(dir) = picked {
@@ -542,6 +667,7 @@ impl MainWindowApp {
             }
             DaemonEvent::ClientUpdated(client) => {
                 self.client = Some(client);
+                self.refresh_daemon_health(ctx);
                 if self.show_settings {
                     self.refresh_settings(ctx);
                 }
@@ -608,10 +734,16 @@ impl MainWindowApp {
                     self.tray_bootstrapped = true;
                     self.spawn_tray_async();
                 }
+                let should_check =
+                    !self.startup_update_checked && settings.general.check_updates_on_startup;
                 if !self.show_settings {
                     self.settings_draft = SettingsDraft::from_settings(&settings);
                 }
                 self.settings = settings;
+                if should_check {
+                    self.startup_update_checked = true;
+                    self.check_updates_async(ctx, false);
+                }
             }
             DaemonEvent::PairingRequested(req) => {
                 if self.pairing_queue.enqueue(req, Instant::now()).is_some() {
@@ -1338,6 +1470,16 @@ impl MainWindowApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let about_selected =
+                            self.show_settings && self.settings_tab == SettingsTab::About;
+                        if ui
+                            .add(tab_button("About", about_selected, &palette))
+                            .on_hover_text("About LinDM and updates")
+                            .clicked()
+                        {
+                            self.open_settings_tab(ctx, SettingsTab::About);
+                        }
+
                         let settings_label = if self.show_settings {
                             "Downloads"
                         } else {
@@ -1482,6 +1624,39 @@ impl MainWindowApp {
             });
         if let Some(approve) = decision {
             self.respond_to_pairing(ctx, approve);
+        }
+    }
+
+    fn render_update_banner(&mut self, ctx: &egui::Context) {
+        let Some((version, release_url)) = self.pending_update.clone() else {
+            return;
+        };
+        let palette = self.palette;
+        let mut open_release = false;
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("update_banner")
+            .frame(banner_frame(&palette))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("LinDM v{version} is available."));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(secondary_button("Dismiss")).clicked() {
+                            dismiss = true;
+                        }
+                        if ui
+                            .add(primary_button("Download Update", &palette))
+                            .clicked()
+                        {
+                            open_release = true;
+                        }
+                    });
+                });
+            });
+        if open_release {
+            open_http_url(&release_url);
+        }
+        if dismiss {
+            self.dismiss_update_banner(ctx);
         }
     }
 
@@ -1882,6 +2057,7 @@ impl MainWindowApp {
     fn render_settings_view(&mut self, ctx: &egui::Context) {
         let mut trigger_save = false;
         let mut trigger_cancel = false;
+        let mut trigger_check_updates = false;
         let mut pick_target: Option<FolderPickTarget> = None;
         let mut copy_token = false;
         let palette = self.palette;
@@ -1910,6 +2086,7 @@ impl MainWindowApp {
                         (SettingsTab::General, "General"),
                         (SettingsTab::Proxy, "Proxy / Socks"),
                         (SettingsTab::Passwords, "Passwords"),
+                        (SettingsTab::About, "About"),
                     ] {
                         if ui
                             .add(tab_button(label, self.settings_tab == tab, &palette))
@@ -1938,6 +2115,13 @@ impl MainWindowApp {
                         SettingsTab::Passwords => {
                             self.render_settings_passwords_tab(ui, &palette);
                         }
+                        SettingsTab::About => {
+                            self.render_settings_about_tab(
+                                ui,
+                                &palette,
+                                &mut trigger_check_updates,
+                            );
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -1960,6 +2144,10 @@ impl MainWindowApp {
                     }
                 });
             });
+
+        if trigger_check_updates {
+            self.check_updates_async(ctx, true);
+        }
 
         if let Some(target) = pick_target {
             self.pick_folder(ctx, target);
@@ -2296,6 +2484,93 @@ impl MainWindowApp {
                 self.settings_draft.add_credential();
             }
         });
+    }
+
+    fn render_settings_about_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        trigger_check_updates: &mut bool,
+    ) {
+        ui.label(egui::RichText::new("LinDM").size(17.0).strong());
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Open-source desktop download manager for Linux and Windows")
+                .color(palette.text_muted.to_color32()),
+        );
+        ui.add_space(12.0);
+
+        let daemon_ver = match &self.daemon_version {
+            Some(v) => format!("v{v}"),
+            None if self.connected => "Checking...".to_string(),
+            None => "Unavailable".to_string(),
+        };
+
+        egui::Grid::new("about_info_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("App version:").color(palette.text_muted.to_color32()),
+                );
+                ui.label(
+                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).monospace(),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new("Daemon version:").color(palette.text_muted.to_color32()),
+                );
+                ui.label(egui::RichText::new(daemon_ver).monospace());
+                ui.end_row();
+
+                ui.label(egui::RichText::new("Platform:").color(palette.text_muted.to_color32()));
+                ui.label("Windows (egui)");
+                ui.end_row();
+
+                ui.label(egui::RichText::new("License:").color(palette.text_muted.to_color32()));
+                ui.label("MIT License");
+                ui.end_row();
+            });
+
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("Updates").strong());
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.settings_draft.check_updates_on_startup,
+            "Check for updates on startup",
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let can_check = !self.update_checking && self.client.is_some();
+            if ui
+                .add_enabled(can_check, secondary_button("Check Now"))
+                .clicked()
+            {
+                *trigger_check_updates = true;
+            }
+            if let Some(status) = &self.update_status_text {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(status).color(palette.text_muted.to_color32()));
+            }
+        });
+
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("Links").strong());
+        ui.add_space(4.0);
+        for (label, url) in [
+            ("GitHub Repository", "https://github.com/jrproq/LinDM"),
+            ("Releases", "https://github.com/jrproq/LinDM/releases"),
+            ("Report an Issue", "https://github.com/jrproq/LinDM/issues"),
+            (
+                "Privacy Policy",
+                "https://jrproq.github.io/LinDM/privacy.html",
+            ),
+        ] {
+            if ui.link(label).clicked() {
+                open_http_url(url);
+            }
+        }
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
@@ -2834,6 +3109,7 @@ impl eframe::App for MainWindowApp {
         self.render_top_bar(ctx);
         self.render_search_bar(ctx);
         self.render_pairing_banner(ctx);
+        self.render_update_banner(ctx);
         self.render_status_bar(ctx);
         if self.show_settings {
             self.render_settings_view(ctx);

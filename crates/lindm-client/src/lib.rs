@@ -13,7 +13,7 @@ use lindm_core::{
 };
 pub use lindm_core::{
     CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
-    SegmentProgress, SegmentState, UpdateDownloadUrlRequest,
+    SegmentProgress, SegmentState, UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -456,6 +456,25 @@ impl DaemonClient {
             .send()
             .await
             .with_context(|| format!("PUT {url} failed"))?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn check_updates(&self, force: bool) -> anyhow::Result<UpdateCheckResponse> {
+        let url = if force {
+            format!(
+                "{}/api/v1/updates/check?force=true",
+                self.endpoint.base_url()
+            )
+        } else {
+            format!("{}/api/v1/updates/check", self.endpoint.base_url())
+        };
+        let resp = self
+            .http
+            .get(&url)
+            .header(AUTHORIZATION, self.auth_header.clone())
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
         parse_json_response(resp).await
     }
 

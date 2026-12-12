@@ -11,9 +11,10 @@ pub use autostart::{
 pub use lindm_core::{
     CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, PairDecisionResponse,
     PairRequestBody, PairRequestResponse, PairStatusResponse, PairingRequestedEvent, ProgressFrame,
+    UpdateCheckResponse,
 };
 pub use native_host::run_native_host;
 pub use server::{
-    start_server, start_server_with_pairing_ttl, RunningDaemon, ServerConfig, DEFAULT_PORT,
-    PAIRING_TTL, PROGRESS_INTERVAL,
+    start_server, start_server_with_pairing_ttl, start_server_with_update_urls, RunningDaemon,
+    ServerConfig, DEFAULT_PORT, PAIRING_TTL, PROGRESS_INTERVAL,
 };

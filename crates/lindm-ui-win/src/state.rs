@@ -60,6 +60,7 @@ pub enum SettingsTab {
     General,
     Proxy,
     Passwords,
+    About,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,7 @@ pub struct SettingsDraft {
     pub close_to_tray: bool,
     pub show_progress_window: bool,
     pub show_completion_dialog: bool,
+    pub check_updates_on_startup: bool,
     pub proxy_mode: ProxyMode,
     pub proxy_host: String,
     pub proxy_port: u16,
@@ -111,6 +113,7 @@ impl SettingsDraft {
             close_to_tray: settings.general.close_to_tray,
             show_progress_window: settings.general.show_progress_window,
             show_completion_dialog: settings.general.show_completion_dialog,
+            check_updates_on_startup: settings.general.check_updates_on_startup,
             proxy_mode: settings.proxy.mode,
             proxy_host: settings.proxy.host.clone(),
             proxy_port: settings.proxy.port,
@@ -160,6 +163,7 @@ impl SettingsDraft {
         next.general.close_to_tray = self.close_to_tray;
         next.general.show_progress_window = self.show_progress_window;
         next.general.show_completion_dialog = self.show_completion_dialog;
+        next.general.check_updates_on_startup = self.check_updates_on_startup;
 
         let auth = if self.proxy_mode != ProxyMode::None && self.proxy_use_auth {
             Some(ProxyAuth {

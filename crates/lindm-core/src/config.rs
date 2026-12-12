@@ -29,6 +29,10 @@ const fn default_show_progress_window() -> bool {
     true
 }
 
+const fn default_check_updates_on_startup() -> bool {
+    true
+}
+
 pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -60,6 +64,18 @@ pub struct GeneralSettings {
     pub autostart: bool,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    #[serde(default = "default_check_updates_on_startup")]
+    pub check_updates_on_startup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update_version: Option<String>,
 }
 
 impl Default for GeneralSettings {
@@ -79,6 +95,12 @@ impl Default for GeneralSettings {
             show_progress_window: true,
             autostart: false,
             close_to_tray: true,
+            check_updates_on_startup: true,
+            last_update_check_ts: None,
+            last_update_etag: None,
+            last_known_latest_version: None,
+            last_known_release_url: None,
+            dismissed_update_version: None,
         }
     }
 }
@@ -539,5 +561,11 @@ mod tests {
         let defaults = Settings::default();
         assert!(defaults.general.close_to_tray);
         assert!(defaults.general.show_progress_window);
+        assert!(defaults.general.check_updates_on_startup);
+        assert_eq!(defaults.general.last_update_check_ts, None);
+        assert_eq!(defaults.general.last_update_etag, None);
+        assert_eq!(defaults.general.last_known_latest_version, None);
+        assert_eq!(defaults.general.last_known_release_url, None);
+        assert_eq!(defaults.general.dismissed_update_version, None);
     }
 }

@@ -2489,3 +2489,209 @@ async fn start_download_with_cancel_aborts_before_persisting_during_probe() -> a
     let _ = mock.stop.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyhow::Result<()> {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::AtomicUsize;
+
+    let legacy_json = r#"{
+        "general": {
+            "max_connections": 8,
+            "spawn_mode": "all_at_once",
+            "bandwidth_limit_kbps": 0,
+            "default_ua": "lindm/0.1",
+            "force_default_ua": false,
+            "download_dir": "/tmp/dl",
+            "create_category_folders": false,
+            "temp_dir": "/tmp/parts",
+            "preserve_server_mtime": true,
+            "show_completion_dialog": true,
+            "autostart": false
+        }
+    }"#;
+    let legacy_settings: Settings = serde_json::from_str(legacy_json)?;
+    assert!(legacy_settings.general.check_updates_on_startup);
+    assert_eq!(legacy_settings.general.last_update_check_ts, None);
+    assert_eq!(legacy_settings.general.last_update_etag, None);
+    assert_eq!(legacy_settings.general.last_known_latest_version, None);
+    assert_eq!(legacy_settings.general.last_known_release_url, None);
+    assert_eq!(legacy_settings.general.dismissed_update_version, None);
+
+    struct MockReleaseState {
+        mode: std::sync::Mutex<String>,
+        api_hits: AtomicUsize,
+        head_hits: AtomicUsize,
+        last_if_none_match: std::sync::Mutex<Option<String>>,
+    }
+
+    let mock_state = Arc::new(MockReleaseState {
+        mode: std::sync::Mutex::new("ok".to_string()),
+        api_hits: AtomicUsize::new(0),
+        head_hits: AtomicUsize::new(0),
+        last_if_none_match: std::sync::Mutex::new(None),
+    });
+
+    let api_state = Arc::clone(&mock_state);
+    let head_state = Arc::clone(&mock_state);
+    let mock_router = axum::Router::new()
+        .route(
+            "/repos/jrproq/LinDM/releases/latest",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let state = Arc::clone(&api_state);
+                async move {
+                    state.api_hits.fetch_add(1, Ordering::SeqCst);
+                    let inm = headers
+                        .get(axum::http::header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    *state
+                        .last_if_none_match
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = inm.clone();
+                    let mode = state.mode.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    match mode.as_str() {
+                        "ok" => {
+                            if inm.as_deref() == Some("\"etag-v9\"") {
+                                return axum::http::StatusCode::NOT_MODIFIED.into_response();
+                            }
+                            let mut resp = axum::Json(serde_json::json!({
+                                "tag_name": "v9.1.0",
+                                "html_url": "https://github.com/jrproq/LinDM/releases/tag/v9.1.0",
+                                "prerelease": false,
+                                "draft": false
+                            }))
+                            .into_response();
+                            resp.headers_mut().insert(
+                                axum::http::header::ETAG,
+                                axum::http::HeaderValue::from_static("\"etag-v9\""),
+                            );
+                            resp
+                        }
+                        "rate_limit_403" => axum::http::StatusCode::FORBIDDEN.into_response(),
+                        "rate_limit_429" => {
+                            axum::http::StatusCode::TOO_MANY_REQUESTS.into_response()
+                        }
+                        _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/jrproq/LinDM/releases/latest",
+            axum::routing::head(move || {
+                let state = Arc::clone(&head_state);
+                async move {
+                    state.head_hits.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = axum::http::StatusCode::FOUND.into_response();
+                    resp.headers_mut().insert(
+                        axum::http::header::LOCATION,
+                        axum::http::HeaderValue::from_static(
+                            "https://github.com/jrproq/LinDM/releases/tag/v9.2.0",
+                        ),
+                    );
+                    resp
+                }
+            }),
+        );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_addr = mock_listener.local_addr()?;
+    let (mock_stop_tx, mock_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router)
+            .with_graceful_shutdown(async move {
+                let _ = mock_stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let api_url = format!("http://{mock_addr}/repos/jrproq/LinDM/releases/latest");
+    let fallback_url = format!("http://{mock_addr}/jrproq/LinDM/releases/latest");
+    let daemon = lindm_daemon::start_server_with_update_urls(cfg, api_url, fallback_url).await?;
+    let api = TestApi::new(&daemon);
+
+    let health_resp = reqwest::Client::new()
+        .get(format!("http://{}/api/v1/health", daemon.addr))
+        .send()
+        .await?;
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_body: lindm_core::HealthResponse = health_resp.json().await?;
+    assert_eq!(health_body.version, env!("CARGO_PKG_VERSION"));
+
+    let ext_forbidden = reqwest::Client::new()
+        .get(format!("http://{}/api/v1/updates/check", daemon.addr))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", daemon.extension_token),
+        )
+        .send()
+        .await?;
+    assert_eq!(ext_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let first_resp = api.get("/api/v1/updates/check").send().await?;
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let first: lindm_core::UpdateCheckResponse = first_resp.json().await?;
+    assert_eq!(first.latest_version.as_deref(), Some("9.1.0"));
+    assert!(first.update_available);
+    assert!(!first.from_cache);
+    assert_eq!(mock_state.api_hits.load(Ordering::SeqCst), 1);
+
+    let cached_resp = api.get("/api/v1/updates/check").send().await?;
+    assert_eq!(cached_resp.status(), StatusCode::OK);
+    let cached: lindm_core::UpdateCheckResponse = cached_resp.json().await?;
+    assert!(cached.from_cache);
+    assert_eq!(cached.latest_version.as_deref(), Some("9.1.0"));
+    assert_eq!(mock_state.api_hits.load(Ordering::SeqCst), 1);
+
+    let forced_304_resp = api.get("/api/v1/updates/check?force=true").send().await?;
+    assert_eq!(forced_304_resp.status(), StatusCode::OK);
+    let forced_304: lindm_core::UpdateCheckResponse = forced_304_resp.json().await?;
+    assert!(forced_304.from_cache);
+    assert_eq!(forced_304.latest_version.as_deref(), Some("9.1.0"));
+    assert_eq!(mock_state.api_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        mock_state
+            .last_if_none_match
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref(),
+        Some("\"etag-v9\"")
+    );
+
+    *mock_state.mode.lock().unwrap_or_else(|p| p.into_inner()) = "rate_limit_403".to_string();
+    let fallback_403_resp = api.get("/api/v1/updates/check?force=true").send().await?;
+    assert_eq!(fallback_403_resp.status(), StatusCode::OK);
+    let fallback_403: lindm_core::UpdateCheckResponse = fallback_403_resp.json().await?;
+    assert!(!fallback_403.from_cache);
+    assert_eq!(fallback_403.latest_version.as_deref(), Some("9.2.0"));
+    assert!(fallback_403.update_available);
+    assert_eq!(mock_state.head_hits.load(Ordering::SeqCst), 1);
+
+    *mock_state.mode.lock().unwrap_or_else(|p| p.into_inner()) = "rate_limit_429".to_string();
+    let fallback_429_resp = api.get("/api/v1/updates/check?force=true").send().await?;
+    assert_eq!(fallback_429_resp.status(), StatusCode::OK);
+    let fallback_429: lindm_core::UpdateCheckResponse = fallback_429_resp.json().await?;
+    assert_eq!(fallback_429.latest_version.as_deref(), Some("9.2.0"));
+    assert_eq!(mock_state.head_hits.load(Ordering::SeqCst), 2);
+
+    let mut current_settings: Settings = api.get("/api/v1/settings").send().await?.json().await?;
+    current_settings.general.dismissed_update_version = Some("9.2.0".to_string());
+    let put_resp = api
+        .put("/api/v1/settings")
+        .json(&current_settings)
+        .send()
+        .await?;
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let reloaded: Settings = api.get("/api/v1/settings").send().await?.json().await?;
+    assert_eq!(
+        reloaded.general.dismissed_update_version.as_deref(),
+        Some("9.2.0")
+    );
+
+    daemon.shutdown().await?;
+    let _ = mock_stop_tx.send(());
+    Ok(())
+}

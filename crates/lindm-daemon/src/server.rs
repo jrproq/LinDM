@@ -4,13 +4,13 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::body::Bytes;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, HOST,
     ORIGIN, VARY,
@@ -23,12 +23,12 @@ use axum::{Extension, Json, Router};
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
-    validate_download_url, CancelResponse, CheckpointStore, CoreError, CreateDownloadRequest,
-    DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome, DownloadProgress,
-    DownloadTaskSpec, ErrorBody, HealthResponse, PairDecisionResponse, PairRequestBody,
-    PairRequestResponse, PairStatusResponse, PairingRequestedEvent, PersistedDownload,
-    PersistedStatus, ProgressFrame, SegmentProgress, SegmentSnapshot, Settings,
-    UpdateDownloadUrlRequest,
+    is_newer_version, parse_semver, validate_download_url, CancelResponse, CheckpointStore,
+    CoreError, CreateDownloadRequest, DownloadEngine, DownloadHandle, DownloadItem,
+    DownloadOutcome, DownloadProgress, DownloadTaskSpec, ErrorBody, HealthResponse,
+    PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
+    PairingRequestedEvent, PersistedDownload, PersistedStatus, ProgressFrame, SegmentProgress,
+    SegmentSnapshot, Settings, UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -68,6 +68,10 @@ const WS_MAX_FRAME_BYTES: usize = 4096;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const EWMA_TAU_SECS: f64 = 2.0;
 const EWMA_MIN_DT_SECS: f64 = 0.05;
+const UPDATE_CHECK_COOLDOWN_SECS: i64 = 86_400;
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/jrproq/LinDM/releases/latest";
+const GITHUB_RELEASES_LATEST_URL: &str = "https://github.com/jrproq/LinDM/releases/latest";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -240,6 +244,8 @@ struct AppState {
     autostart_path: Option<PathBuf>,
     exec_path: String,
     pairing_ttl: Duration,
+    update_api_url: Arc<String>,
+    update_fallback_url: Arc<String>,
     store: CheckpointStore,
     inner: Arc<Mutex<DaemonInner>>,
     active_notify: Arc<Notify>,
@@ -285,6 +291,29 @@ pub async fn start_server_with_pairing_ttl(
     config: ServerConfig,
     pairing_ttl: Duration,
 ) -> anyhow::Result<RunningDaemon> {
+    start_server_with_options(
+        config,
+        pairing_ttl,
+        GITHUB_RELEASES_API_URL.to_string(),
+        GITHUB_RELEASES_LATEST_URL.to_string(),
+    )
+    .await
+}
+
+pub async fn start_server_with_update_urls(
+    config: ServerConfig,
+    update_api_url: String,
+    update_fallback_url: String,
+) -> anyhow::Result<RunningDaemon> {
+    start_server_with_options(config, PAIRING_TTL, update_api_url, update_fallback_url).await
+}
+
+async fn start_server_with_options(
+    config: ServerConfig,
+    pairing_ttl: Duration,
+    update_api_url: String,
+    update_fallback_url: String,
+) -> anyhow::Result<RunningDaemon> {
     ensure_private_dir(&config.config_dir).with_context(|| {
         format!(
             "failed to create daemon config directory {}",
@@ -328,6 +357,8 @@ pub async fn start_server_with_pairing_ttl(
             .exec_path
             .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string()),
         pairing_ttl,
+        update_api_url: Arc::new(update_api_url),
+        update_fallback_url: Arc::new(update_fallback_url),
         store,
         inner: Arc::new(Mutex::new(DaemonInner {
             engine,
@@ -431,6 +462,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/:id/file", delete(delete_download_file))
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
         .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
+        .route("/api/v1/updates/check", get(check_updates))
         .route("/api/v1/shutdown", post(shutdown_server))
         .route("/api/v1/events", get(events_ws))
         .route_layer(middleware::from_fn(require_master_scope));
@@ -455,6 +487,7 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/api/v1/health", get(health))
         .route(
             "/api/v1/pair/request",
             post(request_pairing)
@@ -1078,6 +1111,282 @@ async fn update_download_url(
 
 async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
     Json(state.lock_inner().settings.clone())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateCheckQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleasePayload {
+    tag_name: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
+}
+
+fn current_unix_ts() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn extract_release_tag_from_location(location: &str) -> Option<&str> {
+    let (_, after) = location.split_once("/releases/tag/")?;
+    let tag = after.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
+async fn persist_update_metadata(
+    state: &AppState,
+    checked_at: i64,
+    etag: Option<String>,
+    latest_version: Option<String>,
+    release_url: Option<String>,
+) {
+    let serialized = {
+        let mut guard = state.lock_inner();
+        guard.settings.general.last_update_check_ts = Some(checked_at);
+        if etag.is_some() {
+            guard.settings.general.last_update_etag = etag;
+        }
+        if latest_version.is_some() {
+            guard.settings.general.last_known_latest_version = latest_version;
+        }
+        if release_url.is_some() {
+            guard.settings.general.last_known_release_url = release_url;
+        }
+        serde_json::to_vec_pretty(&guard.settings).ok()
+    };
+
+    if let Some(bytes) = serialized {
+        let settings_path = state.settings_path.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || write_private_file(&settings_path, &bytes)).await;
+    }
+}
+
+async fn fallback_check_release_redirect(
+    fallback_url: &str,
+    user_agent: &str,
+) -> Result<(Option<String>, String), String> {
+    let client = reqwest::Client::builder()
+        .timeout(UPDATE_CHECK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+
+    let resp = client
+        .head(fallback_url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .send()
+        .await
+        .map_err(|err| format!("update check fallback failed: {err}"))?;
+
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            format!(
+                "update check fallback missing Location header (HTTP {})",
+                resp.status()
+            )
+        })?;
+
+    let tag = extract_release_tag_from_location(location).ok_or_else(|| {
+        "update check fallback Location did not contain a release tag".to_string()
+    })?;
+
+    let latest_version = parse_semver(tag).map(|(maj, min, pat)| format!("{maj}.{min}.{pat}"));
+    let release_url = if validate_download_url(location).is_ok() {
+        location.to_string()
+    } else {
+        GITHUB_RELEASES_LATEST_URL.to_string()
+    };
+    Ok((latest_version, release_url))
+}
+
+async fn check_updates(
+    State(state): State<AppState>,
+    Query(query): Query<UpdateCheckQuery>,
+) -> Response {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let now_ts = current_unix_ts();
+
+    let (last_ts, last_etag, last_version, last_url) = {
+        let guard = state.lock_inner();
+        let g = &guard.settings.general;
+        (
+            g.last_update_check_ts,
+            g.last_update_etag.clone(),
+            g.last_known_latest_version.clone(),
+            g.last_known_release_url.clone(),
+        )
+    };
+
+    if !query.force {
+        if let Some(ts) = last_ts {
+            if now_ts >= ts && now_ts.saturating_sub(ts) < UPDATE_CHECK_COOLDOWN_SECS {
+                let update_available = last_version
+                    .as_deref()
+                    .is_some_and(|v| is_newer_version(&current_version, v));
+                return Json(UpdateCheckResponse {
+                    current_version,
+                    latest_version: last_version,
+                    update_available,
+                    release_url: last_url.unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string()),
+                    checked_at: ts,
+                    from_cache: true,
+                })
+                .into_response();
+            }
+        }
+    }
+
+    let user_agent = format!("LinDM/{current_version}");
+    let client = match reqwest::Client::builder()
+        .timeout(UPDATE_CHECK_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to build HTTP client: {err}"),
+            );
+        }
+    };
+
+    let mut req = client
+        .get(state.update_api_url.as_str())
+        .header(reqwest::header::USER_AGENT, &user_agent)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    if let Some(etag) = last_etag.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                format!("failed to check for updates: {err}"),
+            );
+        }
+    };
+
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        persist_update_metadata(&state, now_ts, None, None, None).await;
+        let update_available = last_version
+            .as_deref()
+            .is_some_and(|v| is_newer_version(&current_version, v));
+        return Json(UpdateCheckResponse {
+            current_version,
+            latest_version: last_version,
+            update_available,
+            release_url: last_url.unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string()),
+            checked_at: now_ts,
+            from_cache: true,
+        })
+        .into_response();
+    }
+
+    if resp.status() == reqwest::StatusCode::FORBIDDEN
+        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        match fallback_check_release_redirect(state.update_fallback_url.as_str(), &user_agent).await
+        {
+            Ok((latest_version, release_url)) => {
+                let update_available = latest_version
+                    .as_deref()
+                    .is_some_and(|v| is_newer_version(&current_version, v));
+                persist_update_metadata(
+                    &state,
+                    now_ts,
+                    None,
+                    latest_version.clone(),
+                    Some(release_url.clone()),
+                )
+                .await;
+                return Json(UpdateCheckResponse {
+                    current_version,
+                    latest_version,
+                    update_available,
+                    release_url,
+                    checked_at: now_ts,
+                    from_cache: false,
+                })
+                .into_response();
+            }
+            Err(err) => return api_error(StatusCode::BAD_GATEWAY, err),
+        }
+    }
+
+    if !resp.status().is_success() {
+        return api_error(
+            StatusCode::BAD_GATEWAY,
+            format!("GitHub Releases returned HTTP {}", resp.status().as_u16()),
+        );
+    }
+
+    let next_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let payload: GitHubReleasePayload = match resp.json().await {
+        Ok(p) => p,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                format!("failed to parse GitHub Releases response: {err}"),
+            );
+        }
+    };
+
+    let latest_version = if payload.draft || payload.prerelease {
+        None
+    } else {
+        parse_semver(&payload.tag_name).map(|(maj, min, pat)| format!("{maj}.{min}.{pat}"))
+    };
+    let release_url = payload
+        .html_url
+        .filter(|u| validate_download_url(u).is_ok())
+        .unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string());
+    let update_available = latest_version
+        .as_deref()
+        .is_some_and(|v| is_newer_version(&current_version, v));
+
+    persist_update_metadata(
+        &state,
+        now_ts,
+        next_etag,
+        latest_version.clone(),
+        Some(release_url.clone()),
+    )
+    .await;
+
+    Json(UpdateCheckResponse {
+        current_version,
+        latest_version,
+        update_available,
+        release_url,
+        checked_at: now_ts,
+        from_cache: false,
+    })
+    .into_response()
 }
 
 async fn update_settings(

@@ -24,7 +24,7 @@ use crate::state::{should_tray_spawn_completion, AtomicFlagGuard};
 enum TrayUserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
-    Daemon(DaemonEvent),
+    Daemon(Box<DaemonEvent>),
     Exit,
 }
 
@@ -72,7 +72,10 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
     let daemon_proxy = proxy.clone();
     rt.spawn(async move {
         while let Some(ev) = daemon_rx.recv().await {
-            if daemon_proxy.send_event(TrayUserEvent::Daemon(ev)).is_err() {
+            if daemon_proxy
+                .send_event(TrayUserEvent::Daemon(Box::new(ev)))
+                .is_err()
+            {
                 break;
             }
         }
@@ -243,8 +246,9 @@ impl TrayApp {
             let res = client.list_downloads().await;
             drop(_guard);
             if let Ok(items) = res {
-                let _ =
-                    proxy.send_event(TrayUserEvent::Daemon(DaemonEvent::DownloadsLoaded(items)));
+                let _ = proxy.send_event(TrayUserEvent::Daemon(Box::new(
+                    DaemonEvent::DownloadsLoaded(items),
+                )));
             }
         });
     }
@@ -344,7 +348,7 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
                     self.quit_all();
                 }
             }
-            TrayUserEvent::Daemon(ev) => match ev {
+            TrayUserEvent::Daemon(ev) => match *ev {
                 DaemonEvent::ClientUpdated(client) => {
                     self.client = Some(client);
                 }

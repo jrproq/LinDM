@@ -31,7 +31,7 @@ use lindm_client::{
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
 
-use crate::settings_dialog::open_settings_dialog;
+use crate::settings_dialog::{open_settings_dialog, SettingsTab};
 use crate::tray::{
     open_http_url, open_with_default_app, send_completion_notification, spawn_tray, LindmTray,
     TrayCommand,
@@ -40,6 +40,8 @@ use crate::tray::{
 const APP_ID: &str = "io.github.lindm.ui";
 const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
 const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
+const LINUX_UPDATE_COMMAND: &str =
+    "curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SelectionSummary {
@@ -189,6 +191,11 @@ const COMPACT_CSS: &str = r#"
     padding: 8px 12px;
     border-bottom: 1px solid @borders;
     background-color: alpha(@accent_bg_color, 0.12);
+}
+.lindm-update-bar {
+    padding: 8px 12px;
+    border-bottom: 1px solid @borders;
+    background-color: alpha(@accent_bg_color, 0.08);
 }
 .lindm-pair-code {
     font-family: monospace;
@@ -348,6 +355,7 @@ struct UiController {
     delete_btn: Button,
     details_btn: ToggleButton,
     settings_btn: Button,
+    about_btn: Button,
 
     drawer_revealer: Revealer,
     drawer_title: Label,
@@ -365,10 +373,18 @@ struct UiController {
     pairing_delay_source: RefCell<Option<glib::SourceId>>,
     pairing_expiry_source: RefCell<Option<glib::SourceId>>,
 
+    update_revealer: Revealer,
+    update_label: Label,
+    update_copy_btn: Button,
+    update_release_btn: Button,
+    update_dismiss_btn: Button,
+    pending_update: RefCell<Option<(String, String)>>,
+    startup_update_checked: Cell<bool>,
+
     status_label: Label,
     connection_label: Label,
     progress_windows: RefCell<HashMap<String, ProgressWindowState>>,
-    settings_dialog: RefCell<Option<Window>>,
+    settings_dialog: RefCell<Option<(Window, gtk4::Notebook)>>,
     add_url_dialog: RefCell<Option<Window>>,
     delete_dialog: RefCell<Option<Window>>,
     properties_dialog: RefCell<Option<Window>>,
@@ -410,9 +426,11 @@ impl UiController {
 
         let details_btn = ToggleButton::with_label("Segments");
         let settings_btn = Button::with_label("Settings");
+        let about_btn = Button::with_label("About");
         let right_tools = GtkBox::new(Orientation::Horizontal, 6);
         right_tools.append(&details_btn);
         right_tools.append(&settings_btn);
+        right_tools.append(&about_btn);
         header.pack_end(&right_tools);
 
         window.set_titlebar(Some(&header));
@@ -447,6 +465,33 @@ impl UiController {
         pair_bar.append(&pair_approve_btn);
         pair_revealer.set_child(Some(&pair_bar));
         root.append(&pair_revealer);
+
+        let update_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideDown)
+            .transition_duration(150)
+            .reveal_child(false)
+            .build();
+
+        let update_bar = GtkBox::new(Orientation::Horizontal, 8);
+        update_bar.add_css_class("lindm-update-bar");
+
+        let update_label = Label::new(None);
+        update_label.set_halign(Align::Start);
+        update_label.set_hexpand(true);
+        update_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+        let update_copy_btn = Button::with_label("Copy Update Command");
+        update_copy_btn.add_css_class("suggested-action");
+        let update_release_btn = Button::with_label("Release Notes");
+        let update_dismiss_btn = Button::with_label("Dismiss");
+        update_dismiss_btn.add_css_class("flat");
+
+        update_bar.append(&update_label);
+        update_bar.append(&update_copy_btn);
+        update_bar.append(&update_release_btn);
+        update_bar.append(&update_dismiss_btn);
+        update_revealer.set_child(Some(&update_bar));
+        root.append(&update_revealer);
 
         let search_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideDown)
@@ -571,6 +616,7 @@ impl UiController {
             delete_btn,
             details_btn: details_btn.clone(),
             settings_btn,
+            about_btn,
             drawer_revealer: drawer_revealer.clone(),
             drawer_title,
             drawer_subtitle,
@@ -585,6 +631,13 @@ impl UiController {
             pairing_in_flight: Cell::new(false),
             pairing_delay_source: RefCell::new(None),
             pairing_expiry_source: RefCell::new(None),
+            update_revealer,
+            update_label,
+            update_copy_btn,
+            update_release_btn,
+            update_dismiss_btn,
+            pending_update: RefCell::new(None),
+            startup_update_checked: Cell::new(false),
             status_label,
             connection_label,
             progress_windows: RefCell::new(HashMap::new()),
@@ -685,7 +738,40 @@ impl UiController {
         {
             let ctrl = self.clone();
             self.settings_btn
-                .connect_clicked(move |_| ctrl.open_settings());
+                .connect_clicked(move |_| ctrl.open_settings_on_tab(SettingsTab::General));
+        }
+        {
+            let ctrl = self.clone();
+            self.about_btn
+                .connect_clicked(move |_| ctrl.open_settings_on_tab(SettingsTab::About));
+        }
+        {
+            let ctrl = self.clone();
+            self.update_copy_btn.connect_clicked(move |btn| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(LINUX_UPDATE_COMMAND);
+                    btn.set_label("Copied");
+                    ctrl.status_label
+                        .set_text("Update command copied to clipboard");
+                    let btn_reset = btn.clone();
+                    glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                        btn_reset.set_label("Copy Update Command");
+                    });
+                }
+            });
+        }
+        {
+            let ctrl = self.clone();
+            self.update_release_btn.connect_clicked(move |_| {
+                if let Some((_, url)) = ctrl.pending_update.borrow().as_ref() {
+                    open_external_url(url);
+                }
+            });
+        }
+        {
+            let ctrl = self.clone();
+            self.update_dismiss_btn
+                .connect_clicked(move |_| ctrl.dismiss_update_banner());
         }
         {
             let ctrl = self.clone();
@@ -1215,7 +1301,13 @@ impl UiController {
                 self.sync_tray_badge();
             }
             DaemonEvent::SettingsLoaded(settings) => {
+                let should_check =
+                    !self.startup_update_checked.get() && settings.general.check_updates_on_startup;
                 *self.settings.borrow_mut() = settings;
+                if should_check {
+                    self.startup_update_checked.set(true);
+                    self.run_startup_update_check();
+                }
             }
             DaemonEvent::PairingRequested(req) => {
                 self.show_pairing_request(req);
@@ -2092,7 +2184,12 @@ impl UiController {
     }
 
     fn open_settings(self: &Rc<Self>) {
-        if let Some(existing) = self.settings_dialog.borrow().as_ref() {
+        self.open_settings_on_tab(SettingsTab::General);
+    }
+
+    fn open_settings_on_tab(self: &Rc<Self>, tab: SettingsTab) {
+        if let Some((existing, notebook)) = self.settings_dialog.borrow().as_ref() {
+            notebook.set_current_page(Some(tab.page_index()));
             existing.present();
             return;
         }
@@ -2103,11 +2200,12 @@ impl UiController {
         };
         let current = self.settings.borrow().clone();
         let ctrl = self.clone();
-        let dialog = open_settings_dialog(
+        let (dialog, notebook) = open_settings_dialog(
             self.window.upcast_ref::<Window>(),
             client,
             self.rt.clone(),
             current,
+            tab,
             move |saved| {
                 *ctrl.settings.borrow_mut() = saved;
                 ctrl.status_label.set_text("Settings saved");
@@ -2118,7 +2216,64 @@ impl UiController {
             *ctrl_close.settings_dialog.borrow_mut() = None;
             glib::Propagation::Proceed
         });
-        *self.settings_dialog.borrow_mut() = Some(dialog);
+        *self.settings_dialog.borrow_mut() = Some((dialog, notebook));
+    }
+
+    fn run_startup_update_check(self: &Rc<Self>) {
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let ctrl = self.clone();
+        let rt = self.rt.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move { client.check_updates(false).await })
+                .await;
+            if let Ok(Ok(info)) = res {
+                if info.update_available {
+                    if let Some(latest) = info.latest_version {
+                        let dismissed = ctrl
+                            .settings
+                            .borrow()
+                            .general
+                            .dismissed_update_version
+                            .clone();
+                        if dismissed.as_deref() != Some(latest.as_str()) {
+                            ctrl.update_label
+                                .set_text(&format!("LinDM v{latest} is available."));
+                            *ctrl.pending_update.borrow_mut() = Some((latest, info.release_url));
+                            ctrl.update_revealer.set_reveal_child(true);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn dismiss_update_banner(self: &Rc<Self>) {
+        self.update_revealer.set_reveal_child(false);
+        let Some((version, _)) = self.pending_update.borrow_mut().take() else {
+            return;
+        };
+        self.settings.borrow_mut().general.dismissed_update_version = Some(version.clone());
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let fallback = self.settings.borrow().clone();
+        let ctrl = self.clone();
+        let rt = self.rt.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move {
+                    let mut updated = client.get_settings().await.unwrap_or(fallback);
+                    updated.general.dismissed_update_version = Some(version);
+                    client.update_settings(&updated).await
+                })
+                .await;
+            if let Ok(Ok(saved)) = res {
+                *ctrl.settings.borrow_mut() = saved;
+            }
+        });
     }
 
     fn disable_completion_dialog(self: &Rc<Self>) {
@@ -3250,4 +3405,17 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn open_external_url(raw_url: &str) {
+    let trimmed = raw_url.trim();
+    if validate_download_url(trimmed).is_err() {
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }

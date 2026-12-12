@@ -6,9 +6,9 @@ use std::sync::Arc;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label, ListBox,
-    Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode, SpinButton, StringList,
-    Window,
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
+    LinkButton, ListBox, Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode,
+    SpinButton, StringList, Window,
 };
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
@@ -18,13 +18,33 @@ use lindm_core::{
 
 use crate::client::{DaemonClient, DaemonEndpoint};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Proxy,
+    Passwords,
+    About,
+}
+
+impl SettingsTab {
+    pub fn page_index(self) -> u32 {
+        match self {
+            Self::General => 0,
+            Self::Proxy => 1,
+            Self::Passwords => 2,
+            Self::About => 3,
+        }
+    }
+}
+
 pub fn open_settings_dialog<F>(
     parent: &Window,
     client: DaemonClient,
     rt: Arc<tokio::runtime::Runtime>,
     initial: Settings,
+    initial_tab: SettingsTab,
     on_saved: F,
-) -> Window
+) -> (Window, Notebook)
 where
     F: Fn(Settings) + 'static,
 {
@@ -58,6 +78,10 @@ where
         Some(&Label::new(Some("Passwords"))),
     );
 
+    let about_ui = build_about_tab(&initial.general, client.clone(), rt.clone());
+    notebook.append_page(&about_ui.container, Some(&Label::new(Some("About"))));
+    notebook.set_current_page(Some(initial_tab.page_index()));
+
     root.append(&notebook);
 
     let status_label = Label::new(Some("Loading current settings…"));
@@ -87,6 +111,7 @@ where
         let general_apply = general_ui.clone();
         let proxy_apply = proxy_ui.clone();
         let passwords_apply = passwords_ui.clone();
+        let about_apply = about_ui.clone();
         let status_get = status_label.clone();
 
         gtk4::glib::MainContext::default().spawn_local(async move {
@@ -98,6 +123,7 @@ where
                     general_apply.apply(&fresh.general);
                     proxy_apply.apply(&fresh.proxy);
                     passwords_apply.apply(&fresh.passwords);
+                    about_apply.apply(&fresh.general);
                     status_get.set_text("");
                 }
                 Ok(Err(err)) => {
@@ -114,9 +140,12 @@ where
     let save_dialog = dialog.clone();
     let save_status = status_label.clone();
     let save_btn_clone = save_btn.clone();
+    let about_collect = about_ui.clone();
     save_btn.connect_clicked(move |_| {
+        let mut general = general_ui.collect();
+        general.check_updates_on_startup = about_collect.check_updates_on_startup.is_active();
         let candidate = Settings {
-            general: general_ui.collect(),
+            general,
             proxy: proxy_ui.collect(),
             passwords: passwords_ui.collect(),
         };
@@ -159,7 +188,16 @@ where
 
     crate::window::attach_escape_close(&dialog);
     dialog.present();
-    dialog
+    (dialog, notebook)
+}
+
+#[derive(Clone, Default)]
+struct UpdateMetaCache {
+    last_update_check_ts: Option<i64>,
+    last_update_etag: Option<String>,
+    last_known_latest_version: Option<String>,
+    last_known_release_url: Option<String>,
+    dismissed_update_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -179,6 +217,7 @@ struct GeneralTab {
     show_completion_dialog: CheckButton,
     autostart: CheckButton,
     close_to_tray: Rc<Cell<bool>>,
+    update_meta: Rc<RefCell<UpdateMetaCache>>,
 }
 
 impl GeneralTab {
@@ -206,6 +245,13 @@ impl GeneralTab {
             .set_active(g.show_completion_dialog);
         self.autostart.set_active(g.autostart);
         self.close_to_tray.set(g.close_to_tray);
+        *self.update_meta.borrow_mut() = UpdateMetaCache {
+            last_update_check_ts: g.last_update_check_ts,
+            last_update_etag: g.last_update_etag.clone(),
+            last_known_latest_version: g.last_known_latest_version.clone(),
+            last_known_release_url: g.last_known_release_url.clone(),
+            dismissed_update_version: g.dismissed_update_version.clone(),
+        };
     }
 
     fn collect(&self) -> GeneralSettings {
@@ -213,6 +259,7 @@ impl GeneralTab {
             1 => SpawnMode::OneByOne,
             _ => SpawnMode::AllAtOnce,
         };
+        let meta = self.update_meta.borrow().clone();
         GeneralSettings {
             max_connections: self
                 .max_connections
@@ -235,6 +282,12 @@ impl GeneralTab {
             show_progress_window: self.show_progress_window.is_active(),
             autostart: self.autostart.is_active(),
             close_to_tray: self.close_to_tray.get(),
+            check_updates_on_startup: true,
+            last_update_check_ts: meta.last_update_check_ts,
+            last_update_etag: meta.last_update_etag,
+            last_known_latest_version: meta.last_known_latest_version,
+            last_known_release_url: meta.last_known_release_url,
+            dismissed_update_version: meta.dismissed_update_version,
         }
     }
 }
@@ -353,6 +406,7 @@ fn build_general_tab(
         show_completion_dialog,
         autostart,
         close_to_tray: Rc::new(Cell::new(initial.close_to_tray)),
+        update_meta: Rc::new(RefCell::new(UpdateMetaCache::default())),
     };
     tab.apply(initial);
     tab
@@ -612,6 +666,174 @@ fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
     });
 
     tab
+}
+
+#[derive(Clone)]
+struct AboutTab {
+    container: ScrolledWindow,
+    check_updates_on_startup: CheckButton,
+}
+
+impl AboutTab {
+    fn apply(&self, g: &GeneralSettings) {
+        self.check_updates_on_startup
+            .set_active(g.check_updates_on_startup);
+    }
+}
+
+fn build_about_tab(
+    initial: &GeneralSettings,
+    client: DaemonClient,
+    rt: Arc<tokio::runtime::Runtime>,
+) -> AboutTab {
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+
+    let title = Label::new(Some("LinDM"));
+    title.set_halign(Align::Start);
+    title.add_css_class("lindm-prop-title");
+    content.append(&title);
+
+    let summary = Label::new(Some(
+        "Open-source desktop download manager for Linux and Windows",
+    ));
+    summary.set_halign(Align::Start);
+    summary.set_wrap(true);
+    summary.add_css_class("dim-label");
+    content.append(&summary);
+
+    let info_grid = Grid::new();
+    info_grid.set_row_spacing(6);
+    info_grid.set_column_spacing(12);
+
+    let app_ver = Label::new(Some(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    app_ver.set_halign(Align::Start);
+    app_ver.add_css_class("lindm-mono");
+
+    let daemon_ver = Label::new(Some("Checking..."));
+    daemon_ver.set_halign(Align::Start);
+    daemon_ver.add_css_class("lindm-mono");
+
+    let platform = Label::new(Some("Linux (GTK4)"));
+    platform.set_halign(Align::Start);
+
+    let license = Label::new(Some("MIT License"));
+    license.set_halign(Align::Start);
+
+    attach_row(&info_grid, 0, "App version:", &app_ver);
+    attach_row(&info_grid, 1, "Daemon version:", &daemon_ver);
+    attach_row(&info_grid, 2, "Platform:", &platform);
+    attach_row(&info_grid, 3, "License:", &license);
+    content.append(&info_grid);
+
+    {
+        let client_health = client.clone();
+        let rt_health = rt.clone();
+        let daemon_ver_lbl = daemon_ver.clone();
+        gtk4::glib::MainContext::default().spawn_local(async move {
+            let res = rt_health
+                .spawn(async move { client_health.health().await })
+                .await;
+            match res {
+                Ok(Ok(health)) => daemon_ver_lbl.set_text(&format!("v{}", health.version)),
+                _ => daemon_ver_lbl.set_text("Unavailable"),
+            }
+        });
+    }
+
+    let updates_heading = Label::new(Some("Updates"));
+    updates_heading.set_halign(Align::Start);
+    updates_heading.add_css_class("lindm-kv-key");
+    updates_heading.set_margin_top(6);
+    content.append(&updates_heading);
+
+    let check_updates_on_startup = CheckButton::with_label("Check for updates on startup");
+    check_updates_on_startup.set_active(initial.check_updates_on_startup);
+    content.append(&check_updates_on_startup);
+
+    let update_row = GtkBox::new(Orientation::Horizontal, 8);
+    let check_now_btn = Button::with_label("Check Now");
+    let update_result_lbl = Label::new(None);
+    update_result_lbl.set_halign(Align::Start);
+    update_result_lbl.set_hexpand(true);
+    update_result_lbl.set_wrap(true);
+    update_result_lbl.add_css_class("dim-label");
+    update_row.append(&check_now_btn);
+    update_row.append(&update_result_lbl);
+    content.append(&update_row);
+
+    {
+        let btn_clone = check_now_btn.clone();
+        let result_clone = update_result_lbl.clone();
+        check_now_btn.connect_clicked(move |_| {
+            btn_clone.set_sensitive(false);
+            result_clone.set_text("Checking for updates...");
+            let client_chk = client.clone();
+            let rt_chk = rt.clone();
+            let btn_done = btn_clone.clone();
+            let result_done = result_clone.clone();
+            gtk4::glib::MainContext::default().spawn_local(async move {
+                let res = rt_chk
+                    .spawn(async move { client_chk.check_updates(true).await })
+                    .await;
+                match res {
+                    Ok(Ok(info)) => {
+                        if info.update_available {
+                            if let Some(latest) = info.latest_version {
+                                result_done.set_text(&format!("LinDM v{latest} is available"));
+                            } else {
+                                result_done.set_text("Update available");
+                            }
+                        } else {
+                            result_done.set_text("Up to date");
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        result_done.set_text(&format!("Update check failed: {err}"));
+                    }
+                    Err(err) => {
+                        result_done.set_text(&format!("Update check task failed: {err}"));
+                    }
+                }
+                btn_done.set_sensitive(true);
+            });
+        });
+    }
+
+    let links_heading = Label::new(Some("Links"));
+    links_heading.set_halign(Align::Start);
+    links_heading.add_css_class("lindm-kv-key");
+    links_heading.set_margin_top(6);
+    content.append(&links_heading);
+
+    let links_box = GtkBox::new(Orientation::Vertical, 2);
+    for (label, uri) in [
+        ("GitHub Repository", "https://github.com/jrproq/LinDM"),
+        ("Releases", "https://github.com/jrproq/LinDM/releases"),
+        ("Report an Issue", "https://github.com/jrproq/LinDM/issues"),
+        (
+            "Privacy Policy",
+            "https://jrproq.github.io/LinDM/privacy.html",
+        ),
+    ] {
+        let link = LinkButton::with_label(uri, label);
+        link.set_halign(Align::Start);
+        links_box.append(&link);
+    }
+    content.append(&links_box);
+
+    let scroller = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&content)
+        .build();
+
+    AboutTab {
+        container: scroller,
+        check_updates_on_startup,
+    }
 }
 
 fn make_form_grid() -> Grid {

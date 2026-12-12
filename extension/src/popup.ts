@@ -10,6 +10,40 @@ import {
 } from "./messaging.js";
 import type { DetectedMediaItem } from "./storage.js";
 
+export function parseSemver(raw: string | null | undefined): [number, number, number] | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  const withoutV = trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
+  if (withoutV.includes("-") || withoutV.includes("+")) {
+    return null;
+  }
+  const parts = withoutV.split(".");
+  if (parts.length !== 3 || !parts.every((part) => /^\d+$/.test(part))) {
+    return null;
+  }
+  return [Number(parts[0]), Number(parts[1]), Number(parts[2])];
+}
+
+export function isExtensionNewerThanDaemon(
+  extensionVersion: string | null | undefined,
+  daemonVersion: string | null | undefined
+): boolean {
+  const ext = parseSemver(extensionVersion);
+  const daemon = parseSemver(daemonVersion);
+  if (!ext || !daemon) {
+    return false;
+  }
+  if (ext[0] !== daemon[0]) {
+    return ext[0] > daemon[0];
+  }
+  if (ext[1] !== daemon[1]) {
+    return ext[1] > daemon[1];
+  }
+  return ext[2] > daemon[2];
+}
+
 export function formatBytes(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes) || bytes < 0) {
     return "Size unknown";
@@ -282,6 +316,7 @@ export async function initPopup(): Promise<void> {
   const refreshBtn = document.getElementById("refresh-btn") as HTMLButtonElement | null;
   const optionsBtn = document.getElementById("open-options-btn") as HTMLButtonElement | null;
   const errorBannerEl = document.getElementById("error-banner");
+  const updateNoticeEl = document.getElementById("desktop-update-notice");
   const offlinePanelEl = document.getElementById("offline-panel");
 
   const downloadsPanelEl = document.getElementById("downloads-panel");
@@ -443,6 +478,11 @@ export async function initPopup(): Promise<void> {
     handoffCountEl.textContent = String(snapshot.session.activeHandoffs.length);
     filterSummaryEl.textContent = `${snapshot.settings.extensions.length} file types`;
     offlinePanelEl.classList.toggle("hidden", reachable);
+
+    const extensionVersion = getExtensionApi()?.runtime?.getManifest?.()?.version ?? null;
+    const showDesktopUpdate =
+      reachable && isExtensionNewerThanDaemon(extensionVersion, snapshot.session.daemonVersion);
+    updateNoticeEl?.classList.toggle("hidden", !showDesktopUpdate);
 
     if (reachable && !connected) {
       pairPanelEl.classList.remove("hidden");
