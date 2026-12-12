@@ -139,6 +139,17 @@ else
     echo "Run inside your desktop session: systemctl --user daemon-reload && systemctl --user enable --now lindm.service"
 fi
 
+if command -v pkill >/dev/null 2>&1 && pkill -x lindm-ui 2>/dev/null; then
+    for _ in 1 2 3 4 5; do
+        pgrep -x lindm-ui >/dev/null 2>&1 || break
+        sleep 0.2
+    done
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -x /usr/bin/lindm-ui ]; then
+        echo "Restarting lindm-ui..."
+        nohup /usr/bin/lindm-ui >/dev/null 2>&1 &
+    fi
+fi
+
 cat <<'EOF'
 
 LinDM installed successfully.
