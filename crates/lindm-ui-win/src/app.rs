@@ -899,7 +899,7 @@ impl MainWindowApp {
         self.rt.spawn(async move {
             match client.create_download(&req).await {
                 Ok(created) => {
-                    let _ = tx.send(UiMessage::AddSucceeded(created));
+                    let _ = tx.send(UiMessage::AddDownloadResult(Ok(created)));
                     let _ = tx.send(UiMessage::Status("Redownload started".to_string()));
                 }
                 Err(err) => {
