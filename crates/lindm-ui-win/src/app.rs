@@ -200,11 +200,18 @@ struct AddUrlModal {
     submitting: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveMode {
+    RemoveFromList,
+    DeleteFileKeepHistory,
+    RemoveAndDeleteFile,
+}
+
 struct RemoveModal {
     ids: Vec<String>,
     first_filename: String,
     completed_snapshot: HashSet<String>,
-    delete_files: bool,
+    mode: RemoveMode,
 }
 
 struct MainWindowApp {
@@ -841,7 +848,69 @@ impl MainWindowApp {
         });
     }
 
-    fn open_remove_modal_for_ids(&mut self, ids: Vec<String>, delete_files: bool) {
+    fn run_batch_delete_files_only(&self, ctx: &egui::Context, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for id in ids {
+                if client.delete_download_file(&id).await.is_ok() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let _ = tx.send(UiMessage::Status(format_batch_status(
+                "Deleted file for",
+                ok,
+                failed,
+                " (kept in history)",
+            )));
+            if let Ok(items) = client.list_downloads().await {
+                let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn run_redownload(&self, ctx: &egui::Context, id: &str) {
+        let Some(item) = self.model.get(id).map(|v| v.item.clone()) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let req = CreateDownloadRequest {
+            url: item.url,
+            filename: Some(item.filename),
+            referer: item.referer,
+            category: item.category,
+            ..Default::default()
+        };
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            match client.create_download(&req).await {
+                Ok(created) => {
+                    let _ = tx.send(UiMessage::AddSucceeded(created));
+                    let _ = tx.send(UiMessage::Status("Redownload started".to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiMessage::Status(format!("Redownload failed: {err}")));
+                }
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn open_remove_modal_for_ids(&mut self, ids: Vec<String>, initial_mode: RemoveMode) {
         if ids.is_empty() {
             return;
         }
@@ -854,11 +923,16 @@ impl MainWindowApp {
             .map(|v| v.item.filename.clone())
             .unwrap_or_default();
         let completed_snapshot = snapshot_completed_ids(&views);
+        let mode = if completed_snapshot.is_empty() {
+            RemoveMode::RemoveFromList
+        } else {
+            initial_mode
+        };
         self.remove_modal = Some(RemoveModal {
             ids,
             first_filename,
             completed_snapshot,
-            delete_files,
+            mode,
         });
     }
 
@@ -1071,19 +1145,6 @@ impl MainWindowApp {
             return;
         }
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
-            self.show_settings = false;
-            self.open_add_url_modal(None);
-            return;
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            self.show_settings = false;
-            self.search_open = true;
-            self.focus_search = true;
-            return;
-        }
-
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             if self.show_settings {
                 self.settings_draft = SettingsDraft::from_settings(&self.settings);
@@ -1095,21 +1156,29 @@ impl MainWindowApp {
             return;
         }
 
-        if !wants_kb {
-            let pasted_url = ctx.input(|i| {
-                i.events.iter().find_map(|ev| match ev {
-                    egui::Event::Paste(text) => clipboard_download_url(text),
-                    _ => None,
-                })
-            });
-            if let Some(url) = pasted_url {
-                self.show_settings = false;
-                self.open_add_url_modal(Some(url));
-                return;
-            }
+        if self.show_settings || wants_kb {
+            return;
         }
 
-        if self.show_settings || wants_kb {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.open_add_url_modal(None);
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.search_open = true;
+            self.focus_search = true;
+            return;
+        }
+
+        let pasted_url = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Paste(text) => clipboard_download_url(text),
+                _ => None,
+            })
+        });
+        if let Some(url) = pasted_url {
+            self.open_add_url_modal(Some(url));
             return;
         }
 
@@ -1168,7 +1237,12 @@ impl MainWindowApp {
             let visible = self.visible_ids();
             let ids = self.selection.ids_in_order(&visible);
             if !ids.is_empty() {
-                self.open_remove_modal_for_ids(ids, shift_delete);
+                let mode = if shift_delete {
+                    RemoveMode::RemoveAndDeleteFile
+                } else {
+                    RemoveMode::RemoveFromList
+                };
+                self.open_remove_modal_for_ids(ids, mode);
             }
         }
     }
@@ -1331,7 +1405,7 @@ impl MainWindowApp {
             self.run_batch_resume(ctx, ids);
         }
         if let Some(ids) = batch_delete_ids {
-            self.open_remove_modal_for_ids(ids, false);
+            self.open_remove_modal_for_ids(ids, RemoveMode::RemoveFromList);
         }
     }
 
@@ -1461,7 +1535,8 @@ impl MainWindowApp {
         let mut double_click_id: Option<String> = None;
         let mut context_pause: Option<Vec<String>> = None;
         let mut context_resume: Option<Vec<String>> = None;
-        let mut context_delete: Option<Vec<String>> = None;
+        let mut context_delete: Option<(Vec<String>, RemoveMode)> = None;
+        let mut context_redownload: Option<String> = None;
         let mut context_properties: Option<String> = None;
         let mut open_add_clicked = false;
         let mut reset_filter_clicked = false;
@@ -1681,6 +1756,7 @@ impl MainWindowApp {
 
                             let hover_path = view.item.dest_path.to_string_lossy().into_owned();
                             let status = view.item.status;
+                            let file_missing = view.item.file_missing;
                             let url = view.item.url.clone();
                             let dest_path = view.item.dest_path.clone();
                             let row_id = id.clone();
@@ -1705,7 +1781,9 @@ impl MainWindowApp {
                                         ui.close_menu();
                                     }
                                     if status == PersistedStatus::Completed
-                                        && ui.button("Open File").clicked()
+                                        && ui
+                                            .add_enabled(!file_missing, egui::Button::new("Open File"))
+                                            .clicked()
                                     {
                                         open_file(&dest_path);
                                         ui.close_menu();
@@ -1718,14 +1796,37 @@ impl MainWindowApp {
                                         copied_url = Some(url.clone());
                                         ui.close_menu();
                                     }
+                                    if status == PersistedStatus::Completed
+                                        && ui.button("Redownload").clicked()
+                                    {
+                                        context_redownload = Some(row_id.clone());
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Properties").clicked() {
                                         context_properties = Some(row_id.clone());
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    if ui.button("Delete...").clicked() {
-                                        context_delete = Some(vec![row_id.clone()]);
+                                    if ui.button("Remove from list").clicked() {
+                                        context_delete =
+                                            Some((vec![row_id.clone()], RemoveMode::RemoveFromList));
                                         ui.close_menu();
+                                    }
+                                    if status == PersistedStatus::Completed && !file_missing {
+                                        if ui.button("Delete file (keep in history)").clicked() {
+                                            context_delete = Some((
+                                                vec![row_id.clone()],
+                                                RemoveMode::DeleteFileKeepHistory,
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Remove from list & delete file").clicked() {
+                                            context_delete = Some((
+                                                vec![row_id.clone()],
+                                                RemoveMode::RemoveAndDeleteFile,
+                                            ));
+                                            ui.close_menu();
+                                        }
                                     }
                                 });
                         }
@@ -1745,7 +1846,10 @@ impl MainWindowApp {
         if let Some(ids) = context_resume {
             self.run_batch_resume(ctx, ids);
         }
-        if let Some(ids) = context_delete {
+        if let Some(id) = context_redownload {
+            self.run_redownload(ctx, &id);
+        }
+        if let Some((ids, mode)) = context_delete {
             if let Some(first) = ids.first() {
                 if !self.selection.is_selected(first) {
                     self.selection.select_single(first);
@@ -1758,7 +1862,7 @@ impl MainWindowApp {
                 } else {
                     target_ids
                 },
-                false,
+                mode,
             );
         }
         if let Some(url) = copied_url {
@@ -2287,15 +2391,17 @@ impl MainWindowApp {
             let mut confirm = false;
             let mut cancel = false;
             let count = modal.ids.len();
-            let title = if count == 1 {
+            let title = if modal.mode == RemoveMode::DeleteFileKeepHistory {
+                "Delete File"
+            } else if count == 1 {
                 "Remove Download"
             } else {
                 "Remove Downloads"
             };
             let message = if count == 1 {
-                format!("Remove \"{}\" from LinDM?", modal.first_filename)
+                format!("Manage \"{}\"?", modal.first_filename)
             } else {
-                format!("Remove {count} selected downloads from LinDM?")
+                format!("Manage {count} selected downloads?")
             };
             let has_completed = !modal.completed_snapshot.is_empty();
 
@@ -2305,17 +2411,45 @@ impl MainWindowApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.label(message);
-                    ui.add_space(8.0);
-                    ui.add_enabled(
-                        has_completed,
-                        egui::Checkbox::new(
-                            &mut modal.delete_files,
-                            "Also delete downloaded file(s) from disk",
-                        ),
-                    );
+                    if has_completed {
+                        ui.add_space(8.0);
+                        ui.radio_value(
+                            &mut modal.mode,
+                            RemoveMode::RemoveFromList,
+                            "Remove from list (keep file on disk)",
+                        );
+                        ui.radio_value(
+                            &mut modal.mode,
+                            RemoveMode::DeleteFileKeepHistory,
+                            "Delete file (keep in history)",
+                        );
+                        ui.radio_value(
+                            &mut modal.mode,
+                            RemoveMode::RemoveAndDeleteFile,
+                            "Remove from list & delete file",
+                        );
+                        if modal.mode == RemoveMode::DeleteFileKeepHistory {
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                palette.error.to_color32(),
+                                "Permanent: file(s) will be deleted from disk. History entries remain marked File missing.",
+                            );
+                        } else if modal.mode == RemoveMode::RemoveAndDeleteFile {
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                palette.error.to_color32(),
+                                "Permanent: history entries will be removed and file(s) will be deleted from disk.",
+                            );
+                        }
+                    }
                     ui.add_space(10.0);
+                    let confirm_label = match modal.mode {
+                        RemoveMode::RemoveFromList => "Remove from list",
+                        RemoveMode::DeleteFileKeepHistory => "Delete file",
+                        RemoveMode::RemoveAndDeleteFile => "Remove & delete file",
+                    };
                     ui.horizontal(|ui| {
-                        if ui.add(primary_button("Remove", &palette)).clicked() {
+                        if ui.add(primary_button(confirm_label, &palette)).clicked() {
                             confirm = true;
                         }
                         if ui.add(secondary_button("Cancel")).clicked() {
@@ -2326,12 +2460,22 @@ impl MainWindowApp {
 
             if confirm {
                 if let Some(taken) = self.remove_modal.take() {
-                    self.run_batch_remove(
-                        ctx,
-                        taken.ids,
-                        taken.delete_files,
-                        taken.completed_snapshot,
-                    );
+                    match taken.mode {
+                        RemoveMode::RemoveFromList => {
+                            self.run_batch_remove(ctx, taken.ids, false, taken.completed_snapshot);
+                        }
+                        RemoveMode::DeleteFileKeepHistory => {
+                            let file_ids: Vec<String> = taken
+                                .ids
+                                .into_iter()
+                                .filter(|id| taken.completed_snapshot.contains(id))
+                                .collect();
+                            self.run_batch_delete_files_only(ctx, file_ids);
+                        }
+                        RemoveMode::RemoveAndDeleteFile => {
+                            self.run_batch_remove(ctx, taken.ids, true, taken.completed_snapshot);
+                        }
+                    }
                 }
             } else if cancel {
                 self.remove_modal = None;
@@ -2446,13 +2590,25 @@ impl MainWindowApp {
                                 );
                                 ui.vertical(|ui| {
                                     let status_text = match item.status {
+                                        PersistedStatus::Completed if item.file_missing => {
+                                            "File missing"
+                                        }
                                         PersistedStatus::Completed => "Completed",
                                         PersistedStatus::Downloading => "Downloading",
                                         PersistedStatus::Queued => "Queued",
                                         PersistedStatus::Paused => "Paused",
                                         PersistedStatus::Failed => "Failed",
                                     };
-                                    ui.label(status_text);
+                                    if item.status == PersistedStatus::Completed
+                                        && item.file_missing
+                                    {
+                                        ui.colored_label(
+                                            palette.warning_border.to_color32(),
+                                            status_text,
+                                        );
+                                    } else {
+                                        ui.label(status_text);
+                                    }
                                     if item.status == PersistedStatus::Failed {
                                         if let Some(err) = &item.last_error {
                                             ui.colored_label(palette.error.to_color32(), err);
@@ -2466,10 +2622,10 @@ impl MainWindowApp {
                                         .color(palette.text_muted.to_color32()),
                                 );
                                 ui.horizontal(|ui| {
-                                    let mut saved_str =
-                                        item.dest_path.to_string_lossy().into_owned();
+                                    let saved_str = item.dest_path.to_string_lossy().into_owned();
+                                    let mut saved_ro = saved_str.as_str();
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut saved_str)
+                                        egui::TextEdit::singleline(&mut saved_ro)
                                             .desired_width(250.0)
                                             .interactive(true),
                                     );
@@ -2477,7 +2633,12 @@ impl MainWindowApp {
                                         open_folder(&item.dest_path);
                                     }
                                     if item.status == PersistedStatus::Completed
-                                        && ui.add(secondary_button("Open File")).clicked()
+                                        && ui
+                                            .add_enabled(
+                                                !item.file_missing,
+                                                secondary_button("Open File"),
+                                            )
+                                            .clicked()
                                     {
                                         open_file(&item.dest_path);
                                     }
@@ -2489,9 +2650,10 @@ impl MainWindowApp {
                                         egui::RichText::new("Temp Path:")
                                             .color(palette.text_muted.to_color32()),
                                     );
-                                    let mut temp_str = temp_path.to_string_lossy().into_owned();
+                                    let temp_str = temp_path.to_string_lossy().into_owned();
+                                    let mut temp_ro = temp_str.as_str();
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut temp_str)
+                                        egui::TextEdit::singleline(&mut temp_ro)
                                             .desired_width(360.0)
                                             .interactive(true),
                                     );
@@ -2509,7 +2671,7 @@ impl MainWindowApp {
                                                 .desired_width(360.0),
                                         );
                                     } else {
-                                        let mut ro_url = item.url.clone();
+                                        let mut ro_url = item.url.as_str();
                                         ui.add(
                                             egui::TextEdit::singleline(&mut ro_url)
                                                 .desired_width(290.0)
@@ -2539,9 +2701,9 @@ impl MainWindowApp {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty());
                                 ui.horizontal(|ui| {
-                                    let mut ref_str = referer_val.unwrap_or("-").to_string();
+                                    let mut ref_ro = referer_val.unwrap_or("-");
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut ref_str)
+                                        egui::TextEdit::singleline(&mut ref_ro)
                                             .desired_width(270.0)
                                             .interactive(true),
                                     );
@@ -3125,6 +3287,9 @@ fn render_progress_cell(
                 .rect_filled(bar_rect, radius, palette.progress_track.to_color32());
 
             let fill_color = match view.item.status {
+                PersistedStatus::Completed if view.item.file_missing => {
+                    palette.warning_border.to_color32()
+                }
                 PersistedStatus::Completed => palette.success.to_color32(),
                 PersistedStatus::Failed => palette.error.to_color32(),
                 PersistedStatus::Downloading | PersistedStatus::Queued => {
@@ -3161,6 +3326,9 @@ fn render_progress_cell(
 
             let label_color = match view.item.status {
                 PersistedStatus::Failed => palette.error.to_color32(),
+                PersistedStatus::Completed if view.item.file_missing => {
+                    palette.warning_border.to_color32()
+                }
                 PersistedStatus::Completed => palette.success.to_color32(),
                 _ => palette.text_muted.to_color32(),
             };

@@ -153,6 +153,7 @@ const PAIRING_ALARM_DELAY_MINUTES = 0.5;
 const MAX_POPUP_DOWNLOADS = 5;
 
 let activePairingPollTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightPairingPoll: Promise<PairingPollOutcome> | null = null;
 
 export async function handleInstalled(deps: BackgroundDependencies): Promise<void> {
   const existing = await loadSettings(deps.storage);
@@ -189,6 +190,35 @@ export async function tryNativeTokenBootstrap(deps: BackgroundDependencies): Pro
 export async function bootstrapNativeTokenIfUnpaired(deps: BackgroundDependencies): Promise<boolean> {
   const settings = await loadSettings(deps.storage);
   return settings.authToken.length === 0 && tryNativeTokenBootstrap(deps);
+}
+
+async function refreshTokenAfterUnauthorized(
+  deps: BackgroundDependencies,
+  rejectedToken: string
+): Promise<string | null> {
+  const [settings, session] = await Promise.all([
+    loadSettings(deps.storage),
+    loadSessionState(deps.storage),
+  ]);
+  if (deps.sendNativeMessage) {
+    const fresh = await requestNativeToken(deps.sendNativeMessage);
+    if (fresh && fresh !== rejectedToken) {
+      await saveSettings(deps.storage, { ...settings, authToken: fresh });
+      if (session.lastError !== null || session.pendingPairing !== null) {
+        await saveSessionState(deps.storage, {
+          ...session,
+          lastError: null,
+          pendingPairing: null,
+        });
+        await deps.alarms?.clear(PAIRING_POLL_ALARM);
+      }
+      return fresh;
+    }
+  }
+  if (settings.authToken === rejectedToken && settings.authToken.length > 0) {
+    await saveSettings(deps.storage, { ...settings, authToken: "" });
+  }
+  return null;
 }
 
 export async function handlePingDaemon(deps: BackgroundDependencies): Promise<SessionState> {
@@ -331,12 +361,19 @@ async function submitToDaemon(
     ...(deps.userAgent ? { user_agent: deps.userAgent } : {}),
   };
 
-  const result = await postDaemonDownload(
+  let result = await postDaemonDownload(
     deps.fetchFn,
     settings.daemonPort,
     settings.authToken,
     payload
   );
+
+  if (!result.ok && result.status === 401) {
+    const refreshed = await refreshTokenAfterUnauthorized(deps, settings.authToken);
+    if (refreshed) {
+      result = await postDaemonDownload(deps.fetchFn, settings.daemonPort, refreshed, payload);
+    }
+  }
 
   if (result.ok) {
     const createdAtIso = (deps.now ? deps.now() : new Date()).toISOString();
@@ -434,7 +471,7 @@ export async function handleStartPairing(deps: BackgroundDependencies): Promise<
   return { ok: true, status: "pending", code: res.code, requestId: res.request_id };
 }
 
-export async function handlePollPairing(deps: BackgroundDependencies): Promise<PairingPollOutcome> {
+async function runPollPairing(deps: BackgroundDependencies): Promise<PairingPollOutcome> {
   const [settings, session] = await Promise.all([
     loadSettings(deps.storage),
     loadSessionState(deps.storage),
@@ -442,6 +479,9 @@ export async function handlePollPairing(deps: BackgroundDependencies): Promise<P
   const pending = session.pendingPairing;
   if (!pending) {
     await deps.alarms?.clear(PAIRING_POLL_ALARM);
+    if (settings.authToken.trim().length > 0) {
+      return { ok: true, status: "approved" };
+    }
     return { ok: true, status: "expired" };
   }
 
@@ -454,7 +494,7 @@ export async function handlePollPairing(deps: BackgroundDependencies): Promise<P
 
   const res = await pollDaemonPairingStatus(deps.fetchFn, settings.daemonPort, pending.requestId);
   if (!res.ok) {
-    if (res.status === 403 || res.status === 404) {
+    if (res.status === 404) {
       await saveSessionState(deps.storage, { ...session, pendingPairing: null });
       await deps.alarms?.clear(PAIRING_POLL_ALARM);
     } else {
@@ -482,6 +522,19 @@ export async function handlePollPairing(deps: BackgroundDependencies): Promise<P
 
   await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
   return { ok: true, status: "pending", code: pending.code, requestId: pending.requestId };
+}
+
+export function handlePollPairing(deps: BackgroundDependencies): Promise<PairingPollOutcome> {
+  if (inFlightPairingPoll !== null) {
+    return inFlightPairingPoll;
+  }
+  const promise = runPollPairing(deps).finally(() => {
+    if (inFlightPairingPoll === promise) {
+      inFlightPairingPoll = null;
+    }
+  });
+  inFlightPairingPoll = promise;
+  return promise;
 }
 
 export async function resumePendingPairingIfPresent(
@@ -519,10 +572,24 @@ async function buildPopupSnapshot(
   const media = tabId !== null && tabId >= 0 ? await loadTabMedia(deps.storage, tabId) : [];
 
   let downloads: DownloadItemResponse[] = [];
-  let authValid = settings.authToken.length > 0;
+  let effectiveSettings = settings;
+  let authValid = effectiveSettings.authToken.length > 0;
 
-  if (session.daemonReachable && settings.authToken.length > 0) {
-    const listRes = await fetchDaemonDownloads(deps.fetchFn, settings.daemonPort, settings.authToken);
+  if (session.daemonReachable && effectiveSettings.authToken.length > 0) {
+    let listRes = await fetchDaemonDownloads(
+      deps.fetchFn,
+      effectiveSettings.daemonPort,
+      effectiveSettings.authToken
+    );
+    if (!listRes.ok && listRes.status === 401) {
+      const refreshed = await refreshTokenAfterUnauthorized(deps, effectiveSettings.authToken);
+      if (refreshed) {
+        effectiveSettings = { ...effectiveSettings, authToken: refreshed };
+        listRes = await fetchDaemonDownloads(deps.fetchFn, effectiveSettings.daemonPort, refreshed);
+      } else {
+        effectiveSettings = { ...effectiveSettings, authToken: "" };
+      }
+    }
     if (listRes.ok) {
       downloads = selectActiveDownloads(listRes.items);
       authValid = true;
@@ -538,7 +605,14 @@ async function buildPopupSnapshot(
     await saveSessionState(deps.storage, effectiveSession);
   }
 
-  return { settings, session: effectiveSession, tabId, media, downloads, authValid };
+  return {
+    settings: effectiveSettings,
+    session: effectiveSession,
+    tabId,
+    media,
+    downloads,
+    authValid,
+  };
 }
 
 export async function handleDownloadCreated(
@@ -554,7 +628,7 @@ export async function handleDownloadCreated(
   }
 
   const targetUrl = item.finalUrl && isSupportedDownloadUrl(item.finalUrl) ? item.finalUrl : item.url;
-  if (!isSupportedDownloadUrl(targetUrl)) {
+  if (!isSupportedDownloadUrl(targetUrl) || isRestrictedMediaUrl(targetUrl)) {
     return { intercepted: false, reason: "unsupported_url" };
   }
 
@@ -679,13 +753,25 @@ export async function handleExtensionMessage(
     }
     case "control_download": {
       const settings = await loadSettings(deps.storage);
-      const res = await controlDaemonDownload(
+      let res = await controlDaemonDownload(
         deps.fetchFn,
         settings.daemonPort,
         settings.authToken,
         message.id,
         message.action
       );
+      if (!res.ok && res.status === 401) {
+        const refreshed = await refreshTokenAfterUnauthorized(deps, settings.authToken);
+        if (refreshed) {
+          res = await controlDaemonDownload(
+            deps.fetchFn,
+            settings.daemonPort,
+            refreshed,
+            message.id,
+            message.action
+          );
+        }
+      }
       if (!res.ok) {
         return { ok: false, error: res.error };
       }

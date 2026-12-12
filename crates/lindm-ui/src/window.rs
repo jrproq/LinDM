@@ -16,7 +16,7 @@ use gtk4::{
     ListBox, ListBoxRow, Orientation, PolicyType, PopoverMenu, ProgressBar, PropagationPhase,
     Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry, SelectionMode, Separator,
     Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SizeGroup, SizeGroupMode,
-    ToggleButton, Window,
+    ToggleButton, Window, WindowGroup,
 };
 pub use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, format_pairing_banner_label,
@@ -47,7 +47,9 @@ pub struct SelectionSummary {
     pub pausable: usize,
     pub resumable: usize,
     pub completed: usize,
+    pub completed_present: usize,
     pub single_openable: bool,
+    pub single_redownloadable: bool,
 }
 
 impl SelectionSummary {
@@ -60,10 +62,16 @@ impl SelectionSummary {
             match v.item.status {
                 PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
                 PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
-                PersistedStatus::Completed => s.completed += 1,
+                PersistedStatus::Completed => {
+                    s.completed += 1;
+                    if !v.item.file_missing {
+                        s.completed_present += 1;
+                    }
+                }
             }
         }
-        s.single_openable = s.total == 1 && s.completed == 1;
+        s.single_openable = s.total == 1 && s.completed_present == 1;
+        s.single_redownloadable = s.total == 1 && s.completed == 1;
         s
     }
 }
@@ -71,9 +79,22 @@ impl SelectionSummary {
 pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
     views
         .iter()
-        .filter(|v| v.item.status == PersistedStatus::Completed)
+        .filter(|v| v.item.status == PersistedStatus::Completed && !v.item.file_missing)
         .map(|v| v.item.id.clone())
         .collect()
+}
+
+pub fn isolate_window_in_group(win: &Window) -> WindowGroup {
+    let group = WindowGroup::new();
+    group.add_window(win);
+    group
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveMode {
+    RemoveFromList,
+    DeleteFileKeepHistory,
+    RemoveAndDeleteFile,
 }
 
 pub fn should_delete_file_for(
@@ -284,6 +305,7 @@ struct SegmentRowWidgets {
 #[derive(Clone)]
 struct ProgressWindowState {
     window: Window,
+    _window_group: WindowGroup,
     url_label: Label,
     status_label: Label,
     size_label: Label,
@@ -346,6 +368,10 @@ struct UiController {
     status_label: Label,
     connection_label: Label,
     progress_windows: RefCell<HashMap<String, ProgressWindowState>>,
+    settings_dialog: RefCell<Option<Window>>,
+    add_url_dialog: RefCell<Option<Window>>,
+    delete_dialog: RefCell<Option<Window>>,
+    properties_dialog: RefCell<Option<Window>>,
 }
 
 impl UiController {
@@ -562,6 +588,10 @@ impl UiController {
             status_label,
             connection_label,
             progress_windows: RefCell::new(HashMap::new()),
+            settings_dialog: RefCell::new(None),
+            add_url_dialog: RefCell::new(None),
+            delete_dialog: RefCell::new(None),
+            properties_dialog: RefCell::new(None),
         });
 
         controller.wire_signals(&drawer_close);
@@ -648,8 +678,9 @@ impl UiController {
         }
         {
             let ctrl = self.clone();
-            self.delete_btn
-                .connect_clicked(move |_| ctrl.open_delete_confirm_dialog(false));
+            self.delete_btn.connect_clicked(move |_| {
+                ctrl.open_delete_confirm_dialog(RemoveMode::RemoveFromList)
+            });
         }
         {
             let ctrl = self.clone();
@@ -685,13 +716,22 @@ impl UiController {
         let act_open_file = add_act("open_file", |c| c.open_selected_path(false));
         let act_open_folder = add_act("open_folder", |c| c.open_selected_path(true));
         let act_copy_url = add_act("copy_url", |c| c.copy_selected_url());
+        let act_redownload = add_act("redownload", |c| c.redownload_selected());
         let act_properties = add_act("properties", |c| c.open_selected_properties());
         let act_inspect = add_act("inspect_segments", |c| {
             c.details_btn.set_active(true);
             c.drawer_revealer.set_reveal_child(true);
             c.refresh_drawer();
         });
-        let act_delete = add_act("delete", |c| c.open_delete_confirm_dialog(false));
+        let act_remove_list = add_act("remove_list", |c| {
+            c.open_delete_confirm_dialog(RemoveMode::RemoveFromList)
+        });
+        let act_delete_file_only = add_act("delete_file_only", |c| {
+            c.open_delete_confirm_dialog(RemoveMode::DeleteFileKeepHistory)
+        });
+        let act_remove_and_delete = add_act("remove_and_delete", |c| {
+            c.open_delete_confirm_dialog(RemoveMode::RemoveAndDeleteFile)
+        });
         self.list_box.insert_action_group("row", Some(&group));
 
         let menu = gio::Menu::new();
@@ -701,10 +741,15 @@ impl UiController {
                 ("Open File", "row.open_file"),
                 ("Open Folder", "row.open_folder"),
                 ("Copy URL", "row.copy_url"),
+                ("Redownload", "row.redownload"),
                 ("Inspect Segments", "row.inspect_segments"),
                 ("Properties", "row.properties"),
             ],
-            &[("Delete...", "row.delete")],
+            &[
+                ("Remove from list", "row.remove_list"),
+                ("Delete file (keep in history)", "row.delete_file_only"),
+                ("Remove from list & delete file", "row.remove_and_delete"),
+            ],
         ] {
             let sub = gio::Menu::new();
             for &(label, action) in section {
@@ -738,9 +783,12 @@ impl UiController {
             act_open_file.set_enabled(s.single_openable);
             act_open_folder.set_enabled(single);
             act_copy_url.set_enabled(single);
+            act_redownload.set_enabled(s.single_redownloadable);
             act_inspect.set_enabled(single);
             act_properties.set_enabled(single);
-            act_delete.set_enabled(s.total > 0);
+            act_remove_list.set_enabled(s.total > 0);
+            act_delete_file_only.set_enabled(s.completed_present > 0);
+            act_remove_and_delete.set_enabled(s.completed_present > 0);
             popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             popover.popup();
         });
@@ -781,12 +829,12 @@ impl UiController {
         });
         add("Delete", true, |c| {
             if !c.selected_ids.borrow().is_empty() {
-                c.open_delete_confirm_dialog(false);
+                c.open_delete_confirm_dialog(RemoveMode::RemoveFromList);
             }
         });
         add("<Shift>Delete", true, |c| {
             if !c.selected_ids.borrow().is_empty() {
-                c.open_delete_confirm_dialog(true);
+                c.open_delete_confirm_dialog(RemoveMode::RemoveAndDeleteFile);
             }
         });
         add("<Control>comma", false, |c| c.open_settings());
@@ -869,7 +917,7 @@ impl UiController {
         let Some(item) = self.model.borrow().get(&ids[0]).map(|v| v.item.clone()) else {
             return;
         };
-        if !open_folder && item.status != PersistedStatus::Completed {
+        if !open_folder && (item.status != PersistedStatus::Completed || item.file_missing) {
             return;
         }
         let path = if open_folder {
@@ -897,6 +945,57 @@ impl UiController {
             display.clipboard().set_text(&url);
             self.status_label.set_text("URL copied to clipboard");
         }
+    }
+
+    fn redownload_selected(self: &Rc<Self>) {
+        let item = {
+            let ids = self.selected_ids.borrow();
+            if ids.len() != 1 {
+                return;
+            }
+            self.model.borrow().get(&ids[0]).map(|v| v.item.clone())
+        };
+        let Some(item) = item else {
+            return;
+        };
+        let Some(client) = self.client.borrow().clone() else {
+            self.status_label.set_text("Not connected to LinDM.");
+            return;
+        };
+        let req = CreateDownloadRequest {
+            url: item.url,
+            filename: Some(item.filename),
+            referer: item.referer,
+            category: item.category,
+            ..Default::default()
+        };
+        let (ctrl, rt) = (self.clone(), self.rt.clone());
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move { client.create_download(&req).await })
+                .await;
+            match res {
+                Ok(Ok(created)) => {
+                    let id = created.id.clone();
+                    let started_active = created.status != PersistedStatus::Completed;
+                    let completed = ctrl.model.borrow_mut().upsert_item(created);
+                    ctrl.rebuild_or_update_table();
+                    if let Some(done_item) = completed {
+                        ctrl.on_download_completed(&done_item);
+                    } else if started_active && ctrl.settings.borrow().general.show_progress_window
+                    {
+                        ctrl.open_or_focus_progress_window(&id);
+                    }
+                    ctrl.status_label.set_text("Redownload started");
+                }
+                Ok(Err(err)) => ctrl
+                    .status_label
+                    .set_text(&format!("Redownload failed: {err}")),
+                Err(err) => ctrl
+                    .status_label
+                    .set_text(&format!("Redownload task failed: {err}")),
+            }
+        });
     }
 
     fn apply_search_filter(&self) {
@@ -1449,6 +1548,10 @@ impl UiController {
     }
 
     fn open_add_url_dialog(self: &Rc<Self>, initial_url: Option<String>) {
+        if let Some(existing) = self.add_url_dialog.borrow().as_ref() {
+            existing.present();
+            return;
+        }
         let dialog = Window::builder()
             .title("Add Download URL")
             .transient_for(&self.window)
@@ -1601,11 +1704,21 @@ impl UiController {
         url_entry.connect_activate(move |_| submit_enter());
         let submit_btn = submit_action.clone();
         start_btn.connect_clicked(move |_| submit_btn());
+        let ctrl_close = self.clone();
+        dialog.connect_close_request(move |_| {
+            *ctrl_close.add_url_dialog.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+        *self.add_url_dialog.borrow_mut() = Some(dialog.clone());
         attach_escape_close(&dialog);
         dialog.present();
     }
 
-    fn open_delete_confirm_dialog(self: &Rc<Self>, precheck_disk: bool) {
+    fn open_delete_confirm_dialog(self: &Rc<Self>, initial_mode: RemoveMode) {
+        if let Some(existing) = self.delete_dialog.borrow().as_ref() {
+            existing.present();
+            return;
+        }
         let (ids, completed_ids, single_name, summary) = {
             let selected = self.selected_ids.borrow();
             let model = self.model.borrow();
@@ -1625,11 +1738,22 @@ impl UiController {
             )
         };
 
+        let can_delete_disk = summary.completed_present > 0;
+        let effective_mode = if can_delete_disk {
+            initial_mode
+        } else {
+            RemoveMode::RemoveFromList
+        };
+
         let dialog = Window::builder()
-            .title("Remove Downloads")
+            .title(if effective_mode == RemoveMode::DeleteFileKeepHistory {
+                "Delete File"
+            } else {
+                "Remove Downloads"
+            })
             .transient_for(&self.window)
             .modal(true)
-            .default_width(420)
+            .default_width(440)
             .resizable(false)
             .build();
 
@@ -1643,8 +1767,8 @@ impl UiController {
             .build();
 
         let heading_text = single_name.map_or_else(
-            || format!("Remove {} downloads?", summary.total),
-            |name| format!("Remove \"{name}\"?"),
+            || format!("Manage {} selected downloads?", summary.total),
+            |name| format!("Manage \"{name}\"?"),
         );
         let heading = Label::builder()
             .label(&heading_text)
@@ -1671,18 +1795,47 @@ impl UiController {
             root.append(&detail);
         }
 
-        let can_delete_disk = summary.completed > 0;
-        let delete_disk_cb = CheckButton::with_label("Also delete downloaded file(s) from disk");
-        delete_disk_cb.set_visible(can_delete_disk);
-        delete_disk_cb.set_sensitive(can_delete_disk);
-        delete_disk_cb.set_active(can_delete_disk && precheck_disk);
-        root.append(&delete_disk_cb);
+        let selected_mode = Rc::new(Cell::new(effective_mode));
+        let rb_remove_list = CheckButton::with_label("Remove from list (keep file on disk)");
+        let rb_delete_file_only = CheckButton::with_label("Delete file (keep in history)");
+        let rb_remove_and_delete = CheckButton::with_label("Remove from list & delete file");
+        rb_delete_file_only.set_group(Some(&rb_remove_list));
+        rb_remove_and_delete.set_group(Some(&rb_remove_list));
+        match effective_mode {
+            RemoveMode::RemoveFromList => rb_remove_list.set_active(true),
+            RemoveMode::DeleteFileKeepHistory => rb_delete_file_only.set_active(true),
+            RemoveMode::RemoveAndDeleteFile => rb_remove_and_delete.set_active(true),
+        }
+        if can_delete_disk {
+            root.append(&rb_remove_list);
+            root.append(&rb_delete_file_only);
+            root.append(&rb_remove_and_delete);
+        }
+
+        let warning_text_for = |mode: RemoveMode| -> &'static str {
+            match mode {
+                RemoveMode::RemoveFromList => "",
+                RemoveMode::DeleteFileKeepHistory => {
+                    "Permanent: completed file(s) will be deleted from disk. History entries remain marked File missing."
+                }
+                RemoveMode::RemoveAndDeleteFile => {
+                    "Permanent: history entries will be removed and completed file(s) will be deleted from disk."
+                }
+            }
+        };
+        let confirm_label_for = |mode: RemoveMode| -> &'static str {
+            match mode {
+                RemoveMode::RemoveFromList => "Remove from list",
+                RemoveMode::DeleteFileKeepHistory => "Delete file",
+                RemoveMode::RemoveAndDeleteFile => "Remove & delete file",
+            }
+        };
 
         let warn_lbl = Label::builder()
-            .label("Permanent: completed file(s) will be deleted from disk and cannot be recovered from Trash.")
+            .label(warning_text_for(effective_mode))
             .halign(Align::Start)
             .wrap(true)
-            .visible(delete_disk_cb.is_active())
+            .visible(effective_mode != RemoveMode::RemoveFromList)
             .build();
         warn_lbl.add_css_class("error");
         root.append(&warn_lbl);
@@ -1693,42 +1846,68 @@ impl UiController {
             .halign(Align::End)
             .build();
         let cancel_btn = Button::with_label("Cancel");
-        let confirm_btn = Button::with_label(if delete_disk_cb.is_active() {
-            "Delete from Disk"
-        } else {
-            "Remove"
-        });
+        let confirm_btn = Button::with_label(confirm_label_for(effective_mode));
         confirm_btn.add_css_class("destructive-action");
         buttons.append(&cancel_btn);
         buttons.append(&confirm_btn);
         root.append(&buttons);
         dialog.set_child(Some(&root));
 
-        let (warn, confirm) = (warn_lbl.clone(), confirm_btn.clone());
-        delete_disk_cb.connect_toggled(move |cb| {
-            let on = cb.is_active();
-            warn.set_visible(on);
-            confirm.set_label(if on { "Delete from Disk" } else { "Remove" });
-        });
+        let wire_mode = |rb: &CheckButton, mode: RemoveMode| {
+            let mode_cell = selected_mode.clone();
+            let warn = warn_lbl.clone();
+            let confirm = confirm_btn.clone();
+            rb.connect_toggled(move |btn| {
+                if btn.is_active() {
+                    mode_cell.set(mode);
+                    let txt = warning_text_for(mode);
+                    warn.set_text(txt);
+                    warn.set_visible(!txt.is_empty());
+                    confirm.set_label(confirm_label_for(mode));
+                }
+            });
+        };
+        wire_mode(&rb_remove_list, RemoveMode::RemoveFromList);
+        wire_mode(&rb_delete_file_only, RemoveMode::DeleteFileKeepHistory);
+        wire_mode(&rb_remove_and_delete, RemoveMode::RemoveAndDeleteFile);
+
         let dlg_cancel = dialog.clone();
         cancel_btn.connect_clicked(move |_| dlg_cancel.close());
-        let (ctrl, dlg_confirm, cb_confirm) =
-            (self.clone(), dialog.clone(), delete_disk_cb.clone());
+        let (ctrl, dlg_confirm, mode_confirm) =
+            (self.clone(), dialog.clone(), selected_mode.clone());
         confirm_btn.connect_clicked(move |_| {
-            let delete_file = cb_confirm.is_sensitive() && cb_confirm.is_active();
+            let mode = mode_confirm.get();
             dlg_confirm.close();
-            let targets: Vec<(String, bool)> = ids
-                .iter()
-                .map(|id| {
-                    (
-                        id.clone(),
-                        should_delete_file_for(id, delete_file, &completed_ids),
-                    )
-                })
-                .collect();
-            ctrl.execute_delete_selected(targets);
+            match mode {
+                RemoveMode::RemoveFromList => {
+                    let targets: Vec<(String, bool)> =
+                        ids.iter().map(|id| (id.clone(), false)).collect();
+                    ctrl.execute_delete_selected(targets);
+                }
+                RemoveMode::DeleteFileKeepHistory => {
+                    let file_ids: Vec<String> = ids
+                        .iter()
+                        .filter(|id| completed_ids.contains(*id))
+                        .cloned()
+                        .collect();
+                    ctrl.execute_delete_files_only(file_ids);
+                }
+                RemoveMode::RemoveAndDeleteFile => {
+                    let targets: Vec<(String, bool)> = ids
+                        .iter()
+                        .map(|id| (id.clone(), should_delete_file_for(id, true, &completed_ids)))
+                        .collect();
+                    ctrl.execute_delete_selected(targets);
+                }
+            }
         });
 
+        let ctrl_close = self.clone();
+        dialog.connect_close_request(move |_| {
+            *ctrl_close.delete_dialog.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+        *self.delete_dialog.borrow_mut() = Some(dialog.clone());
         attach_escape_close(&dialog);
         dialog.present();
         cancel_btn.grab_focus();
@@ -1839,6 +2018,7 @@ impl UiController {
                             Ok(resp) => {
                                 ctrl.model.borrow_mut().remove(&id);
                                 ctrl.remove_row_widget(&id);
+                                ctrl.close_progress_window(&id);
                                 ok += 1;
                                 deleted_files += usize::from(resp.deleted_from_disk);
                             }
@@ -1863,7 +2043,59 @@ impl UiController {
         });
     }
 
+    fn execute_delete_files_only(self: &Rc<Self>, ids: Vec<String>) {
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let (ctrl, rt) = (self.clone(), self.rt.clone());
+        glib::MainContext::default().spawn_local(async move {
+            let res = rt
+                .spawn(async move {
+                    futures_util::stream::iter(ids)
+                        .map(|id| {
+                            let c = client.clone();
+                            async move { c.delete_download_file(&id).await }
+                        })
+                        .buffer_unordered(4)
+                        .collect::<Vec<_>>()
+                        .await
+                })
+                .await;
+            match res {
+                Ok(outcomes) => {
+                    let (mut ok, mut failed) = (0, 0);
+                    for outcome in outcomes {
+                        match outcome {
+                            Ok(item) => {
+                                ctrl.model.borrow_mut().upsert_item(item);
+                                ok += 1;
+                            }
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    ctrl.rebuild_or_update_table();
+                    ctrl.status_label.set_text(&format_batch_status(
+                        "Deleted file for",
+                        ok,
+                        failed,
+                        " (kept in history)",
+                    ));
+                }
+                Err(err) => ctrl
+                    .status_label
+                    .set_text(&format!("Delete file task failed: {err}")),
+            }
+        });
+    }
+
     fn open_settings(self: &Rc<Self>) {
+        if let Some(existing) = self.settings_dialog.borrow().as_ref() {
+            existing.present();
+            return;
+        }
         let Some(client) = self.client.borrow().clone() else {
             self.status_label
                 .set_text("Wait until LinDM is connected before opening Settings.");
@@ -1871,7 +2103,7 @@ impl UiController {
         };
         let current = self.settings.borrow().clone();
         let ctrl = self.clone();
-        open_settings_dialog(
+        let dialog = open_settings_dialog(
             self.window.upcast_ref::<Window>(),
             client,
             self.rt.clone(),
@@ -1881,6 +2113,12 @@ impl UiController {
                 ctrl.status_label.set_text("Settings saved");
             },
         );
+        let ctrl_close = self.clone();
+        dialog.connect_close_request(move |_| {
+            *ctrl_close.settings_dialog.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+        *self.settings_dialog.borrow_mut() = Some(dialog);
     }
 
     fn disable_completion_dialog(self: &Rc<Self>) {
@@ -1955,6 +2193,7 @@ impl UiController {
             .default_width(510)
             .resizable(false)
             .build();
+        let window_group = isolate_window_in_group(&win);
 
         let root = GtkBox::new(Orientation::Vertical, 10);
         root.set_margin_top(14);
@@ -2089,6 +2328,7 @@ impl UiController {
         let current_status = Rc::new(Cell::new(view.item.status));
         let state = ProgressWindowState {
             window: win.clone(),
+            _window_group: window_group,
             url_label: url_label.clone(),
             status_label,
             size_label,
@@ -2229,6 +2469,10 @@ impl UiController {
     }
 
     fn open_properties_dialog(self: &Rc<Self>, id: &str) {
+        if let Some(existing) = self.properties_dialog.borrow().as_ref() {
+            existing.present();
+            return;
+        }
         let Some(view) = self.model.borrow().get(id).cloned() else {
             return;
         };
@@ -2277,6 +2521,7 @@ impl UiController {
 
         let status_box = GtkBox::new(Orientation::Vertical, 2);
         let status_text = match item.status {
+            PersistedStatus::Completed if item.file_missing => "File missing",
             PersistedStatus::Completed => "Completed",
             PersistedStatus::Downloading => "Downloading",
             PersistedStatus::Queued => "Queued",
@@ -2284,6 +2529,9 @@ impl UiController {
             PersistedStatus::Failed => "Failed",
         };
         let status_lbl = Label::new(Some(status_text));
+        if item.status == PersistedStatus::Completed && item.file_missing {
+            status_lbl.add_css_class("warning");
+        }
         status_lbl.set_halign(Align::Start);
         status_box.append(&status_lbl);
         if item.status == PersistedStatus::Failed {
@@ -2307,6 +2555,7 @@ impl UiController {
         saved_row.append(&open_folder_btn);
         if item.status == PersistedStatus::Completed {
             let open_file_btn = Button::with_label("Open File");
+            open_file_btn.set_sensitive(!item.file_missing);
             let file_path = item.dest_path.clone();
             let rt_file = self.rt.clone();
             open_file_btn.connect_clicked(move |_| {
@@ -2516,6 +2765,12 @@ impl UiController {
         footer.append(&ok_btn);
         root.append(&footer);
 
+        let ctrl_close = self.clone();
+        dialog.connect_close_request(move |_| {
+            *ctrl_close.properties_dialog.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+        *self.properties_dialog.borrow_mut() = Some(dialog.clone());
         dialog.set_child(Some(&root));
         attach_escape_close(&dialog);
         dialog.present();
@@ -2770,6 +3025,11 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
         None => w.progress_bar.pulse(),
     }
     w.status.set_text(&format_status_label(view));
+    if view.item.status == PersistedStatus::Completed && view.item.file_missing {
+        w.status.add_css_class("warning");
+    } else {
+        w.status.remove_css_class("warning");
+    }
     let error_tip = (view.item.status == PersistedStatus::Failed)
         .then_some(view.item.last_error.as_deref())
         .flatten();

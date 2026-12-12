@@ -44,6 +44,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     };
     let active = DownloadItem {
         id: "dl-2".to_string(),
@@ -79,6 +80,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         ],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     };
 
     let initial_completed = model.sync_downloads(vec![already_done, active]);
@@ -111,6 +113,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         ],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert!(!needs_refresh);
     assert!(completed.is_none());
@@ -133,6 +136,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert_eq!(
         model.get("dl-2").map(format_status_label).as_deref(),
@@ -149,6 +153,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert_eq!(completed.map(|c| c.id).as_deref(), Some("dl-2"));
     assert_eq!(model.active_count(), 0);
@@ -172,6 +177,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     if let Some(q) = model.get("q-1") {
         assert_eq!(format_status_label(q), "Queued");
@@ -187,6 +193,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert_eq!(
         model
@@ -205,6 +212,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: Some("checksum mismatch".to_string()),
+        file_missing: false,
     });
     assert_eq!(
         model.get("q-1").and_then(|v| v.item.last_error.as_deref()),
@@ -221,6 +229,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert!(model.get("done-1").is_none());
     assert_eq!(model.len(), 2);
@@ -467,6 +476,7 @@ fn selection_summary_and_clipboard_url_validation() {
             segments: vec![],
             segment_progress: vec![],
             last_error: None,
+            file_missing: false,
         })
     };
 
@@ -546,6 +556,34 @@ fn selection_summary_and_clipboard_url_validation() {
     assert!(!lindm_ui::window::should_delete_file_for(
         "d1", false, &snap
     ));
+
+    let mut missing_done = make_view("d_missing", PersistedStatus::Completed);
+    missing_done.item.file_missing = true;
+    assert_eq!(format_status_label(&missing_done), "File missing");
+    let missing_summary = SelectionSummary::from_views(&[&missing_done]);
+    assert_eq!(missing_summary.completed, 1);
+    assert_eq!(missing_summary.completed_present, 0);
+    assert!(!missing_summary.single_openable);
+    assert!(missing_summary.single_redownloadable);
+    let missing_snap = lindm_ui::window::snapshot_completed_ids(&[&missing_done]);
+    assert!(!lindm_ui::window::should_delete_file_for(
+        "d_missing",
+        true,
+        &missing_snap
+    ));
+}
+
+#[test]
+fn progress_window_group_isolation_helper_separates_modal_groups() {
+    use gtk4::prelude::WindowGroupExt;
+    let _helper: fn(&gtk4::Window) -> gtk4::WindowGroup = lindm_ui::window::isolate_window_in_group;
+    if gtk4::init().is_ok() {
+        let modal = gtk4::Window::builder().modal(true).build();
+        let progress = gtk4::Window::builder().build();
+        let group = lindm_ui::window::isolate_window_in_group(&progress);
+        assert!(group.list_windows().contains(&progress));
+        assert!(!group.list_windows().contains(&modal));
+    }
 }
 
 #[tokio::test]

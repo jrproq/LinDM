@@ -273,7 +273,9 @@ pub struct SelectionSummary {
     pub pausable: usize,
     pub resumable: usize,
     pub completed: usize,
+    pub completed_present: usize,
     pub single_openable: bool,
+    pub single_redownloadable: bool,
 }
 
 impl SelectionSummary {
@@ -286,10 +288,16 @@ impl SelectionSummary {
             match v.item.status {
                 PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
                 PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
-                PersistedStatus::Completed => s.completed += 1,
+                PersistedStatus::Completed => {
+                    s.completed += 1;
+                    if !v.item.file_missing {
+                        s.completed_present += 1;
+                    }
+                }
             }
         }
-        s.single_openable = s.total == 1 && s.completed == 1;
+        s.single_openable = s.total == 1 && s.completed_present == 1;
+        s.single_redownloadable = s.total == 1 && s.completed == 1;
         s
     }
 }
@@ -297,7 +305,7 @@ impl SelectionSummary {
 pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
     views
         .iter()
-        .filter(|v| v.item.status == PersistedStatus::Completed)
+        .filter(|v| v.item.status == PersistedStatus::Completed && !v.item.file_missing)
         .map(|v| v.item.id.clone())
         .collect()
 }

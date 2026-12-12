@@ -145,6 +145,7 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     };
     let subtitle = completion_dialog_subtitle(&item);
     assert!(subtitle.contains("2.0 KB"));
@@ -427,6 +428,7 @@ fn selection_state_search_and_clean_formatters_work() {
         ],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     };
     let item_done = DownloadItem {
         id: "b".to_string(),
@@ -451,6 +453,16 @@ fn selection_state_search_and_clean_formatters_work() {
     assert!(!should_delete_file_for("a", true, &completed));
     assert!(should_delete_file_for("b", true, &completed));
     assert!(!should_delete_file_for("b", false, &completed));
+
+    let mut v_missing = v_done.clone();
+    v_missing.item.id = "c".to_string();
+    v_missing.item.file_missing = true;
+    let missing_summary = SelectionSummary::from_views(&[&v_missing]);
+    assert_eq!(missing_summary.completed, 1);
+    assert_eq!(missing_summary.completed_present, 0);
+    assert!(!missing_summary.single_openable);
+    assert!(missing_summary.single_redownloadable);
+    assert!(snapshot_completed_ids(&[&v_missing]).is_empty());
 
     assert_eq!(format_speed_clean(0), "-");
     assert_eq!(format_eta_clean(None), "-");
@@ -540,6 +552,7 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     };
     let mut prop = PropertiesDraft::from_item(&item);
     assert!(!prop.is_url_dirty());

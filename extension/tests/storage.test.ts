@@ -1270,4 +1270,141 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       false
     );
   });
+
+  test("handlePollPairing serializes concurrent polls and keeps pendingPairing on transient 403/network errors", async () => {
+    const storage = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
+    await saveSettings(storage, { ...DEFAULT_SETTINGS, authToken: "" });
+    await saveSessionState(storage, {
+      ...DEFAULT_SESSION_STATE,
+      daemonReachable: true,
+      pendingPairing: {
+        requestId: "req-single-flight",
+        code: "123456",
+        expiresAtMs: Date.now() + 60_000,
+      },
+    });
+
+    let pollFetchCount = 0;
+    let releaseFirstFetch!: () => void;
+    const firstFetchGate = new Promise<void>((resolve) => {
+      releaseFirstFetch = resolve;
+    });
+
+    const rt = createMockRuntime(storage, async () => {
+      pollFetchCount += 1;
+      await firstFetchGate;
+      return jsonResponse({ status: "approved", token: "fresh-ext-token" });
+    });
+
+    const p1 = handlePollPairing(rt.deps);
+    const p2 = handlePollPairing(rt.deps);
+    releaseFirstFetch();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(pollFetchCount, 1);
+    assert.deepEqual(r1, { ok: true, status: "approved" });
+    assert.deepEqual(r2, { ok: true, status: "approved" });
+
+    const r3 = await handlePollPairing(rt.deps);
+    assert.deepEqual(r3, { ok: true, status: "approved" });
+
+    const storage403 = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
+    await saveSettings(storage403, { ...DEFAULT_SETTINGS, authToken: "" });
+    await saveSessionState(storage403, {
+      ...DEFAULT_SESSION_STATE,
+      daemonReachable: true,
+      pendingPairing: {
+        requestId: "req-403",
+        code: "654321",
+        expiresAtMs: Date.now() + 60_000,
+      },
+    });
+    const rt403 = createMockRuntime(storage403, async () =>
+      jsonResponse({ error: "forbidden" }, 403)
+    );
+    const res403 = await handlePollPairing(rt403.deps);
+    assert.equal(res403.ok, false);
+    const sessionAfter403 = await loadSessionState(storage403);
+    assert.equal(sessionAfter403.pendingPairing?.requestId, "req-403");
+  });
+
+  test("handleDownloadCreated skips restricted YouTube URLs even when extension matches", async () => {
+    const storage = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
+    await saveSettings(storage, {
+      ...DEFAULT_SETTINGS,
+      enabled: true,
+      authToken: "valid-token",
+    });
+    let fetched = 0;
+    const rt = createMockRuntime(storage, async () => {
+      fetched += 1;
+      return jsonResponse({ status: "ok", version: "0.3.0" });
+    });
+
+    const res = await handleDownloadCreated(rt.deps, {
+      id: 42,
+      url: "https://www.youtube.com/watch.mp4",
+      filename: "video.mp4",
+      fileSize: 5_000_000,
+    });
+    assert.deepEqual(res, { intercepted: false, reason: "unsupported_url" });
+    assert.equal(fetched, 0);
+  });
+
+  test("401 responses trigger native token refresh retry and clear stale token when refresh fails", async () => {
+    const storage = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
+    await saveSettings(storage, { ...DEFAULT_SETTINGS, authToken: "stale-token" });
+
+    let postAttempts = 0;
+    const rt = createMockRuntime(storage, async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.3.0" });
+      }
+      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
+        postAttempts += 1;
+        const auth = (init.headers as Record<string, string>)["Authorization"];
+        if (auth === "Bearer stale-token") {
+          return jsonResponse({ error: "unauthorized" }, 401);
+        }
+        if (auth === "Bearer rotated-token") {
+          return jsonResponse({
+            id: "dl-rotated",
+            filename: "file.zip",
+            status: "downloading",
+            downloaded_bytes: 0,
+            total_bytes: 100,
+            speed_bps: 0,
+          });
+        }
+      }
+      return jsonResponse({ error: "unexpected" }, 500);
+    });
+    rt.deps.sendNativeMessage = async () => ({ ok: true, token: "rotated-token" });
+
+    const downloadRes = await handleExtensionMessage(rt.deps, {
+      kind: "download_media",
+      url: "https://example.com/file.zip",
+    });
+    assert.deepEqual(downloadRes, { ok: true, downloadId: "dl-rotated" });
+    assert.equal(postAttempts, 2);
+    const updatedSettings = await loadSettings(storage);
+    assert.equal(updatedSettings.authToken, "rotated-token");
+
+    const storageFail = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
+    await saveSettings(storageFail, { ...DEFAULT_SETTINGS, authToken: "dead-token" });
+    const rtFail = createMockRuntime(storageFail, async (input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.3.0" });
+      }
+      return jsonResponse({ error: "unauthorized" }, 401);
+    });
+    const snap = (await handleExtensionMessage(rtFail.deps, {
+      kind: "get_popup_state",
+    })) as PopupStateSnapshot;
+    assert.equal(snap.authValid, false);
+    assert.equal(snap.settings.authToken, "");
+    const clearedSettings = await loadSettings(storageFail);
+    assert.equal(clearedSettings.authToken, "");
+  });
 });

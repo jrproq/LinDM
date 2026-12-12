@@ -326,14 +326,17 @@ export async function initPopup(): Promise<void> {
   }
 
   let currentTab: ActiveTabInfo = {};
-  let pairPollTimer: ReturnType<typeof setInterval> | null = null;
+  let pairPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let pairPollCode: string | null = null;
+  let pairPollInFlight = false;
   let downloadsRefreshTimer: ReturnType<typeof setInterval> | null = null;
 
   const stopPairingPoll = (): void => {
     if (pairPollTimer !== null) {
-      clearInterval(pairPollTimer);
+      clearTimeout(pairPollTimer);
       pairPollTimer = null;
     }
+    pairPollCode = null;
   };
 
   const stopDownloadsRefresh = (): void => {
@@ -348,6 +351,62 @@ export async function initPopup(): Promise<void> {
     stopDownloadsRefresh();
   });
 
+  const scheduleNextPairPoll = (code: string): void => {
+    if (pairPollCode !== code || pairPollTimer !== null) {
+      return;
+    }
+    pairPollTimer = setTimeout(() => {
+      pairPollTimer = null;
+      void runPairPollTick(code);
+    }, 1000);
+  };
+
+  const runPairPollTick = async (code: string): Promise<void> => {
+    if (pairPollCode !== code || pairPollInFlight) {
+      return;
+    }
+    pairPollInFlight = true;
+    try {
+      const res = (await sendBackgroundMessage({ kind: "poll_pairing" })) as PairingPollOutcome;
+      if (pairPollCode !== code) {
+        return;
+      }
+      if (!res.ok) {
+        pairStatusNoteEl.textContent = "Waiting for approval... (retrying)";
+        scheduleNextPairPoll(code);
+        return;
+      }
+      if (res.status === "approved") {
+        stopPairingPoll();
+        await loadState(false);
+      } else if (res.status === "denied") {
+        stopPairingPoll();
+        pairBtn.classList.remove("hidden");
+        pairBtn.disabled = false;
+        pairPendingEl.classList.add("hidden");
+        errorBannerEl.textContent = "Connection was denied in LinDM.";
+        errorBannerEl.classList.remove("hidden");
+      } else if (res.status === "expired") {
+        stopPairingPoll();
+        pairBtn.classList.remove("hidden");
+        pairBtn.disabled = false;
+        pairPendingEl.classList.add("hidden");
+        errorBannerEl.textContent = "Code expired. Click Connect to LinDM to try again.";
+        errorBannerEl.classList.remove("hidden");
+      } else {
+        pairStatusNoteEl.textContent = "Waiting for approval...";
+        scheduleNextPairPoll(code);
+      }
+    } catch {
+      if (pairPollCode === code) {
+        pairStatusNoteEl.textContent = "Waiting for approval... (retrying)";
+        scheduleNextPairPoll(code);
+      }
+    } finally {
+      pairPollInFlight = false;
+    }
+  };
+
   const startPairingPoll = (code: string): void => {
     pairPanelEl.classList.remove("hidden");
     pairBtn.classList.add("hidden");
@@ -355,41 +414,12 @@ export async function initPopup(): Promise<void> {
     pairCodeEl.textContent = code;
     pairStatusNoteEl.textContent = "Waiting for approval...";
 
+    if (pairPollCode === code && (pairPollTimer !== null || pairPollInFlight)) {
+      return;
+    }
     stopPairingPoll();
-    pairPollTimer = setInterval(async () => {
-      try {
-        const res = (await sendBackgroundMessage({ kind: "poll_pairing" })) as PairingPollOutcome;
-        if (!res.ok) {
-          stopPairingPoll();
-          pairBtn.classList.remove("hidden");
-          pairBtn.disabled = false;
-          pairPendingEl.classList.add("hidden");
-          errorBannerEl.textContent = res.error;
-          errorBannerEl.classList.remove("hidden");
-          return;
-        }
-        if (res.status === "approved") {
-          stopPairingPoll();
-          await loadState(false);
-        } else if (res.status === "denied") {
-          stopPairingPoll();
-          pairBtn.classList.remove("hidden");
-          pairBtn.disabled = false;
-          pairPendingEl.classList.add("hidden");
-          errorBannerEl.textContent = "Connection was denied in LinDM.";
-          errorBannerEl.classList.remove("hidden");
-        } else if (res.status === "expired") {
-          stopPairingPoll();
-          pairBtn.classList.remove("hidden");
-          pairBtn.disabled = false;
-          pairPendingEl.classList.add("hidden");
-          errorBannerEl.textContent = "Code expired. Click Connect to LinDM to try again.";
-          errorBannerEl.classList.remove("hidden");
-        }
-      } catch {
-        stopPairingPoll();
-      }
-    }, 1000);
+    pairPollCode = code;
+    scheduleNextPairPoll(code);
   };
 
   const applySnapshot = (snapshot: PopupStateSnapshot): void => {

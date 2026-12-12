@@ -400,6 +400,19 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
+    pub async fn delete_download_file(&self, id: &str) -> anyhow::Result<DownloadItem> {
+        validate_path_segment("download id", id)?;
+        let url = format!("{}/api/v1/downloads/{id}/file", self.endpoint.base_url());
+        let resp = self
+            .http
+            .delete(&url)
+            .header(AUTHORIZATION, self.auth_header.clone())
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        parse_json_response(resp).await
+    }
+
     pub async fn update_download_url(
         &self,
         id: &str,
@@ -777,6 +790,9 @@ impl DownloadTableModel {
         }
         if view.item.status == PersistedStatus::Completed {
             view.item.temp_path = None;
+            view.item.file_missing = frame.file_missing;
+        } else {
+            view.item.file_missing = false;
         }
         view.item.active_workers = view.active_connections();
         if view.item.status == PersistedStatus::Failed {
@@ -998,7 +1014,13 @@ pub fn format_status_label(view: &DownloadView) -> String {
             Some(frac) => format!("Paused ({:.0}%)", frac * 100.0),
             None => "Paused".to_string(),
         },
-        PersistedStatus::Completed => "Completed".to_string(),
+        PersistedStatus::Completed => {
+            if view.item.file_missing {
+                "File missing".to_string()
+            } else {
+                "Completed".to_string()
+            }
+        }
         PersistedStatus::Failed => "Failed".to_string(),
     }
 }

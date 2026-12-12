@@ -77,8 +77,11 @@ try {
         throw "Run\LinDM mismatch: expected '$expectedRun', got '$actualRun'"
     }
 
+    New-Item -ItemType Directory -Path $smokeConfigDir -Force | Out-Null
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = Join-Path $smokeDir "lindm-native-host.exe"
+    $psi.Arguments = "--config-dir `"$smokeConfigDir`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -115,7 +118,6 @@ try {
         throw "Unexpected native host response: $respJson"
     }
 
-    New-Item -ItemType Directory -Path $smokeConfigDir -Force | Out-Null
     $tcpProbe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $tcpProbe.Start()
     $smokePort = $tcpProbe.LocalEndpoint.Port

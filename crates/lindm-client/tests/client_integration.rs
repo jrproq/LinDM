@@ -51,6 +51,7 @@ fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert!(needs_refresh);
     assert!(completed.is_none());
@@ -225,6 +226,7 @@ fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result
         segments: vec![],
         segment_progress: vec![],
         last_error: None,
+        file_missing: false,
     });
     assert_eq!(
         format_progress_window_title(&view),

@@ -979,6 +979,22 @@ impl DownloadEngine {
         ),
         CoreError,
     > {
+        self.start_download_with_cancel(spec, || false)
+            .await?
+            .ok_or_else(|| CoreError::InvalidState("download was cancelled".to_string()))
+    }
+
+    pub async fn start_download_with_cancel<F: Fn() -> bool + Send + Sync>(
+        &self,
+        spec: DownloadTaskSpec,
+        is_cancelled: F,
+    ) -> Result<
+        Option<(
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        )>,
+        CoreError,
+    > {
         validate_download_url(&spec.url)?;
         let expected_checksum = spec
             .checksum
@@ -994,6 +1010,9 @@ impl DownloadEngine {
             headers: spec.headers.clone(),
         };
         let probe = probe_url(&self.client, &spec.url, &self.settings, &options).await?;
+        if is_cancelled() {
+            return Ok(None);
+        }
         let (target_dir, record) = self.build_new_record(
             &spec,
             Some(&probe),
@@ -1007,12 +1026,16 @@ impl DownloadEngine {
             record.total_size,
         )
         .await?;
+        if is_cancelled() {
+            let _ = tokio::fs::remove_file(&record.part_path).await;
+            return Ok(None);
+        }
         let record = self.persist_new_record(record, target_dir).await?;
         let limit_kbps = spec
             .bandwidth_limit_kbps
             .unwrap_or(self.settings.general.bandwidth_limit_kbps);
 
-        Ok(self.spawn_run(record, options, limit_kbps))
+        Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
 
     pub async fn enqueue_record(
@@ -1563,7 +1586,11 @@ impl DownloadEngine {
                 downloaded_bytes,
                 segments,
             }) => {
-                sync_res?;
+                if let Err(io_err) = sync_res {
+                    return Err(self
+                        .persist_failure(&record, segments, &progress_tx, CoreError::from(io_err))
+                        .await);
+                }
                 self.persist_paused(&record, downloaded_bytes, segments, &progress_tx)
                     .await
             }

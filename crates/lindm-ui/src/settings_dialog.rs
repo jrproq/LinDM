@@ -24,7 +24,8 @@ pub fn open_settings_dialog<F>(
     rt: Arc<tokio::runtime::Runtime>,
     initial: Settings,
     on_saved: F,
-) where
+) -> Window
+where
     F: Fn(Settings) + 'static,
 {
     let dialog = Window::builder()
@@ -158,6 +159,7 @@ pub fn open_settings_dialog<F>(
 
     crate::window::attach_escape_close(&dialog);
     dialog.present();
+    dialog
 }
 
 #[derive(Clone)]

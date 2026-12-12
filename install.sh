@@ -107,6 +107,10 @@ if [ -x "$native_host" ]; then
     if [ -n "$gecko_id" ]; then
         write_host_manifest "${HOME}/.mozilla/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
         echo "Registered Firefox native messaging host for ${gecko_id}."
+        if [ -d "${HOME}/.zen" ]; then
+            write_host_manifest "${HOME}/.zen/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
+            echo "Registered Zen Browser native messaging host for ${gecko_id}."
+        fi
     fi
 
     chrome_id="${LINDM_CHROME_EXTENSION_ID:-}"

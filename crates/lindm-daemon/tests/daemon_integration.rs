@@ -868,6 +868,13 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .send()
         .await?;
     assert_eq!(other_ext_poll.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        other_ext_poll
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("moz-extension://different-extension-id")
+    );
 
     let pending: PairStatusResponse = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
@@ -924,8 +931,30 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .await?
         .json()
         .await?;
-    assert_eq!(second.status, "expired");
-    assert!(second.token.is_none());
+    assert_eq!(second.status, "approved");
+    assert_eq!(
+        second.token.as_deref(),
+        Some(daemon.extension_token.as_str())
+    );
+
+    let no_origin_resp = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .send()
+        .await?;
+    assert_eq!(no_origin_resp.status(), StatusCode::OK);
+    assert_eq!(
+        no_origin_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(ext_origin)
+    );
+    let no_origin: PairStatusResponse = no_origin_resp.json().await?;
+    assert_eq!(no_origin.status, "approved");
+    assert_eq!(
+        no_origin.token.as_deref(),
+        Some(daemon.extension_token.as_str())
+    );
 
     daemon.shutdown().await?;
     Ok(())
@@ -2224,5 +2253,239 @@ async fn ws_events_replays_pending_pairings_on_late_ui_connect() -> anyhow::Resu
     assert_eq!(event.origin, ext_origin);
 
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_file_only_and_external_delete_preserve_history_as_file_missing(
+) -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let config_dir = cfg.config_dir.clone();
+    std::fs::create_dir_all(&config_dir)?;
+    let downloads_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&downloads_dir)?;
+
+    let file_api = downloads_dir.join("via-api.bin");
+    let file_ext = downloads_dir.join("via-ext.bin");
+    std::fs::write(&file_api, b"hello api")?;
+    std::fs::write(&file_ext, b"hello ext")?;
+
+    {
+        let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+        store.save_download(&seed_download(
+            "dl-api",
+            "https://example.com/via-api.bin".to_string(),
+            "via-api.bin",
+            file_api.clone(),
+            temp.path().join("tmp").join("dl-api.part"),
+            PersistedStatus::Completed,
+        ))?;
+        store.save_download(&seed_download(
+            "dl-ext",
+            "https://example.com/via-ext.bin".to_string(),
+            "via-ext.bin",
+            file_ext.clone(),
+            temp.path().join("tmp").join("dl-ext.part"),
+            PersistedStatus::Completed,
+        ))?;
+        store.save_download(&seed_download(
+            "dl-paused",
+            "https://example.com/paused.bin".to_string(),
+            "paused.bin",
+            downloads_dir.join("paused.bin"),
+            temp.path().join("tmp").join("dl-paused.part"),
+            PersistedStatus::Paused,
+        ))?;
+    }
+
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+    let mut ws = api.connect_ws().await?;
+    let base = format!("http://{}", daemon.addr);
+    let http = reqwest::Client::new();
+
+    std::fs::remove_file(&file_ext)?;
+    let initial = api.list_downloads().await?;
+    let ext_item = initial
+        .iter()
+        .find(|i| i.id == "dl-ext")
+        .ok_or_else(|| anyhow::anyhow!("dl-ext missing from history"))?;
+    assert!(ext_item.file_missing);
+    let api_item = initial
+        .iter()
+        .find(|i| i.id == "dl-api")
+        .ok_or_else(|| anyhow::anyhow!("dl-api missing from history"))?;
+    assert!(!api_item.file_missing);
+
+    let ext_forbidden = http
+        .delete(format!("{base}/api/v1/downloads/dl-api/file"))
+        .bearer_auth(&daemon.extension_token)
+        .send()
+        .await?;
+    assert_eq!(ext_forbidden.status(), StatusCode::FORBIDDEN);
+    assert!(file_api.exists());
+
+    let paused_conflict = http
+        .delete(format!("{base}/api/v1/downloads/dl-paused/file"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(paused_conflict.status(), StatusCode::CONFLICT);
+
+    let del_resp = http
+        .delete(format!("{base}/api/v1/downloads/dl-api/file"))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let updated: DownloadItem = del_resp.json().await?;
+    assert_eq!(updated.id, "dl-api");
+    assert_eq!(updated.status, PersistedStatus::Completed);
+    assert!(updated.file_missing);
+    assert!(!file_api.exists());
+
+    let ws_frame = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+            if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
+                if frame.download_id == "dl-api" {
+                    return Ok::<ProgressFrame, anyhow::Error>(frame);
+                }
+            }
+        }
+        anyhow::bail!("did not receive progress frame for dl-api")
+    })
+    .await??;
+    assert_eq!(ws_frame.status, "completed");
+    assert!(ws_frame.file_missing);
+
+    let after = api.list_downloads().await?;
+    assert!(after
+        .iter()
+        .any(|i| i.id == "dl-api" && i.status == PersistedStatus::Completed && i.file_missing));
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_probe_pause_keeps_download_paused_instead_of_downloading() -> anyhow::Result<()> {
+    let payload = make_payload(256 * 1024);
+    let mock = start_mock_file_server(payload).await?;
+    mock.head_delay.store(true, Ordering::SeqCst);
+
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let config_dir = cfg.config_dir.clone();
+    std::fs::create_dir_all(&config_dir)?;
+    {
+        let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+        store.save_download(&seed_download(
+            "dl-midpause",
+            format!("http://{}/file.bin", mock.addr),
+            "midpause.bin",
+            temp.path().join("downloads").join("midpause.bin"),
+            temp.path().join("tmp").join("dl-midpause.part"),
+            PersistedStatus::Paused,
+        ))?;
+    }
+
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let resume_req = api.post("/api/v1/downloads/dl-midpause/resume").send();
+    let pause_task = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        api.post("/api/v1/downloads/dl-midpause/pause").send().await
+    };
+    let (resume_res, pause_res) = tokio::join!(resume_req, pause_task);
+    assert_eq!(pause_res?.status(), StatusCode::OK);
+    assert_eq!(resume_res?.status(), StatusCode::OK);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let items = api.list_downloads().await?;
+    let item = items
+        .iter()
+        .find(|i| i.id == "dl-midpause")
+        .ok_or_else(|| anyhow::anyhow!("dl-midpause missing"))?;
+    assert_eq!(item.status, PersistedStatus::Paused);
+
+    daemon.shutdown().await?;
+    let _ = mock.stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_failure_persists_failed_status_and_last_error() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let config_dir = cfg.config_dir.clone();
+    std::fs::create_dir_all(&config_dir)?;
+    {
+        let store = CheckpointStore::open(config_dir.join("state.sqlite"))?;
+        store.save_download(&seed_download(
+            "dl-fail-resume",
+            "http://127.0.0.1:1/unreachable.bin".to_string(),
+            "unreachable.bin",
+            temp.path().join("downloads").join("unreachable.bin"),
+            temp.path().join("tmp").join("dl-fail-resume.part"),
+            PersistedStatus::Paused,
+        ))?;
+    }
+
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let resp = api
+        .post("/api/v1/downloads/dl-fail-resume/resume")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+    let items = api.list_downloads().await?;
+    let item = items
+        .iter()
+        .find(|i| i.id == "dl-fail-resume")
+        .ok_or_else(|| anyhow::anyhow!("dl-fail-resume missing"))?;
+    assert_eq!(item.status, PersistedStatus::Failed);
+    assert!(item.last_error.as_deref().is_some_and(|e| !e.is_empty()));
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_download_with_cancel_aborts_before_persisting_during_probe() -> anyhow::Result<()> {
+    let payload = make_payload(256 * 1024);
+    let mock = start_mock_file_server(payload).await?;
+    mock.head_delay.store(true, Ordering::SeqCst);
+
+    let temp = TempDir::new()?;
+    let mut settings = Settings::default();
+    settings.general.download_dir = temp.path().join("downloads");
+    settings.general.temp_dir = temp.path().join("tmp");
+    let store = CheckpointStore::open(temp.path().join("state.sqlite"))?;
+    let engine = lindm_core::DownloadEngine::with_store(settings, store.clone())?;
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_check = Arc::clone(&cancelled);
+    let spec = lindm_core::DownloadTaskSpec {
+        id: Some("dl-cancel-probe".to_string()),
+        url: format!("http://{}/file.bin", mock.addr),
+        filename: Some("probe-abort.bin".to_string()),
+        ..Default::default()
+    };
+    let trigger = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.store(true, Ordering::SeqCst);
+    };
+    let (res, ()) = tokio::join!(
+        engine.start_download_with_cancel(spec, move || cancelled_check.load(Ordering::SeqCst)),
+        trigger
+    );
+    assert!(res?.is_none());
+    assert!(store.list_downloads()?.is_empty());
+
+    let _ = mock.stop.send(());
     Ok(())
 }
