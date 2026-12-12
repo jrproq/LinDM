@@ -132,7 +132,8 @@ fi
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     echo "Enabling user service lindm.service..."
     systemctl --user daemon-reload
-    systemctl --user enable --now lindm.service
+    systemctl --user enable lindm.service
+    systemctl --user restart lindm.service
 else
     echo "Note: no active user D-Bus session detected; skipped enabling lindm.service."
     echo "Run inside your desktop session: systemctl --user daemon-reload && systemctl --user enable --now lindm.service"
