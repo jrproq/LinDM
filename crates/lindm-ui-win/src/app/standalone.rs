@@ -6,6 +6,7 @@ pub(super) fn run_completed_dialog(
 ) -> anyhow::Result<()> {
     let rt = build_runtime(1)?;
 
+    let config_dir = endpoint.config_dir.clone();
     let loaded = rt.block_on(async {
         let Some(client) = DaemonClient::try_connect_existing(endpoint).await? else {
             return Ok(None);
@@ -37,7 +38,9 @@ pub(super) fn run_completed_dialog(
         "Download Complete",
         native_options,
         Box::new(move |cc| {
-            let (_resolved, palette) = apply_theme(&cc.egui_ctx, ThemePreference::System);
+            install_windows_fonts(&cc.egui_ctx);
+            let theme_pref = load_theme_preference(&config_dir);
+            let (_resolved, palette) = apply_theme(&cc.egui_ctx, theme_pref);
             Ok(Box::new(StandaloneCompletionApp {
                 rt,
                 client,
@@ -106,7 +109,9 @@ pub(super) fn run_progress_dialog(
         &app_title,
         native_options,
         Box::new(move |cc| {
-            let (_resolved, palette) = apply_theme(&cc.egui_ctx, ThemePreference::System);
+            install_windows_fonts(&cc.egui_ctx);
+            let theme_pref = load_theme_preference(&endpoint.config_dir);
+            let (_resolved, palette) = apply_theme(&cc.egui_ctx, theme_pref);
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             spawn_daemon_event_bridge(
                 &rt,
@@ -275,19 +280,16 @@ fn render_progress_contents(
         return actions;
     }
 
-    egui::TopBottomPanel::bottom(("progress_footer", id))
+    egui::TopBottomPanel::bottom(egui::Id::new(("progress_footer", id)))
         .frame(
             egui::Frame::NONE
                 .fill(palette.chrome.to_color32())
                 .inner_margin(egui::Margin::symmetric(
                     PROGRESS_BODY_MARGIN,
                     PROGRESS_FOOTER_PAD_Y,
-                ))
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    palette.border_subtle.to_color32(),
                 )),
         )
+        .show_separator_line(true)
         .show(vp_ctx, |ui| {
             ui.horizontal(|ui| {
                 let is_active = is_pausable_status(view.item.status);

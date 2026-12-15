@@ -20,16 +20,17 @@ use gtk4::{
 };
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, completion_dialog_subtitle,
-    count_label, detect_newly_started_ids, format_batch_status, format_bytes, format_conns,
-    format_eta, format_eta_verbose, format_pairing_banner_label, format_progress_downloaded,
+    count_label, detect_newly_started_ids, format_bandwidth, format_batch_status, format_bytes,
+    format_eta_verbose, format_last_try, format_pairing_banner_label, format_progress_downloaded,
     format_progress_file_size, format_progress_status, format_progress_window_title,
-    format_properties_file_size, format_properties_status, format_speed_precise,
-    format_status_label, is_pausable_status, is_resumable_status, matches_search,
-    non_empty_trimmed, parent_folder, persist_disable_completion_dialog, redownload_request,
-    segment_bar_slices, segment_fraction, should_delete_file_for, snapshot_completed_ids,
-    CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
-    DownloadTableModel, DownloadView, PairingQueue, PairingRequest, RemoveMode, SelectionSummary,
-    SettingsTab, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    format_properties_file_size, format_properties_status, format_remaining_time,
+    format_speed_precise, format_table_size, format_table_status, is_pausable_status,
+    is_resumable_status, last_try_timestamp, load_ui_theme, matches_search, non_empty_trimmed,
+    parent_folder, persist_disable_completion_dialog, redownload_request, segment_bar_slices,
+    segment_fraction, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
+    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
+    PairingQueue, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, UiTheme,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -121,27 +122,31 @@ fn is_editable_focused(window: &ApplicationWindow) -> bool {
 
 const COMPACT_CSS: &str = r#"
 .lindm-search-bar {
-    padding: 6px 10px;
+    padding: 5px 10px;
     border-bottom: 1px solid @borders;
 }
 .lindm-table-header {
-    padding: 6px 10px;
+    padding: 4px 10px;
     border-bottom: 1px solid @borders;
-    background-color: alpha(currentColor, 0.04);
+    background-color: alpha(currentColor, 0.035);
     font-weight: 600;
-    font-size: 0.9em;
+    font-size: 0.88em;
+}
+.lindm-header-cell {
+    border-left: 1px solid alpha(@borders, 0.75);
+    padding-left: 8px;
+}
+.lindm-row-cell {
+    border-left: 1px solid transparent;
+    padding-left: 8px;
 }
 .lindm-row {
-    padding: 5px 10px;
-    border-bottom: 1px solid alpha(@borders, 0.5);
+    min-height: 26px;
+    padding: 3px 10px;
+    border-bottom: 1px solid alpha(@borders, 0.45);
 }
 .lindm-numeric {
     font-variant-numeric: tabular-nums;
-}
-.lindm-progress trough,
-.lindm-progress progress {
-    min-height: 6px;
-    border-radius: 3px;
 }
 .lindm-seg-progress trough,
 .lindm-seg-progress progress {
@@ -185,7 +190,17 @@ const COMPACT_CSS: &str = r#"
     font-weight: 700;
     font-size: 1.05em;
 }
+.lindm-section-heading {
+    font-weight: 600;
+    font-size: 0.95em;
+}
 "#;
+
+pub(crate) fn apply_gtk_theme(theme: UiTheme) {
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(theme == UiTheme::Dark);
+    }
+}
 
 pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32> {
     let rt = Arc::new(
@@ -216,6 +231,7 @@ pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32>
         }
 
         install_css();
+        apply_gtk_theme(load_ui_theme(&endpoint.config_dir));
         let controller = UiController::new(gtk_app, endpoint.clone(), rt_activate.clone());
         controller.start_backend();
         controller.window.present();
@@ -240,20 +256,20 @@ fn install_css() {
 
 struct ColumnGroups {
     size: SizeGroup,
-    progress: SizeGroup,
-    speed: SizeGroup,
-    eta: SizeGroup,
-    connections: SizeGroup,
+    status: SizeGroup,
+    bandwidth: SizeGroup,
+    remaining_time: SizeGroup,
+    last_try: SizeGroup,
 }
 
 impl ColumnGroups {
     fn new() -> Self {
         Self {
             size: SizeGroup::new(SizeGroupMode::Horizontal),
-            progress: SizeGroup::new(SizeGroupMode::Horizontal),
-            speed: SizeGroup::new(SizeGroupMode::Horizontal),
-            eta: SizeGroup::new(SizeGroupMode::Horizontal),
-            connections: SizeGroup::new(SizeGroupMode::Horizontal),
+            status: SizeGroup::new(SizeGroupMode::Horizontal),
+            bandwidth: SizeGroup::new(SizeGroupMode::Horizontal),
+            remaining_time: SizeGroup::new(SizeGroupMode::Horizontal),
+            last_try: SizeGroup::new(SizeGroupMode::Horizontal),
         }
     }
 }
@@ -262,11 +278,10 @@ struct DownloadRowWidgets {
     row: ListBoxRow,
     filename: Label,
     size: Label,
-    progress_bar: ProgressBar,
     status: Label,
-    speed: Label,
-    eta: Label,
-    connections: Label,
+    bandwidth: Label,
+    remaining_time: Label,
+    last_try: Label,
     last_filename: RefCell<String>,
     last_dest_path: RefCell<PathBuf>,
     last_error_tip: RefCell<Option<String>>,
@@ -324,6 +339,7 @@ struct UiController {
     pause_btn: Button,
     resume_btn: Button,
     delete_btn: Button,
+    search_btn: ToggleButton,
     details_btn: ToggleButton,
     settings_btn: Button,
     about_btn: Button,
@@ -369,36 +385,48 @@ impl UiController {
     ) -> Rc<Self> {
         let window = ApplicationWindow::builder()
             .application(app)
-            .title("lindm")
-            .default_width(880)
-            .default_height(520)
+            .title("LinDM")
+            .default_width(980)
+            .default_height(560)
+            .width_request(768)
             .build();
 
         let header = HeaderBar::new();
         header.set_show_title_buttons(true);
 
-        let add_btn = Button::with_label("Add URL");
+        let add_btn = Button::with_label("+ Add URL");
         add_btn.add_css_class("suggested-action");
+        add_btn.set_tooltip_text(Some("Add download URL (Ctrl+N)"));
         let pause_btn = Button::with_label("Pause");
+        pause_btn.add_css_class("flat");
         let resume_btn = Button::with_label("Resume");
+        resume_btn.add_css_class("flat");
         let delete_btn = Button::with_label("Delete");
-        delete_btn.add_css_class("destructive-action");
+        delete_btn.add_css_class("flat");
 
         pause_btn.set_sensitive(false);
         resume_btn.set_sensitive(false);
         delete_btn.set_sensitive(false);
 
-        let left_tools = GtkBox::new(Orientation::Horizontal, 6);
+        let left_tools = GtkBox::new(Orientation::Horizontal, 4);
         left_tools.append(&add_btn);
         left_tools.append(&pause_btn);
         left_tools.append(&resume_btn);
         left_tools.append(&delete_btn);
         header.pack_start(&left_tools);
 
+        let search_btn = ToggleButton::with_label("Search");
+        search_btn.add_css_class("flat");
+        search_btn.set_tooltip_text(Some("Filter downloads (Ctrl+F)"));
         let details_btn = ToggleButton::with_label("Segments");
+        details_btn.add_css_class("flat");
         let settings_btn = Button::with_label("Settings");
+        settings_btn.add_css_class("flat");
+        settings_btn.set_tooltip_text(Some("Open Settings (Ctrl+,)"));
         let about_btn = Button::with_label("About");
-        let right_tools = GtkBox::new(Orientation::Horizontal, 6);
+        about_btn.add_css_class("flat");
+        let right_tools = GtkBox::new(Orientation::Horizontal, 4);
+        right_tools.append(&search_btn);
         right_tools.append(&details_btn);
         right_tools.append(&settings_btn);
         right_tools.append(&about_btn);
@@ -488,7 +516,7 @@ impl UiController {
         list_box.set_activate_on_single_click(false);
 
         let empty_label = Label::new(Some(
-            "No downloads yet. Click \"Add URL\" to start a download.",
+            "No downloads yet. Click \"+ Add URL\" or press Ctrl+N to start a download.",
         ));
         empty_label.add_css_class("dim-label");
         empty_label.set_margin_top(28);
@@ -585,6 +613,7 @@ impl UiController {
             pause_btn,
             resume_btn,
             delete_btn,
+            search_btn,
             details_btn: details_btn.clone(),
             settings_btn,
             about_btn,
@@ -667,6 +696,20 @@ impl UiController {
             let ctrl = self.clone();
             self.search_entry
                 .connect_search_changed(move |_| ctrl.apply_search_filter());
+        }
+
+        {
+            let ctrl = self.clone();
+            self.search_btn.connect_toggled(move |btn| {
+                let open = btn.is_active();
+                ctrl.search_revealer.set_reveal_child(open);
+                if open {
+                    ctrl.search_entry.grab_focus();
+                } else {
+                    ctrl.search_entry.set_text("");
+                    ctrl.list_box.grab_focus();
+                }
+            });
         }
 
         {
@@ -884,6 +927,7 @@ impl UiController {
         add("<Control>n", false, |c| c.open_add_url_dialog(None));
         add("<Control>v", true, |c| c.paste_url_from_clipboard());
         add("<Control>f", false, |c| {
+            c.search_btn.set_active(true);
             c.search_revealer.set_reveal_child(true);
             c.search_entry.grab_focus();
         });
@@ -915,6 +959,7 @@ impl UiController {
             Some(CallbackAction::new(move |_, _| {
                 if c.search_revealer.reveals_child() {
                     c.search_entry.set_text("");
+                    c.search_btn.set_active(false);
                     c.search_revealer.set_reveal_child(false);
                     c.list_box.grab_focus();
                 } else if !c.selected_ids.borrow().is_empty() {
@@ -1062,12 +1107,27 @@ impl UiController {
         let query = self.search_entry.text().trim().to_lowercase();
         let model = self.model.borrow();
         let widgets = self.row_widgets.borrow();
+        let mut visible_count = 0usize;
         for (id, w) in widgets.iter() {
             let visible = model.get(id).is_some_and(|v| matches_search(v, &query));
             w.row.set_visible(visible);
-            if !visible && w.row.is_selected() {
+            if visible {
+                visible_count += 1;
+            } else if w.row.is_selected() {
                 self.list_box.unselect_row(&w.row);
             }
+        }
+        if model.is_empty() {
+            self.empty_label.set_text(
+                "No downloads yet. Click \"+ Add URL\" or press Ctrl+N to start a download.",
+            );
+            self.empty_label.set_visible(true);
+        } else if visible_count == 0 {
+            self.empty_label
+                .set_text("No downloads match your search query.");
+            self.empty_label.set_visible(true);
+        } else {
+            self.empty_label.set_visible(false);
         }
     }
 
@@ -1458,24 +1518,29 @@ impl UiController {
             self.remove_row_widget(&id);
         }
 
-        let is_empty = {
-            let model = self.model.borrow();
-            for (idx, view) in model.iter().enumerate() {
-                if !self.row_widgets.borrow().contains_key(&view.item.id) {
-                    let widgets = create_download_row(&self.cols, view);
+        let model = self.model.borrow();
+        for (idx, view) in model.iter().enumerate() {
+            if !self.row_widgets.borrow().contains_key(&view.item.id) {
+                let widgets = create_download_row(&self.cols, view);
+                self.list_box.insert(&widgets.row, idx as i32);
+                self.row_widgets
+                    .borrow_mut()
+                    .insert(view.item.id.clone(), widgets);
+            } else if let Some(widgets) = self.row_widgets.borrow().get(&view.item.id) {
+                apply_view_to_row(widgets, view);
+                if widgets.row.index() != idx as i32 {
+                    let was_selected = widgets.row.is_selected();
+                    self.list_box.remove(&widgets.row);
                     self.list_box.insert(&widgets.row, idx as i32);
-                    self.row_widgets
-                        .borrow_mut()
-                        .insert(view.item.id.clone(), widgets);
-                } else if let Some(widgets) = self.row_widgets.borrow().get(&view.item.id) {
-                    apply_view_to_row(widgets, view);
+                    if was_selected {
+                        self.list_box.select_row(Some(&widgets.row));
+                    }
                 }
             }
-            model.is_empty()
-        };
+        }
+        drop(model);
 
         self.apply_search_filter();
-        self.empty_label.set_visible(is_empty);
         self.refresh_toolbar_sensitivity();
         self.refresh_drawer();
         self.sync_tray_badge();
@@ -2830,44 +2895,49 @@ fn format_local_timestamp(unix_secs: i64) -> String {
 }
 
 fn build_table_header(cols: &ColumnGroups) -> GtkBox {
-    let header = GtkBox::new(Orientation::Horizontal, 10);
+    let header = GtkBox::new(Orientation::Horizontal, 8);
     header.add_css_class("lindm-table-header");
 
-    let name_lbl = Label::new(Some("Filename"));
+    let name_lbl = Label::new(Some("File Name"));
     name_lbl.set_halign(Align::Start);
     name_lbl.set_hexpand(true);
 
     let size_lbl = Label::new(Some("Size"));
     size_lbl.set_halign(Align::End);
-    size_lbl.set_width_chars(10);
+    size_lbl.set_width_chars(17);
+    size_lbl.add_css_class("lindm-header-cell");
     cols.size.add_widget(&size_lbl);
 
-    let progress_lbl = Label::new(Some("Status / Progress"));
-    progress_lbl.set_halign(Align::Start);
-    progress_lbl.set_width_chars(20);
-    cols.progress.add_widget(&progress_lbl);
+    let status_lbl = Label::new(Some("Status"));
+    status_lbl.set_halign(Align::Start);
+    status_lbl.set_width_chars(18);
+    status_lbl.add_css_class("lindm-header-cell");
+    cols.status.add_widget(&status_lbl);
 
-    let speed_lbl = Label::new(Some("Speed"));
-    speed_lbl.set_halign(Align::End);
-    speed_lbl.set_width_chars(11);
-    cols.speed.add_widget(&speed_lbl);
+    let bandwidth_lbl = Label::new(Some("Bandwidth"));
+    bandwidth_lbl.set_halign(Align::End);
+    bandwidth_lbl.set_width_chars(11);
+    bandwidth_lbl.add_css_class("lindm-header-cell");
+    cols.bandwidth.add_widget(&bandwidth_lbl);
 
-    let eta_lbl = Label::new(Some("ETA"));
-    eta_lbl.set_halign(Align::End);
-    eta_lbl.set_width_chars(8);
-    cols.eta.add_widget(&eta_lbl);
+    let remaining_lbl = Label::new(Some("Remaining Time"));
+    remaining_lbl.set_halign(Align::End);
+    remaining_lbl.set_width_chars(14);
+    remaining_lbl.add_css_class("lindm-header-cell");
+    cols.remaining_time.add_widget(&remaining_lbl);
 
-    let conn_lbl = Label::new(Some("Conns"));
-    conn_lbl.set_halign(Align::End);
-    conn_lbl.set_width_chars(6);
-    cols.connections.add_widget(&conn_lbl);
+    let last_try_lbl = Label::new(Some("Last Try"));
+    last_try_lbl.set_halign(Align::End);
+    last_try_lbl.set_width_chars(15);
+    last_try_lbl.add_css_class("lindm-header-cell");
+    cols.last_try.add_widget(&last_try_lbl);
 
     header.append(&name_lbl);
     header.append(&size_lbl);
-    header.append(&progress_lbl);
-    header.append(&speed_lbl);
-    header.append(&eta_lbl);
-    header.append(&conn_lbl);
+    header.append(&status_lbl);
+    header.append(&bandwidth_lbl);
+    header.append(&remaining_lbl);
+    header.append(&last_try_lbl);
     header
 }
 
@@ -2876,51 +2946,51 @@ fn create_download_row(cols: &ColumnGroups, view: &DownloadView) -> DownloadRowW
     row.set_widget_name(&view.item.id);
     row.add_css_class("lindm-row");
 
-    let container = GtkBox::new(Orientation::Horizontal, 10);
+    let container = GtkBox::new(Orientation::Horizontal, 8);
 
     let filename = Label::new(None);
     filename.set_halign(Align::Start);
     filename.set_hexpand(true);
-    filename.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    filename.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
     let size = Label::new(None);
     size.set_halign(Align::End);
     size.add_css_class("lindm-numeric");
+    size.add_css_class("lindm-row-cell");
     cols.size.add_widget(&size);
 
-    let progress_cell = GtkBox::new(Orientation::Vertical, 2);
-    progress_cell.set_valign(Align::Center);
-    let progress_bar = ProgressBar::new();
-    progress_bar.add_css_class("lindm-progress");
     let status = Label::new(None);
     status.set_halign(Align::Start);
-    status.add_css_class("dim-label");
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     status.add_css_class("lindm-numeric");
-    progress_cell.append(&progress_bar);
-    progress_cell.append(&status);
-    cols.progress.add_widget(&progress_cell);
+    status.add_css_class("lindm-row-cell");
+    cols.status.add_widget(&status);
 
-    let speed = Label::new(None);
-    speed.set_halign(Align::End);
-    speed.add_css_class("lindm-numeric");
-    cols.speed.add_widget(&speed);
+    let bandwidth = Label::new(None);
+    bandwidth.set_halign(Align::End);
+    bandwidth.add_css_class("lindm-numeric");
+    bandwidth.add_css_class("lindm-row-cell");
+    cols.bandwidth.add_widget(&bandwidth);
 
-    let eta = Label::new(None);
-    eta.set_halign(Align::End);
-    eta.add_css_class("lindm-numeric");
-    cols.eta.add_widget(&eta);
+    let remaining_time = Label::new(None);
+    remaining_time.set_halign(Align::End);
+    remaining_time.add_css_class("lindm-numeric");
+    remaining_time.add_css_class("lindm-row-cell");
+    cols.remaining_time.add_widget(&remaining_time);
 
-    let connections = Label::new(None);
-    connections.set_halign(Align::End);
-    connections.add_css_class("lindm-numeric");
-    cols.connections.add_widget(&connections);
+    let last_try = Label::new(None);
+    last_try.set_halign(Align::End);
+    last_try.add_css_class("lindm-numeric");
+    last_try.add_css_class("dim-label");
+    last_try.add_css_class("lindm-row-cell");
+    cols.last_try.add_widget(&last_try);
 
     container.append(&filename);
     container.append(&size);
-    container.append(&progress_cell);
-    container.append(&speed);
-    container.append(&eta);
-    container.append(&connections);
+    container.append(&status);
+    container.append(&bandwidth);
+    container.append(&remaining_time);
+    container.append(&last_try);
 
     row.set_child(Some(&container));
 
@@ -2928,11 +2998,10 @@ fn create_download_row(cols: &ColumnGroups, view: &DownloadView) -> DownloadRowW
         row,
         filename,
         size,
-        progress_bar,
         status,
-        speed,
-        eta,
-        connections,
+        bandwidth,
+        remaining_time,
+        last_try,
         last_filename: RefCell::new(String::new()),
         last_dest_path: RefCell::new(PathBuf::new()),
         last_error_tip: RefCell::new(None),
@@ -2958,23 +3027,21 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
         }
     }
 
-    let size_text = match view.item.total_bytes {
-        Some(total) => format_bytes(total),
-        None if view.item.downloaded_bytes > 0 => format_bytes(view.item.downloaded_bytes),
-        None => "Unknown".to_string(),
-    };
-    w.size.set_text(&size_text);
+    w.size.set_text(&format_table_size(view));
+    w.status.set_text(&format_table_status(view));
+    for cls in ["success", "warning", "error", "accent", "dim-label"] {
+        w.status.remove_css_class(cls);
+    }
+    match view.item.status {
+        PersistedStatus::Completed if view.item.file_missing => {
+            w.status.add_css_class("warning");
+        }
+        PersistedStatus::Completed => w.status.add_css_class("success"),
+        PersistedStatus::Failed => w.status.add_css_class("error"),
+        PersistedStatus::Downloading => w.status.add_css_class("accent"),
+        PersistedStatus::Queued | PersistedStatus::Paused => w.status.add_css_class("dim-label"),
+    }
 
-    match view.progress_fraction() {
-        Some(frac) => w.progress_bar.set_fraction(frac),
-        None => w.progress_bar.pulse(),
-    }
-    w.status.set_text(&format_status_label(view));
-    if view.item.status == PersistedStatus::Completed && view.item.file_missing {
-        w.status.add_css_class("warning");
-    } else {
-        w.status.remove_css_class("warning");
-    }
     let error_tip = (view.item.status == PersistedStatus::Failed)
         .then_some(view.item.last_error.as_deref())
         .flatten();
@@ -2987,9 +3054,10 @@ fn apply_view_to_row(w: &DownloadRowWidgets, view: &DownloadView) {
         }
     }
 
-    w.speed.set_text(&format_speed_precise(view.speed_bps));
-    w.eta.set_text(&format_eta(view.eta_seconds));
-    w.connections.set_text(&format_conns(view));
+    w.bandwidth.set_text(&format_bandwidth(view));
+    w.remaining_time.set_text(&format_remaining_time(view));
+    w.last_try
+        .set_text(&format_last_try(last_try_timestamp(&view.item)));
 }
 
 fn create_segment_row() -> SegmentRowWidgets {

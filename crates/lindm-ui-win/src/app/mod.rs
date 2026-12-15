@@ -8,12 +8,12 @@ use anyhow::Context;
 use eframe::egui;
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, completion_dialog_subtitle,
-    count_label, detect_newly_started_ids, filter_view_ids, format_batch_status, format_bytes,
-    format_conns, format_eta, format_eta_verbose, format_pairing_banner_label,
-    format_progress_downloaded, format_progress_file_size, format_progress_status,
-    format_progress_window_title, format_properties_file_size, format_properties_status,
-    format_speed, format_speed_precise, format_status_label, format_timestamp_utc,
-    is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed,
+    count_label, detect_newly_started_ids, filter_view_ids, format_bandwidth, format_batch_status,
+    format_eta_verbose, format_last_try, format_pairing_banner_label, format_progress_downloaded,
+    format_progress_file_size, format_progress_status, format_progress_window_title,
+    format_properties_file_size, format_properties_status, format_remaining_time,
+    format_speed_precise, format_table_size, format_table_status, format_timestamp_utc,
+    is_pausable_status, is_resumable_status, last_try_timestamp, matches_search, non_empty_trimmed,
     persist_disable_completion_dialog, redownload_request, segment_bar_slices,
     should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
     DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
@@ -35,17 +35,18 @@ use crate::instance::{
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
     decide_close_action, should_standalone_progress_run, AtomicFlagGuard, CloseAction, ColumnSpan,
-    FilterTab, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse, SelectionState,
+    ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse, SelectionState,
     SettingsDraft, TableColumnLayout, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y,
     PROGRESS_GRID_SPACING_Y, PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN,
     PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H, PROGRESS_WINDOW_HEIGHT,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_PAD_X,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_COL_GAP,
+    TABLE_HEADER_HEIGHT, TABLE_PAD_X, TABLE_ROW_HEIGHT,
 };
 use crate::theme::egui_theme::{
-    apply_theme, banner_frame, chrome_frame, primary_button, resolve_system_dark, secondary_button,
-    status_bar_frame, tab_button,
+    apply_theme, banner_frame, chrome_frame, install_windows_fonts, primary_button,
+    secondary_button, status_bar_frame, toolbar_button,
 };
-use crate::theme::{ResolvedTheme, ThemePalette, ThemePreference};
+use crate::theme::{load_theme_preference, save_theme_preference, ThemePalette, ThemePreference};
 
 const RAISE_PULSE_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -264,7 +265,6 @@ struct MainWindowApp {
     update_status_text: Option<String>,
     pending_update: Option<(String, String)>,
     startup_update_checked: bool,
-    filter_tab: FilterTab,
     search_open: bool,
     focus_search: bool,
     search_query: String,
@@ -286,9 +286,7 @@ struct MainWindowApp {
     connected: bool,
     status_text: String,
     theme_pref: ThemePreference,
-    resolved_theme: ResolvedTheme,
     palette: ThemePalette,
-    last_system_dark: bool,
 }
 
 impl MainWindowApp {
@@ -301,9 +299,9 @@ impl MainWindowApp {
         tx: mpsc::UnboundedSender<UiMessage>,
         rx: mpsc::UnboundedReceiver<UiMessage>,
     ) -> Self {
-        let last_system_dark = resolve_system_dark(&ctx);
-        let theme_pref = ThemePreference::System;
-        let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
+        install_windows_fonts(&ctx);
+        let theme_pref = load_theme_preference(&endpoint.config_dir);
+        let (_resolved, palette) = apply_theme(&ctx, theme_pref);
 
         spawn_daemon_event_bridge(
             &rt,
@@ -352,7 +350,6 @@ impl MainWindowApp {
             update_status_text: None,
             pending_update: None,
             startup_update_checked: false,
-            filter_tab: FilterTab::All,
             search_open: false,
             focus_search: false,
             search_query: String::new(),
@@ -374,27 +371,19 @@ impl MainWindowApp {
             connected: false,
             status_text: "Connecting to LinDM...".to_string(),
             theme_pref,
-            resolved_theme,
             palette,
-            last_system_dark,
         }
     }
 
-    fn sync_theme(&mut self, ctx: &egui::Context) {
-        let system_dark = resolve_system_dark(ctx);
-        if self.theme_pref == ThemePreference::System && system_dark != self.last_system_dark {
-            self.last_system_dark = system_dark;
-            let (resolved, palette) = apply_theme(ctx, self.theme_pref);
-            self.resolved_theme = resolved;
-            self.palette = palette;
+    pub(super) fn set_theme(&mut self, ctx: &egui::Context, pref: ThemePreference) {
+        if self.theme_pref == pref {
+            return;
         }
-    }
-
-    fn toggle_theme(&mut self, ctx: &egui::Context) {
-        self.theme_pref = self.theme_pref.toggle(self.resolved_theme);
-        let (resolved, palette) = apply_theme(ctx, self.theme_pref);
-        self.resolved_theme = resolved;
+        self.theme_pref = pref;
+        let (_resolved, palette) = apply_theme(ctx, pref);
         self.palette = palette;
+        save_theme_preference(&self.endpoint.config_dir, pref);
+        ctx.request_repaint();
     }
 
     fn open_add_url_modal(&mut self, prefill_url: Option<String>) {
@@ -680,7 +669,7 @@ impl MainWindowApp {
         let query_lower = self.search_query.trim().to_lowercase();
         self.model
             .iter()
-            .filter(|v| self.filter_tab.matches(v.item.status) && matches_search(v, &query_lower))
+            .filter(|v| matches_search(v, &query_lower))
             .map(|v| v.item.id.clone())
             .collect()
     }
@@ -875,7 +864,6 @@ impl MainWindowApp {
 
 impl eframe::App for MainWindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.sync_theme(ctx);
         self.drain_messages(ctx);
         self.step_main_raise_pulse(ctx);
         self.prune_expired_pairing(ctx);

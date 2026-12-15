@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -44,6 +46,43 @@ pub const ABOUT_LINKS: &[(&str, &str)] = &[
         "https://jrproq.github.io/LinDM/privacy.html",
     ),
 ];
+
+pub const UI_THEME_FILENAME: &str = "ui-theme.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl UiTheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("dark") {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+pub fn load_ui_theme(config_dir: &Path) -> UiTheme {
+    fs::read_to_string(config_dir.join(UI_THEME_FILENAME))
+        .map(|raw| UiTheme::parse(&raw))
+        .unwrap_or(UiTheme::Light)
+}
+
+pub fn save_ui_theme(config_dir: &Path, theme: UiTheme) -> std::io::Result<()> {
+    fs::create_dir_all(config_dir)?;
+    fs::write(config_dir.join(UI_THEME_FILENAME), theme.as_str())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -876,6 +915,7 @@ impl DownloadTableModel {
 
         self.order = next_order;
         self.items = next_items;
+        self.sort_order();
         self.initialized = true;
         newly_completed
     }
@@ -900,7 +940,25 @@ impl DownloadTableModel {
             self.order.insert(0, id.clone());
             self.items.insert(id, DownloadView::from_item(item));
         }
+        self.sort_order();
         newly_completed
+    }
+
+    fn sort_order(&mut self) {
+        let items = &self.items;
+        self.order.sort_by(|a, b| {
+            let va = items.get(a);
+            let vb = items.get(b);
+            match (va, vb) {
+                (Some(va), Some(vb)) => last_try_timestamp(&vb.item)
+                    .cmp(&last_try_timestamp(&va.item))
+                    .then_with(|| vb.item.created_at.cmp(&va.item.created_at))
+                    .then_with(|| a.cmp(b)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.cmp(b),
+            }
+        });
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
@@ -1247,10 +1305,7 @@ pub fn format_progress_window_title(view: &DownloadView) -> String {
     }
 }
 
-pub fn format_timestamp_utc(unix_secs: i64) -> String {
-    if unix_secs <= 0 {
-        return "-".to_string();
-    }
+fn civil_datetime_from_unix(unix_secs: i64) -> (i64, u64, u64, i64, i64, i64) {
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3600;
@@ -1268,7 +1323,238 @@ pub fn format_timestamp_utc(unix_secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
 
+    (year, m, d, hour, minute, second)
+}
+
+pub fn format_timestamp_utc(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_string();
+    }
+    let (year, m, d, hour, minute, second) = civil_datetime_from_unix(unix_secs);
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+pub fn last_try_timestamp(item: &DownloadItem) -> i64 {
+    item.updated_at.max(item.created_at)
+}
+
+pub fn format_table_size(view: &DownloadView) -> String {
+    if view.item.status == PersistedStatus::Completed {
+        return format_bytes(view.item.total_bytes.unwrap_or(view.item.downloaded_bytes));
+    }
+    match view.item.total_bytes {
+        Some(total) if view.item.downloaded_bytes > 0 && view.item.downloaded_bytes < total => {
+            format!(
+                "{} / {}",
+                format_bytes(view.item.downloaded_bytes),
+                format_bytes(total)
+            )
+        }
+        Some(total) => format_bytes(total),
+        None if view.item.downloaded_bytes > 0 => format_bytes(view.item.downloaded_bytes),
+        None => "-".to_string(),
+    }
+}
+
+pub fn format_table_status(view: &DownloadView) -> String {
+    if view.verifying {
+        return "Verifying...".to_string();
+    }
+    match view.item.status {
+        PersistedStatus::Completed => {
+            if view.item.file_missing {
+                "File missing".to_string()
+            } else {
+                "Complete".to_string()
+            }
+        }
+        PersistedStatus::Downloading => match view.progress_fraction() {
+            Some(frac) => format!("Downloading ({:.1}%)", (frac * 100.0).clamp(0.0, 100.0)),
+            None => "Downloading".to_string(),
+        },
+        PersistedStatus::Paused => match view.progress_fraction() {
+            Some(frac) => format!("Paused ({:.0}%)", (frac * 100.0).clamp(0.0, 100.0)),
+            None => "Paused".to_string(),
+        },
+        PersistedStatus::Queued => "Queued".to_string(),
+        PersistedStatus::Failed => "Failed".to_string(),
+    }
+}
+
+pub fn format_bandwidth(view: &DownloadView) -> String {
+    if view.item.status == PersistedStatus::Downloading && !view.verifying && view.speed_bps > 0 {
+        format!("{}/s", format_bytes(view.speed_bps))
+    } else {
+        String::new()
+    }
+}
+
+pub fn format_remaining_time(view: &DownloadView) -> String {
+    if view.item.status != PersistedStatus::Downloading || view.verifying {
+        return String::new();
+    }
+    let Some(secs) = view.eta_seconds else {
+        return String::new();
+    };
+    if secs >= 3600 {
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+pub fn format_last_try_with_offset(unix_secs: i64, utc_offset_secs: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if unix_secs <= 0 {
+        return String::new();
+    }
+    let adjusted = unix_secs.saturating_add(utc_offset_secs);
+    let (_year, m, d, hour, minute, second) = civil_datetime_from_unix(adjusted);
+    let month = m
+        .checked_sub(1)
+        .and_then(|idx| MONTHS.get(idx as usize))
+        .copied()
+        .unwrap_or("Jan");
+    format!("{month} {d:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+pub fn format_last_try(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return String::new();
+    }
+    format_last_try_with_offset(unix_secs, local_utc_offset_secs(unix_secs))
+}
+
+#[cfg(unix)]
+struct TzifData {
+    transitions: Vec<i64>,
+    type_indices: Vec<u8>,
+    offsets: Vec<i32>,
+}
+
+#[cfg(unix)]
+impl TzifData {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let read_be_u32 = |pos: usize| -> Option<usize> {
+            let chunk: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
+            usize::try_from(u32::from_be_bytes(chunk)).ok()
+        };
+        if bytes.get(0..4) != Some(b"TZif") || bytes.len() < 44 {
+            return None;
+        }
+        let version = *bytes.get(4)?;
+        let v1_isut = read_be_u32(20)?;
+        let v1_isstd = read_be_u32(24)?;
+        let v1_leap = read_be_u32(28)?;
+        let v1_time = read_be_u32(32)?;
+        let v1_type = read_be_u32(36)?;
+        let v1_char = read_be_u32(40)?;
+
+        let (offset_start, time_size) = if version >= b'2' {
+            let v1_data = v1_time
+                .checked_mul(5)?
+                .checked_add(v1_type.checked_mul(6)?)?
+                .checked_add(v1_char)?
+                .checked_add(v1_leap.checked_mul(8)?)?
+                .checked_add(v1_isstd)?
+                .checked_add(v1_isut)?;
+            let v2_hdr = 44usize.checked_add(v1_data)?;
+            if bytes.get(v2_hdr..v2_hdr + 4) != Some(b"TZif") {
+                return None;
+            }
+            (v2_hdr, 8usize)
+        } else {
+            (0usize, 4usize)
+        };
+
+        let time_cnt = read_be_u32(offset_start + 32)?;
+        let type_cnt = read_be_u32(offset_start + 36)?;
+        if type_cnt == 0 {
+            return None;
+        }
+        let mut cursor = offset_start.checked_add(44)?;
+        let mut transitions = Vec::with_capacity(time_cnt);
+        for _ in 0..time_cnt {
+            let t = if time_size == 8 {
+                let chunk: [u8; 8] = bytes.get(cursor..cursor + 8)?.try_into().ok()?;
+                i64::from_be_bytes(chunk)
+            } else {
+                let chunk: [u8; 4] = bytes.get(cursor..cursor + 4)?.try_into().ok()?;
+                i64::from(i32::from_be_bytes(chunk))
+            };
+            transitions.push(t);
+            cursor = cursor.checked_add(time_size)?;
+        }
+        let type_indices = bytes.get(cursor..cursor.checked_add(time_cnt)?)?.to_vec();
+        cursor = cursor.checked_add(time_cnt)?;
+
+        let mut offsets = Vec::with_capacity(type_cnt);
+        for _ in 0..type_cnt {
+            let chunk: [u8; 4] = bytes.get(cursor..cursor + 4)?.try_into().ok()?;
+            offsets.push(i32::from_be_bytes(chunk));
+            cursor = cursor.checked_add(6)?;
+        }
+
+        Some(Self {
+            transitions,
+            type_indices,
+            offsets,
+        })
+    }
+
+    fn offset_at(&self, unix_secs: i64) -> i64 {
+        let idx = self.transitions.partition_point(|&t| t <= unix_secs);
+        let type_idx = if idx == 0 {
+            0usize
+        } else {
+            self.type_indices
+                .get(idx - 1)
+                .map(|&b| usize::from(b))
+                .unwrap_or(0)
+        };
+        i64::from(
+            self.offsets
+                .get(type_idx)
+                .copied()
+                .or_else(|| self.offsets.first().copied())
+                .unwrap_or(0),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn local_utc_offset_secs(unix_secs: i64) -> i64 {
+    static TZIF: OnceLock<Option<TzifData>> = OnceLock::new();
+    let tz = TZIF.get_or_init(|| {
+        let path = std::env::var("TZ")
+            .ok()
+            .and_then(|v| {
+                let trimmed = v.trim();
+                let candidate = trimmed.strip_prefix(':').unwrap_or(trimmed);
+                if candidate.starts_with('/') {
+                    Some(PathBuf::from(candidate))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from("/etc/localtime"));
+        let bytes = fs::read(path).ok()?;
+        TzifData::parse(&bytes)
+    });
+    tz.as_ref().map_or(0, |data| data.offset_at(unix_secs))
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset_secs(_unix_secs: i64) -> i64 {
+    // shortcut: Windows falls back to UTC because workspace forbids unsafe FFI and no tz crate is linked; upgrade when adding a safe tz dependency
+    0
 }
 
 pub fn format_eta(eta_seconds: Option<u64>) -> String {

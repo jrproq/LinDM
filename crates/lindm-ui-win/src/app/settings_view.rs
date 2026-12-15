@@ -1,5 +1,16 @@
 use super::*;
 
+fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).strong().size(13.5));
+    ui.add_space(4.0);
+}
+
+fn section_divider(ui: &mut egui::Ui) {
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(10.0);
+}
+
 impl MainWindowApp {
     pub(super) fn render_settings_view(&mut self, ctx: &egui::Context) {
         let mut trigger_save = false;
@@ -7,6 +18,7 @@ impl MainWindowApp {
         let mut trigger_check_updates = false;
         let mut pick_target: Option<FolderPickTarget> = None;
         let mut copy_token = false;
+        let mut next_theme: Option<ThemePreference> = None;
         let palette = self.palette;
 
         egui::CentralPanel::default()
@@ -17,7 +29,7 @@ impl MainWindowApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Settings").size(18.0).strong());
+                    ui.label(egui::RichText::new("Settings").size(16.0).strong());
                     if self.settings_loading {
                         ui.add_space(8.0);
                         ui.label(
@@ -26,7 +38,7 @@ impl MainWindowApp {
                         );
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     for (tab, label) in [
@@ -36,25 +48,30 @@ impl MainWindowApp {
                         (SettingsTab::About, "About"),
                     ] {
                         if ui
-                            .add(tab_button(label, self.settings_tab == tab, &palette))
+                            .add(toolbar_button(label, self.settings_tab == tab, &palette))
                             .clicked()
                         {
                             self.settings_tab = tab;
                         }
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(10.0);
 
-                let footer_h = 56.0;
+                let footer_h = 52.0;
                 let scroll_h = (ui.available_height() - footer_h).max(160.0);
                 egui::ScrollArea::vertical()
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.settings_tab {
                         SettingsTab::General => {
-                            self.render_settings_general_tab(ui, &mut pick_target, &mut copy_token);
+                            self.render_settings_general_tab(
+                                ui,
+                                &mut pick_target,
+                                &mut copy_token,
+                                &mut next_theme,
+                            );
                         }
                         SettingsTab::Proxy => {
                             self.render_settings_proxy_tab(ui);
@@ -92,10 +109,12 @@ impl MainWindowApp {
                 });
             });
 
+        if let Some(pref) = next_theme {
+            self.set_theme(ctx, pref);
+        }
         if trigger_check_updates {
             self.check_updates_async(ctx, true);
         }
-
         if let Some(target) = pick_target {
             self.pick_folder(ctx, target);
         }
@@ -125,11 +144,39 @@ impl MainWindowApp {
         ui: &mut egui::Ui,
         pick_target: &mut Option<FolderPickTarget>,
         copy_token: &mut bool,
+        next_theme: &mut Option<ThemePreference>,
     ) {
         let palette = self.palette;
-        egui::Grid::new("settings_general_grid")
+
+        section_heading(ui, "Appearance");
+        egui::Grid::new("settings_appearance_grid")
             .num_columns(2)
-            .spacing([14.0, 10.0])
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Theme:");
+                ui.horizontal(|ui| {
+                    let mut selected = self.theme_pref;
+                    if ui
+                        .radio_value(&mut selected, ThemePreference::Light, "Light")
+                        .changed()
+                    {
+                        *next_theme = Some(ThemePreference::Light);
+                    }
+                    if ui
+                        .radio_value(&mut selected, ThemePreference::Dark, "Dark")
+                        .changed()
+                    {
+                        *next_theme = Some(ThemePreference::Dark);
+                    }
+                });
+                ui.end_row();
+            });
+
+        section_divider(ui);
+        section_heading(ui, "Folders");
+        egui::Grid::new("settings_folders_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Download folder:");
                 ui.horizontal(|ui| {
@@ -162,7 +209,14 @@ impl MainWindowApp {
                     }
                 });
                 ui.end_row();
+            });
 
+        section_divider(ui);
+        section_heading(ui, "Connections and Speed");
+        egui::Grid::new("settings_connections_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
                 ui.label("Max connections:");
                 ui.add(
                     egui::DragValue::new(&mut self.settings_draft.max_connections)
@@ -211,28 +265,10 @@ impl MainWindowApp {
                         .desired_width(380.0),
                 );
                 ui.end_row();
-
-                ui.label("Browser extension:");
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(secondary_button("Copy Extension Token"))
-                        .on_hover_text(
-                            "Copy connection token to paste into browser extension Settings",
-                        )
-                        .clicked()
-                    {
-                        *copy_token = true;
-                    }
-                    if let Some(feedback) = &self.token_copy_feedback {
-                        ui.label(
-                            egui::RichText::new(feedback).color(palette.text_muted.to_color32()),
-                        );
-                    }
-                });
-                ui.end_row();
             });
 
-        ui.add_space(12.0);
+        section_divider(ui);
+        section_heading(ui, "Behavior");
         ui.checkbox(
             &mut self.settings_draft.create_category_folders,
             "Sort downloads into category subfolders",
@@ -261,15 +297,31 @@ impl MainWindowApp {
             &mut self.settings_draft.show_completion_dialog,
             "Show completion dialog when finished",
         );
+
+        section_divider(ui);
+        section_heading(ui, "Browser Extension");
+        ui.horizontal(|ui| {
+            if ui
+                .add(secondary_button("Copy Extension Token"))
+                .on_hover_text("Copy connection token to paste into browser extension Settings")
+                .clicked()
+            {
+                *copy_token = true;
+            }
+            if let Some(feedback) = &self.token_copy_feedback {
+                ui.label(egui::RichText::new(feedback).color(palette.text_muted.to_color32()));
+            }
+        });
     }
 
     fn render_settings_proxy_tab(&mut self, ui: &mut egui::Ui) {
         let proxy_enabled = self.settings_draft.proxy_mode != ProxyMode::None;
         let auth_enabled = proxy_enabled && self.settings_draft.proxy_use_auth;
 
+        section_heading(ui, "Proxy Server");
         egui::Grid::new("settings_proxy_grid")
             .num_columns(2)
-            .spacing([14.0, 10.0])
+            .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Proxy type:");
                 let mode_label = match self.settings_draft.proxy_mode {
@@ -313,7 +365,14 @@ impl MainWindowApp {
                     egui::DragValue::new(&mut self.settings_draft.proxy_port).range(0..=65535),
                 );
                 ui.end_row();
+            });
 
+        section_divider(ui);
+        section_heading(ui, "Authentication");
+        egui::Grid::new("settings_proxy_auth_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
                 ui.label("");
                 ui.add_enabled(
                     proxy_enabled,
@@ -344,68 +403,52 @@ impl MainWindowApp {
     }
 
     fn render_settings_passwords_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        section_heading(ui, "Saved Site Logins");
         ui.label(
-            egui::RichText::new("Saved site logins (matched automatically by domain):")
+            egui::RichText::new("Matched automatically by domain during downloads.")
                 .color(palette.text_muted.to_color32()),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         let mut remove_domain: Option<String> = None;
         if self.settings_draft.passwords.entries.is_empty() {
-            egui::Frame::NONE
-                .fill(palette.surface.to_color32())
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    palette.border_subtle.to_color32(),
-                ))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("No saved domain credentials.")
-                            .color(palette.text_muted.to_color32()),
-                    );
-                });
+            ui.label(
+                egui::RichText::new("No saved domain credentials.")
+                    .color(palette.text_muted.to_color32()),
+            );
         } else {
-            egui::Frame::NONE
-                .fill(palette.surface.to_color32())
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    palette.border_subtle.to_color32(),
-                ))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    for entry in &self.settings_draft.passwords.entries {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&entry.domain).strong());
-                            ui.label(
-                                egui::RichText::new(&entry.username)
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new("******")
-                                    .monospace()
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.add(secondary_button("Remove")).clicked() {
-                                        remove_domain = Some(entry.domain.clone());
-                                    }
-                                },
-                            );
+            for (idx, entry) in self.settings_draft.passwords.entries.iter().enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                ui.push_id(&entry.domain, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&entry.domain).strong());
+                        ui.label(
+                            egui::RichText::new(&entry.username)
+                                .color(palette.text_muted.to_color32()),
+                        );
+                        ui.label(
+                            egui::RichText::new("******")
+                                .monospace()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(toolbar_button("Remove", false, palette)).clicked() {
+                                remove_domain = Some(entry.domain.clone());
+                            }
                         });
-                    }
+                    });
                 });
+            }
         }
 
         if let Some(domain) = remove_domain {
             self.settings_draft.remove_credential(&domain);
         }
 
-        ui.add_space(12.0);
+        section_divider(ui);
+        section_heading(ui, "Add Credential");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.settings_draft.new_cred_domain)
@@ -439,13 +482,12 @@ impl MainWindowApp {
         palette: &ThemePalette,
         trigger_check_updates: &mut bool,
     ) {
-        ui.label(egui::RichText::new("LinDM").size(17.0).strong());
-        ui.add_space(2.0);
+        section_heading(ui, "LinDM");
         ui.label(
             egui::RichText::new("Open-source desktop download manager for Linux and Windows")
                 .color(palette.text_muted.to_color32()),
         );
-        ui.add_space(12.0);
+        ui.add_space(8.0);
 
         let daemon_ver = match &self.daemon_version {
             Some(v) => format!("v{v}"),
@@ -480,9 +522,8 @@ impl MainWindowApp {
                 ui.end_row();
             });
 
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new("Updates").strong());
-        ui.add_space(4.0);
+        section_divider(ui);
+        section_heading(ui, "Updates");
         ui.checkbox(
             &mut self.settings_draft.check_updates_on_startup,
             "Check for updates on startup",
@@ -502,9 +543,8 @@ impl MainWindowApp {
             }
         });
 
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new("Links").strong());
-        ui.add_space(4.0);
+        section_divider(ui);
+        section_heading(ui, "Links");
         for &(label, url) in ABOUT_LINKS {
             if ui.link(label).clicked() {
                 open_http_url(url);

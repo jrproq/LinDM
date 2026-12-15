@@ -257,7 +257,7 @@ impl MainWindowApp {
                                         && item.file_missing
                                     {
                                         ui.colored_label(
-                                            palette.warning_border.to_color32(),
+                                            palette.warning_text.to_color32(),
                                             status_text,
                                         );
                                     } else {

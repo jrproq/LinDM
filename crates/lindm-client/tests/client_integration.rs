@@ -551,3 +551,178 @@ fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow:
     assert_eq!(ep.config_dir, PathBuf::from("/tmp/lindm-cfg"));
     Ok(())
 }
+
+#[test]
+fn ndm_table_formatters_sorting_and_ui_theme_persistence_work() -> anyhow::Result<()> {
+    use std::path::PathBuf;
+
+    use lindm_client::{
+        format_bandwidth, format_last_try, format_last_try_with_offset, format_remaining_time,
+        format_table_size, format_table_status, last_try_timestamp, load_ui_theme, save_ui_theme,
+        DownloadItem, DownloadTableModel, DownloadView, UiTheme,
+    };
+    use lindm_core::PersistedStatus;
+
+    let make = |id: &str,
+                status: PersistedStatus,
+                downloaded: u64,
+                total: Option<u64>,
+                speed: u64,
+                eta: Option<u64>,
+                created: i64,
+                updated: i64| {
+        let mut view = DownloadView::from_item(DownloadItem {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}.iso"),
+            filename: format!("{id}.iso"),
+            dest_path: PathBuf::from(format!("/tmp/{id}.iso")),
+            category: None,
+            referer: None,
+            resumable: true,
+            temp_path: None,
+            created_at: created,
+            updated_at: updated,
+            status,
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            speed_bps: speed,
+            active_workers: usize::from(status == PersistedStatus::Downloading),
+            segments: vec![],
+            last_error: None,
+            file_missing: false,
+        });
+        view.eta_seconds = eta;
+        view
+    };
+
+    let gb = 1024 * 1024 * 1024_u64;
+    let mb = 1024 * 1024_u64;
+
+    let complete = make(
+        "done",
+        PersistedStatus::Completed,
+        4 * gb,
+        Some(4 * gb),
+        0,
+        None,
+        100,
+        200,
+    );
+    assert_eq!(format_table_size(&complete), "4.00 GB");
+    assert_eq!(format_table_status(&complete), "Complete");
+    assert_eq!(format_bandwidth(&complete), "");
+    assert_eq!(format_remaining_time(&complete), "");
+
+    let mut missing = complete.clone();
+    missing.item.file_missing = true;
+    assert_eq!(format_table_status(&missing), "File missing");
+
+    let active = make(
+        "active",
+        PersistedStatus::Downloading,
+        268 * mb,
+        Some(4 * gb),
+        44 * mb,
+        Some(85),
+        100,
+        300,
+    );
+    assert_eq!(format_table_size(&active), "268.0 MB / 4.00 GB");
+    assert_eq!(format_table_status(&active), "Downloading (6.5%)");
+    assert_eq!(format_bandwidth(&active), "44.0 MB/s");
+    assert_eq!(format_remaining_time(&active), "01:25");
+
+    let active_long = make(
+        "active-long",
+        PersistedStatus::Downloading,
+        100,
+        Some(1000),
+        1024,
+        Some(3665),
+        100,
+        300,
+    );
+    assert_eq!(format_remaining_time(&active_long), "01:01:05");
+
+    let paused = make(
+        "paused",
+        PersistedStatus::Paused,
+        690,
+        Some(1000),
+        0,
+        Some(40),
+        100,
+        250,
+    );
+    assert_eq!(format_table_status(&paused), "Paused (69%)");
+    assert_eq!(format_bandwidth(&paused), "");
+    assert_eq!(format_remaining_time(&paused), "");
+
+    let queued = make(
+        "queued",
+        PersistedStatus::Queued,
+        0,
+        None,
+        0,
+        None,
+        100,
+        100,
+    );
+    assert_eq!(format_table_size(&queued), "-");
+    assert_eq!(format_table_status(&queued), "Queued");
+
+    let failed = make(
+        "failed",
+        PersistedStatus::Failed,
+        0,
+        Some(1024),
+        0,
+        None,
+        100,
+        150,
+    );
+    assert_eq!(format_table_size(&failed), "1.0 KB");
+    assert_eq!(format_table_status(&failed), "Failed");
+    assert_eq!(format_bandwidth(&failed), "");
+    assert_eq!(format_remaining_time(&failed), "");
+
+    // Dec 15 2026 11:58:00 UTC -> +08:00 local is Dec 15 19:58:00
+    assert_eq!(format_last_try(0), "");
+    assert_eq!(
+        format_last_try_with_offset(1_797_335_880, 0),
+        "Dec 15 11:58:00"
+    );
+    assert_eq!(
+        format_last_try_with_offset(1_797_335_880, 8 * 3600),
+        "Dec 15 19:58:00"
+    );
+    assert!(!format_last_try(1_797_335_880).is_empty());
+
+    // DownloadTableModel sorts newest-first by Last Try timestamp.
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        complete.item.clone(), // updated 200
+        failed.item.clone(),   // updated 150
+        active.item.clone(),   // updated 300
+        paused.item.clone(),   // updated 250
+    ]);
+    let ordered: Vec<&str> = model.iter().map(|v| v.item.id.as_str()).collect();
+    assert_eq!(ordered, vec!["active", "paused", "done", "failed"]);
+    assert_eq!(last_try_timestamp(&active.item), 300);
+
+    // Upserting an older item with a fresh updated_at moves it to the top.
+    let mut retried = failed.item.clone();
+    retried.updated_at = 500;
+    model.upsert_item(retried);
+    let reordered: Vec<&str> = model.iter().map(|v| v.item.id.as_str()).collect();
+    assert_eq!(reordered, vec!["failed", "active", "paused", "done"]);
+
+    // UI theme defaults to Light and persists cleanly.
+    let dir = TempDir::new()?;
+    assert_eq!(load_ui_theme(dir.path()), UiTheme::Light);
+    save_ui_theme(dir.path(), UiTheme::Dark)?;
+    assert_eq!(load_ui_theme(dir.path()), UiTheme::Dark);
+    save_ui_theme(dir.path(), UiTheme::Light)?;
+    assert_eq!(load_ui_theme(dir.path()), UiTheme::Light);
+    Ok(())
+}

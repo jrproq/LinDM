@@ -10,7 +10,7 @@ use gtk4::{
     SpinButton, StringList, Window,
 };
 pub use lindm_client::SettingsTab;
-use lindm_client::ABOUT_LINKS;
+use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
@@ -18,7 +18,9 @@ use lindm_core::{
 };
 
 use crate::client::{DaemonClient, DaemonEndpoint};
-use crate::window::{attach_escape_close, copy_to_clipboard, set_margins, spawn_rt_local};
+use crate::window::{
+    apply_gtk_theme, attach_escape_close, copy_to_clipboard, set_margins, spawn_rt_local,
+};
 
 pub fn open_settings_dialog<F>(
     parent: &Window,
@@ -248,6 +250,24 @@ fn build_general_tab(
 ) -> GeneralTab {
     let grid = make_form_grid();
 
+    let theme_choices = StringList::new(&["Light", "Dark"]);
+    let theme_dropdown = DropDown::new(Some(theme_choices), gtk4::Expression::NONE);
+    theme_dropdown.set_halign(Align::Start);
+    let current_theme = load_ui_theme(&endpoint.config_dir);
+    theme_dropdown.set_selected(match current_theme {
+        UiTheme::Light => 0,
+        UiTheme::Dark => 1,
+    });
+    let theme_cfg_dir = endpoint.config_dir.clone();
+    theme_dropdown.connect_selected_notify(move |dd| {
+        let next = match dd.selected() {
+            1 => UiTheme::Dark,
+            _ => UiTheme::Light,
+        };
+        apply_gtk_theme(next);
+        let _ = save_ui_theme(&theme_cfg_dir, next);
+    });
+
     let max_connections =
         SpinButton::with_range(f64::from(MIN_CONNECTIONS), f64::from(MAX_CONNECTIONS), 1.0);
     max_connections.set_halign(Align::Start);
@@ -313,25 +333,26 @@ fn build_general_tab(
         }
     });
 
-    attach_row(&grid, 0, "Max connections:", &max_connections);
+    attach_row(&grid, 0, "Theme:", &theme_dropdown);
+    attach_row(&grid, 1, "Max connections:", &max_connections);
     attach_row(
         &grid,
-        1,
+        2,
         "Max concurrent downloads:",
         &max_concurrent_downloads,
     );
-    attach_row(&grid, 2, "Start connections:", &spawn_mode);
-    attach_row(&grid, 3, "Speed limit (KB/s):", &bandwidth_limit);
-    attach_row(&grid, 4, "Default User-Agent:", &default_ua);
-    grid.attach(&force_default_ua, 1, 5, 1, 1);
-    attach_row(&grid, 6, "Download folder:", &download_dir_row);
-    grid.attach(&create_category_folders, 1, 7, 1, 1);
-    attach_row(&grid, 8, "Temporary folder:", &temp_dir_row);
-    grid.attach(&preserve_server_mtime, 1, 9, 1, 1);
-    grid.attach(&show_progress_window, 1, 10, 1, 1);
-    grid.attach(&show_completion_dialog, 1, 11, 1, 1);
-    grid.attach(&autostart, 1, 12, 1, 1);
-    attach_row(&grid, 13, "Browser extension:", &token_row);
+    attach_row(&grid, 3, "Start connections:", &spawn_mode);
+    attach_row(&grid, 4, "Speed limit (KB/s):", &bandwidth_limit);
+    attach_row(&grid, 5, "Default User-Agent:", &default_ua);
+    grid.attach(&force_default_ua, 1, 6, 1, 1);
+    attach_row(&grid, 7, "Download folder:", &download_dir_row);
+    grid.attach(&create_category_folders, 1, 8, 1, 1);
+    attach_row(&grid, 9, "Temporary folder:", &temp_dir_row);
+    grid.attach(&preserve_server_mtime, 1, 10, 1, 1);
+    grid.attach(&show_progress_window, 1, 11, 1, 1);
+    grid.attach(&show_completion_dialog, 1, 12, 1, 1);
+    grid.attach(&autostart, 1, 13, 1, 1);
+    attach_row(&grid, 14, "Browser extension:", &token_row);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)

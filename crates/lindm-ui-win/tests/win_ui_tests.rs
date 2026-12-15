@@ -15,13 +15,17 @@ use lindm_ui_win::instance::{
 use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
     decide_close_action, should_standalone_progress_run, should_tray_spawn_popup,
-    should_tray_spawn_progress_window, AtomicFlagGuard, CloseAction, FilterTab,
-    ProgressDispatchTracker, ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState,
-    SettingsDraft, TableColumnLayout, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_COL_GAP, TABLE_CONNS_W, TABLE_ETA_W,
-    TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_PROGRESS_W, TABLE_SIZE_W, TABLE_SPEED_W,
+    should_tray_spawn_progress_window, AtomicFlagGuard, CloseAction, ProgressDispatchTracker,
+    ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
+    TableColumnLayout, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_BANDWIDTH_W, TABLE_COL_GAP,
+    TABLE_HEADER_HEIGHT, TABLE_LAST_TRY_W, TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_REMAINING_W,
+    TABLE_ROW_HEIGHT, TABLE_SIZE_W, TABLE_STATUS_W,
 };
-use lindm_ui_win::theme::{ResolvedTheme, ThemePalette, ThemePreference};
+use lindm_ui_win::theme::{
+    contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
+    ResolvedTheme, ThemePalette, ThemePreference,
+};
 use tempfile::TempDir;
 
 #[test]
@@ -108,18 +112,20 @@ fn settings_draft_updates_fields_and_preserves_unexposed_settings() -> anyhow::R
 }
 
 #[test]
-fn filter_tabs_icon_and_safe_path_checks_work() {
-    assert!(FilterTab::All.matches(PersistedStatus::Downloading));
-    assert!(FilterTab::Active.matches(PersistedStatus::Queued));
-    assert!(!FilterTab::Active.matches(PersistedStatus::Paused));
-    assert!(FilterTab::Paused.matches(PersistedStatus::Failed));
-    assert!(FilterTab::Completed.matches(PersistedStatus::Completed));
-
+fn icon_and_windows_font_candidates_work() {
     let rgba = generate_rgba_icon();
     assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
     assert!(rgba.chunks_exact(4).any(|px| px == [48, 75, 142, 255]));
     assert!(rgba.chunks_exact(4).any(|px| px == [131, 215, 234, 255]));
     assert!(!rgba.chunks_exact(4).any(|px| px == [13, 110, 110, 255]));
+
+    let default_paths = windows_font_candidates(None, "segoeui.ttf");
+    assert_eq!(default_paths.len(), 1);
+    assert!(default_paths[0].to_string_lossy().contains("segoeui.ttf"));
+
+    let custom_paths = windows_font_candidates(Some(r"D:\Windows"), "seguisb.ttf");
+    assert_eq!(custom_paths.len(), 2);
+    assert!(custom_paths[0].to_string_lossy().contains("seguisb.ttf"));
 }
 
 #[test]
@@ -368,17 +374,67 @@ fn selection_state_tracks_click_shift_ctrl_and_select_all() {
 }
 
 #[test]
-fn theme_preferences_and_ipc_startup_commands_work() -> anyhow::Result<()> {
-    assert_eq!(ThemePreference::System.resolve(true), ResolvedTheme::Dark);
-    assert_eq!(ThemePreference::System.resolve(false), ResolvedTheme::Light);
-    assert_eq!(
-        ThemePreference::System.toggle(ResolvedTheme::Dark),
-        ThemePreference::Light
-    );
+fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Result<()> {
+    assert_eq!(ThemePreference::default(), ThemePreference::Light);
+    assert_eq!(ThemePreference::Light.resolve(), ResolvedTheme::Light);
+    assert_eq!(ThemePreference::Dark.resolve(), ResolvedTheme::Dark);
+    assert_eq!(ThemePreference::Light.label(), "Light");
+    assert_eq!(ThemePreference::Dark.label(), "Dark");
     assert_ne!(ThemePalette::DARK.canvas, ThemePalette::LIGHT.canvas);
     assert_ne!(ThemePalette::DARK.accent, ThemePalette::LIGHT.accent);
 
+    for (name, palette) in [("Light", ThemePalette::LIGHT), ("Dark", ThemePalette::DARK)] {
+        for (pair, fg, bg) in [
+            ("text/canvas", palette.text, palette.canvas),
+            ("text/chrome", palette.text, palette.chrome),
+            ("text/row_selected", palette.text, palette.row_selected),
+            ("text/row_hover", palette.text, palette.row_hover),
+            ("text_muted/canvas", palette.text_muted, palette.canvas),
+            ("text_muted/chrome", palette.text_muted, palette.chrome),
+            (
+                "text_muted/row_selected",
+                palette.text_muted,
+                palette.row_selected,
+            ),
+            ("accent_text/accent", palette.accent_text, palette.accent),
+            ("accent_link/canvas", palette.accent_link, palette.canvas),
+            (
+                "accent_link/warning_bg",
+                palette.accent_link,
+                palette.warning_bg,
+            ),
+            ("error/canvas", palette.error, palette.canvas),
+            ("error/row_selected", palette.error, palette.row_selected),
+            ("success/canvas", palette.success, palette.canvas),
+            (
+                "success/row_selected",
+                palette.success,
+                palette.row_selected,
+            ),
+            ("warning_text/canvas", palette.warning_text, palette.canvas),
+            (
+                "warning_text/row_selected",
+                palette.warning_text,
+                palette.row_selected,
+            ),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} {pair} contrast {ratio:.2}:1 fell below WCAG AA 4.5:1"
+            );
+        }
+        assert!(contrast_ratio(palette.border, palette.canvas) >= 3.0);
+        assert!(contrast_ratio(palette.accent, palette.canvas) >= 3.0);
+    }
+
     let dir = TempDir::new()?;
+    assert_eq!(load_theme_preference(dir.path()), ThemePreference::Light);
+    save_theme_preference(dir.path(), ThemePreference::Dark);
+    assert_eq!(load_theme_preference(dir.path()), ThemePreference::Dark);
+    save_theme_preference(dir.path(), ThemePreference::Light);
+    assert_eq!(load_theme_preference(dir.path()), ThemePreference::Light);
+
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen);
     let _guard = bind_instance_with_commands(dir.path(), UI_INSTANCE_FILE, move |cmd| {
@@ -446,50 +502,58 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
 }
 
 #[test]
-fn table_column_layout_fills_width_and_keeps_metric_columns_compact() {
-    for window_w in [768.0_f32, 980.0, 1440.0, 1920.0, 2560.0] {
+fn table_column_layout_fills_width_and_keeps_ndm_columns_flush() {
+    assert!((26.0..=28.0).contains(&TABLE_ROW_HEIGHT));
+    assert!((24.0..=28.0).contains(&TABLE_HEADER_HEIGHT));
+
+    for window_w in [768.0_f32, 980.0, 1280.0, 1440.0, 1920.0, 2560.0] {
         let inner_w = window_w - TABLE_PAD_X * 2.0;
         let layout = TableColumnLayout::compute(inner_w);
 
         assert_eq!(layout.filename.x, 0.0);
         assert!(layout.filename.width >= TABLE_NAME_MIN_W);
         assert_eq!(layout.size.width, TABLE_SIZE_W);
-        assert_eq!(layout.progress.width, TABLE_PROGRESS_W);
-        assert_eq!(layout.speed.width, TABLE_SPEED_W);
-        assert_eq!(layout.eta.width, TABLE_ETA_W);
-        assert_eq!(layout.conns.width, TABLE_CONNS_W);
+        assert_eq!(layout.status.width, TABLE_STATUS_W);
+        assert_eq!(layout.bandwidth.width, TABLE_BANDWIDTH_W);
+        assert_eq!(layout.remaining_time.width, TABLE_REMAINING_W);
+        assert_eq!(layout.last_try.width, TABLE_LAST_TRY_W);
 
         assert_eq!(
             layout.size.x,
             layout.filename.x + layout.filename.width + TABLE_COL_GAP
         );
         assert_eq!(
-            layout.progress.x,
+            layout.status.x,
             layout.size.x + layout.size.width + TABLE_COL_GAP
         );
         assert_eq!(
-            layout.speed.x,
-            layout.progress.x + layout.progress.width + TABLE_COL_GAP
+            layout.bandwidth.x,
+            layout.status.x + layout.status.width + TABLE_COL_GAP
         );
         assert_eq!(
-            layout.eta.x,
-            layout.speed.x + layout.speed.width + TABLE_COL_GAP
+            layout.remaining_time.x,
+            layout.bandwidth.x + layout.bandwidth.width + TABLE_COL_GAP
         );
         assert_eq!(
-            layout.conns.x,
-            layout.eta.x + layout.eta.width + TABLE_COL_GAP
+            layout.last_try.x,
+            layout.remaining_time.x + layout.remaining_time.width + TABLE_COL_GAP
         );
         assert!((layout.total_width() - inner_w).abs() < 0.01);
     }
 
-    let wide = TableColumnLayout::compute(1896.0);
-    let default = TableColumnLayout::compute(956.0);
-    assert!(wide.filename.width > default.filename.width + 900.0);
-    assert_eq!(wide.conns.width, default.conns.width);
+    // Even with a 12px non-floating scrollbar reserved at 768px, total width stays flush.
+    let min_with_scroll = 768.0 - TABLE_PAD_X * 2.0 - 12.0;
+    let min_layout = TableColumnLayout::compute(min_with_scroll);
+    assert!((min_layout.total_width() - min_with_scroll).abs() < 0.01);
+
+    let wide = TableColumnLayout::compute(1280.0 - TABLE_PAD_X * 2.0);
+    let min_win = TableColumnLayout::compute(768.0 - TABLE_PAD_X * 2.0);
+    assert!(wide.filename.width > min_win.filename.width + 500.0);
+    assert_eq!(wide.last_try.width, min_win.last_try.width);
 
     let narrow = TableColumnLayout::compute(500.0);
     assert_eq!(narrow.filename.width, TABLE_NAME_MIN_W);
-    assert_eq!(narrow.conns.width, TABLE_CONNS_W);
+    assert_eq!(narrow.last_try.width, TABLE_LAST_TRY_W);
 }
 
 #[test]
@@ -573,8 +637,10 @@ fn progress_dispatch_suppresses_tray_when_main_ui_running_and_deduplicates_per_i
 
 #[test]
 fn progress_window_layout_fits_segments_bar_and_pinned_footer_without_clipping() {
-    assert!(PROGRESS_WINDOW_WIDTH >= PROGRESS_WINDOW_MIN_WIDTH);
-    assert!(PROGRESS_WINDOW_HEIGHT >= PROGRESS_WINDOW_MIN_HEIGHT);
+    const {
+        assert!(PROGRESS_WINDOW_WIDTH >= PROGRESS_WINDOW_MIN_WIDTH);
+        assert!(PROGRESS_WINDOW_HEIGHT >= PROGRESS_WINDOW_MIN_HEIGHT);
+    }
 
     let min_layout = ProgressWindowLayout::compute(PROGRESS_WINDOW_MIN_HEIGHT);
     assert!(

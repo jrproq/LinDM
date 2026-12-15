@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use lindm_client::{is_pausable_status, is_resumable_status, DownloadItem};
+use lindm_client::DownloadItem;
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
-    PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
-    MAX_CONNECTIONS, MIN_CONNECTIONS,
+    PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS,
+    MIN_CONNECTIONS,
 };
 
 use crate::instance::{is_instance_running, UI_INSTANCE_FILE};
@@ -145,14 +145,16 @@ impl ProgressWindowLayout {
     }
 }
 
-pub const TABLE_PAD_X: f32 = 12.0;
+pub const TABLE_PAD_X: f32 = 8.0;
 pub const TABLE_COL_GAP: f32 = 8.0;
-pub const TABLE_NAME_MIN_W: f32 = 180.0;
+pub const TABLE_HEADER_HEIGHT: f32 = 26.0;
+pub const TABLE_ROW_HEIGHT: f32 = 27.0;
+pub const TABLE_NAME_MIN_W: f32 = 140.0;
 pub const TABLE_SIZE_W: f32 = 132.0;
-pub const TABLE_PROGRESS_W: f32 = 176.0;
-pub const TABLE_SPEED_W: f32 = 92.0;
-pub const TABLE_ETA_W: f32 = 68.0;
-pub const TABLE_CONNS_W: f32 = 50.0;
+pub const TABLE_STATUS_W: f32 = 126.0;
+pub const TABLE_BANDWIDTH_W: f32 = 82.0;
+pub const TABLE_REMAINING_W: f32 = 94.0;
+pub const TABLE_LAST_TRY_W: f32 = 110.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColumnSpan {
@@ -164,19 +166,19 @@ pub struct ColumnSpan {
 pub struct TableColumnLayout {
     pub filename: ColumnSpan,
     pub size: ColumnSpan,
-    pub progress: ColumnSpan,
-    pub speed: ColumnSpan,
-    pub eta: ColumnSpan,
-    pub conns: ColumnSpan,
+    pub status: ColumnSpan,
+    pub bandwidth: ColumnSpan,
+    pub remaining_time: ColumnSpan,
+    pub last_try: ColumnSpan,
 }
 
 impl TableColumnLayout {
     pub fn compute(inner_width: f32) -> Self {
         let fixed_w = TABLE_SIZE_W
-            + TABLE_PROGRESS_W
-            + TABLE_SPEED_W
-            + TABLE_ETA_W
-            + TABLE_CONNS_W
+            + TABLE_STATUS_W
+            + TABLE_BANDWIDTH_W
+            + TABLE_REMAINING_W
+            + TABLE_LAST_TRY_W
             + TABLE_COL_GAP * 5.0;
         let name_w = (inner_width - fixed_w).max(TABLE_NAME_MIN_W);
 
@@ -188,35 +190,35 @@ impl TableColumnLayout {
             x: filename.x + filename.width + TABLE_COL_GAP,
             width: TABLE_SIZE_W,
         };
-        let progress = ColumnSpan {
+        let status = ColumnSpan {
             x: size.x + size.width + TABLE_COL_GAP,
-            width: TABLE_PROGRESS_W,
+            width: TABLE_STATUS_W,
         };
-        let speed = ColumnSpan {
-            x: progress.x + progress.width + TABLE_COL_GAP,
-            width: TABLE_SPEED_W,
+        let bandwidth = ColumnSpan {
+            x: status.x + status.width + TABLE_COL_GAP,
+            width: TABLE_BANDWIDTH_W,
         };
-        let eta = ColumnSpan {
-            x: speed.x + speed.width + TABLE_COL_GAP,
-            width: TABLE_ETA_W,
+        let remaining_time = ColumnSpan {
+            x: bandwidth.x + bandwidth.width + TABLE_COL_GAP,
+            width: TABLE_REMAINING_W,
         };
-        let conns = ColumnSpan {
-            x: eta.x + eta.width + TABLE_COL_GAP,
-            width: TABLE_CONNS_W,
+        let last_try = ColumnSpan {
+            x: remaining_time.x + remaining_time.width + TABLE_COL_GAP,
+            width: TABLE_LAST_TRY_W,
         };
 
         Self {
             filename,
             size,
-            progress,
-            speed,
-            eta,
-            conns,
+            status,
+            bandwidth,
+            remaining_time,
+            last_try,
         }
     }
 
     pub fn total_width(self) -> f32 {
-        self.conns.x + self.conns.width
+        self.last_try.x + self.last_try.width
     }
 }
 
@@ -252,26 +254,6 @@ impl RaisePulse {
             RaiseAction::RestoreNormal
         } else {
             RaiseAction::Done
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FilterTab {
-    #[default]
-    All,
-    Active,
-    Paused,
-    Completed,
-}
-
-impl FilterTab {
-    pub fn matches(self, status: PersistedStatus) -> bool {
-        match self {
-            Self::All => true,
-            Self::Active => is_pausable_status(status),
-            Self::Paused => is_resumable_status(status),
-            Self::Completed => status == PersistedStatus::Completed,
         }
     }
 }

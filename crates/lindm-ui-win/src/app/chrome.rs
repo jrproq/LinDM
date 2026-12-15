@@ -4,7 +4,6 @@ impl MainWindowApp {
     pub(super) fn render_top_bar(&mut self, ctx: &egui::Context) {
         let mut open_add = false;
         let mut toggle_settings = false;
-        let mut toggle_theme = false;
         let mut batch_pause_ids: Option<Vec<String>> = None;
         let mut batch_resume_ids: Option<Vec<String>> = None;
         let mut batch_delete_ids: Option<Vec<String>> = None;
@@ -18,6 +17,7 @@ impl MainWindowApp {
 
         egui::TopBottomPanel::top("toolbar")
             .frame(chrome_frame(&palette))
+            .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
@@ -28,26 +28,14 @@ impl MainWindowApp {
                         open_add = true;
                     }
 
-                    ui.separator();
-
-                    for (tab, label) in [
-                        (FilterTab::All, "All"),
-                        (FilterTab::Active, "Active"),
-                        (FilterTab::Paused, "Paused"),
-                        (FilterTab::Completed, "Completed"),
-                    ] {
-                        let active = !self.show_settings && self.filter_tab == tab;
-                        if ui.add(tab_button(label, active, &palette)).clicked() {
-                            self.show_settings = false;
-                            self.filter_tab = tab;
-                        }
-                    }
-
                     if !self.show_settings && summary.total > 0 {
                         ui.separator();
                         let pause_lbl = count_label("Pause", summary.pausable, summary.total);
                         if ui
-                            .add_enabled(summary.pausable > 0, secondary_button(&pause_lbl))
+                            .add_enabled(
+                                summary.pausable > 0,
+                                toolbar_button(&pause_lbl, false, &palette),
+                            )
                             .on_hover_text("Pause selected downloads (Space)")
                             .clicked()
                         {
@@ -56,7 +44,10 @@ impl MainWindowApp {
 
                         let resume_lbl = count_label("Resume", summary.resumable, summary.total);
                         if ui
-                            .add_enabled(summary.resumable > 0, secondary_button(&resume_lbl))
+                            .add_enabled(
+                                summary.resumable > 0,
+                                toolbar_button(&resume_lbl, false, &palette),
+                            )
                             .on_hover_text("Resume selected downloads (Space)")
                             .clicked()
                         {
@@ -65,7 +56,7 @@ impl MainWindowApp {
 
                         let delete_lbl = count_label("Delete", summary.total, summary.total);
                         if ui
-                            .add(secondary_button(&delete_lbl))
+                            .add(toolbar_button(&delete_lbl, false, &palette))
                             .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
                             .clicked()
                         {
@@ -77,7 +68,7 @@ impl MainWindowApp {
                         let about_selected =
                             self.show_settings && self.settings_tab == SettingsTab::About;
                         if ui
-                            .add(tab_button("About", about_selected, &palette))
+                            .add(toolbar_button("About", about_selected, &palette))
                             .on_hover_text("About LinDM and updates")
                             .clicked()
                         {
@@ -89,39 +80,27 @@ impl MainWindowApp {
                         } else {
                             "Settings"
                         };
+                        let settings_selected =
+                            self.show_settings && self.settings_tab != SettingsTab::About;
                         if ui
-                            .add(secondary_button(settings_label))
+                            .add(toolbar_button(settings_label, settings_selected, &palette))
                             .on_hover_text("Toggle Settings (Ctrl+,)")
                             .clicked()
                         {
                             toggle_settings = true;
                         }
 
-                        let next_theme_hint = match self.resolved_theme {
-                            ResolvedTheme::Dark => "Switch to Light theme",
-                            ResolvedTheme::Light => "Switch to Dark theme",
-                        };
-                        if ui
-                            .add(secondary_button(self.theme_pref.label(self.resolved_theme)))
-                            .on_hover_text(next_theme_hint)
-                            .clicked()
-                        {
-                            toggle_theme = true;
-                        }
-
-                        if !self.show_settings {
-                            let search_btn = tab_button("Search", self.search_open, &palette);
-                            if ui
-                                .add(search_btn)
+                        if !self.show_settings
+                            && ui
+                                .add(toolbar_button("Search", self.search_open, &palette))
                                 .on_hover_text("Filter downloads (Ctrl+F)")
                                 .clicked()
-                            {
-                                self.search_open = !self.search_open;
-                                if self.search_open {
-                                    self.focus_search = true;
-                                } else {
-                                    self.search_query.clear();
-                                }
+                        {
+                            self.search_open = !self.search_open;
+                            if self.search_open {
+                                self.focus_search = true;
+                            } else {
+                                self.search_query.clear();
                             }
                         }
                     });
@@ -131,9 +110,6 @@ impl MainWindowApp {
         if open_add {
             self.show_settings = false;
             self.open_add_url_modal(None);
-        }
-        if toggle_theme {
-            self.toggle_theme(ctx);
         }
         if toggle_settings {
             if self.show_settings {
@@ -162,23 +138,25 @@ impl MainWindowApp {
         let palette = self.palette;
         egui::TopBottomPanel::top("search_bar")
             .frame(chrome_frame(&palette))
+            .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Filter:").color(palette.text_muted.to_color32()));
+                    ui.label(egui::RichText::new("Search:").color(palette.text_muted.to_color32()));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width((ui.available_width() - 150.0).max(200.0))
-                            .hint_text("Search by filename or URL (Esc to close)"),
+                            .desired_width((ui.available_width() - 130.0).max(200.0))
+                            .hint_text("Filter by filename or URL (Esc to close)"),
                     );
                     if self.focus_search {
                         resp.request_focus();
                         self.focus_search = false;
                     }
-                    if !self.search_query.is_empty() && ui.add(secondary_button("Clear")).clicked()
+                    if !self.search_query.is_empty()
+                        && ui.add(toolbar_button("Clear", false, &palette)).clicked()
                     {
                         self.search_query.clear();
                     }
-                    if ui.add(secondary_button("Close")).clicked() {
+                    if ui.add(toolbar_button("Close", false, &palette)).clicked() {
                         self.search_query.clear();
                         self.search_open = false;
                     }
@@ -197,6 +175,7 @@ impl MainWindowApp {
         let mut decision = None;
         egui::TopBottomPanel::top("pairing_banner")
             .frame(banner_frame(&palette))
+            .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(format_pairing_banner_label(&req));
@@ -240,11 +219,12 @@ impl MainWindowApp {
         let mut dismiss = false;
         egui::TopBottomPanel::top("update_banner")
             .frame(banner_frame(&palette))
+            .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("LinDM v{version} is available."));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(secondary_button("Dismiss")).clicked() {
+                        if ui.add(toolbar_button("Dismiss", false, &palette)).clicked() {
                             dismiss = true;
                         }
                         if ui
@@ -272,6 +252,7 @@ impl MainWindowApp {
 
         egui::TopBottomPanel::bottom("status_bar")
             .frame(status_bar_frame(&palette))
+            .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if !self.status_text.is_empty() {
