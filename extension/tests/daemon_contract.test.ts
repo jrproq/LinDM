@@ -154,8 +154,18 @@ describe("Live lindm-daemon HTTP/CORS/pairing contract", () => {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
     } finally {
-      if (child.exitCode === null && !child.killed) {
-        child.kill("SIGTERM");
+      if (child.exitCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          child.on("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        if (!child.killed) {
+          child.kill("SIGTERM");
+        }
+        await exited;
       }
       await rm(configDir, { recursive: true, force: true });
     }

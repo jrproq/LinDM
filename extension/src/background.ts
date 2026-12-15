@@ -1304,6 +1304,9 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
       return;
     }
     if (hasDeterminingFilename) {
+      if (createdHandledIds.size >= 64) {
+        createdHandledIds.clear();
+      }
       createdHandledIds.add(downloadItem.id);
     }
     void handleDownloadCreated(getRuntimeDependencies(), toDownloadCreatedItem(downloadItem)).catch(() => {});

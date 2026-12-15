@@ -466,6 +466,7 @@ export async function initPopup(): Promise<void> {
   let pairPollInFlight = false;
   let downloadsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let stateLoadInFlight = false;
+  let stateLoadSeq = 0;
   let unloaded = false;
   let transientError: string | null = null;
   const downloadRows = new Map<string, DownloadRowRefs>();
@@ -665,10 +666,11 @@ export async function initPopup(): Promise<void> {
     if (stateLoadInFlight && !showSpinner) {
       return;
     }
+    const seq = ++stateLoadSeq;
     stateLoadInFlight = true;
     stopDownloadsRefresh();
     if (showSpinner) {
-      transientError = null;
+      setTransientError(null);
       refreshBtn.disabled = true;
       statusEl.dataset["state"] = "checking";
       statusEl.textContent = "Checking...";
@@ -685,12 +687,16 @@ export async function initPopup(): Promise<void> {
         await sendExtensionMessage({ kind: "get_popup_state", tabId: tab.id }),
         "Could not load extension state."
       );
-      if (!unloaded) {
+      if (!unloaded && seq === stateLoadSeq) {
         applySnapshot(response);
       }
     } catch (err) {
+      if (seq !== stateLoadSeq) {
+        return;
+      }
       stopPairingPoll();
       stopDownloadsRefresh();
+      setTransientError(null);
       statusEl.dataset["state"] = "offline";
       statusEl.textContent = "LinDM Offline";
       pairPanelEl.classList.add("hidden");
@@ -709,9 +715,11 @@ export async function initPopup(): Promise<void> {
         err instanceof Error ? err.message : "Could not load extension state.";
       mediaErrorEl.classList.remove("hidden");
     } finally {
-      stateLoadInFlight = false;
-      if (showSpinner) {
-        refreshBtn.disabled = false;
+      if (seq === stateLoadSeq) {
+        stateLoadInFlight = false;
+        if (showSpinner) {
+          refreshBtn.disabled = false;
+        }
       }
     }
   };

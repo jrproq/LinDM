@@ -283,7 +283,9 @@ describe("HTML vs TS DOM ID parity", () => {
     }
 
     // options.html Show/Hide toggle must not declare aria-pressed alongside changing text
-    assert.equal(optionsHtml.includes('id="toggle-token-btn" class="btn" type="button" aria-pressed'), false);
+    const toggleTag = /<button\b[^>]*\bid="toggle-token-btn"[^>]*>/.exec(optionsHtml)?.[0] ?? "";
+    assert.ok(toggleTag.length > 0, "options.html must define #toggle-token-btn");
+    assert.equal(/\baria-pressed\b/.test(toggleTag), false);
   });
 });
 
