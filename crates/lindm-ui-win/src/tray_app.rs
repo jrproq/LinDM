@@ -22,11 +22,8 @@ use crate::instance::{
     is_instance_running, send_ui_command, try_bind_instance_with_commands, InstanceCommand,
     InstanceGuard, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
-use crate::shell::{ensure_daemon_running, spawn_ui, UiLaunchMode};
-use crate::state::{
-    should_tray_spawn_popup, should_tray_spawn_progress_window, AtomicFlagGuard,
-    ProgressDispatchTracker,
-};
+use crate::shell::{spawn_ui, UiLaunchMode};
+use crate::state::{should_tray_spawn_popup, AtomicFlagGuard, ProgressDispatchTracker};
 
 #[derive(Clone, Copy)]
 enum TrayMenuAction {
@@ -42,6 +39,7 @@ enum TrayUserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Daemon(Box<DaemonEvent>),
+    ReleaseProgressClaim(String),
     Exit,
 }
 
@@ -63,8 +61,6 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
             .context("failed to initialize tray async runtime")?,
     );
 
-    let initial_client = rt.block_on(ensure_daemon_running(&opts.endpoint));
-
     let event_loop = EventLoop::<TrayUserEvent>::with_user_event()
         .build()
         .context("failed to create Win32 event loop")?;
@@ -84,10 +80,8 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
 
     let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
     let loop_endpoint = opts.endpoint.clone();
-    let loop_client = initial_client.clone();
     rt.spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, loop_client, true, daemon_tx)
-            .await;
+        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, None, true, daemon_tx).await;
     });
 
     let daemon_proxy = proxy.clone();
@@ -106,7 +100,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         endpoint: opts.endpoint,
         rt,
         proxy,
-        client: initial_client,
+        client: None,
         model: DownloadTableModel::default(),
         settings: Settings::default(),
         tray: None,
@@ -140,9 +134,12 @@ struct TrayApp {
 
 impl TrayApp {
     fn open_or_focus_ui(&self) {
-        if !send_ui_command(&self.endpoint.config_dir, InstanceCommand::Focus) {
-            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Normal);
-        }
+        let endpoint = self.endpoint.clone();
+        self.rt.spawn_blocking(move || {
+            if !send_ui_command(&endpoint.config_dir, InstanceCommand::Focus) {
+                let _ = spawn_ui(&endpoint, UiLaunchMode::Normal);
+            }
+        });
     }
 
     fn open_ui_with_action(&self, action: StartupAction) {
@@ -150,9 +147,12 @@ impl TrayApp {
             StartupAction::AddUrl => InstanceCommand::OpenAddUrl,
             StartupAction::Settings => InstanceCommand::OpenSettings,
         };
-        if !send_ui_command(&self.endpoint.config_dir, cmd) {
-            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Action(action));
-        }
+        let endpoint = self.endpoint.clone();
+        self.rt.spawn_blocking(move || {
+            if !send_ui_command(&endpoint.config_dir, cmd) {
+                let _ = spawn_ui(&endpoint, UiLaunchMode::Action(action));
+            }
+        });
     }
 
     fn update_tooltip(&mut self) {
@@ -173,22 +173,36 @@ impl TrayApp {
     }
 
     fn maybe_spawn_completion(&self, download_id: &str) {
-        let ui_open = is_instance_running(&self.endpoint.config_dir, UI_INSTANCE_FILE);
-        if should_tray_spawn_popup(self.settings.general.show_completion_dialog, ui_open) {
-            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Completed(download_id));
+        if !self.settings.general.show_completion_dialog {
+            return;
         }
+        let endpoint = self.endpoint.clone();
+        let id = download_id.to_string();
+        self.rt.spawn_blocking(move || {
+            let ui_open = is_instance_running(&endpoint.config_dir, UI_INSTANCE_FILE);
+            if should_tray_spawn_popup(true, ui_open) {
+                let _ = spawn_ui(&endpoint, UiLaunchMode::Completed(&id));
+            }
+        });
     }
 
     fn maybe_spawn_progress(&mut self, download_id: &str) {
-        if should_tray_spawn_progress_window(
-            &mut self.progress_dispatch,
-            &self.endpoint.config_dir,
-            download_id,
-            self.settings.general.show_progress_window,
-        ) && spawn_ui(&self.endpoint, UiLaunchMode::Progress(download_id)).is_err()
+        if !self.settings.general.show_progress_window
+            || !self.progress_dispatch.claim_once(download_id)
         {
-            self.progress_dispatch.release(download_id);
+            return;
         }
+        let endpoint = self.endpoint.clone();
+        let id = download_id.to_string();
+        let proxy = self.proxy.clone();
+        self.rt.spawn_blocking(move || {
+            let ui_open = is_instance_running(&endpoint.config_dir, UI_INSTANCE_FILE);
+            let spawned = should_tray_spawn_popup(true, ui_open)
+                && spawn_ui(&endpoint, UiLaunchMode::Progress(&id)).is_ok();
+            if !spawned {
+                let _ = proxy.send_event(TrayUserEvent::ReleaseProgressClaim(id));
+            }
+        });
     }
 
     fn run_all(&self, pause: bool) {
@@ -396,6 +410,9 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
                 }
                 DaemonEvent::Connected | DaemonEvent::Disconnected(_) => {}
             },
+            TrayUserEvent::ReleaseProgressClaim(id) => {
+                self.progress_dispatch.release(&id);
+            }
             TrayUserEvent::Exit => {
                 self.tray = None;
                 event_loop.exit();

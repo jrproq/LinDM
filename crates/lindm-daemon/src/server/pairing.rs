@@ -205,69 +205,51 @@ pub(super) async fn pairing_status(
     headers: HeaderMap,
     AxumPath(request_id): AxumPath<String>,
 ) -> Response {
-    let has_origin_header = headers.contains_key(ORIGIN);
-    let ext_origin = extract_extension_origin(&headers);
-    if has_origin_header && ext_origin.is_none() {
+    let Some(ext_origin) = extract_extension_origin(&headers) else {
         return api_error(StatusCode::FORBIDDEN, "extension Origin required");
-    }
+    };
 
     let now = Instant::now();
     let outcome = {
         let mut guard = state.lock_inner();
         prune_expired_pairings(&mut guard.pairings, now);
-        match guard.pairings.get(&request_id) {
-            None => Ok((
-                PairStatusResponse {
-                    status: "expired".to_string(),
+        match guard.pairings.get_mut(&request_id) {
+            None => Ok(PairStatusResponse {
+                status: "expired".to_string(),
+                token: None,
+            }),
+            Some(entry) if entry.origin != ext_origin => {
+                Err((StatusCode::FORBIDDEN, "origin mismatch for pairing request"))
+            }
+            Some(entry) => match entry.status {
+                PairingState::Pending => Ok(PairStatusResponse {
+                    status: "pending".to_string(),
                     token: None,
-                },
-                ext_origin,
-            )),
-            Some(entry) if ext_origin.as_deref().is_some_and(|o| o != entry.origin) => {
-                Err((StatusCode::FORBIDDEN, ext_origin))
-            }
-            Some(entry) => {
-                let cors_origin = ext_origin.or_else(|| Some(entry.origin.clone()));
-                match entry.status {
-                    PairingState::Pending => Ok((
-                        PairStatusResponse {
-                            status: "pending".to_string(),
-                            token: None,
-                        },
-                        cors_origin,
-                    )),
-                    PairingState::Denied => {
-                        guard.pairings.remove(&request_id);
-                        Ok((
-                            PairStatusResponse {
-                                status: "denied".to_string(),
-                                token: None,
-                            },
-                            cors_origin,
-                        ))
-                    }
-                    PairingState::Approved => Ok((
-                        PairStatusResponse {
-                            status: "approved".to_string(),
-                            token: Some((*state.extension_token).clone()),
-                        },
-                        cors_origin,
-                    )),
+                }),
+                PairingState::Denied => {
+                    guard.pairings.remove(&request_id);
+                    Ok(PairStatusResponse {
+                        status: "denied".to_string(),
+                        token: None,
+                    })
                 }
-            }
+                PairingState::Approved => {
+                    entry.status = PairingState::Consumed;
+                    Ok(PairStatusResponse {
+                        status: "approved".to_string(),
+                        token: Some((*state.extension_token).clone()),
+                    })
+                }
+                PairingState::Consumed => {
+                    Err((StatusCode::NOT_FOUND, "pairing request already consumed"))
+                }
+            },
         }
     };
 
     match outcome {
-        Ok((resp, Some(origin))) => {
-            with_extension_cors((StatusCode::OK, Json(resp)).into_response(), &origin)
-        }
-        Ok((resp, None)) => (StatusCode::OK, Json(resp)).into_response(),
-        Err((status, Some(origin))) => with_extension_cors(
-            api_error(status, "origin mismatch for pairing request"),
-            &origin,
-        ),
-        Err((status, None)) => api_error(status, "origin mismatch for pairing request"),
+        Ok(resp) => with_extension_cors((StatusCode::OK, Json(resp)).into_response(), &ext_origin),
+        Err((status, msg)) => with_extension_cors(api_error(status, msg), &ext_origin),
     }
 }
 

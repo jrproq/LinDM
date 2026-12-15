@@ -26,6 +26,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn parse_cli_config() -> anyhow::Result<(ServerConfig, bool)> {
+    parse_cli_config_from(std::env::args().skip(1))
+}
+
+fn parse_cli_config_from<I>(args: I) -> anyhow::Result<(ServerConfig, bool)>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut native_host = false;
     let mut port = match std::env::var("LINDM_PORT") {
         Ok(raw) if !raw.trim().is_empty() => raw
@@ -40,7 +47,7 @@ fn parse_cli_config() -> anyhow::Result<(ServerConfig, bool)> {
         _ => None,
     };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" | "-p" => {
@@ -56,6 +63,9 @@ fn parse_cli_config() -> anyhow::Result<(ServerConfig, bool)> {
                 config_dir = Some(PathBuf::from(value));
             }
             "--native-host" => native_host = true,
+            other
+                if native_host
+                    && (!other.starts_with('-') || other.starts_with("--parent-window=")) => {}
             other => bail!("unknown argument `{other}`"),
         }
     }
@@ -87,5 +97,37 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
         tokio::signal::ctrl_c()
             .await
             .context("failed waiting for Ctrl-C")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_host_allows_browser_positional_and_parent_window_args() -> anyhow::Result<()> {
+        let (cfg, native) = parse_cli_config_from([
+            "--config-dir".to_string(),
+            "/tmp/lindm-test-cfg".to_string(),
+            "--native-host".to_string(),
+            "/usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json".to_string(),
+            "lindm@lindm.local".to_string(),
+        ])?;
+        assert!(native);
+        assert_eq!(cfg.config_dir, PathBuf::from("/tmp/lindm-test-cfg"));
+
+        let (_, chrome_native) = parse_cli_config_from([
+            "--native-host".to_string(),
+            "chrome-extension://abcdefghijklmnop/".to_string(),
+            "--parent-window=123456".to_string(),
+        ])?;
+        assert!(chrome_native);
+
+        assert!(parse_cli_config_from(["unexpected-positional".to_string()]).is_err());
+        assert!(
+            parse_cli_config_from(["--native-host".to_string(), "--bogus-flag".to_string()])
+                .is_err()
+        );
+        Ok(())
     }
 }

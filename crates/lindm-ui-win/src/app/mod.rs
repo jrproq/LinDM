@@ -7,24 +7,16 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use eframe::egui;
 use lindm_client::{
-    apply_never_show_completion_dialog, clipboard_download_url, completion_dialog_subtitle,
-    count_label, detect_newly_started_ids, filter_view_ids, format_bandwidth, format_batch_status,
-    format_eta_verbose, format_last_try, format_pairing_banner_label, format_progress_downloaded,
-    format_progress_file_size, format_progress_status, format_progress_window_title,
-    format_properties_file_size, format_properties_status, format_remaining_time,
-    format_speed_precise, format_table_size, format_table_status, format_timestamp_utc,
-    is_pausable_status, is_resumable_status, last_try_timestamp, matches_search, non_empty_trimmed,
-    persist_disable_completion_dialog, redownload_request, segment_bar_slices,
+    apply_never_show_completion_dialog, clipboard_download_url, count_label,
+    detect_newly_started_ids, filter_view_ids, format_batch_status, format_progress_window_title,
+    is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed,
+    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
     should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
     DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
-    RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse, ABOUT_LINKS,
-    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse, PAIRING_APPROVE_DELAY,
+    PAIRING_BANNER_TTL,
 };
-use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
-use lindm_core::{
-    validate_download_url, PersistedStatus, ProxyMode, Settings, SpawnMode, MAX_CONNECTIONS,
-    MIN_CONNECTIONS,
-};
+use lindm_core::{validate_download_url, PersistedStatus, Settings};
 use tokio::sync::mpsc;
 
 use crate::cli::{StartupAction, UiCliOptions};
@@ -35,19 +27,19 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    decide_close_action, should_standalone_progress_run, AtomicFlagGuard, CloseAction, ColumnSpan,
-    ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse, SelectionState,
-    SettingsDraft, TableColumnLayout, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y,
-    PROGRESS_GRID_SPACING_Y, PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN,
-    PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H, PROGRESS_WINDOW_HEIGHT,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_COL_GAP,
-    TABLE_HEADER_HEIGHT, TABLE_PAD_X, TABLE_ROW_HEIGHT,
+    decide_close_action, should_standalone_progress_run, AtomicFlagGuard, CloseAction,
+    ConnectionState, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse,
+    SelectionState, SettingsDraft, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
+    MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT,
+    MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
 };
 use crate::theme::egui_theme::{
-    apply_theme, banner_frame, chrome_frame, install_windows_fonts, primary_button,
-    secondary_button, status_bar_frame, toolbar_button,
+    apply_theme, chrome_frame, hint_text, install_windows_fonts, primary_button, secondary_button,
+    toolbar_button,
 };
 use crate::theme::{load_theme_preference, save_theme_preference, ThemePalette, ThemePreference};
+use crate::views::{FolderPickTarget, RemoveModalState};
 
 const RAISE_PULSE_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -163,8 +155,8 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 600.0])
-            .with_min_inner_size([768.0, 440.0])
+            .with_inner_size([MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT])
+            .with_min_inner_size([MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT])
             .with_icon(app_icon()),
         ..Default::default()
     };
@@ -195,16 +187,7 @@ mod modals;
 mod settings_view;
 mod standalone;
 
-use standalone::{
-    apply_raise_action, render_completion_contents, run_completed_dialog, run_progress_dialog,
-    CompletionAction,
-};
-
-#[derive(Clone, Copy)]
-enum FolderPickTarget {
-    DownloadDir,
-    TempDir,
-}
+use standalone::{apply_raise_action, run_completed_dialog, run_progress_dialog};
 
 enum UiMessage {
     Daemon(DaemonEvent),
@@ -247,13 +230,6 @@ struct AddUrlModal {
     submitting: bool,
 }
 
-struct RemoveModal {
-    ids: Vec<String>,
-    first_filename: String,
-    completed_snapshot: HashSet<String>,
-    mode: RemoveMode,
-}
-
 struct MainWindowApp {
     endpoint: DaemonEndpoint,
     rt: Arc<tokio::runtime::Runtime>,
@@ -282,7 +258,7 @@ struct MainWindowApp {
     focus_search: bool,
     search_query: String,
     add_modal: AddUrlModal,
-    remove_modal: Option<RemoveModal>,
+    remove_modal: Option<RemoveModalState>,
     properties_modal: Option<PropertiesDraft>,
     progress_window_ids: Vec<String>,
     progress_opened_ids: ProgressDispatchTracker,
@@ -296,7 +272,7 @@ struct MainWindowApp {
     allow_close: bool,
     tray_bootstrapped: bool,
     refresh_in_flight: Arc<AtomicBool>,
-    connected: bool,
+    connection_state: ConnectionState,
     status_text: String,
     theme_pref: ThemePreference,
     palette: ThemePalette,
@@ -383,7 +359,7 @@ impl MainWindowApp {
             allow_close: false,
             tray_bootstrapped: false,
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
-            connected: false,
+            connection_state: ConnectionState::Connecting,
             status_text: "Connecting to LinDM...".to_string(),
             theme_pref,
             palette,
@@ -595,7 +571,7 @@ impl MainWindowApp {
     fn handle_daemon_event(&mut self, ctx: &egui::Context, ev: DaemonEvent) {
         match ev {
             DaemonEvent::Connected => {
-                self.connected = true;
+                self.connection_state = ConnectionState::Connected;
                 self.status_text.clear();
             }
             DaemonEvent::ClientUpdated(client) => {
@@ -606,8 +582,8 @@ impl MainWindowApp {
                 }
             }
             DaemonEvent::Disconnected(reason) => {
-                self.connected = false;
-                self.status_text = format!("Disconnected from LinDM ({reason}); retrying...");
+                self.connection_state =
+                    ConnectionState::Disconnected(sanitize_disconnect_message(&reason));
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let was_initialized = self.model.is_initialized();
@@ -894,7 +870,7 @@ impl eframe::App for MainWindowApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             match decide_close_action(
                 self.settings.general.close_to_tray,
-                self.model.active_count(),
+                self.model.active_or_queued_count(),
             ) {
                 CloseAction::ExitUiOnly => {}
                 CloseAction::ConfirmActiveDownloads => {

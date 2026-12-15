@@ -16,6 +16,7 @@ path = "src/bin/lindm-tray.rs"
 
 [dependencies]
 anyhow.workspace = true
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
 getrandom.workspace = true
 lindm-client.workspace = true
 lindm-core.workspace = true
@@ -28,6 +29,7 @@ tray-icon = "0.21"
 winit = "0.30"
 
 [dev-dependencies]
+egui_kittest = "0.31"
 lindm-daemon = { path = "../lindm-daemon" }
 tempfile = "3"
 

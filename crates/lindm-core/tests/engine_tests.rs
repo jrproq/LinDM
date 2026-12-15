@@ -2589,3 +2589,218 @@ async fn finalized_same_fs_download_has_standard_readable_permissions(
     let _ = shutdown.send(());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_time_cross_origin_redirect_strips_custom_headers_and_trims_referer(
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Default)]
+    struct Seen {
+        cookies: Vec<String>,
+        authorizations: Vec<String>,
+        custom_api_keys: Vec<String>,
+        referers: Vec<String>,
+    }
+
+    let payload = generate_deterministic_payload(256 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let cdn_seen = Arc::new(Mutex::new(Seen::default()));
+
+    let cdn_payload = payload.clone();
+    let cdn_seen_get = cdn_seen.clone();
+    let cdn_app = Router::new().route(
+        "/cdn.bin",
+        get(move |req_headers: HeaderMap| {
+            let cdn_payload = cdn_payload.clone();
+            let cdn_seen_get = cdn_seen_get.clone();
+            async move {
+                {
+                    let mut guard = cdn_seen_get.lock().unwrap_or_else(|p| p.into_inner());
+                    for v in req_headers.get_all(COOKIE) {
+                        if let Ok(s) = v.to_str() {
+                            guard.cookies.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(AUTHORIZATION) {
+                        if let Ok(s) = v.to_str() {
+                            guard.authorizations.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all("x-api-key") {
+                        if let Ok(s) = v.to_str() {
+                            guard.custom_api_keys.push(s.to_string());
+                        }
+                    }
+                    for v in req_headers.get_all(REFERER) {
+                        if let Ok(s) = v.to_str() {
+                            guard.referers.push(s.to_string());
+                        }
+                    }
+                }
+                let total = cdn_payload.len();
+                if let Some(raw_range) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some((start, end)) = parse_single_range(raw_range, total) {
+                        let slice = cdn_payload.slice(start..=end);
+                        let mut resp = Response::new(Body::from(slice.clone()));
+                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        let headers = resp.headers_mut();
+                        insert_header(headers, CONTENT_LENGTH, &slice.len().to_string());
+                        insert_header(
+                            headers,
+                            CONTENT_RANGE,
+                            &format!("bytes {start}-{end}/{total}"),
+                        );
+                        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                        return resp;
+                    }
+                }
+                let mut resp = Response::new(Body::from(cdn_payload));
+                *resp.status_mut() = StatusCode::OK;
+                insert_header(resp.headers_mut(), CONTENT_LENGTH, &total.to_string());
+                resp
+            }
+        }),
+    );
+    let (cdn_addr, cdn_stop_tx) = spawn_router(cdn_app).await?;
+
+    let target = format!("http://{cdn_addr}/cdn.bin");
+    let target_seg = target.clone();
+    let target_single = target.clone();
+    let total_len = payload.len();
+    // HEAD returns 200 on origin so final_url stays on origin; GET redirects cross-origin during worker fetch.
+    let origin_app = Router::new()
+        .route(
+            "/segmented.bin",
+            get(move || {
+                let target_seg = target_seg.clone();
+                async move {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::FOUND;
+                    insert_header(resp.headers_mut(), LOCATION, &target_seg);
+                    resp
+                }
+            })
+            .head(move || async move { head_response(total_len, Some("bytes"), None) }),
+        )
+        .route(
+            "/single.bin",
+            get(move || {
+                let target_single = target_single.clone();
+                async move {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::FOUND;
+                    insert_header(resp.headers_mut(), LOCATION, &target_single);
+                    resp
+                }
+            })
+            .head(move || async move { head_response(total_len, Some("none"), None) }),
+        );
+    let (origin_addr, origin_stop_tx) = spawn_router(origin_app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 4, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("worker-redir.sqlite"))?;
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer worker-secret".to_string(),
+    );
+    headers.insert("X-Api-Key".to_string(), "worker-api-key".to_string());
+    let origin_referer = format!("http://{origin_addr}/private/page?token=123");
+
+    for path in ["/segmented.bin", "/single.bin"] {
+        let outcome = engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{origin_addr}{path}"),
+                cookies: Some("session=worker_cookie".to_string()),
+                referer: Some(origin_referer.clone()),
+                headers: headers.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let completed = expect_completed(outcome);
+        assert_eq!(sha256_file(&completed.final_path)?, expected_sha);
+    }
+
+    let cdn = cdn_seen.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(
+        cdn.cookies.is_empty(),
+        "download-time cross-origin redirect leaked Cookie: {:?}",
+        cdn.cookies
+    );
+    assert!(
+        cdn.authorizations.is_empty(),
+        "download-time cross-origin redirect leaked Authorization: {:?}",
+        cdn.authorizations
+    );
+    assert!(
+        cdn.custom_api_keys.is_empty(),
+        "download-time cross-origin redirect leaked X-Api-Key: {:?}",
+        cdn.custom_api_keys
+    );
+    assert!(
+        !cdn.referers.is_empty()
+            && cdn
+                .referers
+                .iter()
+                .all(|r| r == &format!("http://{origin_addr}/")),
+        "expected origin-only Referer on download-time cross-origin redirect, got {:?}",
+        cdn.referers
+    );
+
+    let _ = origin_stop_tx.send(());
+    let _ = cdn_stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_time_redirect_blocks_restricted_ssrf_targets(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app = Router::new()
+        .route(
+            "/seg-ssrf.bin",
+            get(|| async {
+                let mut r = StatusCode::FOUND.into_response();
+                insert_header(
+                    r.headers_mut(),
+                    LOCATION,
+                    "http://169.254.169.254/latest/meta-data",
+                );
+                r
+            })
+            .head(|| async { head_response(64 * 1024, Some("bytes"), None) }),
+        )
+        .route(
+            "/single-ssrf.bin",
+            get(|| async {
+                let mut r = StatusCode::FOUND.into_response();
+                insert_header(r.headers_mut(), LOCATION, "http://10.0.0.1/admin");
+                r
+            })
+            .head(|| async { head_response(64 * 1024, Some("none"), None) }),
+        );
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 2, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("ssrf-worker.sqlite"))?;
+
+    for path in ["/seg-ssrf.bin", "/single-ssrf.bin"] {
+        let res = engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}{path}"),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(CoreError::InvalidState(ref msg)) if msg.contains("restricted")
+            ),
+            "expected download-time SSRF redirect guard error for {path}, got {res:?}"
+        );
+    }
+
+    let _ = stop_tx.send(());
+    Ok(())
+}

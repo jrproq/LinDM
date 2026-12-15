@@ -31,7 +31,7 @@ pub use engine::{
 };
 pub use error::CoreError;
 pub use probe::{
-    build_http_client, is_ignored_custom_header, parse_content_disposition, probe_url,
+    build_http_client, is_ignored_custom_header, parse_content_disposition, probe_url, same_origin,
     sanitize_filename, ProbeOptions,
 };
 pub use throttle::BYTES_PER_KB;

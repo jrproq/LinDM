@@ -7,13 +7,22 @@ pub enum ThemePreference {
     #[default]
     Light,
     Dark,
+    System,
 }
 
 impl ThemePreference {
     pub const fn resolve(self) -> ResolvedTheme {
+        self.resolve_with_system(None)
+    }
+
+    pub const fn resolve_with_system(self, system: Option<ResolvedTheme>) -> ResolvedTheme {
         match self {
             Self::Light => ResolvedTheme::Light,
             Self::Dark => ResolvedTheme::Dark,
+            Self::System => match system {
+                Some(theme) => theme,
+                None => ResolvedTheme::Light,
+            },
         }
     }
 
@@ -21,6 +30,7 @@ impl ThemePreference {
         match self {
             Self::Light => "Light",
             Self::Dark => "Dark",
+            Self::System => "System",
         }
     }
 
@@ -28,6 +38,7 @@ impl ThemePreference {
         match self {
             Self::Light => UiTheme::Light,
             Self::Dark => UiTheme::Dark,
+            Self::System => UiTheme::System,
         }
     }
 
@@ -35,6 +46,7 @@ impl ThemePreference {
         match theme {
             UiTheme::Light => Self::Light,
             UiTheme::Dark => Self::Dark,
+            UiTheme::System => Self::System,
         }
     }
 }
@@ -69,9 +81,8 @@ pub enum ResolvedTheme {
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
-    #[cfg(windows)]
-    pub const fn to_color32(self) -> eframe::egui::Color32 {
-        eframe::egui::Color32::from_rgb(self.0, self.1, self.2)
+    pub const fn to_color32(self) -> egui::Color32 {
+        egui::Color32::from_rgb(self.0, self.1, self.2)
     }
 
     pub fn relative_luminance(self) -> f64 {
@@ -179,12 +190,11 @@ impl ThemePalette {
     }
 }
 
-#[cfg(windows)]
 pub mod egui_theme {
     use std::fs;
     use std::sync::Arc;
 
-    use eframe::egui::{self, Color32, CornerRadius, FontFamily, Margin, Shadow, Stroke};
+    use egui::{self, Color32, CornerRadius, FontFamily, Margin, Shadow, Stroke};
 
     use super::{windows_font_candidates, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 
@@ -269,7 +279,11 @@ pub mod egui_theme {
         ctx: &egui::Context,
         pref: ThemePreference,
     ) -> (ResolvedTheme, ThemePalette) {
-        let resolved = pref.resolve();
+        let system = ctx.system_theme().map(|t| match t {
+            egui::Theme::Dark => ResolvedTheme::Dark,
+            egui::Theme::Light => ResolvedTheme::Light,
+        });
+        let resolved = pref.resolve_with_system(system);
         let palette = ThemePalette::for_theme(resolved);
         let mut visuals = match resolved {
             ResolvedTheme::Dark => egui::Visuals::dark(),
@@ -292,7 +306,7 @@ pub mod egui_theme {
         visuals.hyperlink_color = palette.accent_link.to_color32();
         visuals.error_fg_color = palette.error.to_color32();
         visuals.warn_fg_color = palette.warning_text.to_color32();
-        visuals.window_stroke = Stroke::new(1.0_f32, border_subtle);
+        visuals.window_stroke = Stroke::new(1.0_f32, border);
         visuals.window_corner_radius = radius_lg;
         visuals.menu_corner_radius = radius_sm;
         visuals.window_shadow = Shadow {
@@ -439,5 +453,9 @@ pub mod egui_theme {
         egui::Button::new(label.to_string())
             .corner_radius(CornerRadius::same(3))
             .min_size(egui::vec2(0.0, 28.0))
+    }
+
+    pub fn hint_text(label: &str, palette: &ThemePalette) -> egui::RichText {
+        egui::RichText::new(label).color(palette.text_muted.to_color32())
     }
 }

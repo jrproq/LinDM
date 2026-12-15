@@ -109,9 +109,17 @@ fn is_restricted_redirect_target_sync(url: &Url) -> bool {
     }
 }
 
-async fn is_restricted_redirect_target(url: &Url) -> bool {
+fn is_proxied(settings: &Settings) -> bool {
+    settings.proxy.mode != ProxyMode::None && settings.proxy.proxy_url().is_some()
+}
+
+async fn is_restricted_redirect_target(url: &Url, proxied: bool) -> bool {
     if is_restricted_redirect_target_sync(url) {
         return true;
+    }
+    if proxied {
+        // Avoid local DNS queries when a proxy is configured to prevent DNS leaks.
+        return false;
     }
     let Some(Host::Domain(domain)) = url.host() else {
         return false;
@@ -125,20 +133,27 @@ async fn is_restricted_redirect_target(url: &Url) -> bool {
     )
     .await
     {
-        Ok(Ok(addrs)) => addrs.into_iter().any(|addr| is_restricted_ip(addr.ip())),
-        Ok(Err(_)) | Err(_) => false,
+        Ok(Ok(addrs)) => {
+            let mut resolved_any = false;
+            for addr in addrs {
+                resolved_any = true;
+                if is_restricted_ip(addr.ip()) {
+                    return true;
+                }
+            }
+            !resolved_any
+        }
+        // Fail closed on DNS errors/timeouts when no proxy is configured.
+        Ok(Err(_)) | Err(_) => true,
     }
 }
 
-fn build_http_client_with_redirect(
-    settings: &Settings,
-    policy: Policy,
-) -> Result<Client, CoreError> {
+pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     settings.validate()?;
 
     let mut builder = Client::builder()
         .user_agent(settings.general.default_ua.clone())
-        .redirect(policy)
+        .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
 
@@ -155,25 +170,6 @@ fn build_http_client_with_redirect(
     builder.build().map_err(CoreError::from)
 }
 
-pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
-    let redirect_policy = Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_REDIRECT_HOPS {
-            return attempt.error("too many redirects");
-        }
-        let target = attempt.url();
-        if !matches!(target.scheme(), "http" | "https") {
-            return attempt.error("redirect to unsupported URL scheme");
-        }
-        let from_loopback = attempt.previous().last().is_some_and(is_loopback_host);
-        if !from_loopback && is_restricted_redirect_target_sync(target) {
-            return attempt.error("redirect to restricted local/private address blocked");
-        }
-        attempt.follow()
-    });
-
-    build_http_client_with_redirect(settings, redirect_policy)
-}
-
 fn same_origin_urls(origin: &Url, target: &Url) -> bool {
     origin.host().is_some()
         && origin.scheme() == target.scheme()
@@ -181,11 +177,18 @@ fn same_origin_urls(origin: &Url, target: &Url) -> bool {
         && origin.port_or_known_default() == target.port_or_known_default()
 }
 
-pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
+pub fn same_origin(origin_url: &str, target_url: &str) -> bool {
     let (Ok(origin), Ok(target)) = (Url::parse(origin_url), Url::parse(target_url)) else {
         return false;
     };
     same_origin_urls(&origin, &target)
+}
+
+fn is_https_to_http_downgrade(origin_url: &str, target_url: &str) -> bool {
+    matches!(
+        (Url::parse(origin_url), Url::parse(target_url)),
+        (Ok(origin), Ok(target)) if origin.scheme() == "https" && target.scheme() == "http"
+    )
 }
 
 fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
@@ -275,15 +278,17 @@ pub(crate) fn apply_request_settings(
             .effective_user_agent(options.user_agent.as_deref()),
     );
 
-    if let Some(referer) = options
-        .referer
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .and_then(|r| sanitize_referer(r, target_url))
-    {
-        if let Ok(value) = HeaderValue::from_str(&referer) {
-            req = req.header(REFERER, value);
+    if !is_https_to_http_downgrade(origin_url, target_url) {
+        if let Some(referer) = options
+            .referer
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .and_then(|r| sanitize_referer(r, target_url))
+        {
+            if let Ok(value) = HeaderValue::from_str(&referer) {
+                req = req.header(REFERER, value);
+            }
         }
     }
 
@@ -402,7 +407,7 @@ async fn wait_probe_rate_limit(
     Ok(())
 }
 
-enum ProbeHopError {
+pub(crate) enum RequestHopError {
     Transport(reqwest::Error),
     Hard(CoreError),
 }
@@ -418,16 +423,21 @@ fn is_redirect_status(status: StatusCode) -> bool {
     )
 }
 
-async fn send_probe_with_redirects(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_request_with_redirects(
     client: &Client,
     method: Method,
     origin_url: &str,
+    initial_url: &str,
     range_header: Option<&str>,
+    if_range: Option<&str>,
     settings: &Settings,
     options: &ProbeOptions,
-) -> Result<reqwest::Response, ProbeHopError> {
-    let mut current_url = Url::parse(origin_url)
-        .map_err(|_| ProbeHopError::Hard(CoreError::InvalidUrl(origin_url.to_string())))?;
+) -> Result<reqwest::Response, RequestHopError> {
+    let mut current_url = Url::parse(initial_url)
+        .map_err(|_| RequestHopError::Hard(CoreError::InvalidUrl(initial_url.to_string())))?;
+    let proxied = is_proxied(settings);
+    let mut downgraded = is_https_to_http_downgrade(origin_url, current_url.as_str());
 
     let mut hop = 0usize;
     loop {
@@ -435,36 +445,48 @@ async fn send_probe_with_redirects(
         if let Some(range) = range_header {
             req = req.header(RANGE, range);
         }
-        let req = apply_request_settings(req, origin_url, current_url.as_str(), settings, options);
-        let resp = req.send().await.map_err(ProbeHopError::Transport)?;
+        if let Some(validator) = if_range {
+            req = req.header(IF_RANGE, validator);
+        }
+        let req = if downgraded {
+            let mut stripped = options.clone();
+            stripped.referer = None;
+            apply_request_settings(req, origin_url, current_url.as_str(), settings, &stripped)
+        } else {
+            apply_request_settings(req, origin_url, current_url.as_str(), settings, options)
+        };
+        let resp = req.send().await.map_err(RequestHopError::Transport)?;
 
         if is_redirect_status(resp.status()) {
             let Some(raw_loc) = resp.headers().get(LOCATION) else {
                 return Ok(resp);
             };
             if hop == MAX_REDIRECT_HOPS {
-                return Err(ProbeHopError::Hard(CoreError::InvalidState(
+                return Err(RequestHopError::Hard(CoreError::InvalidState(
                     "too many redirects".to_string(),
                 )));
             }
             let loc_str = raw_loc.to_str().map_err(|_| {
-                ProbeHopError::Hard(CoreError::InvalidUrl(
+                RequestHopError::Hard(CoreError::InvalidUrl(
                     "invalid redirect Location".to_string(),
                 ))
             })?;
             let next_url = current_url
                 .join(loc_str)
-                .map_err(|_| ProbeHopError::Hard(CoreError::InvalidUrl(loc_str.to_string())))?;
+                .map_err(|_| RequestHopError::Hard(CoreError::InvalidUrl(loc_str.to_string())))?;
             if !matches!(next_url.scheme(), "http" | "https") {
-                return Err(ProbeHopError::Hard(CoreError::InvalidUrl(
+                return Err(RequestHopError::Hard(CoreError::InvalidUrl(
                     next_url.to_string(),
                 )));
             }
-            let from_loopback = is_loopback_host(&current_url);
-            if !from_loopback && is_restricted_redirect_target(&next_url).await {
-                return Err(ProbeHopError::Hard(CoreError::InvalidState(
+            let allow_loopback = is_loopback_host(&current_url) && is_loopback_host(&next_url);
+            if !allow_loopback && is_restricted_redirect_target(&next_url, proxied).await {
+                return Err(RequestHopError::Hard(CoreError::InvalidState(
                     "redirect to restricted local/private address blocked".to_string(),
                 )));
+            }
+            if current_url.scheme() == "https" && next_url.scheme() == "http" {
+                downgraded = true;
             }
             current_url = next_url;
             hop += 1;
@@ -482,15 +504,17 @@ pub async fn probe_url(
 ) -> Result<ProbeResult, CoreError> {
     validate_download_url(raw_url)?;
     let origin_url = raw_url.trim();
-    let probe_client = build_http_client_with_redirect(settings, Policy::none())?;
+    let probe_client = build_http_client(settings)?;
 
     let mut head_partial: Option<ProbeResult> = None;
 
     for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
-        let resp = match send_probe_with_redirects(
+        let resp = match send_request_with_redirects(
             &probe_client,
             Method::HEAD,
             origin_url,
+            origin_url,
+            None,
             None,
             settings,
             options,
@@ -498,8 +522,8 @@ pub async fn probe_url(
         .await
         {
             Ok(resp) => resp,
-            Err(ProbeHopError::Hard(err)) => return Err(err),
-            Err(ProbeHopError::Transport(_)) => break,
+            Err(RequestHopError::Hard(err)) => return Err(err),
+            Err(RequestHopError::Transport(_)) => break,
         };
         let status = resp.status();
         if is_rate_limit_status(status) {
@@ -519,18 +543,20 @@ pub async fn probe_url(
 
     let mut get_resp = None;
     for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
-        let resp = send_probe_with_redirects(
+        let resp = send_request_with_redirects(
             &probe_client,
             Method::GET,
             origin_url,
+            origin_url,
             Some("bytes=0-0"),
+            None,
             settings,
             options,
         )
         .await
         .map_err(|err| match err {
-            ProbeHopError::Transport(e) => CoreError::from(e),
-            ProbeHopError::Hard(e) => e,
+            RequestHopError::Transport(e) => CoreError::from(e),
+            RequestHopError::Hard(e) => e,
         })?;
         if is_rate_limit_status(resp.status()) {
             wait_probe_rate_limit("GET", &resp, attempt, 17).await?;
@@ -985,5 +1011,59 @@ mod tests {
         assert!(!is_windows_reserved_name(&capped));
         assert!(capped.len() <= 19);
         assert!(capped.ends_with(".abcdefghijklmno"));
+    }
+
+    #[test]
+    fn apply_request_settings_strips_credentials_custom_headers_and_referer_on_https_downgrade(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let client = Client::new();
+        let mut settings = Settings::default();
+        settings
+            .passwords
+            .upsert("files.example.org", "alice", "pw");
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Api-Key".to_string(), "secret".to_string());
+        headers.insert("Authorization".to_string(), "Bearer tok".to_string());
+        let options = ProbeOptions {
+            cookies: Some("session=abc".to_string()),
+            referer: Some("http://files.example.org/page?secret=1".to_string()),
+            headers,
+            ..Default::default()
+        };
+
+        let req = apply_request_settings(
+            client.get("http://files.example.org/file.bin"),
+            "https://files.example.org/file.bin",
+            "http://files.example.org/file.bin",
+            &settings,
+            &options,
+        )
+        .build()?;
+        let h = req.headers();
+        assert!(h.get("x-api-key").is_none());
+        assert!(h.get(AUTHORIZATION).is_none());
+        assert!(h.get(COOKIE).is_none());
+        assert!(h.get(REFERER).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restricted_redirect_target_fails_closed_on_dns_error_and_skips_dns_when_proxied(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let unresolvable = Url::parse("http://nonexistent.invalid/file.bin")?;
+        assert!(
+            is_restricted_redirect_target(&unresolvable, false).await,
+            "unproxied DNS failure must fail closed"
+        );
+        assert!(
+            !is_restricted_redirect_target(&unresolvable, true).await,
+            "proxied redirect must skip local DNS lookup"
+        );
+
+        let literal_private = Url::parse("http://169.254.169.254/latest/meta-data")?;
+        assert!(is_restricted_redirect_target(&literal_private, true).await);
+        let literal_localhost = Url::parse("http://localhost/admin")?;
+        assert!(is_restricted_redirect_target(&literal_localhost, true).await);
+        Ok(())
     }
 }

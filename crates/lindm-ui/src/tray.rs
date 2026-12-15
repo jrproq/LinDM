@@ -148,13 +148,28 @@ pub async fn spawn_tray(
     }
 }
 
+fn escape_pango_markup(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 pub fn completion_notification_args(filename: &str, dest_path: &Path) -> [String; 5] {
+    let safe_filename = escape_pango_markup(filename);
+    let safe_dest = escape_pango_markup(&dest_path.display().to_string());
     [
         "--app-name=lindm".to_string(),
         "--icon=folder-download".to_string(),
         "--".to_string(),
         "Download Complete".to_string(),
-        format!("{filename}\nSaved to {}", dest_path.display()),
+        format!("{safe_filename}\nSaved to {safe_dest}"),
     ]
 }
 
@@ -233,5 +248,19 @@ mod tests {
         let tray2 = LindmTray::new(tx2, Arc::clone(&online2));
         tray2.mark_initial_online_if_not_offline();
         assert!(online2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn completion_notification_escapes_pango_xml_markup() {
+        let args = completion_notification_args(
+            "<b>a&b<c>.zip",
+            Path::new("/tmp/dir&1/<script>/<b>a&b<c>.zip"),
+        );
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], "Download Complete");
+        assert_eq!(
+            args[4],
+            "&lt;b&gt;a&amp;b&lt;c&gt;.zip\nSaved to /tmp/dir&amp;1/&lt;script&gt;/&lt;b&gt;a&amp;b&lt;c&gt;.zip"
+        );
     }
 }

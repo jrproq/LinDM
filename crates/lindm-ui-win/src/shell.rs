@@ -1,6 +1,5 @@
-use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -92,7 +91,8 @@ fn build_daemon_child_cmd(bin: &Path, endpoint: &DaemonEndpoint) -> Command {
 }
 
 pub fn spawn_ui(endpoint: &DaemonEndpoint, mode: UiLaunchMode<'_>) -> anyhow::Result<()> {
-    let bin = resolve_sibling_binary(ui_binary_name());
+    let bin = resolve_sibling_binary(ui_binary_name())
+        .ok_or_else(|| anyhow::anyhow!("could not locate {}", ui_binary_name()))?;
     let mut cmd = build_daemon_child_cmd(&bin, endpoint);
     match mode {
         UiLaunchMode::Normal => {}
@@ -118,19 +118,78 @@ pub fn spawn_tray_if_needed(endpoint: &DaemonEndpoint) {
     if is_instance_running(&endpoint.config_dir, TRAY_INSTANCE_FILE) {
         return;
     }
-    let bin = resolve_sibling_binary(tray_binary_name());
+    let Some(bin) = resolve_sibling_binary(tray_binary_name()) else {
+        return;
+    };
     let _ = build_daemon_child_cmd(&bin, endpoint).spawn();
 }
 
 pub use lindm_client::is_safe_open_path;
 
+fn explorer_candidate(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute() {
+        return None;
+    }
+    let candidate = root.join("explorer.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+pub fn resolve_explorer_exe_from(
+    system_root: Option<&OsStr>,
+    windir: Option<&OsStr>,
+    default_root: &Path,
+) -> Option<PathBuf> {
+    for root in [system_root, windir].into_iter().flatten() {
+        if !root.is_empty() {
+            if let Some(found) = explorer_candidate(Path::new(root)) {
+                return Some(found);
+            }
+        }
+    }
+    explorer_candidate(default_root)
+}
+
 #[cfg(windows)]
-fn resolve_explorer_exe() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(|root| PathBuf::from(root).join("explorer.exe"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("explorer.exe"))
+fn resolve_explorer_exe() -> Option<PathBuf> {
+    let sys_root = std::env::var_os("SystemRoot");
+    let windir = std::env::var_os("WINDIR");
+    resolve_explorer_exe_from(
+        sys_root.as_deref(),
+        windir.as_deref(),
+        Path::new(r"C:\Windows"),
+    )
+}
+
+/// Quotes an argument for Windows `explorer.exe` via `CommandExt::raw_arg` so commas and spaces
+/// are preserved as a single argument and trailing backslashes cannot escape the closing quote.
+pub fn quote_windows_explorer_arg(text: &str) -> Option<String> {
+    if text.is_empty()
+        || text.starts_with('/')
+        || text.starts_with('-')
+        || text.contains('"')
+        || text.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let trailing_backslashes = text.bytes().rev().take_while(|&b| b == b'\\').count();
+    let mut out = String::with_capacity(text.len() + trailing_backslashes + 2);
+    out.push('"');
+    out.push_str(text);
+    for _ in 0..trailing_backslashes {
+        out.push('\\');
+    }
+    out.push('"');
+    Some(out)
+}
+
+pub fn format_windows_explorer_path_arg(path: &Path) -> Option<String> {
+    quote_windows_explorer_arg(path.to_str()?)
+}
+
+pub fn format_windows_explorer_url_arg(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    lindm_core::validate_download_url(trimmed).ok()?;
+    quote_windows_explorer_arg(trimmed)
 }
 
 pub fn open_file(path: &Path) {
@@ -139,12 +198,15 @@ pub fn open_file(path: &Path) {
     }
     #[cfg(windows)]
     {
-        let text = path.to_string_lossy();
-        if text.starts_with('/') {
+        use std::os::windows::process::CommandExt;
+        let Some(explorer) = resolve_explorer_exe() else {
             return;
-        }
-        let _ = Command::new(resolve_explorer_exe())
-            .arg(path)
+        };
+        let Some(quoted) = format_windows_explorer_path_arg(path) else {
+            return;
+        };
+        let _ = Command::new(explorer)
+            .raw_arg(quoted)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -172,8 +234,15 @@ pub fn open_http_url(raw_url: &str) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new(resolve_explorer_exe())
-            .arg(trimmed)
+        use std::os::windows::process::CommandExt;
+        let Some(explorer) = resolve_explorer_exe() else {
+            return;
+        };
+        let Some(quoted) = format_windows_explorer_url_arg(trimmed) else {
+            return;
+        };
+        let _ = Command::new(explorer)
+            .raw_arg(quoted)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -187,5 +256,87 @@ pub fn open_http_url(raw_url: &str) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn windows_explorer_path_arg_quotes_commas_spaces_and_trailing_backslashes() {
+        assert_eq!(
+            format_windows_explorer_path_arg(Path::new(r"C:\Users\A\Downloads\a,b.pdf")).as_deref(),
+            Some(r#""C:\Users\A\Downloads\a,b.pdf""#)
+        );
+        assert_eq!(
+            format_windows_explorer_path_arg(Path::new(r"C:\Users\A\My Downloads, 2026\a, b.zip"))
+                .as_deref(),
+            Some(r#""C:\Users\A\My Downloads, 2026\a, b.zip""#)
+        );
+        assert_eq!(
+            format_windows_explorer_path_arg(Path::new(r"C:\")).as_deref(),
+            Some(r#""C:\\""#)
+        );
+        assert_eq!(
+            format_windows_explorer_path_arg(Path::new(r"/select,C:\evil.exe")),
+            None
+        );
+        assert_eq!(
+            format_windows_explorer_path_arg(Path::new("C:\\Users\\a\"b\\file.pdf")),
+            None
+        );
+        assert_eq!(
+            format_windows_explorer_path_arg(Path::new("C:\\Users\\a\nb\\file.pdf")),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_explorer_url_arg_quotes_commas_and_rejects_unsafe_urls() {
+        assert_eq!(
+            format_windows_explorer_url_arg("https://cdn.example.com/w_800,h_600/img.jpg?a=1,2")
+                .as_deref(),
+            Some(r#""https://cdn.example.com/w_800,h_600/img.jpg?a=1,2""#)
+        );
+        assert_eq!(
+            format_windows_explorer_url_arg("https://example.com/a\"b"),
+            None
+        );
+        assert_eq!(
+            format_windows_explorer_url_arg("https://example.com/a b"),
+            None
+        );
+        assert_eq!(format_windows_explorer_url_arg("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn resolve_explorer_exe_never_falls_back_to_bare_relative_name() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let missing = dir.path().join("missing-root");
+        assert_eq!(resolve_explorer_exe_from(None, None, &missing), None);
+        assert_eq!(
+            resolve_explorer_exe_from(
+                Some(OsStr::new("relative-windows-dir")),
+                Some(OsStr::new(".")),
+                &missing
+            ),
+            None
+        );
+
+        let win_root = dir.path().join("Windows");
+        std::fs::create_dir_all(&win_root)?;
+        let explorer = win_root.join("explorer.exe");
+        std::fs::write(&explorer, b"stub")?;
+        assert_eq!(
+            resolve_explorer_exe_from(Some(win_root.as_os_str()), None, &missing),
+            Some(explorer.clone())
+        );
+        assert_eq!(
+            resolve_explorer_exe_from(None, Some(win_root.as_os_str()), &missing),
+            Some(explorer)
+        );
+        Ok(())
     }
 }

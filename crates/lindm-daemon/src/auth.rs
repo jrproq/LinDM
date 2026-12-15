@@ -80,39 +80,17 @@ pub fn load_or_create_token(token_path: &Path) -> anyhow::Result<String> {
     }
 
     let token = generate_hex_token()?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    let tmp_path = create_private_temp_file(token_path, format!("{token}\n").as_bytes())?;
 
-    match options.open(token_path) {
-        Ok(mut file) => {
-            let write_res = (|| -> anyhow::Result<()> {
-                file.write_all(format!("{token}\n").as_bytes())
-                    .with_context(|| format!("failed to write {}", token_path.display()))?;
-                file.sync_data()
-                    .with_context(|| format!("failed to sync {}", token_path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(0o600))
-                        .with_context(|| {
-                            format!("failed to chmod 0600 {}", token_path.display())
-                        })?;
-                }
-                Ok(())
-            })();
-            drop(file);
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(token_path);
-                return Err(err);
-            }
+    // Publish atomically without creating a 0-byte window at `token_path`.
+    // Prefer `hard_link` so concurrent startups never clobber a peer's freshly created token.
+    match fs::hard_link(&tmp_path, token_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
             Ok(token)
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
             if let Some(tok) = read_non_empty_token_with_retry(token_path)? {
                 return Ok(tok);
             }
@@ -121,8 +99,18 @@ pub fn load_or_create_token(token_path: &Path) -> anyhow::Result<String> {
                 token_path.display()
             );
         }
-        Err(err) => Err(err)
-            .with_context(|| format!("failed to create auth token file {}", token_path.display())),
+        Err(_) => {
+            if let Err(err) = lindm_core::retry_transient_fs(|| fs::rename(&tmp_path, token_path)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to atomically create auth token file {}",
+                        token_path.display()
+                    )
+                });
+            }
+            Ok(token)
+        }
     }
 }
 
@@ -142,7 +130,7 @@ fn read_non_empty_token_with_retry(token_path: &Path) -> anyhow::Result<Option<S
     Ok(None)
 }
 
-pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+fn create_private_temp_file(path: &Path, contents: &[u8]) -> anyhow::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_private_dir(parent)?;
@@ -205,6 +193,12 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         return Err(err);
     }
 
+    Ok(tmp_path)
+}
+
+pub fn write_private_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let tmp_path = create_private_temp_file(path, contents)?;
+
     if let Err(err) = lindm_core::retry_transient_fs(|| fs::rename(&tmp_path, path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -249,4 +243,55 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
         return None;
     }
     Some(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_load_or_create_token_is_atomic_and_consistent() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("auth.token");
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let b = Arc::clone(&barrier);
+            let p = token_path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_token(&p)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(threads);
+        for handle in handles {
+            let tok = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker thread panicked"))??;
+            assert_eq!(tok.len(), 64);
+            results.push(tok);
+        }
+
+        let first = &results[0];
+        assert!(
+            results.iter().all(|t| t == first),
+            "all concurrent callers must observe the same token"
+        );
+
+        let entries: Vec<_> = fs::read_dir(dir.path())?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "no stray temp files should remain: {entries:?}"
+        );
+        Ok(())
+    }
 }

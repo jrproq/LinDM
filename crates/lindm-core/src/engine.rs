@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{CONTENT_RANGE, ETAG};
+use reqwest::{Client, Method, StatusCode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -21,9 +21,9 @@ use crate::error::CoreError;
 #[cfg(any(windows, test))]
 use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
-    apply_request_settings, build_http_client, exponential_backoff_with_jitter,
-    is_rate_limit_status, probe_url, retry_after_from_headers, sanitize_filename,
-    suggested_filename_from_url, ProbeOptions, ProbeResult,
+    build_http_client, exponential_backoff_with_jitter, is_rate_limit_status, probe_url,
+    retry_after_from_headers, same_origin, sanitize_filename, send_request_with_redirects,
+    suggested_filename_from_url, ProbeOptions, ProbeResult, RequestHopError,
 };
 use crate::throttle::BandwidthThrottle;
 use crate::{ensure_private_dir, retry_transient_fs, validate_download_url};
@@ -585,14 +585,14 @@ impl CheckpointStore {
         {
             let mut guard = self.lock_conn();
             let tx = guard.transaction()?;
-            let status_raw: Option<String> = tx
+            let row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT status FROM downloads WHERE id = ?1",
+                    "SELECT status, url FROM downloads WHERE id = ?1",
                     params![download_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let Some(status_raw) = status_raw else {
+            let Some((status_raw, old_url)) = row else {
                 return Err(CoreError::DownloadNotFound(download_id.to_string()));
             };
             let status = PersistedStatus::parse(&status_raw)?;
@@ -601,14 +601,25 @@ impl CheckpointStore {
                     "URL can only be edited when download is paused or failed".to_string(),
                 ));
             }
-            tx.execute(
-                "
-                UPDATE downloads
-                SET url = ?1, final_url = ?1, etag = NULL, last_modified = NULL, last_error = NULL, updated_at = ?2
-                WHERE id = ?3
-                ",
-                params![trimmed, unix_timestamp_secs(), download_id],
-            )?;
+            if same_origin(&old_url, trimmed) {
+                tx.execute(
+                    "
+                    UPDATE downloads
+                    SET url = ?1, final_url = ?1, etag = NULL, last_modified = NULL, last_error = NULL, updated_at = ?2
+                    WHERE id = ?3
+                    ",
+                    params![trimmed, unix_timestamp_secs(), download_id],
+                )?;
+            } else {
+                tx.execute(
+                    "
+                    UPDATE downloads
+                    SET url = ?1, final_url = ?1, cookies = NULL, etag = NULL, last_modified = NULL, last_error = NULL, updated_at = ?2
+                    WHERE id = ?3
+                    ",
+                    params![trimmed, unix_timestamp_secs(), download_id],
+                )?;
+            }
             tx.commit()?;
         }
         self.load_download(download_id)
@@ -1738,16 +1749,17 @@ impl DownloadEngine {
                 });
             };
 
-            let req = apply_request_settings(
-                self.client.get(&record.final_url),
-                &record.url,
-                &record.final_url,
-                &self.settings,
-                options,
-            );
-
             let resp_res = tokio::select! {
-                res = req.send() => res,
+                res = send_request_with_redirects(
+                    &self.client,
+                    Method::GET,
+                    &record.url,
+                    &record.final_url,
+                    None,
+                    None,
+                    &self.settings,
+                    options,
+                ) => res,
                 _ = wait_for_cancel(&mut cancel_rx) => {
                     return Ok(RunResult::Paused {
                         downloaded_bytes: 0,
@@ -1758,7 +1770,12 @@ impl DownloadEngine {
 
             let resp = match resp_res {
                 Ok(r) => r,
-                Err(err) => return Err((CoreError::from(err), record.segments.clone())),
+                Err(RequestHopError::Transport(err)) => {
+                    return Err((CoreError::from(err), record.segments.clone()));
+                }
+                Err(RequestHopError::Hard(err)) => {
+                    return Err((err, record.segments.clone()));
+                }
             };
 
             let status = resp.status();
@@ -2985,25 +3002,25 @@ async fn download_segment_loop(
 
         let start_written = written;
         let range_header = format!("bytes={written}-{}", end - 1);
-        let mut req = apply_request_settings(
-            ctx.shared
-                .client
-                .get(&ctx.shared.url)
-                .header(RANGE, range_header),
-            &ctx.shared.origin_url,
-            &ctx.shared.url,
-            &ctx.shared.settings,
-            &ctx.shared.options,
-        );
-        if let Some(ref validator) = ctx.shared.if_range {
-            req = req.header(IF_RANGE, validator);
-        }
 
         let resp = tokio::select! {
-            res = tokio::time::timeout(ctx.shared.stall_timeout, req.send()) => {
+            res = tokio::time::timeout(
+                ctx.shared.stall_timeout,
+                send_request_with_redirects(
+                    &ctx.shared.client,
+                    Method::GET,
+                    &ctx.shared.origin_url,
+                    &ctx.shared.url,
+                    Some(&range_header),
+                    ctx.shared.if_range.as_deref(),
+                    &ctx.shared.settings,
+                    &ctx.shared.options,
+                ),
+            ) => {
                 match res {
                     Ok(Ok(r)) => r,
-                    Ok(Err(err)) if is_retryable_http_error(&err) => {
+                    Ok(Err(RequestHopError::Hard(err))) => return Err(err),
+                    Ok(Err(RequestHopError::Transport(err))) if is_retryable_http_error(&err) => {
                         retries += 1;
                         if retries > MAX_SEGMENT_RETRIES {
                             return Err(CoreError::from(err));
@@ -3013,7 +3030,7 @@ async fn download_segment_loop(
                         }
                         continue;
                     }
-                    Ok(Err(err)) => return Err(CoreError::from(err)),
+                    Ok(Err(RequestHopError::Transport(err))) => return Err(CoreError::from(err)),
                     Err(_elapsed) => {
                         retries += 1;
                         if retries > MAX_SEGMENT_RETRIES {
@@ -3500,11 +3517,19 @@ pub fn apply_zone_identifier(
 fn fit_filename_with_dir_units(dir_units: usize, filename: &str) -> String {
     const WINDOWS_SAFE_PATH_UNITS: usize = 240;
     const COLLISION_SUFFIX_RESERVE: usize = 8;
-    let budget = WINDOWS_SAFE_PATH_UNITS
-        .saturating_sub(dir_units.saturating_add(1))
-        .saturating_sub(COLLISION_SUFFIX_RESERVE);
-    if budget >= 16 && filename.encode_utf16().count() > budget {
-        return cap_filename_bytes_to(filename, budget);
+    let raw_remaining = WINDOWS_SAFE_PATH_UNITS.saturating_sub(dir_units.saturating_add(1));
+    let budget = raw_remaining.saturating_sub(COLLISION_SUFFIX_RESERVE);
+    let effective_budget = if budget > 0 {
+        budget
+    } else {
+        raw_remaining.max(1)
+    };
+    if filename.encode_utf16().count() > effective_budget {
+        let capped = cap_filename_bytes_to(filename, effective_budget);
+        if !capped.is_empty() {
+            return capped;
+        }
+        return "f".to_string();
     }
     filename.to_string()
 }
@@ -4789,6 +4814,43 @@ mod tests {
         assert!(!fitted.eq_ignore_ascii_case("CON.abcdefghijklmno"));
         let numbered = numbered_filename(&fitted, 9999);
         assert!(212 + 1 + numbered.encode_utf16().count() <= 240);
+    }
+
+    #[test]
+    fn fit_filename_truncates_cleanly_when_dir_units_at_or_above_216() {
+        let long_name = format!("{}.zip", "a".repeat(80));
+
+        // dir_units = 216 -> budget = 240 - 217 - 8 = 15 (< 16 previously skipped truncation!)
+        let fitted_216 = fit_filename_with_dir_units(216, &long_name);
+        assert!(!fitted_216.is_empty());
+        assert!(
+            216 + 1 + numbered_filename(&fitted_216, 9999).encode_utf16().count() <= 240,
+            "dir_units=216 must fit within 240 with collision suffix, got {fitted_216:?}"
+        );
+
+        // dir_units = 225 -> budget = 6
+        let fitted_225 = fit_filename_with_dir_units(225, &long_name);
+        assert!(!fitted_225.is_empty());
+        assert!(
+            fitted_225.encode_utf16().count() <= 6,
+            "dir_units=225 should cap to 6 units, got {fitted_225:?}"
+        );
+
+        // dir_units = 235 -> budget = 0, raw_remaining = 4
+        let fitted_235 = fit_filename_with_dir_units(235, &long_name);
+        assert!(!fitted_235.is_empty());
+        assert!(
+            235 + 1 + fitted_235.encode_utf16().count() <= 240,
+            "dir_units=235 should cap to remaining 4 units, got {fitted_235:?}"
+        );
+
+        // dir_units = 250 -> extreme nesting still produces a minimal non-empty name
+        let fitted_250 = fit_filename_with_dir_units(250, &long_name);
+        assert_eq!(fitted_250.encode_utf16().count(), 1);
+
+        // Multi-byte UTF-8 under 1-unit budget must never produce empty string
+        let fitted_mb = fit_filename_with_dir_units(250, "日本語ファイル.bin");
+        assert!(!fitted_mb.is_empty());
     }
 
     #[cfg(windows)]

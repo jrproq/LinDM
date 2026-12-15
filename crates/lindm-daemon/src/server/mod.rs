@@ -186,6 +186,7 @@ enum PairingState {
     Pending,
     Approved,
     Denied,
+    Consumed,
 }
 
 struct PairingRequest {
@@ -409,6 +410,9 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
     let extension_token = load_or_create_token(&extension_token_path)?;
 
     let settings_path = config.config_dir.join(SETTINGS_FILENAME);
+    if settings_path.exists() {
+        enforce_private_permissions(&settings_path)?;
+    }
     let settings = load_settings(&settings_path, config.initial_settings)?;
     settings
         .validate()

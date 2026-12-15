@@ -279,7 +279,7 @@ impl MainWindowApp {
         } else {
             initial_mode
         };
-        self.remove_modal = Some(RemoveModal {
+        self.remove_modal = Some(RemoveModalState {
             ids,
             first_filename,
             completed_snapshot,
@@ -432,6 +432,8 @@ impl MainWindowApp {
                 }
             } else if elapsed < PAIRING_APPROVE_DELAY {
                 ctx.request_repaint_after(PAIRING_APPROVE_DELAY.saturating_sub(elapsed));
+            } else {
+                ctx.request_repaint_after(PAIRING_BANNER_TTL.saturating_sub(elapsed));
             }
         }
     }

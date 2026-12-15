@@ -3,8 +3,10 @@ import { describe, test } from "node:test";
 
 import {
   clearInterceptTracking,
+  filterCookiesForRequest,
   handleBlockingHeadersReceived,
   handleDownloadCreated,
+  isSameSite,
   markTabNavigated,
   shouldAttachBlockingHeaderListener,
 } from "../src/background.js";
@@ -281,5 +283,39 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
     assert.equal(shouldAttachBlockingHeaderListener("chrome", true), false);
     assert.equal(shouldAttachBlockingHeaderListener("chrome", false), false);
     assert.equal(shouldAttachBlockingHeaderListener(undefined, true), false);
+  });
+
+  test("treats sibling tenants on multi-tenant hosting suffixes as cross-site for SameSite=Strict cookies", () => {
+    const tenantPairs: Array<[string, string]> = [
+      ["https://alice.github.io/page", "https://bob.github.io/file.zip"],
+      ["https://bucket-a.s3.amazonaws.com/page", "https://bucket-b.s3.amazonaws.com/file.zip"],
+      ["https://site-a.pages.dev/page", "https://site-b.pages.dev/file.zip"],
+      ["https://app-a.vercel.app/page", "https://app-b.vercel.app/file.zip"],
+      ["https://app-a.netlify.app/page", "https://app-b.netlify.app/file.zip"],
+    ];
+
+    const cookies = [
+      { name: "strict_tok", value: "secret", sameSite: "strict" },
+      { name: "lax_tok", value: "ok", sameSite: "lax" },
+    ];
+
+    for (const [referer, target] of tenantPairs) {
+      assert.equal(isSameSite(referer, target), false, `expected cross-site: ${referer} -> ${target}`);
+      const filtered = filterCookiesForRequest(cookies, referer, target);
+      assert.deepEqual(
+        filtered.map((c) => c.name),
+        ["lax_tok"],
+        `SameSite=Strict cookie must be stripped for ${referer} -> ${target}`
+      );
+    }
+
+    assert.equal(
+      isSameSite("https://sub.alice.github.io/page", "https://alice.github.io/file.zip"),
+      true
+    );
+    assert.equal(
+      isSameSite("https://cdn.bucket-a.s3.amazonaws.com/page", "https://bucket-a.s3.amazonaws.com/file.zip"),
+      true
+    );
   });
 });

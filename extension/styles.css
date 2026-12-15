@@ -11,6 +11,7 @@
   --accent-hover: #1E40AF;
   --accent-active: #1E3A8A;
   --accent-text: #FFFFFF;
+  --progress-fill: #1D4ED8;
   --ok-text: #166534;
   --ok-bg: #DCFCE7;
   --warn-text: #92400E;
@@ -35,6 +36,7 @@
     --accent-hover: #1D4ED8;
     --accent-active: #1E40AF;
     --accent-text: #FFFFFF;
+    --progress-fill: #60A5FA;
     --ok-text: #BBF7D0;
     --ok-bg: #14532D;
     --warn-text: #FDE68A;
@@ -454,7 +456,7 @@ textarea:disabled {
 
 .dl-progress-fill {
   height: 100%;
-  background: var(--accent);
+  background: var(--progress-fill);
   border-radius: 3px;
 }
 

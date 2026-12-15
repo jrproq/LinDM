@@ -409,16 +409,25 @@ async function resolveCookieStore(
 const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
   "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
   "com.br", "co.nz", "co.za", "co.in", "com.cn", "com.sg", "com.tw", "com.hk", "com.mx", "co.kr",
+  "github.io", "pages.dev", "vercel.app", "netlify.app",
+]);
+
+const THREE_LABEL_PUBLIC_SUFFIXES = new Set([
+  "s3.amazonaws.com",
 ]);
 
 function registrableSite(host: string): string {
   const labels = host.split(".").filter(Boolean);
   if (labels.length <= 2) return labels.join(".");
+  const lastThree = labels.slice(-3).join(".");
+  if (THREE_LABEL_PUBLIC_SUFFIXES.has(lastThree)) {
+    return labels.length >= 4 ? labels.slice(-4).join(".") : lastThree;
+  }
   const lastTwo = labels.slice(-2).join(".");
   return TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo) ? labels.slice(-3).join(".") : lastTwo;
 }
 
-function isSameSite(referer: string | undefined, targetUrl: string): boolean {
+export function isSameSite(referer: string | undefined, targetUrl: string): boolean {
   if (!referer) return false;
   try {
     const [refUrl, tgtUrl] = [new URL(referer), new URL(targetUrl)];
@@ -436,7 +445,7 @@ function isSameSite(referer: string | undefined, targetUrl: string): boolean {
   }
 }
 
-function filterCookiesForRequest(cookies: readonly ExtensionCookie[], referer: string | undefined, targetUrl: string): ExtensionCookie[] {
+export function filterCookiesForRequest(cookies: readonly ExtensionCookie[], referer: string | undefined, targetUrl: string): ExtensionCookie[] {
   return isSameSite(referer, targetUrl) ? [...cookies] : cookies.filter((c) => c.sameSite?.toLowerCase() !== "strict");
 }
 

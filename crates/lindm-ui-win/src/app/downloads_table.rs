@@ -1,387 +1,45 @@
 use super::*;
+use crate::views::render_downloads_table;
 
 impl MainWindowApp {
     pub(super) fn render_downloads_view(&mut self, ctx: &egui::Context) {
         let palette = self.palette;
         let visible_ids = self.visible_ids();
-        let total_downloads = self.model.len();
-        let mut click_event: Option<(String, bool, bool)> = None;
-        let mut double_click_id: Option<String> = None;
-        let mut context_pause: Option<Vec<String>> = None;
-        let mut context_resume: Option<Vec<String>> = None;
-        let mut context_delete: Option<(Vec<String>, RemoveMode)> = None;
-        let mut context_redownload: Option<String> = None;
-        let mut context_properties: Option<String> = None;
-        let mut open_add_clicked = false;
-        let mut reset_search_clicked = false;
-        let mut copied_url: Option<String> = None;
+        let allow_keyboard_nav = !self.has_active_modal() && !self.show_settings;
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(palette.canvas.to_color32())
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ctx, |ui| {
-                if visible_ids.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(40.0);
-                            if total_downloads == 0 && !self.model.is_initialized() {
-                                ui.label(
-                                    egui::RichText::new("Connecting to LinDM...")
-                                        .size(16.0)
-                                        .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Loading your download list from the background service.",
-                                    )
-                                    .color(palette.text_muted.to_color32()),
-                                );
-                            } else if total_downloads == 0 {
-                                ui.label(
-                                    egui::RichText::new("No downloads yet")
-                                        .size(16.0)
-                                        .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Click + Add URL or press Ctrl+N to start a download, or press Ctrl+V with a URL copied.",
-                                    )
-                                    .color(palette.text_muted.to_color32()),
-                                );
-                                ui.add_space(12.0);
-                                if ui.add(primary_button("+ Add URL", &palette)).clicked() {
-                                    open_add_clicked = true;
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new("No matching downloads")
-                                        .size(16.0)
-                                        .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "No downloads match your search query.",
-                                    )
-                                    .color(palette.text_muted.to_color32()),
-                                );
-                                ui.add_space(12.0);
-                                if ui.add(secondary_button("Clear Search")).clicked() {
-                                    reset_search_clicked = true;
-                                }
-                            }
-                        });
-                    });
-                    return;
-                }
+        let actions = render_downloads_table(
+            ctx,
+            &self.model,
+            &visible_ids,
+            &mut self.selection,
+            &self.connection_state,
+            &palette,
+            allow_keyboard_nav,
+        );
 
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let scroll_reserve = if ui.style().spacing.scroll.floating {
-                    0.0
-                } else {
-                    ui.style().spacing.scroll.bar_width + ui.style().spacing.scroll.bar_outer_margin
-                };
-                let table_w = ui.available_width();
-                let (header_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(table_w, TABLE_HEADER_HEIGHT),
-                    egui::Sense::hover(),
-                );
-                ui.painter()
-                    .rect_filled(header_rect, 0.0, palette.chrome.to_color32());
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(header_rect.left(), header_rect.bottom()),
-                        egui::pos2(header_rect.right(), header_rect.bottom()),
-                    ],
-                    egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                );
-
-                let header_inner = egui::Rect::from_min_max(
-                    egui::pos2(header_rect.left() + TABLE_PAD_X, header_rect.top()),
-                    egui::pos2(
-                        (header_rect.right() - TABLE_PAD_X - scroll_reserve)
-                            .max(header_rect.left() + TABLE_PAD_X),
-                        header_rect.bottom(),
-                    ),
-                );
-                let header_cols = TableColumnLayout::compute(header_inner.width());
-                header_cell(
-                    ui,
-                    column_rect(header_inner, header_cols.filename),
-                    "File Name",
-                    egui::Align::Min,
-                    &palette,
-                );
-                header_cell(
-                    ui,
-                    column_rect(header_inner, header_cols.size),
-                    "Size",
-                    egui::Align::Max,
-                    &palette,
-                );
-                header_cell(
-                    ui,
-                    column_rect(header_inner, header_cols.status),
-                    "Status",
-                    egui::Align::Min,
-                    &palette,
-                );
-                header_cell(
-                    ui,
-                    column_rect(header_inner, header_cols.bandwidth),
-                    "Bandwidth",
-                    egui::Align::Max,
-                    &palette,
-                );
-                header_cell(
-                    ui,
-                    column_rect(header_inner, header_cols.remaining_time),
-                    "Remaining Time",
-                    egui::Align::Max,
-                    &palette,
-                );
-                header_cell(
-                    ui,
-                    column_rect(header_inner, header_cols.last_try),
-                    "Last Try",
-                    egui::Align::Max,
-                    &palette,
-                );
-
-                let sep_stroke = egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32());
-                for span in [
-                    header_cols.size,
-                    header_cols.status,
-                    header_cols.bandwidth,
-                    header_cols.remaining_time,
-                    header_cols.last_try,
-                ] {
-                    let sep_x = header_inner.left() + span.x - TABLE_COL_GAP * 0.5;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(sep_x, header_rect.top() + 4.0),
-                            egui::pos2(sep_x, header_rect.bottom() - 4.0),
-                        ],
-                        sep_stroke,
-                    );
-                }
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (idx, id) in visible_ids.iter().enumerate() {
-                            let Some(view) = self.model.get(id) else {
-                                continue;
-                            };
-                            let is_selected = self.selection.is_selected(id);
-
-                            ui.push_id(id, |ui| {
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), TABLE_ROW_HEIGHT),
-                                egui::Sense::click(),
-                            );
-
-                            let row_bg = if is_selected {
-                                palette.row_selected.to_color32()
-                            } else if row_resp.hovered() {
-                                palette.row_hover.to_color32()
-                            } else if idx % 2 == 1 {
-                                palette.row_alt.to_color32()
-                            } else {
-                                palette.canvas.to_color32()
-                            };
-
-                            ui.painter().rect_filled(row_rect, 0.0, row_bg);
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(row_rect.left(), row_rect.bottom()),
-                                    egui::pos2(row_rect.right(), row_rect.bottom()),
-                                ],
-                                egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                            );
-
-                            let inner_rect = egui::Rect::from_min_max(
-                                egui::pos2(row_rect.left() + TABLE_PAD_X, row_rect.top() + 2.0),
-                                egui::pos2(
-                                    (row_rect.right() - TABLE_PAD_X)
-                                        .max(row_rect.left() + TABLE_PAD_X),
-                                    row_rect.bottom() - 2.0,
-                                ),
-                            );
-                            let cols = TableColumnLayout::compute(inner_rect.width());
-
-                            aligned_cell(
-                                ui,
-                                column_rect(inner_rect, cols.filename),
-                                egui::Align::Min,
-                                egui::RichText::new(&view.item.filename)
-                                    .color(palette.text.to_color32()),
-                            );
-
-                            let size_text = format_table_size(view);
-                            mono_cell(
-                                ui,
-                                column_rect(inner_rect, cols.size),
-                                &size_text,
-                                egui::Align::Max,
-                                palette.text.to_color32(),
-                            );
-
-                            let status_text = format_table_status(view);
-                            let status_color = match view.item.status {
-                                PersistedStatus::Completed if view.item.file_missing => {
-                                    palette.warning_text.to_color32()
-                                }
-                                PersistedStatus::Completed => palette.success.to_color32(),
-                                PersistedStatus::Failed => palette.error.to_color32(),
-                                PersistedStatus::Downloading => palette.accent_link.to_color32(),
-                                PersistedStatus::Queued | PersistedStatus::Paused => {
-                                    palette.text_muted.to_color32()
-                                }
-                            };
-                            aligned_cell(
-                                ui,
-                                column_rect(inner_rect, cols.status),
-                                egui::Align::Min,
-                                egui::RichText::new(&status_text).color(status_color),
-                            );
-
-                            let bandwidth_text = format_bandwidth(view);
-                            mono_cell(
-                                ui,
-                                column_rect(inner_rect, cols.bandwidth),
-                                &bandwidth_text,
-                                egui::Align::Max,
-                                palette.text.to_color32(),
-                            );
-
-                            let remaining_text = format_remaining_time(view);
-                            mono_cell(
-                                ui,
-                                column_rect(inner_rect, cols.remaining_time),
-                                &remaining_text,
-                                egui::Align::Max,
-                                palette.text.to_color32(),
-                            );
-
-                            let last_try_text = format_last_try(last_try_timestamp(&view.item));
-                            mono_cell(
-                                ui,
-                                column_rect(inner_rect, cols.last_try),
-                                &last_try_text,
-                                egui::Align::Max,
-                                palette.text_muted.to_color32(),
-                            );
-
-                            if row_resp.double_clicked() {
-                                double_click_id = Some(id.clone());
-                            } else if row_resp.clicked() {
-                                let (ctrl, shift) =
-                                    ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
-                                click_event = Some((id.clone(), ctrl, shift));
-                            }
-
-                            let hover_tip = match (&view.item.status, &view.item.last_error) {
-                                (PersistedStatus::Failed, Some(err)) => {
-                                    format!("Error: {err}\n{}", view.item.dest_path.display())
-                                }
-                                _ => view.item.dest_path.to_string_lossy().into_owned(),
-                            };
-                            let status = view.item.status;
-                            let file_missing = view.item.file_missing;
-                            let url = view.item.url.clone();
-                            let dest_path = view.item.dest_path.clone();
-                            let row_id = id.clone();
-
-                            row_resp
-                                .on_hover_text(hover_tip)
-                                .context_menu(|ui| {
-                                    if is_pausable_status(status) && ui.button("Pause").clicked() {
-                                        context_pause = Some(vec![row_id.clone()]);
-                                        ui.close_menu();
-                                    }
-                                    if is_resumable_status(status) && ui.button("Resume").clicked()
-                                    {
-                                        context_resume = Some(vec![row_id.clone()]);
-                                        ui.close_menu();
-                                    }
-                                    if status == PersistedStatus::Completed
-                                        && ui
-                                            .add_enabled(!file_missing, egui::Button::new("Open File"))
-                                            .clicked()
-                                    {
-                                        open_file(&dest_path);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Open Folder").clicked() {
-                                        open_folder(&dest_path);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Copy URL").clicked() {
-                                        copied_url = Some(url.clone());
-                                        ui.close_menu();
-                                    }
-                                    if status == PersistedStatus::Completed
-                                        && ui.button("Redownload").clicked()
-                                    {
-                                        context_redownload = Some(row_id.clone());
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Properties").clicked() {
-                                        context_properties = Some(row_id.clone());
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Remove from list").clicked() {
-                                        context_delete =
-                                            Some((vec![row_id.clone()], RemoveMode::RemoveFromList));
-                                        ui.close_menu();
-                                    }
-                                    if status == PersistedStatus::Completed && !file_missing {
-                                        if ui.button("Delete file (keep in history)").clicked() {
-                                            context_delete = Some((
-                                                vec![row_id.clone()],
-                                                RemoveMode::DeleteFileKeepHistory,
-                                            ));
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Remove from list & delete file").clicked() {
-                                            context_delete = Some((
-                                                vec![row_id.clone()],
-                                                RemoveMode::RemoveAndDeleteFile,
-                                            ));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                    });
-            });
-
-        if let Some((id, ctrl, shift)) = click_event {
+        if let Some((id, ctrl, shift)) = actions.click_event {
             self.selection.click_row(&id, &visible_ids, ctrl, shift);
         }
-        if let Some(id) = double_click_id.or(context_properties) {
+        if let Some(id) = actions.activate_id.or(actions.context_properties) {
             self.selection.select_single(&id);
             self.open_properties_modal(&id);
         }
-        if let Some(ids) = context_pause {
+        if let Some(ids) = actions.context_pause {
             self.run_batch_pause(ctx, ids);
         }
-        if let Some(ids) = context_resume {
+        if let Some(ids) = actions.context_resume {
             self.run_batch_resume(ctx, ids);
         }
-        if let Some(id) = context_redownload {
+        if let Some(id) = actions.context_redownload {
             self.run_redownload(ctx, &id);
         }
-        if let Some((ids, mode)) = context_delete {
+        if let Some(path) = actions.open_file {
+            open_file(&path);
+        }
+        if let Some(path) = actions.open_folder {
+            open_folder(&path);
+        }
+        if let Some((ids, mode)) = actions.context_delete {
             if let Some(first) = ids.first() {
                 if !self.selection.is_selected(first) {
                     self.selection.select_single(first);
@@ -397,67 +55,16 @@ impl MainWindowApp {
                 mode,
             );
         }
-        if let Some(url) = copied_url {
+        if let Some(url) = actions.copied_url {
             ctx.copy_text(url);
             self.status_text = "URL copied to clipboard".to_string();
         }
-        if open_add_clicked {
+        if actions.open_add_clicked {
             self.open_add_url_modal(None);
         }
-        if reset_search_clicked {
+        if actions.reset_search_clicked {
             self.search_query.clear();
             self.search_open = false;
         }
     }
-}
-
-fn column_rect(inner: egui::Rect, span: ColumnSpan) -> egui::Rect {
-    egui::Rect::from_min_size(
-        egui::pos2(inner.left() + span.x, inner.top()),
-        egui::vec2(span.width, inner.height()),
-    )
-}
-
-fn aligned_cell(ui: &mut egui::Ui, rect: egui::Rect, align: egui::Align, text: egui::RichText) {
-    let layout = if align == egui::Align::Max {
-        egui::Layout::right_to_left(egui::Align::Center)
-    } else {
-        egui::Layout::left_to_right(egui::Align::Center)
-    };
-    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-    cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-    cell_ui.add(egui::Label::new(text).truncate().selectable(false));
-}
-
-fn header_cell(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    align: egui::Align,
-    palette: &ThemePalette,
-) {
-    aligned_cell(
-        ui,
-        rect,
-        align,
-        egui::RichText::new(text)
-            .small()
-            .strong()
-            .color(palette.text_muted.to_color32()),
-    );
-}
-
-fn mono_cell(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    align: egui::Align,
-    color: egui::Color32,
-) {
-    aligned_cell(
-        ui,
-        rect,
-        align,
-        egui::RichText::new(text).monospace().color(color),
-    );
 }

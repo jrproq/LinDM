@@ -147,7 +147,7 @@ impl MainWindowApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .desired_width((ui.available_width() - 130.0).max(200.0))
-                            .hint_text("Filter by filename or URL (Esc to close)"),
+                            .hint_text(hint_text("Filter by filename or URL (Esc to close)", &palette)),
                     );
                     if self.focus_search {
                         resp.request_focus();
@@ -174,40 +174,13 @@ impl MainWindowApp {
             Instant::now().saturating_duration_since(at) >= PAIRING_APPROVE_DELAY
         });
         let palette = self.palette;
-        let mut decision = None;
-        egui::TopBottomPanel::top("pairing_banner")
-            .frame(banner_frame(&palette))
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format_pairing_banner_label(&req));
-                    ui.label(
-                        egui::RichText::new(&req.code)
-                            .monospace()
-                            .strong()
-                            .size(15.0)
-                            .color(palette.accent_link.to_color32()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                approve_ready && !self.pairing_in_flight,
-                                primary_button("Approve", &palette),
-                            )
-                            .clicked()
-                        {
-                            decision = Some(true);
-                        }
-                        if ui
-                            .add_enabled(!self.pairing_in_flight, secondary_button("Deny"))
-                            .clicked()
-                        {
-                            decision = Some(false);
-                        }
-                    });
-                });
-            });
-        if let Some(approve) = decision {
+        if let Some(approve) = crate::views::render_pairing_banner(
+            ctx,
+            &req,
+            approve_ready,
+            self.pairing_in_flight,
+            &palette,
+        ) {
             self.respond_to_pairing(ctx, approve);
         }
     }
@@ -217,74 +190,23 @@ impl MainWindowApp {
             return;
         };
         let palette = self.palette;
-        let mut open_release = false;
-        let mut dismiss = false;
-        egui::TopBottomPanel::top("update_banner")
-            .frame(banner_frame(&palette))
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("LinDM v{version} is available."));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(toolbar_button("Dismiss", false, &palette)).clicked() {
-                            dismiss = true;
-                        }
-                        if ui
-                            .add(primary_button("Download Update", &palette))
-                            .clicked()
-                        {
-                            open_release = true;
-                        }
-                    });
-                });
-            });
-        if open_release {
-            open_http_url(&release_url);
-        }
-        if dismiss {
-            self.dismiss_update_banner(ctx);
+        match crate::views::render_update_banner(ctx, &version, &palette) {
+            crate::views::UpdateBannerAction::OpenRelease => open_http_url(&release_url),
+            crate::views::UpdateBannerAction::Dismiss => self.dismiss_update_banner(ctx),
+            crate::views::UpdateBannerAction::None => {}
         }
     }
 
     pub(super) fn render_status_bar(&self, ctx: &egui::Context) {
-        let palette = self.palette;
-        let total = self.model.len();
-        let active = self.model.active_count();
-        let selected = self.selection.len();
-
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(status_bar_frame(&palette))
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if !self.status_text.is_empty() {
-                        ui.label(&self.status_text);
-                    }
-                    if selected > 0 && !self.show_settings {
-                        if !self.status_text.is_empty() {
-                            ui.separator();
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{selected} selected"))
-                                .color(palette.text_muted.to_color32()),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.connected {
-                            ui.label(
-                                egui::RichText::new("Disconnected")
-                                    .color(palette.error.to_color32()),
-                            );
-                            ui.separator();
-                        }
-                        let summary_text = format!("{active} active / {total} total");
-                        ui.label(
-                            egui::RichText::new(summary_text)
-                                .monospace()
-                                .color(palette.text_muted.to_color32()),
-                        );
-                    });
-                });
-            });
+        crate::views::render_status_bar(
+            ctx,
+            &self.status_text,
+            &self.connection_state,
+            self.selection.len(),
+            self.show_settings,
+            self.model.active_count(),
+            self.model.len(),
+            &self.palette,
+        );
     }
 }

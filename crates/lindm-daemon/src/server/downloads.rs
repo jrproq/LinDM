@@ -12,9 +12,10 @@ use axum::{Extension, Json};
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
-    sum_segment_bytes, validate_download_url, CancelResponse, CoreError, CreateDownloadRequest,
-    DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome, DownloadProgress,
-    DownloadTaskSpec, PersistedDownload, PersistedStatus, ProgressFrame, UpdateDownloadUrlRequest,
+    same_origin, sum_segment_bytes, validate_download_url, CancelResponse, CoreError,
+    CreateDownloadRequest, DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome,
+    DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus, ProgressFrame,
+    UpdateDownloadUrlRequest,
 };
 use tokio::sync::watch;
 
@@ -467,10 +468,16 @@ pub(super) async fn update_download_url(
         ));
     }
     let id_owned = id.clone();
-    let record = run_store(&state.store, move |store| {
-        store.update_download_url(&id_owned, &trimmed)
+    let trimmed_for_store = trimmed.clone();
+    let (old_url, record) = run_store(&state.store, move |store| {
+        let old_url = store.load_download(&id_owned)?.url;
+        let updated = store.update_download_url(&id_owned, &trimmed_for_store)?;
+        Ok((old_url, updated))
     })
     .await?;
+    if !same_origin(&old_url, &trimmed) {
+        state.lock_inner().extra_headers.remove(&id);
+    }
     let item = build_download_item(&state, record, None, false);
     Ok((StatusCode::OK, Json(item)))
 }

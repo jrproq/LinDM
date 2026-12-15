@@ -82,6 +82,21 @@ pub fn should_tray_spawn_progress_window(
     tracker.claim_tray_spawn(download_id, enabled, main_ui_open)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionState {
+    #[default]
+    Connecting,
+    Connected,
+    Disconnected(String),
+}
+
+pub const MAIN_WINDOW_DEFAULT_WIDTH: f32 = 900.0;
+pub const MAIN_WINDOW_DEFAULT_HEIGHT: f32 = 540.0;
+pub const MAIN_WINDOW_MIN_WIDTH: f32 = 768.0;
+pub const MAIN_WINDOW_MIN_HEIGHT: f32 = 440.0;
+pub const COMPLETION_WINDOW_MIN_WIDTH: f32 = 480.0;
+pub const COMPLETION_WINDOW_MIN_HEIGHT: f32 = 235.0;
+
 pub const PROGRESS_WINDOW_WIDTH: f32 = 540.0;
 pub const PROGRESS_WINDOW_HEIGHT: f32 = 436.0;
 pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 480.0;
@@ -463,6 +478,43 @@ impl SelectionState {
             .filter(|id| self.selected.contains(id.as_str()))
             .cloned()
             .collect()
+    }
+
+    pub fn primary_selected(&self, visible_order: &[String]) -> Option<String> {
+        if let Some(anchor) = &self.anchor {
+            if self.selected.contains(anchor) && visible_order.iter().any(|id| id == anchor) {
+                return Some(anchor.clone());
+            }
+        }
+        visible_order
+            .iter()
+            .find(|id| self.selected.contains(id.as_str()))
+            .cloned()
+    }
+
+    pub fn move_selection(&mut self, visible_order: &[String], delta: isize) -> Option<String> {
+        if visible_order.is_empty() {
+            return None;
+        }
+        let current_idx = self
+            .primary_selected(visible_order)
+            .and_then(|id| visible_order.iter().position(|item| item == &id));
+        let next_idx = match current_idx {
+            Some(idx) => {
+                let target = idx as isize + delta;
+                target.clamp(0, (visible_order.len() - 1) as isize) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible_order.len() - 1
+                }
+            }
+        };
+        let next_id = visible_order[next_idx].clone();
+        self.select_single(&next_id);
+        Some(next_id)
     }
 }
 

@@ -54,6 +54,7 @@ pub enum UiTheme {
     #[default]
     Light,
     Dark,
+    System,
 }
 
 impl UiTheme {
@@ -61,12 +62,16 @@ impl UiTheme {
         match self {
             Self::Light => "light",
             Self::Dark => "dark",
+            Self::System => "system",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("dark") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("dark") {
             Self::Dark
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Self::System
         } else {
             Self::Light
         }
@@ -1089,6 +1094,18 @@ impl DownloadTableModel {
             .count()
     }
 
+    pub fn active_or_queued_count(&self) -> usize {
+        self.items
+            .values()
+            .filter(|v| {
+                matches!(
+                    v.item.status,
+                    PersistedStatus::Downloading | PersistedStatus::Queued
+                )
+            })
+            .count()
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -1636,6 +1653,44 @@ pub fn completion_dialog_subtitle(item: &DownloadItem) -> String {
     format!("{size} | Saved to {}", item.dest_path.display())
 }
 
+pub fn middle_truncate(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 5 {
+        return text.to_string();
+    }
+    let keep = max_chars - 3;
+    let head_len = keep / 2;
+    let tail_len = keep - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text
+        .chars()
+        .skip(count.saturating_sub(tail_len))
+        .collect();
+    format!("{head}...{tail}")
+}
+
+/// Maps raw transport/daemon disconnect errors into concise user-facing text
+/// without leaking loopback endpoint URLs or repeating "Disconnected".
+pub fn sanitize_disconnect_message(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("127.0.0.1")
+        || lower.contains("localhost")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ws://")
+        || lower.contains("connection refused")
+        || lower.contains("error sending request")
+    {
+        return "Background service unavailable; retrying...".to_string();
+    }
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("disconnected") {
+        "Background service unavailable; retrying...".to_string()
+    } else {
+        format!("{trimmed}; retrying...")
+    }
+}
+
 pub fn format_progress_status(view: &DownloadView) -> String {
     if view.verifying {
         return "Verifying...".to_string();
@@ -1774,33 +1829,58 @@ fn daemon_binary_name() -> &'static str {
     }
 }
 
-pub fn resolve_sibling_binary(name: &str) -> PathBuf {
+pub fn resolve_sibling_binary(name: &str) -> Option<PathBuf> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return None;
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(name);
-            if sibling.is_file() {
-                return sibling;
+            if sibling.is_absolute() && sibling.is_file() {
+                return Some(sibling);
             }
         }
     }
-    PathBuf::from(name)
+    #[cfg(unix)]
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
-fn resolve_daemon_binary(override_path: Option<&Path>) -> PathBuf {
+fn resolve_daemon_binary(override_path: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(explicit) = override_path {
-        return explicit.to_path_buf();
+        return Ok(explicit.to_path_buf());
     }
     if let Ok(env_bin) = std::env::var("LINDM_DAEMON_BIN") {
         let trimmed = env_bin.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return Ok(PathBuf::from(trimmed));
         }
     }
-    resolve_sibling_binary(daemon_binary_name())
+    resolve_sibling_binary(daemon_binary_name()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "could not locate {} next to current executable",
+            daemon_binary_name()
+        )
+    })
 }
 
 fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
-    let bin = resolve_daemon_binary(endpoint.daemon_bin.as_deref());
+    let bin = resolve_daemon_binary(endpoint.daemon_bin.as_deref())?;
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--port")
         .arg(endpoint.port.to_string())
@@ -1919,5 +1999,17 @@ mod tests {
 
         assert!(serde_json::from_str::<IncomingWsMessage>(r#"{"unknown":1}"#).is_err());
         assert!(serde_json::from_str::<IncomingWsMessage>("not json").is_err());
+    }
+
+    #[test]
+    fn resolve_sibling_binary_never_returns_bare_relative_name() {
+        assert_eq!(
+            resolve_sibling_binary("definitely-nonexistent-lindm-binary-xyz"),
+            None
+        );
+        assert_eq!(resolve_sibling_binary("../evil"), None);
+        assert_eq!(resolve_sibling_binary("sub/evil"), None);
+        assert_eq!(resolve_sibling_binary("sub\\evil"), None);
+        assert_eq!(resolve_sibling_binary(""), None);
     }
 }

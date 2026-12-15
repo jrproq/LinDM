@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::{render_completion_window, render_progress_contents, CompletionAction};
 
 pub(super) fn run_completed_dialog(
     endpoint: DaemonEndpoint,
@@ -31,8 +32,9 @@ pub(super) fn run_completed_dialog(
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 210.0])
-            .with_resizable(false)
+            .with_inner_size([COMPLETION_WINDOW_MIN_WIDTH, COMPLETION_WINDOW_MIN_HEIGHT])
+            .with_min_inner_size([COMPLETION_WINDOW_MIN_WIDTH, COMPLETION_WINDOW_MIN_HEIGHT])
+            .with_resizable(true)
             .with_icon(app_icon()),
         ..Default::default()
     };
@@ -50,7 +52,8 @@ pub(super) fn run_completed_dialog(
                 item,
                 palette,
                 never_show: false,
-                persisted_never_show: false,
+                persisting_never_show: false,
+                persist_done: Arc::new(AtomicBool::new(false)),
             }))
         }),
     )
@@ -228,6 +231,7 @@ impl MainWindowApp {
             for id in &to_close {
                 self.progress_raise_pulses.remove(id);
             }
+            ctx.request_repaint();
         }
         if !to_pause.is_empty() {
             self.run_batch_pause(ctx, to_pause);
@@ -239,15 +243,6 @@ impl MainWindowApp {
             self.run_batch_remove(ctx, to_cancel, false, HashSet::new());
         }
     }
-}
-
-#[derive(Default)]
-struct ProgressActions {
-    close: bool,
-    pause: bool,
-    resume: bool,
-    cancel: bool,
-    copied_url: Option<String>,
 }
 
 pub(super) fn apply_raise_action(ctx: &egui::Context, action: RaiseAction) {
@@ -269,233 +264,6 @@ pub(super) fn apply_raise_action(ctx: &egui::Context, action: RaiseAction) {
         }
         RaiseAction::Done => {}
     }
-}
-
-fn render_progress_contents(
-    vp_ctx: &egui::Context,
-    view: &DownloadView,
-    palette: &ThemePalette,
-    id: &str,
-) -> ProgressActions {
-    let mut actions = ProgressActions::default();
-    if vp_ctx.input(|i| i.viewport().close_requested())
-        || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        actions.close = true;
-        return actions;
-    }
-
-    egui::TopBottomPanel::bottom(egui::Id::new(("progress_footer", id)))
-        .frame(
-            egui::Frame::NONE
-                .fill(palette.chrome.to_color32())
-                .inner_margin(egui::Margin::symmetric(
-                    PROGRESS_BODY_MARGIN,
-                    PROGRESS_FOOTER_PAD_Y,
-                )),
-        )
-        .show_separator_line(true)
-        .show(vp_ctx, |ui| {
-            ui.horizontal(|ui| {
-                let is_active = is_pausable_status(view.item.status);
-                let toggle_label = if is_active { "Pause" } else { "Resume" };
-                if ui.add(secondary_button(toggle_label)).clicked() {
-                    if is_active {
-                        actions.pause = true;
-                    } else {
-                        actions.resume = true;
-                    }
-                }
-                if ui.add(secondary_button("Cancel")).clicked() {
-                    actions.cancel = true;
-                }
-            });
-        });
-
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(palette.surface.to_color32())
-                .inner_margin(egui::Margin::same(PROGRESS_BODY_MARGIN)),
-        )
-        .show(vp_ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("progress_body_scroll", id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new(("progress_kv_grid", id))
-                        .num_columns(2)
-                        .spacing([12.0, PROGRESS_GRID_SPACING_Y])
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("Download URL:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.horizontal(|ui| {
-                                let url_w = (ui.available_width() - 68.0).max(180.0);
-                                ui.add_sized(
-                                    [url_w, 20.0],
-                                    egui::Label::new(&view.item.url).truncate(),
-                                )
-                                .on_hover_text(&view.item.url);
-                                if ui.add(secondary_button("Copy")).clicked() {
-                                    actions.copied_url = Some(view.item.url.clone());
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Status:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(format_progress_status(view));
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("File Size:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_progress_file_size(
-                                    view.item.total_bytes,
-                                ))
-                                .monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Downloaded:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_progress_downloaded(view)).monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Speed:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_speed_precise(view.speed_bps))
-                                    .monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Remaining Time:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_eta_verbose(view.eta_seconds))
-                                    .monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Resumable:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(if view.item.resumable { "Yes" } else { "No" });
-                            ui.end_row();
-                        });
-
-                    ui.add_space(PROGRESS_SECTION_GAP_MAIN);
-                    let bar_w = ui.available_width();
-                    let (bar_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(bar_w, PROGRESS_MAIN_BAR_H),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        egui::CornerRadius::same(4),
-                        palette.progress_track.to_color32(),
-                    );
-                    if let Some(frac) = view.progress_fraction() {
-                        let fill_w = (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
-                        if fill_w > 0.0 {
-                            let fill_rect = egui::Rect::from_min_size(
-                                bar_rect.min,
-                                egui::vec2(fill_w, bar_rect.height()),
-                            );
-                            ui.painter().rect_filled(
-                                fill_rect,
-                                egui::CornerRadius::same(4),
-                                palette.accent.to_color32(),
-                            );
-                        }
-                    } else {
-                        let t = (vp_ctx.input(|i| i.time) * 0.6).fract() as f32;
-                        let seg_w = bar_rect.width() * 0.25;
-                        let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
-                        let pulse_rect = egui::Rect::from_min_size(
-                            egui::pos2(x, bar_rect.top()),
-                            egui::vec2(seg_w, bar_rect.height()),
-                        );
-                        ui.painter().rect_filled(
-                            pulse_rect,
-                            egui::CornerRadius::same(4),
-                            palette.accent.to_color32(),
-                        );
-                        vp_ctx.request_repaint_after(Duration::from_millis(33));
-                    }
-
-                    ui.add_space(PROGRESS_SECTION_GAP_SEGMENTS);
-                    ui.label(
-                        egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
-                            .small()
-                            .color(palette.text_muted.to_color32()),
-                    );
-                    let (strip_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(bar_w, PROGRESS_SEGMENTS_BAR_H),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        strip_rect,
-                        egui::CornerRadius::same(3),
-                        palette.progress_track.to_color32(),
-                    );
-                    for (i, slice) in segment_bar_slices(&view.item.segments, view.item.total_bytes)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let x0 = strip_rect.left() + slice.start_frac as f32 * strip_rect.width();
-                        let fill_w = slice.fill_frac as f32 * strip_rect.width();
-                        let fill_color = if slice.completed {
-                            palette.success.to_color32()
-                        } else {
-                            palette.accent.to_color32()
-                        };
-                        if fill_w > 0.0 {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    egui::pos2(x0, strip_rect.top()),
-                                    egui::vec2(fill_w, strip_rect.height()),
-                                ),
-                                egui::CornerRadius::same(0),
-                                fill_color,
-                            );
-                        }
-                        if i > 0 {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(x0, strip_rect.top()),
-                                    egui::pos2(x0, strip_rect.bottom()),
-                                ],
-                                egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                            );
-                        }
-                    }
-                    ui.painter().rect_stroke(
-                        strip_rect,
-                        egui::CornerRadius::same(3),
-                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                        egui::StrokeKind::Inside,
-                    );
-                });
-        });
-
-    actions
 }
 
 struct StandaloneProgressApp {
@@ -606,96 +374,61 @@ impl eframe::App for StandaloneProgressApp {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CompletionAction {
-    None,
-    Close,
-    OpenFile,
-    OpenFolder,
-}
-
-pub(super) fn render_completion_contents(
-    ui: &mut egui::Ui,
-    item: &DownloadItem,
-    never_show: &mut bool,
-    palette: &ThemePalette,
-) -> CompletionAction {
-    ui.label(egui::RichText::new(&item.filename).strong().size(15.0));
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(completion_dialog_subtitle(item))
-            .color(palette.text_muted.to_color32()),
-    );
-    ui.add_space(10.0);
-    ui.checkbox(never_show, "Never show this again");
-    ui.add_space(12.0);
-    let mut action = CompletionAction::None;
-    ui.horizontal(|ui| {
-        if ui.add(primary_button("Open File", palette)).clicked() {
-            action = CompletionAction::OpenFile;
-        }
-        if ui.add(secondary_button("Open Folder")).clicked() {
-            action = CompletionAction::OpenFolder;
-        }
-        if ui.add(secondary_button("Close")).clicked() {
-            action = CompletionAction::Close;
-        }
-    });
-    action
-}
-
 struct StandaloneCompletionApp {
     rt: Arc<tokio::runtime::Runtime>,
     client: DaemonClient,
     item: DownloadItem,
     palette: ThemePalette,
     never_show: bool,
-    persisted_never_show: bool,
+    persisting_never_show: bool,
+    persist_done: Arc<AtomicBool>,
 }
 
 impl StandaloneCompletionApp {
-    fn persist_never_show_if_checked(&mut self) {
-        if self.never_show && !self.persisted_never_show {
-            self.persisted_never_show = true;
-            let _ = self
-                .rt
-                .block_on(persist_disable_completion_dialog(&self.client));
+    fn begin_close(&mut self, ctx: &egui::Context, from_viewport_close: bool) {
+        if self.never_show && !self.persisting_never_show {
+            self.persisting_never_show = true;
+            if from_viewport_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            let client = self.client.clone();
+            let done = Arc::clone(&self.persist_done);
+            let repaint_ctx = ctx.clone();
+            self.rt.spawn(async move {
+                let _ = persist_disable_completion_dialog(&client).await;
+                done.store(true, std::sync::atomic::Ordering::Release);
+                repaint_ctx.request_repaint();
+            });
+        } else if !self.persisting_never_show && !from_viewport_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
 
 impl eframe::App for StandaloneCompletionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.persist_done.load(std::sync::atomic::Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.persist_never_show_if_checked();
+            self.begin_close(ctx, true);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.persist_never_show_if_checked();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.begin_close(ctx, false);
             return;
         }
 
         let palette = self.palette;
-        let mut action = CompletionAction::None;
+        let action = render_completion_window(ctx, &self.item, &mut self.never_show, &palette);
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(palette.surface.to_color32())
-                    .inner_margin(egui::Margin::same(16)),
-            )
-            .show(ctx, |ui| {
-                action = render_completion_contents(ui, &self.item, &mut self.never_show, &palette);
-            });
-
-        if action != CompletionAction::None {
-            self.persist_never_show_if_checked();
+        if action != CompletionAction::None && !self.persisting_never_show {
             match action {
                 CompletionAction::OpenFile => open_file(&self.item.dest_path),
                 CompletionAction::OpenFolder => open_folder(&self.item.dest_path),
                 CompletionAction::Close | CompletionAction::None => {}
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.begin_close(ctx, false);
         }
     }
 }

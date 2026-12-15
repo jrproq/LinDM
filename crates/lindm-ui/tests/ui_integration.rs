@@ -438,15 +438,37 @@ fn completion_notification_args_separates_untrusted_payload_with_double_dash() {
     assert_eq!(args[3], "Download Complete");
 }
 
+fn init_gtk_for_test() -> anyhow::Result<bool> {
+    let has_display =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    match gtk4::init() {
+        Ok(()) => Ok(true),
+        Err(err) if has_display => {
+            anyhow::bail!("gtk4::init() failed despite display being available: {err}")
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 #[test]
-fn progress_window_group_isolation_helper_separates_modal_groups() {
+fn progress_window_group_isolation_and_open_close_lifecycle() -> anyhow::Result<()> {
     use gtk4::prelude::WindowGroupExt;
     let _helper: fn(&gtk4::Window) -> gtk4::WindowGroup = lindm_ui::window::isolate_window_in_group;
-    if gtk4::init().is_ok() {
-        let modal = gtk4::Window::builder().modal(true).build();
-        let progress = gtk4::Window::builder().build();
-        let group = lindm_ui::window::isolate_window_in_group(&progress);
-        assert!(group.list_windows().contains(&progress));
-        assert!(!group.list_windows().contains(&modal));
+    if !init_gtk_for_test()? {
+        return Ok(());
     }
+    let modal = gtk4::Window::builder().modal(true).build();
+    let progress = gtk4::Window::builder().build();
+    let group = lindm_ui::window::isolate_window_in_group(&progress);
+    assert!(group.list_windows().contains(&progress));
+    assert!(!group.list_windows().contains(&modal));
+
+    let dir = TempDir::new()?;
+    let endpoint = DaemonEndpoint {
+        port: 1,
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+    lindm_ui::window::exercise_progress_window_open_and_close(endpoint)?;
+    Ok(())
 }

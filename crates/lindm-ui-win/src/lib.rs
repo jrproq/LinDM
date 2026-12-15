@@ -8,3 +8,4 @@ pub mod state;
 pub mod theme;
 #[cfg(windows)]
 pub mod tray_app;
+pub mod views;

@@ -899,6 +899,12 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         .await?;
     assert_eq!(approve_resp.status(), StatusCode::OK);
 
+    let no_origin_before_consume = client
+        .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .send()
+        .await?;
+    assert_eq!(no_origin_before_consume.status(), StatusCode::FORBIDDEN);
+
     let approved: PairStatusResponse = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .header("Origin", ext_origin)
@@ -924,37 +930,23 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
         );
     }
 
-    let second: PairStatusResponse = client
+    let second = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .header("Origin", ext_origin)
         .send()
-        .await?
-        .json()
         .await?;
-    assert_eq!(second.status, "approved");
-    assert_eq!(
-        second.token.as_deref(),
-        Some(daemon.extension_token.as_str())
+    assert_eq!(second.status(), StatusCode::NOT_FOUND);
+    let second_body = second.text().await?;
+    assert!(
+        !second_body.contains(daemon.extension_token.as_str()),
+        "2nd pairing poll must never re-deliver extension token"
     );
 
     let no_origin_resp = client
         .get(format!("{base}/api/v1/pair/status/{}", created.request_id))
         .send()
         .await?;
-    assert_eq!(no_origin_resp.status(), StatusCode::OK);
-    assert_eq!(
-        no_origin_resp
-            .headers()
-            .get("access-control-allow-origin")
-            .and_then(|v| v.to_str().ok()),
-        Some(ext_origin)
-    );
-    let no_origin: PairStatusResponse = no_origin_resp.json().await?;
-    assert_eq!(no_origin.status, "approved");
-    assert_eq!(
-        no_origin.token.as_deref(),
-        Some(daemon.extension_token.as_str())
-    );
+    assert_eq!(no_origin_resp.status(), StatusCode::FORBIDDEN);
 
     daemon.shutdown().await?;
     Ok(())
@@ -2944,5 +2936,264 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
 
     daemon.shutdown().await?;
     let _ = file_server.stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_origin_update_download_url_clears_cookies_and_extra_headers() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, COOKIE};
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let payload = Bytes::from(vec![b'B'; 32 * 1024]);
+    let total_len = payload.len();
+
+    // Origin A: HEAD succeeds so the download record is created, GET fails with 500 so it lands in Failed
+    // while retaining stored cookies and extra_headers.
+    let app_a = Router::new().route(
+        "/secret.bin",
+        get(|| async { StatusCode::INTERNAL_SERVER_ERROR }).head(move || async move {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+            }
+            resp.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+            resp
+        }),
+    );
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr_a = listener_a.local_addr()?;
+    let (stop_a_tx, stop_a_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a)
+            .with_graceful_shutdown(async {
+                let _ = stop_a_rx.await;
+            })
+            .await;
+    });
+
+    // Origin B: records any Cookie, Authorization, or X-Api-Key sent on HEAD or GET.
+    #[derive(Default)]
+    struct SeenB {
+        cookies: Vec<String>,
+        authorizations: Vec<String>,
+        api_keys: Vec<String>,
+    }
+    let seen_b = Arc::new(Mutex::new(SeenB::default()));
+    let seen_b_get = seen_b.clone();
+    let seen_b_head = seen_b.clone();
+    let payload_b = payload.clone();
+    let app_b = Router::new().route(
+        "/replacement.bin",
+        get(move |headers: HeaderMap| {
+            let seen_b_get = seen_b_get.clone();
+            let body = payload_b.clone();
+            async move {
+                {
+                    let mut g = seen_b_get.lock().unwrap_or_else(|p| p.into_inner());
+                    for v in headers.get_all(COOKIE) {
+                        if let Ok(s) = v.to_str() {
+                            g.cookies.push(s.to_string());
+                        }
+                    }
+                    for v in headers.get_all(AUTHORIZATION) {
+                        if let Ok(s) = v.to_str() {
+                            g.authorizations.push(s.to_string());
+                        }
+                    }
+                    for v in headers.get_all("x-api-key") {
+                        if let Ok(s) = v.to_str() {
+                            g.api_keys.push(s.to_string());
+                        }
+                    }
+                }
+                let mut resp = Response::new(Body::from(body));
+                *resp.status_mut() = StatusCode::OK;
+                if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                    resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                resp
+            }
+        })
+        .head(move |headers: HeaderMap| {
+            let seen_b_head = seen_b_head.clone();
+            async move {
+                {
+                    let mut g = seen_b_head.lock().unwrap_or_else(|p| p.into_inner());
+                    for v in headers.get_all(COOKIE) {
+                        if let Ok(s) = v.to_str() {
+                            g.cookies.push(s.to_string());
+                        }
+                    }
+                    for v in headers.get_all(AUTHORIZATION) {
+                        if let Ok(s) = v.to_str() {
+                            g.authorizations.push(s.to_string());
+                        }
+                    }
+                    for v in headers.get_all("x-api-key") {
+                        if let Ok(s) = v.to_str() {
+                            g.api_keys.push(s.to_string());
+                        }
+                    }
+                }
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                    resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                resp
+            }
+        }),
+    );
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr_b = listener_b.local_addr()?;
+    let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_b, app_b)
+            .with_graceful_shutdown(async {
+                let _ = stop_b_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let api = TestApi::new(&daemon);
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer origin-a-secret".to_string(),
+    );
+    headers.insert("X-Api-Key".to_string(), "origin-a-key".to_string());
+
+    let create_resp = api
+        .post("/api/v1/downloads")
+        .json(&CreateDownloadRequest {
+            url: format!("http://{addr_a}/secret.bin"),
+            filename: Some("secret.bin".to_string()),
+            cookies: Some("session=origin_a_cookie".to_string()),
+            headers,
+            ..Default::default()
+        })
+        .send()
+        .await?;
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: DownloadItem = create_resp.json().await?;
+
+    // Wait for the failed download to finish transitioning to Failed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.list_downloads().await?;
+        if items
+            .iter()
+            .any(|item| item.id == created.id && item.status == PersistedStatus::Failed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for download to enter Failed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Update URL to a different origin (Origin B).
+    let patch_resp = api
+        .http
+        .patch(format!("{}/api/v1/downloads/{}/url", api.base, created.id))
+        .bearer_auth(&api.token)
+        .json(&lindm_core::UpdateDownloadUrlRequest {
+            url: format!("http://{addr_b}/replacement.bin"),
+        })
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    // Verify cookies were cleared in SQLite.
+    let store = CheckpointStore::open(temp.path().join("config").join("state.sqlite"))?;
+    let rec = store.load_download(&created.id)?;
+    assert!(
+        rec.cookies.is_none(),
+        "cross-origin URL update must clear stored cookies, got {:?}",
+        rec.cookies
+    );
+
+    // Resume download against Origin B and confirm no credentials from Origin A are leaked.
+    let resume_resp = api
+        .post(&format!("/api/v1/downloads/{}/resume", created.id))
+        .send()
+        .await?;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.list_downloads().await?;
+        if items
+            .iter()
+            .any(|item| item.id == created.id && item.status == PersistedStatus::Completed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for resumed download to complete"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    {
+        let seen = seen_b.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            seen.cookies.is_empty(),
+            "cross-origin URL update leaked Cookie to new origin: {:?}",
+            seen.cookies
+        );
+        assert!(
+            seen.authorizations.is_empty(),
+            "cross-origin URL update leaked Authorization to new origin: {:?}",
+            seen.authorizations
+        );
+        assert!(
+            seen.api_keys.is_empty(),
+            "cross-origin URL update leaked X-Api-Key to new origin: {:?}",
+            seen.api_keys
+        );
+    }
+
+    daemon.shutdown().await?;
+    let _ = stop_a_tx.send(());
+    let _ = stop_b_tx.send(());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_enforces_private_permissions_on_existing_settings_json() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    std::fs::create_dir_all(&cfg.config_dir)?;
+    let settings_path = cfg.config_dir.join("settings.json");
+    let raw = serde_json::to_vec_pretty(&Settings::default())?;
+    std::fs::write(&settings_path, raw)?;
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o644))?;
+
+    let daemon = start_server(cfg).await?;
+    let mode = std::fs::metadata(&settings_path)?.permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "startup must tighten existing settings.json permissions to 0600, got {mode:#o}"
+    );
+    daemon.shutdown().await?;
     Ok(())
 }

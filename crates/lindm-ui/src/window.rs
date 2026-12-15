@@ -27,7 +27,8 @@ use lindm_client::{
     format_properties_file_size, format_properties_status, format_remaining_time,
     format_speed_precise, format_table_size, format_table_status, is_pausable_status,
     is_resumable_status, last_try_timestamp, load_ui_theme, matches_search, non_empty_trimmed,
-    parent_folder, persist_disable_completion_dialog, redownload_request, segment_bar_slices,
+    parent_folder, persist_disable_completion_dialog, redownload_request,
+    sanitize_disconnect_message, segment_bar_slices,
     segment_fraction, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
     DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
     PairingQueue, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, UiTheme,
@@ -203,7 +204,11 @@ const COMPACT_CSS: &str = r#"
 
 pub(crate) fn apply_gtk_theme(theme: UiTheme) {
     if let Some(settings) = gtk4::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(theme == UiTheme::Dark);
+        match theme {
+            UiTheme::Light => settings.set_gtk_application_prefer_dark_theme(false),
+            UiTheme::Dark => settings.set_gtk_application_prefer_dark_theme(true),
+            UiTheme::System => settings.reset_property("gtk-application-prefer-dark-theme"),
+        }
     }
 }
 
@@ -1172,21 +1177,23 @@ impl UiController {
         let endpoint = self.endpoint.clone();
         let rt_init = self.rt.clone();
 
+        let ctrl_tray_init = self.clone();
+        let rt_tray = self.rt.clone();
         glib::MainContext::default().spawn_local(async move {
-            let tray_online = Arc::clone(&ctrl_init.tray_online);
-            let tray_handle = rt_init
+            let tray_online = Arc::clone(&ctrl_tray_init.tray_online);
+            let tray_handle = rt_tray
                 .spawn(async move { spawn_tray(tray_tx, tray_online).await })
                 .await
                 .ok()
                 .flatten();
             if let Some(handle) = tray_handle.clone() {
-                let rx = ctrl_init
+                let rx = ctrl_tray_init
                     .tray_active_tx
                     .borrow()
                     .as_ref()
                     .map(watch::Sender::subscribe);
                 if let Some(mut rx) = rx {
-                    ctrl_init.rt.spawn(async move {
+                    ctrl_tray_init.rt.spawn(async move {
                         let initial = *rx.borrow_and_update();
                         if initial > 0 {
                             handle
@@ -1206,8 +1213,10 @@ impl UiController {
                     });
                 }
             }
-            *ctrl_init.tray_handle.borrow_mut() = tray_handle;
+            *ctrl_tray_init.tray_handle.borrow_mut() = tray_handle;
+        });
 
+        glib::MainContext::default().spawn_local(async move {
             let connect_endpoint = endpoint.clone();
             let connect_res = rt_init
                 .spawn(async move { DaemonClient::connect_or_spawn(connect_endpoint).await })
@@ -1226,7 +1235,7 @@ impl UiController {
                     ctrl_init.connection_label.set_visible(true);
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Could not connect to LinDM: {err}; retrying..."));
+                        .set_text(&sanitize_disconnect_message(&err.to_string()));
                     None
                 }
                 Err(err) => {
@@ -1234,7 +1243,7 @@ impl UiController {
                     ctrl_init.connection_label.set_visible(true);
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Startup task error: {err}; retrying..."));
+                        .set_text(&sanitize_disconnect_message(&err.to_string()));
                     None
                 }
             };
@@ -1300,7 +1309,7 @@ impl UiController {
                 self.connection_label.set_text("Disconnected");
                 self.connection_label.set_visible(true);
                 self.status_label
-                    .set_text(&format!("Disconnected from LinDM ({reason}); retrying..."));
+                    .set_text(&sanitize_disconnect_message(&reason));
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let (was_initialized, prev_ids): (bool, HashSet<String>) = {
@@ -1608,7 +1617,7 @@ impl UiController {
             self.list_box.remove(&widgets.row);
         }
         self.selected_ids.borrow_mut().retain(|s| s != id);
-        self.empty_label.set_visible(self.model.borrow().is_empty());
+        self.apply_search_filter();
         self.refresh_toolbar_sensitivity();
         self.refresh_drawer();
         self.sync_tray_badge();
@@ -1810,10 +1819,14 @@ impl UiController {
             };
             let raw_url = url_w.text().trim().to_string();
             if let Err(err) = validate_download_url(&raw_url) {
+                err_w.remove_css_class("dim-label");
+                err_w.add_css_class("error");
                 err_w.set_text(&err.to_string());
                 return;
             }
             let Some(client) = ctrl.client.borrow().clone() else {
+                err_w.remove_css_class("dim-label");
+                err_w.add_css_class("error");
                 err_w.set_text("Not connected to LinDM yet.");
                 return;
             };
@@ -1830,6 +1843,8 @@ impl UiController {
             };
 
             btn_w.set_sensitive(false);
+            err_w.remove_css_class("error");
+            err_w.add_css_class("dim-label");
             err_w.set_text("Starting download…");
 
             let ctrl_done = ctrl.clone();
@@ -1864,6 +1879,8 @@ impl UiController {
                     }
                     Ok(Err(err)) => {
                         if let Some(lbl) = err_done.upgrade() {
+                            lbl.remove_css_class("dim-label");
+                            lbl.add_css_class("error");
                             lbl.set_text(&err.to_string());
                         }
                         if let Some(btn) = btn_done.upgrade() {
@@ -1872,6 +1889,8 @@ impl UiController {
                     }
                     Err(err) => {
                         if let Some(lbl) = err_done.upgrade() {
+                            lbl.remove_css_class("dim-label");
+                            lbl.add_css_class("error");
                             lbl.set_text(&format!("Request failed: {err}"));
                         }
                         if let Some(btn) = btn_done.upgrade() {
@@ -2966,7 +2985,10 @@ fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadVie
 
     match view.progress_fraction() {
         Some(frac) => state.progress_bar.set_fraction(frac),
-        None => state.progress_bar.pulse(),
+        None if is_pausable_status(view.item.status) || view.verifying => {
+            state.progress_bar.pulse();
+        }
+        None => state.progress_bar.set_fraction(0.0),
     }
 
     state
@@ -3331,6 +3353,76 @@ fn show_completion_dialog<F>(
 
     attach_escape_close(&dialog);
     dialog.present();
+}
+
+#[doc(hidden)]
+pub fn exercise_progress_window_open_and_close(endpoint: DaemonEndpoint) -> anyhow::Result<()> {
+    let app = Application::builder()
+        .flags(ApplicationFlags::NON_UNIQUE)
+        .build();
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let ctrl = UiController::new(&app, endpoint, rt);
+    let sample = |id: &str| DownloadItem {
+        id: id.to_string(),
+        url: "https://example.com/file.bin".to_string(),
+        final_url: None,
+        referer: None,
+        filename: format!("{id}.bin"),
+        dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+        temp_path: None,
+        resumable: true,
+        checksum: None,
+        created_at: 1,
+        updated_at: 1,
+        status: PersistedStatus::Downloading,
+        downloaded_bytes: 512,
+        total_bytes: Some(1024),
+        speed_bps: 128,
+        active_workers: 1,
+        segments: Vec::new(),
+        last_error: None,
+        file_missing: false,
+    };
+    ctrl.model.borrow_mut().upsert_item(sample("dl-realized"));
+    ctrl.model.borrow_mut().upsert_item(sample("dl-unrealized"));
+
+    ctrl.open_or_focus_progress_window("dl-realized");
+    let realized_win = ctrl
+        .progress_windows
+        .borrow()
+        .get("dl-realized")
+        .map(|s| s.window.clone())
+        .ok_or_else(|| anyhow::anyhow!("expected dl-realized progress window"))?;
+    gtk4::prelude::WidgetExt::realize(&realized_win);
+    if !realized_win.is_realized() {
+        anyhow::bail!("expected dl-realized progress window to be realized");
+    }
+    ctrl.close_progress_window("dl-realized");
+    if ctrl.progress_windows.borrow().contains_key("dl-realized") {
+        anyhow::bail!("dl-realized was not removed from progress_windows");
+    }
+
+    ctrl.open_or_focus_progress_window("dl-unrealized");
+    let unrealized_win = ctrl
+        .progress_windows
+        .borrow()
+        .get("dl-unrealized")
+        .map(|s| s.window.clone())
+        .ok_or_else(|| anyhow::anyhow!("expected dl-unrealized progress window"))?;
+    gtk4::prelude::WidgetExt::unrealize(&unrealized_win);
+    ctrl.close_progress_window("dl-unrealized");
+    let ctx = glib::MainContext::default();
+    while ctx.pending() {
+        ctx.iteration(false);
+    }
+    if unrealized_win.is_visible() {
+        anyhow::bail!("unrealized progress window must stay closed after idle flush");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

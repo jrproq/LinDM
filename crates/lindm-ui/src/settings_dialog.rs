@@ -328,18 +328,20 @@ fn build_general_tab(
 ) -> GeneralTab {
     let grid = make_form_grid();
 
-    let theme_choices = StringList::new(&["Light", "Dark"]);
+    let theme_choices = StringList::new(&["Light", "Dark", "System"]);
     let theme_dropdown = DropDown::new(Some(theme_choices), gtk4::Expression::NONE);
     theme_dropdown.set_halign(Align::Start);
     let current_theme = load_ui_theme(&endpoint.config_dir);
     theme_dropdown.set_selected(match current_theme {
         UiTheme::Light => 0,
         UiTheme::Dark => 1,
+        UiTheme::System => 2,
     });
     let theme_cfg_dir = endpoint.config_dir.clone();
     theme_dropdown.connect_selected_notify(move |dd| {
         let next = match dd.selected() {
             1 => UiTheme::Dark,
+            2 => UiTheme::System,
             _ => UiTheme::Light,
         };
         apply_gtk_theme(next);
@@ -873,7 +875,7 @@ fn build_about_tab(
     let platform = Label::new(Some("Linux (GTK4)"));
     platform.set_halign(Align::Start);
 
-    let license = Label::new(Some("MIT License"));
+    let license = Label::new(Some("MIT OR Apache-2.0"));
     license.set_halign(Align::Start);
 
     attach_row(&info_grid, 0, "App version:", &app_ver);
