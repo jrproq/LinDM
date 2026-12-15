@@ -99,54 +99,68 @@ async function getActiveTabInfo(): Promise<ActiveTabInfo> {
   };
 }
 
+interface DownloadRowRefs {
+  li: HTMLLIElement;
+  nameEl: HTMLParagraphElement;
+  actionBtn: HTMLButtonElement;
+  trackEl: HTMLDivElement;
+  fillEl: HTMLDivElement;
+  pctEl: HTMLSpanElement;
+  speedEl: HTMLSpanElement;
+  action: "pause" | "resume";
+  inFlight: boolean;
+}
+
+interface MediaRowRefs {
+  li: HTMLLIElement;
+  nameEl: HTMLParagraphElement;
+  kindEl: HTMLSpanElement;
+  sizeEl: HTMLSpanElement;
+  mimeEl: HTMLSpanElement;
+  actionBtn: HTMLButtonElement;
+  item: DetectedMediaItem;
+  sending: boolean;
+  sent: boolean;
+}
+
+function syncListOrder(listEl: HTMLUListElement, orderedNodes: readonly HTMLLIElement[]): void {
+  orderedNodes.forEach((node, idx) => {
+    const currentAtIdx = listEl.children[idx] ?? null;
+    if (currentAtIdx !== node) {
+      listEl.insertBefore(node, currentAtIdx);
+    }
+  });
+}
+
 function renderActiveDownloads(
   listEl: HTMLUListElement,
   emptyEl: HTMLElement,
   countEl: HTMLElement,
-  errorBannerEl: HTMLElement,
+  rows: Map<string, DownloadRowRefs>,
   downloads: DownloadItemResponse[],
+  onTransientError: (message: string | null) => void,
   onRefresh: () => void
 ): void {
   countEl.textContent = `${downloads.length} active`;
-  listEl.replaceChildren();
   listEl.classList.toggle("hidden", downloads.length === 0);
   emptyEl.classList.toggle("hidden", downloads.length > 0);
+
+  const nextIds = new Set(downloads.map((d) => d.id));
+  for (const [id, row] of rows) {
+    if (!nextIds.has(id)) {
+      row.li.remove();
+      rows.delete(id);
+    }
+  }
   if (downloads.length === 0) {
     return;
   }
 
+  const orderedNodes: HTMLLIElement[] = [];
   for (const item of downloads) {
     const isPaused = item.status === "paused";
-    const actionBtn = el("button", {
-      type: "button",
-      className: "btn btn-compact",
-      text: isPaused ? "Resume" : "Pause",
-    });
-    actionBtn.addEventListener("click", async () => {
-      actionBtn.disabled = true;
-      setErrorBanner(errorBannerEl, null);
-      try {
-        const res = await sendExtensionMessage<ExtensionMessageResponse>({
-          kind: "control_download",
-          id: item.id,
-          action: isPaused ? "resume" : "pause",
-        });
-        if ("ok" in res && !res.ok) {
-          setErrorBanner(errorBannerEl, res.error);
-          actionBtn.disabled = false;
-        } else {
-          onRefresh();
-        }
-      } catch (err) {
-        setErrorBanner(errorBannerEl, err instanceof Error ? err.message : "Download control failed.");
-        actionBtn.disabled = false;
-      }
-    });
-
+    const displayName = item.filename || item.url;
     const pct = progressPercent(item);
-    const fill = el("div", { className: "dl-progress-fill" });
-    fill.style.width = `${pct ?? 0}%`;
-
     const pctText =
       pct !== null
         ? isPaused
@@ -156,110 +170,217 @@ function renderActiveDownloads(
           ? "Paused"
           : formatBytes(item.downloaded_bytes ?? 0);
 
-    const displayName = item.filename || item.url;
-    listEl.append(
-      el(
+    let row = rows.get(item.id);
+    if (!row) {
+      const nameEl = el("p", { className: "dl-name", text: displayName, title: displayName });
+      const actionBtn = el("button", {
+        type: "button",
+        className: "btn btn-compact",
+        text: isPaused ? "Resume" : "Pause",
+      });
+      const fillEl = el("div", { className: "dl-progress-fill" });
+      const trackEl = el("div", { className: "dl-progress-track" }, fillEl);
+      trackEl.setAttribute("role", "progressbar");
+      trackEl.setAttribute("aria-valuemin", "0");
+      trackEl.setAttribute("aria-valuemax", "100");
+      const pctEl = el("span", { text: pctText });
+      const speedEl = el("span", { text: isPaused ? "Paused" : formatSpeed(item.speed_bps) });
+      const li = el(
         "li",
         { className: "dl-item" },
-        el(
-          "div",
-          { className: "dl-top" },
-          el("p", { className: "dl-name", text: displayName, title: displayName }),
-          actionBtn
-        ),
-        el("div", { className: "dl-progress-track" }, fill),
-        el(
-          "div",
-          { className: "dl-meta mono" },
-          el("span", { text: pctText }),
-          el("span", { text: isPaused ? "Paused" : formatSpeed(item.speed_bps) })
-        )
-      )
-    );
+        el("div", { className: "dl-top" }, nameEl, actionBtn),
+        trackEl,
+        el("div", { className: "dl-meta mono" }, pctEl, speedEl)
+      );
+      li.dataset["downloadId"] = item.id;
+
+      const createdRow: DownloadRowRefs = {
+        li,
+        nameEl,
+        actionBtn,
+        trackEl,
+        fillEl,
+        pctEl,
+        speedEl,
+        action: isPaused ? "resume" : "pause",
+        inFlight: false,
+      };
+      actionBtn.addEventListener("click", async () => {
+        createdRow.inFlight = true;
+        actionBtn.disabled = true;
+        onTransientError(null);
+        try {
+          const res = await sendExtensionMessage<ExtensionMessageResponse>({
+            kind: "control_download",
+            id: item.id,
+            action: createdRow.action,
+          });
+          if ("ok" in res && !res.ok) {
+            onTransientError(res.error);
+          } else {
+            onRefresh();
+          }
+        } catch (err) {
+          onTransientError(err instanceof Error ? err.message : "Download control failed.");
+        } finally {
+          createdRow.inFlight = false;
+          actionBtn.disabled = false;
+        }
+      });
+
+      rows.set(item.id, createdRow);
+      row = createdRow;
+    }
+
+    row.action = isPaused ? "resume" : "pause";
+    if (row.nameEl.textContent !== displayName) {
+      row.nameEl.textContent = displayName;
+    }
+    if (row.nameEl.title !== displayName) {
+      row.nameEl.title = displayName;
+    }
+    const btnLabel = isPaused ? "Resume" : "Pause";
+    if (row.actionBtn.textContent !== btnLabel) {
+      row.actionBtn.textContent = btnLabel;
+    }
+    row.actionBtn.setAttribute("aria-label", `${btnLabel} ${displayName}`);
+    if (!row.inFlight) {
+      row.actionBtn.disabled = false;
+    }
+
+    row.trackEl.setAttribute("aria-label", `Progress for ${displayName}`);
+    if (pct !== null) {
+      row.trackEl.setAttribute("aria-valuenow", String(pct));
+    } else {
+      row.trackEl.removeAttribute("aria-valuenow");
+    }
+    row.fillEl.style.width = `${pct ?? 0}%`;
+    row.pctEl.textContent = pctText;
+    row.speedEl.textContent = isPaused ? "Paused" : formatSpeed(item.speed_bps);
+
+    orderedNodes.push(row.li);
   }
+  syncListOrder(listEl, orderedNodes);
 }
 
 function renderMediaList(
   listEl: HTMLUListElement,
   emptyEl: HTMLElement,
   countEl: HTMLElement,
-  errorBannerEl: HTMLElement,
+  rows: Map<string, MediaRowRefs>,
   media: DetectedMediaItem[],
-  activeTab: ActiveTabInfo,
-  canSend: boolean
+  getActiveTab: () => ActiveTabInfo,
+  canSend: boolean,
+  onTransientError: (message: string | null) => void
 ): void {
   countEl.textContent = `${media.length} ${media.length === 1 ? "link" : "links"}`;
-  listEl.replaceChildren();
   listEl.classList.toggle("hidden", media.length === 0);
   emptyEl.classList.toggle("hidden", media.length > 0);
+
+  const nextUrls = new Set(media.map((m) => m.url));
+  for (const [url, row] of rows) {
+    if (!nextUrls.has(url)) {
+      row.li.remove();
+      rows.delete(url);
+    }
+  }
   if (media.length === 0) {
     return;
   }
 
+  const orderedNodes: HTMLLIElement[] = [];
   for (const item of media) {
-    const actionBtn = el("button", {
-      type: "button",
-      className: "btn btn-primary btn-block",
-      text: "Download with LinDM",
-      disabled: !canSend,
-      title: canSend ? undefined : "Connect LinDM before sending downloads",
-    });
+    let row = rows.get(item.url);
+    if (!row) {
+      const nameEl = el("p", { className: "media-name", text: item.filename, title: item.url });
+      const kindEl = el("span", { className: "kind-label", text: item.kind.toUpperCase() });
+      const sizeEl = el("span", { text: formatBytes(item.sizeBytes) });
+      const mimeEl = el("span", { text: item.mimeType });
+      const actionBtn = el("button", {
+        type: "button",
+        className: "btn btn-primary btn-block",
+        text: "Download with LinDM",
+      });
+      const li = el(
+        "li",
+        { className: "media-item" },
+        el("div", { className: "media-info" }, nameEl, el("p", { className: "media-meta mono" }, kindEl, sizeEl, mimeEl)),
+        actionBtn
+      );
 
-    actionBtn.addEventListener("click", async () => {
-      setErrorBanner(errorBannerEl, null);
-      actionBtn.disabled = true;
-      actionBtn.textContent = "Sending to LinDM...";
+      const createdRow: MediaRowRefs = {
+        li,
+        nameEl,
+        kindEl,
+        sizeEl,
+        mimeEl,
+        actionBtn,
+        item,
+        sending: false,
+        sent: false,
+      };
+      actionBtn.addEventListener("click", async () => {
+        onTransientError(null);
+        createdRow.sending = true;
+        actionBtn.disabled = true;
+        actionBtn.textContent = "Sending to LinDM...";
 
-      try {
-        const res = await sendExtensionMessage<ExtensionMessageResponse>({
-          kind: "download_media",
-          url: item.url,
-          filename: item.filename,
-          referer: activeTab.url,
-          tabId: activeTab.id,
-          cookieStoreId: activeTab.cookieStoreId,
-          incognito: activeTab.incognito,
-        });
-        if ("ok" in res && res.ok) {
-          actionBtn.textContent = "Sent to LinDM";
-        } else {
-          setErrorBanner(
-            errorBannerEl,
-            "error" in res ? res.error : "Could not send download to LinDM."
+        const activeTab = getActiveTab();
+        try {
+          const res = await sendExtensionMessage<ExtensionMessageResponse>({
+            kind: "download_media",
+            url: createdRow.item.url,
+            filename: createdRow.item.filename,
+            referer: activeTab.url,
+            tabId: activeTab.id,
+            cookieStoreId: activeTab.cookieStoreId,
+            incognito: activeTab.incognito,
+          });
+          if ("ok" in res && res.ok) {
+            createdRow.sent = true;
+            actionBtn.textContent = "Sent to LinDM";
+          } else {
+            onTransientError(
+              "error" in res ? res.error : "Could not send download to LinDM."
+            );
+            actionBtn.textContent = "Download with LinDM";
+            actionBtn.disabled = false;
+          }
+        } catch (err) {
+          onTransientError(
+            err instanceof Error ? err.message : "Extension stopped responding. Try again."
           );
           actionBtn.textContent = "Download with LinDM";
           actionBtn.disabled = false;
+        } finally {
+          createdRow.sending = false;
         }
-      } catch (err) {
-        setErrorBanner(
-          errorBannerEl,
-          err instanceof Error ? err.message : "Extension stopped responding. Try again."
-        );
-        actionBtn.textContent = "Download with LinDM";
-        actionBtn.disabled = false;
-      }
-    });
+      });
 
-    listEl.append(
-      el(
-        "li",
-        { className: "media-item" },
-        el(
-          "div",
-          { className: "media-info" },
-          el("p", { className: "media-name", text: item.filename, title: item.url }),
-          el(
-            "p",
-            { className: "media-meta mono" },
-            el("span", { className: "kind-label", text: item.kind.toUpperCase() }),
-            el("span", { text: formatBytes(item.sizeBytes) }),
-            el("span", { text: item.mimeType })
-          )
-        ),
-        actionBtn
-      )
-    );
+      rows.set(item.url, createdRow);
+      row = createdRow;
+    }
+
+    row.item = item;
+    if (row.nameEl.textContent !== item.filename) {
+      row.nameEl.textContent = item.filename;
+    }
+    row.nameEl.title = item.url;
+    row.kindEl.textContent = item.kind.toUpperCase();
+    row.sizeEl.textContent = formatBytes(item.sizeBytes);
+    row.mimeEl.textContent = item.mimeType;
+    row.actionBtn.setAttribute("aria-label", `Download ${item.filename}`);
+    row.actionBtn.title = canSend ? "" : "Connect LinDM before sending downloads";
+    if (!row.sending && !row.sent) {
+      row.actionBtn.textContent = "Download with LinDM";
+      row.actionBtn.disabled = !canSend;
+    } else {
+      row.actionBtn.disabled = true;
+    }
+
+    orderedNodes.push(row.li);
   }
+  syncListOrder(listEl, orderedNodes);
 }
 
 export async function initPopup(): Promise<void> {
@@ -343,7 +464,17 @@ export async function initPopup(): Promise<void> {
   let pairPollTimer: ReturnType<typeof setTimeout> | null = null;
   let pairPollCode: string | null = null;
   let pairPollInFlight = false;
-  let downloadsRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  let downloadsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let stateLoadInFlight = false;
+  let unloaded = false;
+  let transientError: string | null = null;
+  const downloadRows = new Map<string, DownloadRowRefs>();
+  const mediaRows = new Map<string, MediaRowRefs>();
+
+  const setTransientError = (message: string | null): void => {
+    transientError = message;
+    setErrorBanner(errorBannerEl, message);
+  };
 
   const stopPairingPoll = (): void => {
     if (pairPollTimer !== null) {
@@ -355,12 +486,23 @@ export async function initPopup(): Promise<void> {
 
   const stopDownloadsRefresh = (): void => {
     if (downloadsRefreshTimer !== null) {
-      clearInterval(downloadsRefreshTimer);
+      clearTimeout(downloadsRefreshTimer);
       downloadsRefreshTimer = null;
     }
   };
 
+  const scheduleDownloadsRefresh = (): void => {
+    if (unloaded || downloadsRefreshTimer !== null) {
+      return;
+    }
+    downloadsRefreshTimer = setTimeout(() => {
+      downloadsRefreshTimer = null;
+      void loadState(false);
+    }, 1000);
+  };
+
   window.addEventListener("unload", () => {
+    unloaded = true;
     stopPairingPoll();
     stopDownloadsRefresh();
   });
@@ -382,7 +524,7 @@ export async function initPopup(): Promise<void> {
     pairBtn.textContent = "Connect to LinDM";
     pairPendingEl.classList.add("hidden");
     if (errorMessage) {
-      setErrorBanner(errorBannerEl, errorMessage);
+      setTransientError(errorMessage);
     }
   };
 
@@ -481,27 +623,29 @@ export async function initPopup(): Promise<void> {
         downloadsListEl,
         downloadsEmptyEl,
         downloadsCountEl,
-        errorBannerEl,
+        downloadRows,
         snapshot.downloads,
+        setTransientError,
         () => {
           void loadState(false);
         }
       );
 
       const hasDownloading = snapshot.downloads.some((d) => d.status === "downloading");
-      if (hasDownloading && downloadsRefreshTimer === null) {
-        downloadsRefreshTimer = setInterval(() => {
-          void loadState(false);
-        }, 1000);
-      } else if (!hasDownloading) {
+      if (hasDownloading) {
+        scheduleDownloadsRefresh();
+      } else {
         stopDownloadsRefresh();
       }
     } else {
       stopDownloadsRefresh();
       downloadsPanelEl.classList.add("hidden");
+      downloadsListEl.replaceChildren();
+      downloadRows.clear();
+      downloadsCountEl.textContent = "0 active";
     }
 
-    setErrorBanner(errorBannerEl, snapshot.session.lastError);
+    setErrorBanner(errorBannerEl, snapshot.session.lastError ?? transientError);
 
     mediaLoadingEl.classList.add("hidden");
     mediaErrorEl.classList.add("hidden");
@@ -509,15 +653,22 @@ export async function initPopup(): Promise<void> {
       mediaListEl,
       mediaEmptyEl,
       mediaCountEl,
-      errorBannerEl,
+      mediaRows,
       snapshot.media,
-      currentTab,
-      connected
+      () => currentTab,
+      connected,
+      setTransientError
     );
   };
 
   const loadState = async (showSpinner = true): Promise<void> => {
+    if (stateLoadInFlight && !showSpinner) {
+      return;
+    }
+    stateLoadInFlight = true;
+    stopDownloadsRefresh();
     if (showSpinner) {
+      transientError = null;
       refreshBtn.disabled = true;
       statusEl.dataset["state"] = "checking";
       statusEl.textContent = "Checking...";
@@ -534,16 +685,31 @@ export async function initPopup(): Promise<void> {
         await sendExtensionMessage({ kind: "get_popup_state", tabId: tab.id }),
         "Could not load extension state."
       );
-      applySnapshot(response);
+      if (!unloaded) {
+        applySnapshot(response);
+      }
     } catch (err) {
+      stopPairingPoll();
+      stopDownloadsRefresh();
       statusEl.dataset["state"] = "offline";
       statusEl.textContent = "LinDM Offline";
+      pairPanelEl.classList.add("hidden");
       offlinePanelEl.classList.remove("hidden");
+      downloadsPanelEl.classList.add("hidden");
+      downloadsListEl.replaceChildren();
+      downloadRows.clear();
+      downloadsCountEl.textContent = "0 active";
       mediaLoadingEl.classList.add("hidden");
+      mediaListEl.classList.add("hidden");
+      mediaListEl.replaceChildren();
+      mediaRows.clear();
+      mediaEmptyEl.classList.add("hidden");
+      mediaCountEl.textContent = "0 links";
       mediaErrorEl.textContent =
         err instanceof Error ? err.message : "Could not load extension state.";
       mediaErrorEl.classList.remove("hidden");
     } finally {
+      stateLoadInFlight = false;
       if (showSpinner) {
         refreshBtn.disabled = false;
       }
@@ -551,7 +717,7 @@ export async function initPopup(): Promise<void> {
   };
 
   pairBtn.addEventListener("click", async () => {
-    setErrorBanner(errorBannerEl, null);
+    setTransientError(null);
     pairBtn.disabled = true;
     pairBtn.textContent = "Connecting...";
 
@@ -574,6 +740,7 @@ export async function initPopup(): Promise<void> {
   toggleEl.addEventListener("change", async () => {
     const desired = toggleEl.checked;
     toggleEl.disabled = true;
+    setTransientError(null);
     try {
       const snapshot = unwrapMessageResponse<PopupStateSnapshot>(
         await sendExtensionMessage({ kind: "set_enabled", enabled: desired }),
@@ -582,8 +749,7 @@ export async function initPopup(): Promise<void> {
       applySnapshot(snapshot);
     } catch (err) {
       toggleEl.checked = !desired;
-      setErrorBanner(
-        errorBannerEl,
+      setTransientError(
         err instanceof Error ? err.message : "Could not update download setting."
       );
     } finally {

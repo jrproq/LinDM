@@ -1,0 +1,546 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { handleExtensionMessage } from "../src/background.js";
+import type { ExtensionMessage } from "../src/messaging.js";
+import { initOptions } from "../src/options.js";
+import { initPopup } from "../src/popup.js";
+import { loadSessionState, loadSettings, saveSessionState, saveSettings } from "../src/storage.js";
+import { createTestContext, jsonResponse } from "./helpers.js";
+
+const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+function extractHtmlIds(html: string): Set<string> {
+  const ids = new Set<string>();
+  for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
+    if (match[1]) {
+      ids.add(match[1]);
+    }
+  }
+  return ids;
+}
+
+function extractTsQueriedIds(source: string): string[] {
+  const ids: string[] = [];
+  const blockMatch = /queryRequiredIds<[\s\S]*?>\(\{([\s\S]*?)\}\)/.exec(source);
+  if (blockMatch?.[1]) {
+    for (const match of blockMatch[1].matchAll(/:\s*"([^"]+)"/g)) {
+      if (match[1]) {
+        ids.push(match[1]);
+      }
+    }
+  }
+  for (const match of source.matchAll(/getElementById\("([^"]+)"\)/g)) {
+    if (match[1]) {
+      ids.push(match[1]);
+    }
+  }
+  return ids;
+}
+
+class StubClassList {
+  private readonly classes = new Set<string>();
+  add(...names: string[]): void {
+    for (const n of names) this.classes.add(n);
+  }
+  remove(...names: string[]): void {
+    for (const n of names) this.classes.delete(n);
+  }
+  toggle(name: string, force?: boolean): boolean {
+    if (force === true) {
+      this.classes.add(name);
+      return true;
+    }
+    if (force === false) {
+      this.classes.delete(name);
+      return false;
+    }
+    if (this.classes.has(name)) {
+      this.classes.delete(name);
+      return false;
+    }
+    this.classes.add(name);
+    return true;
+  }
+  contains(name: string): boolean {
+    return this.classes.has(name);
+  }
+}
+
+class StubElement {
+  readonly tagName: string;
+  id = "";
+  className = "";
+  textContent = "";
+  title = "";
+  type = "";
+  value = "";
+  checked = false;
+  disabled = false;
+  readonly dataset: Record<string, string> = {};
+  readonly style: Record<string, string> = {};
+  readonly classList = new StubClassList();
+  readonly attributes = new Map<string, string>();
+  readonly children: StubElement[] = [];
+  parentNode: StubElement | null = null;
+  private readonly listeners = new Map<string, Array<(event: unknown) => unknown>>();
+  private readonly ownerDoc: StubDocument;
+
+  constructor(tagName: string, ownerDoc: StubDocument, id = "") {
+    this.tagName = tagName.toUpperCase();
+    this.ownerDoc = ownerDoc;
+    this.id = id;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+
+  append(...nodes: Array<StubElement | string>): void {
+    for (const node of nodes) {
+      if (typeof node === "string") {
+        this.textContent += node;
+      } else {
+        if (node.parentNode) {
+          node.remove();
+        }
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+  }
+
+  insertBefore(node: StubElement, ref: StubElement | null): StubElement {
+    if (node.parentNode) {
+      node.remove();
+    }
+    node.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) {
+      this.children.splice(idx, 0, node);
+    } else {
+      this.children.push(node);
+    }
+    return node;
+  }
+
+  remove(): void {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) {
+      this.parentNode.children.splice(idx, 1);
+    }
+    if (this.ownerDoc.activeElement === this || this.containsNode(this.ownerDoc.activeElement)) {
+      this.ownerDoc.activeElement = null;
+    }
+    this.parentNode = null;
+  }
+
+  containsNode(target: StubElement | null): boolean {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  replaceChildren(...nodes: Array<StubElement | string>): void {
+    for (const child of [...this.children]) {
+      child.remove();
+    }
+    this.append(...nodes);
+  }
+
+  focus(): void {
+    this.ownerDoc.activeElement = this;
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => unknown): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  async dispatch(type: string, event: unknown = { preventDefault() {} }): Promise<void> {
+    const list = this.listeners.get(type) ?? [];
+    for (const fn of list) {
+      await fn(event);
+    }
+  }
+
+  findAll(predicate: (el: StubElement) => boolean): StubElement[] {
+    const out: StubElement[] = [];
+    for (const child of this.children) {
+      if (predicate(child)) out.push(child);
+      out.push(...child.findAll(predicate));
+    }
+    return out;
+  }
+}
+
+class StubDocument {
+  readonly byId = new Map<string, StubElement>();
+  activeElement: StubElement | null = null;
+
+  register(id: string, tag = "div", attrs?: Record<string, string>): StubElement {
+    const node = new StubElement(tag, this, id);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, v);
+      }
+    }
+    this.byId.set(id, node);
+    return node;
+  }
+
+  getElementById(id: string): StubElement | null {
+    return this.byId.get(id) ?? null;
+  }
+
+  createElement(tag: string): StubElement {
+    return new StubElement(tag, this);
+  }
+
+  addEventListener(): void {}
+}
+
+class StubWindow {
+  private readonly listeners = new Map<string, Array<() => void>>();
+  addEventListener(type: string, cb: () => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(cb);
+    this.listeners.set(type, list);
+  }
+  trigger(type: string): void {
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb();
+    }
+  }
+  open(): void {}
+}
+
+function withDomEnv(
+  doc: StubDocument,
+  win: StubWindow,
+  browserApi: unknown,
+  fn: () => Promise<void>
+): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const prevDoc = g["document"];
+  const prevWin = g["window"];
+  const prevBrowser = g["browser"];
+  const prevChrome = g["chrome"];
+  g["document"] = doc;
+  g["window"] = win;
+  g["browser"] = browserApi;
+  g["chrome"] = undefined;
+  return fn().finally(() => {
+    win.trigger("unload");
+    g["document"] = prevDoc;
+    g["window"] = prevWin;
+    g["browser"] = prevBrowser;
+    g["chrome"] = prevChrome;
+  });
+}
+
+describe("HTML vs TS DOM ID parity", () => {
+  test("every ID queried by popup.ts and options.ts exists in popup.html and options.html", async () => {
+    const [popupHtml, optionsHtml, popupTs, optionsTs] = await Promise.all([
+      readFile(path.join(extensionRoot, "popup.html"), "utf8"),
+      readFile(path.join(extensionRoot, "options.html"), "utf8"),
+      readFile(path.join(extensionRoot, "src", "popup.ts"), "utf8"),
+      readFile(path.join(extensionRoot, "src", "options.ts"), "utf8"),
+    ]);
+
+    const popupHtmlIds = extractHtmlIds(popupHtml);
+    const popupTsIds = extractTsQueriedIds(popupTs);
+    assert.ok(popupTsIds.length >= 20, "expected popup.ts to query >= 20 DOM IDs");
+    for (const id of popupTsIds) {
+      assert.ok(popupHtmlIds.has(id), `popup.html missing DOM ID "${id}" queried by popup.ts`);
+    }
+
+    const optionsHtmlIds = extractHtmlIds(optionsHtml);
+    const optionsTsIds = extractTsQueriedIds(optionsTs);
+    assert.ok(optionsTsIds.length >= 15, "expected options.ts to query >= 15 DOM IDs");
+    for (const id of optionsTsIds) {
+      assert.ok(optionsHtmlIds.has(id), `options.html missing DOM ID "${id}" queried by options.ts`);
+    }
+
+    // options.html Show/Hide toggle must not declare aria-pressed alongside changing text
+    assert.equal(optionsHtml.includes('id="toggle-token-btn" class="btn" type="button" aria-pressed'), false);
+  });
+});
+
+describe("Options page stability and accessibility", () => {
+  function buildOptionsDom(): StubDocument {
+    const doc = new StubDocument();
+    for (const id of [
+      "options-loading",
+      "options-error",
+      "options-form",
+      "daemon-port",
+      "endpoint-preview",
+      "daemon-port-error",
+      "test-daemon-btn",
+      "daemon-test-status",
+      "auth-token",
+      "toggle-token-btn",
+      "extensions",
+      "reset-extensions-btn",
+      "min-size-kb",
+      "min-size-preview",
+      "min-size-error",
+      "save-btn",
+      "save-status",
+    ]) {
+      doc.register(id);
+    }
+    doc.getElementById("auth-token")!.type = "password";
+    return doc;
+  }
+
+  test("preserves stored enabled and authToken when saving options without editing token, and clears error/pairing on explicit token save", async () => {
+    const rt = await createTestContext({
+      install: true,
+      settings: { enabled: true, authToken: "", minSizeBytes: 1024 * 1024 },
+    });
+    const doc = buildOptionsDom();
+    const win = new StubWindow();
+    const browserApi = {
+      runtime: {
+        sendMessage: (msg: ExtensionMessage) => handleExtensionMessage(rt.deps, msg),
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initOptions();
+
+      // Simulate user toggling enabled=false and pairing via popup while options tab stayed open
+      const current = await loadSettings(rt.storage);
+      await saveSettings(rt.storage, { ...current, enabled: false, authToken: "paired-via-popup" });
+
+      // Now user edits min-size-kb in the stale options tab and saves
+      const minSizeInput = doc.getElementById("min-size-kb")!;
+      minSizeInput.value = "512";
+      await doc.getElementById("options-form")!.dispatch("submit");
+
+      const afterStaleSave = await loadSettings(rt.storage);
+      assert.equal(afterStaleSave.enabled, false, "saving options must preserve stored enabled flag");
+      assert.equal(
+        afterStaleSave.authToken,
+        "paired-via-popup",
+        "saving options without editing token must not silently unpair"
+      );
+      assert.equal(afterStaleSave.minSizeBytes, 512 * 1024);
+
+      // Now set stale session error & pending pairing, edit token explicitly, and save
+      const session = await loadSessionState(rt.storage);
+      await saveSessionState(rt.storage, {
+        ...session,
+        lastError: "Old 401 error",
+        pendingPairing: { requestId: "req-old", code: "123456", expiresAtMs: Date.now() + 60_000 },
+      });
+      const tokenInput = doc.getElementById("auth-token")!;
+      tokenInput.value = "manual-new-token";
+      await tokenInput.dispatch("input");
+      await doc.getElementById("options-form")!.dispatch("submit");
+
+      const afterTokenSave = await loadSettings(rt.storage);
+      assert.equal(afterTokenSave.authToken, "manual-new-token");
+      const cleanedSession = await loadSessionState(rt.storage);
+      assert.equal(cleanedSession.lastError, null);
+      assert.equal(cleanedSession.pendingPairing, null);
+
+      // Verify aria-invalid on validation errors and Show/Hide button without aria-pressed
+      const portInput = doc.getElementById("daemon-port")!;
+      portInput.value = "99999";
+      await doc.getElementById("options-form")!.dispatch("submit");
+      assert.equal(portInput.getAttribute("aria-invalid"), "true");
+      portInput.value = "47291";
+      await portInput.dispatch("input");
+      assert.equal(portInput.getAttribute("aria-invalid"), null);
+
+      const toggleBtn = doc.getElementById("toggle-token-btn")!;
+      await toggleBtn.dispatch("click");
+      assert.equal(toggleBtn.textContent, "Hide");
+      assert.equal(toggleBtn.hasAttribute("aria-pressed"), false);
+    });
+  });
+});
+
+describe("Popup stability, in-place DOM updates, and accessibility", () => {
+  function buildPopupDom(): StubDocument {
+    const doc = new StubDocument();
+    for (const id of [
+      "pair-panel",
+      "pair-btn",
+      "pair-pending",
+      "pair-code",
+      "pair-status-note",
+      "daemon-status",
+      "toggle-enabled",
+      "refresh-btn",
+      "open-options-btn",
+      "error-banner",
+      "offline-panel",
+      "downloads-panel",
+      "downloads-count",
+      "downloads-empty",
+      "downloads-list",
+      "media-loading",
+      "media-empty",
+      "media-error",
+      "media-list",
+      "media-count",
+      "handoff-count",
+      "filter-summary",
+      "desktop-update-notice",
+    ]) {
+      doc.register(id);
+    }
+    return doc;
+  }
+
+  test("updates download rows in place preserving focus, adds ARIA labels/progressbar, preserves Sent state and transient error, and clears stale lists on error", async () => {
+    let failState = false;
+    let progressBytes = 25;
+    let downloadStatus = "downloading";
+
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: {
+        query: async () => [{ id: 7, url: "https://video.example/watch" }],
+      },
+      runtime: {
+        getManifest: () => ({ version: "0.4.6" }),
+        sendMessage: async (msg: ExtensionMessage) => {
+          if (msg.kind === "get_popup_state") {
+            if (failState) {
+              throw new Error("Background disconnected");
+            }
+            return {
+              settings: {
+                enabled: true,
+                daemonPort: 47291,
+                authToken: "tok",
+                extensions: ["zip", "mp4"],
+                minSizeBytes: 1024,
+              },
+              session: {
+                daemonReachable: true,
+                daemonVersion: "0.4.6",
+                lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
+                lastError: null,
+                activeHandoffs: [],
+                pendingPairing: null,
+              },
+              tabId: 7,
+              media: [
+                {
+                  url: "https://cdn.example/clip.mp4",
+                  mimeType: "video/mp4",
+                  kind: "video",
+                  filename: "clip.mp4",
+                  sizeBytes: 2048,
+                  detectedAtIso: "2026-12-16T00:00:00.000Z",
+                },
+              ],
+              downloads: [
+                {
+                  id: "dl-1",
+                  url: "https://cdn.example/archive.zip",
+                  filename: "archive.zip",
+                  status: downloadStatus,
+                  downloaded_bytes: progressBytes,
+                  total_bytes: 100,
+                  speed_bps: 1024,
+                },
+              ],
+              authValid: true,
+            };
+          }
+          if (msg.kind === "download_media") {
+            return { ok: true, downloadId: "dl-media-1" };
+          }
+          if (msg.kind === "control_download") {
+            return { ok: false, error: "Temporary pause error" };
+          }
+          return { ok: false, error: "unexpected" };
+        },
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+
+      const dlList = doc.getElementById("downloads-list")!;
+      assert.equal(dlList.children.length, 1);
+      const firstRow = dlList.children[0]!;
+      const pauseBtn = firstRow.findAll((el) => el.tagName === "BUTTON")[0]!;
+      const track = firstRow.findAll((el) => el.className === "dl-progress-track")[0]!;
+
+      assert.equal(pauseBtn.getAttribute("aria-label"), "Pause archive.zip");
+      assert.equal(track.getAttribute("role"), "progressbar");
+      assert.equal(track.getAttribute("aria-valuemin"), "0");
+      assert.equal(track.getAttribute("aria-valuemax"), "100");
+      assert.equal(track.getAttribute("aria-valuenow"), "25");
+
+      // Click media download button -> "Sent to LinDM"
+      const mediaList = doc.getElementById("media-list")!;
+      const mediaBtn = mediaList.children[0]!.findAll((el) => el.tagName === "BUTTON")[0]!;
+      assert.equal(mediaBtn.getAttribute("aria-label"), "Download clip.mp4");
+      await mediaBtn.dispatch("click");
+      assert.equal(mediaBtn.textContent, "Sent to LinDM");
+
+      // Focus the pause button and trigger a transient control error
+      pauseBtn.focus();
+      await pauseBtn.dispatch("click");
+      const errorBanner = doc.getElementById("error-banner")!;
+      assert.equal(errorBanner.textContent, "Temporary pause error");
+      assert.equal(errorBanner.classList.contains("hidden"), false);
+
+      // Simulate a background refresh tick (after 1s) by updating progress and waiting for chained setTimeout
+      progressBytes = 60;
+      downloadStatus = "paused";
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+
+      // Verify in-place DOM update: SAME row and SAME pause/resume button node survived!
+      assert.equal(dlList.children[0], firstRow, "download row must be updated in place");
+      assert.equal(doc.activeElement, pauseBtn, "keyboard focus must survive background refresh");
+      assert.equal(pauseBtn.textContent, "Resume");
+      assert.equal(pauseBtn.getAttribute("aria-label"), "Resume archive.zip");
+      assert.equal(track.getAttribute("aria-valuenow"), "60");
+
+      // "Sent to LinDM" state and transient error banner must survive background refresh!
+      assert.equal(mediaBtn.textContent, "Sent to LinDM");
+      assert.equal(mediaBtn.disabled, true);
+      assert.equal(errorBanner.textContent, "Temporary pause error");
+      assert.equal(errorBanner.classList.contains("hidden"), false);
+
+      // Now trigger an error during refresh -> stale lists must be cleared
+      failState = true;
+      await doc.getElementById("refresh-btn")!.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(dlList.children.length, 0, "stale downloads list must be cleared on error");
+      assert.equal(mediaList.children.length, 0, "stale media list must be cleared on error");
+      assert.equal(doc.getElementById("downloads-panel")!.classList.contains("hidden"), true);
+    });
+  });
+});

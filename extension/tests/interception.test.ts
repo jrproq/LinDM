@@ -6,9 +6,11 @@ import {
   filterCookiesForRequest,
   handleBlockingHeadersReceived,
   handleDownloadCreated,
+  handleDownloadDeterminingFilename,
   isSameSite,
   markTabNavigated,
   shouldAttachBlockingHeaderListener,
+  shouldDeferCreatedToDeterminingFilename,
 } from "../src/background.js";
 import {
   cleanBrowserDuplicateFilename,
@@ -84,6 +86,56 @@ describe("Content-Disposition and header download detection", () => {
       DEFAULT_SETTINGS.extensions
     );
     assert.equal(htmlPage, null);
+  });
+
+  test("returns null when extensions whitelist is empty and enforces whitelist on extractable attachment extensions", () => {
+    const emptyWhitelist = detectDownloadFromHeaders(
+      "https://example.com/download?id=99",
+      [{ name: "Content-Disposition", value: 'attachment; filename="setup.exe"' }],
+      []
+    );
+    assert.equal(emptyWhitelist, null);
+
+    const excludedAttachment = detectDownloadFromHeaders(
+      "https://example.com/export?id=1",
+      [
+        { name: "Content-Disposition", value: 'attachment; filename="report.csv"' },
+        { name: "Content-Type", value: "text/csv" },
+      ],
+      ["zip", "exe"]
+    );
+    assert.equal(excludedAttachment, null);
+
+    const extensionlessAttachment = detectDownloadFromHeaders(
+      "https://example.com/download?id=42",
+      [
+        { name: "Content-Disposition", value: 'attachment; filename="README"' },
+        { name: "Content-Type", value: "application/octet-stream" },
+      ],
+      ["zip", "exe"]
+    );
+    assert.deepEqual(extensionlessAttachment, { filename: "README", sizeBytes: null });
+  });
+
+  test("ignores loopback URLs in handleDownloadCreated", async () => {
+    clearInterceptTracking();
+    const harness = await createTestContext({
+      settings: { authToken: "test-token", extensions: ["zip", "iso"], minSizeBytes: 0 },
+      routes: HEALTHY_DAEMON_ROUTES,
+    });
+
+    for (const url of [
+      "http://localhost:8080/archive.zip",
+      "http://127.0.0.1:9000/image.iso",
+    ]) {
+      const outcome = await handleDownloadCreated(harness.deps, {
+        id: 88,
+        url,
+        fileSize: 5 * 1024 * 1024,
+      });
+      assert.deepEqual(outcome, { intercepted: false, reason: "unsupported_url" });
+    }
+    assert.equal(harness.submittedPayloads.length, 0);
   });
 
   test("ignores non-GET requests, non-200 responses, and loopback URLs in blocking listener", async () => {
@@ -275,6 +327,54 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
     assert.deepEqual(harness.cancelledIds, [42]);
     assert.deepEqual(harness.removedFileIds, [42]);
     assert.deepEqual(harness.erasedIds, [42]);
+  });
+
+  test("defers Chrome onCreated when filename is empty and intercepts extensionless Content-Disposition downloads in onDeterminingFilename", async () => {
+    clearInterceptTracking();
+    assert.equal(shouldDeferCreatedToDeterminingFilename(true, ""), true);
+    assert.equal(shouldDeferCreatedToDeterminingFilename(true, undefined), true);
+    assert.equal(shouldDeferCreatedToDeterminingFilename(true, "setup.exe"), false);
+    assert.equal(shouldDeferCreatedToDeterminingFilename(false, ""), false);
+
+    const harness = await createTestContext({
+      settings: { authToken: "test-token", extensions: ["exe", "zip"], minSizeBytes: 0 },
+      routes: HEALTHY_DAEMON_ROUTES,
+    });
+
+    let suggestCalls = 0;
+    const outcome = await handleDownloadDeterminingFilename(
+      harness.deps,
+      {
+        id: 51,
+        url: "https://example.com/download?id=123",
+        filename: "installer.exe",
+        fileSize: 2 * 1024 * 1024,
+      },
+      () => {
+        suggestCalls += 1;
+      }
+    );
+    assert.equal(outcome.intercepted, true);
+    assert.equal(suggestCalls, 1);
+    assert.equal(harness.submittedPayloads.length, 1);
+    assert.equal(harness.submittedPayloads[0]?.["filename"], "installer.exe");
+    assert.deepEqual(harness.cancelledIds, [51]);
+
+    // Non-matching extension still calls suggest() so Chrome never hangs.
+    const skipped = await handleDownloadDeterminingFilename(
+      harness.deps,
+      {
+        id: 52,
+        url: "https://example.com/download?id=124",
+        filename: "notes.txt",
+        fileSize: 2 * 1024 * 1024,
+      },
+      () => {
+        suggestCalls += 1;
+      }
+    );
+    assert.deepEqual(skipped, { intercepted: false, reason: "extension_filtered" });
+    assert.equal(suggestCalls, 2);
   });
 
   test("attaches Firefox MV2 blocking listener only when target is firefox and <all_urls> is present", () => {

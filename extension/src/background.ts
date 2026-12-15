@@ -243,7 +243,7 @@ async function persistAuthToken(
   session: SessionState,
   token: string
 ): Promise<void> {
-  await saveSettings(deps.storage, { ...settings, authToken: token });
+  await saveSettings(deps.storage, { ...settings, authToken: token }, true);
   if (session.lastError !== null || session.pendingPairing !== null) {
     await saveSessionState(deps.storage, {
       ...session,
@@ -745,7 +745,7 @@ export async function handleDownloadCreated(
   }
 
   const targetUrl = item.finalUrl && isSupportedDownloadUrl(item.finalUrl) ? item.finalUrl : item.url;
-  if (!isEligibleDownloadUrl(targetUrl)) {
+  if (!isEligibleDownloadUrl(targetUrl) || isLoopbackUrl(targetUrl)) {
     return { intercepted: false, reason: "unsupported_url" };
   }
 
@@ -799,6 +799,27 @@ export async function handleDownloadCreated(
   }
 
   return { intercepted: true, result: outcome.result };
+}
+
+export function shouldDeferCreatedToDeterminingFilename(
+  hasDeterminingFilename: boolean,
+  filename: string | undefined
+): boolean {
+  return hasDeterminingFilename && !(typeof filename === "string" && filename.trim().length > 0);
+}
+
+export async function handleDownloadDeterminingFilename(
+  deps: BackgroundDependencies,
+  item: DownloadCreatedItem,
+  suggest: () => void
+): Promise<InterceptionResult> {
+  try {
+    return await handleDownloadCreated(deps, item);
+  } finally {
+    try {
+      suggest();
+    } catch {}
+  }
 }
 
 export async function handleBlockingHeadersReceived(
@@ -961,7 +982,20 @@ export async function handleExtensionMessage(
       return loadSettings(deps.storage);
     }
     case "save_settings": {
-      return saveSettings(deps.storage, message.settings, true);
+      const current = await loadSettings(deps.storage);
+      const saved = await saveSettings(deps.storage, { ...current, ...message.settings }, true);
+      if (typeof message.settings.authToken === "string" && saved.authToken.length > 0) {
+        const session = await loadSessionState(deps.storage);
+        if (session.lastError !== null || session.pendingPairing !== null) {
+          await saveSessionState(deps.storage, {
+            ...session,
+            lastError: null,
+            pendingPairing: null,
+          });
+          await deps.alarms?.clear(PAIRING_POLL_ALARM);
+        }
+      }
+      return saved;
     }
   }
 }
@@ -1250,19 +1284,44 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     void handleContextMenuClick(getRuntimeDependencies(), clickInfo).catch(() => {});
   });
 
+  const hasDeterminingFilename = Boolean(runtimeApi.downloads?.onDeterminingFilename);
+  const createdHandledIds = new Set<number>();
+
+  const toDownloadCreatedItem = (downloadItem: chrome.downloads.DownloadItem): DownloadCreatedItem => ({
+    id: downloadItem.id,
+    url: downloadItem.url,
+    finalUrl: downloadItem.finalUrl,
+    filename: downloadItem.filename,
+    referrer: downloadItem.referrer,
+    fileSize: downloadItem.fileSize,
+    totalBytes: downloadItem.totalBytes,
+    incognito: typeof downloadItem.incognito === "boolean" ? downloadItem.incognito : undefined,
+    cookieStoreId: readCookieStoreId(downloadItem),
+  });
+
   runtimeApi.downloads?.onCreated.addListener((downloadItem) => {
-    const item: DownloadCreatedItem = {
-      id: downloadItem.id,
-      url: downloadItem.url,
-      finalUrl: downloadItem.finalUrl,
-      filename: downloadItem.filename,
-      referrer: downloadItem.referrer,
-      fileSize: downloadItem.fileSize,
-      totalBytes: downloadItem.totalBytes,
-      incognito: typeof downloadItem.incognito === "boolean" ? downloadItem.incognito : undefined,
-      cookieStoreId: readCookieStoreId(downloadItem),
-    };
-    void handleDownloadCreated(getRuntimeDependencies(), item).catch(() => {});
+    if (shouldDeferCreatedToDeterminingFilename(hasDeterminingFilename, downloadItem.filename)) {
+      return;
+    }
+    if (hasDeterminingFilename) {
+      createdHandledIds.add(downloadItem.id);
+    }
+    void handleDownloadCreated(getRuntimeDependencies(), toDownloadCreatedItem(downloadItem)).catch(() => {});
+  });
+
+  runtimeApi.downloads?.onDeterminingFilename?.addListener((downloadItem, suggest) => {
+    if (createdHandledIds.delete(downloadItem.id)) {
+      try {
+        suggest();
+      } catch {}
+      return;
+    }
+    void handleDownloadDeterminingFilename(
+      getRuntimeDependencies(),
+      toDownloadCreatedItem(downloadItem),
+      () => suggest()
+    ).catch(() => {});
+    return true;
   });
 
   runtimeApi.webRequest?.onHeadersReceived.addListener(

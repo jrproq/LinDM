@@ -57,9 +57,17 @@ procedure StopLinDMProcesses;
 var
   ResultCode: Integer;
 begin
+  // Request graceful shutdown first so active downloads can pause and flush state cleanly.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-ui-win.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-native-host.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(1000);
+  // Fallback force-kill for any process that did not exit within the grace period.
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-ui-win.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-tray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-daemon.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-native-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -68,12 +76,30 @@ begin
   Result := '';
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and (not WizardIsTaskSelected('autostart')) then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LinDM');
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  NativeDir: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
     StopLinDMProcesses;
     // Also clean up autostart if the daemon enabled it after an install with the task unchecked.
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LinDM');
+    // Clean up any native-messaging manifests/keys created by register-native-host.ps1 or legacy installs.
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Google\Chrome\NativeMessagingHosts\com.lindm.host');
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Microsoft\Edge\NativeMessagingHosts\com.lindm.host');
+    NativeDir := ExpandConstant('{localappdata}\lindm\native-messaging');
+    DeleteFile(NativeDir + '\com.lindm.host.firefox.json');
+    DeleteFile(NativeDir + '\com.lindm.host.chrome.json');
+    DeleteFile(NativeDir + '\com.lindm.host.edge.json');
+    RemoveDir(NativeDir);
   end;
 end;

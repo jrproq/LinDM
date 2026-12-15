@@ -76,7 +76,7 @@ export type ExtensionMessage =
   | { kind: "poll_pairing" }
   | { kind: "control_download"; id: string; action: "pause" | "resume" }
   | { kind: "get_settings" }
-  | { kind: "save_settings"; settings: PersistedSettings };
+  | { kind: "save_settings"; settings: Partial<PersistedSettings> };
 
 export async function sendExtensionMessage<T>(message: ExtensionMessage): Promise<T> {
   const api = getExtensionApi();
@@ -374,16 +374,21 @@ export function detectDownloadFromHeaders(
   responseHeaders: readonly HttpHeader[] | undefined,
   extensions: readonly string[]
 ): DetectedHeaderDownload | null {
+  if (extensions.length === 0) {
+    return null;
+  }
+
   const disposition = getHeaderValue(responseHeaders, "content-disposition");
   const dispositionFilename = filenameFromContentDisposition(disposition);
   const mimeType = parseMimeType(responseHeaders);
+  const ext = extractExtension(dispositionFilename, rawUrl);
 
   const isAttachment = isAttachmentDisposition(disposition);
-  const matchesFilteredFile =
-    !NON_DOWNLOAD_CONTENT_TYPES.has(mimeType) &&
-    matchesExtensionWhitelist(extensions, dispositionFilename, rawUrl);
-
-  if (!isAttachment && !matchesFilteredFile) {
+  if (isAttachment) {
+    if (ext !== null && !extensions.includes(ext)) {
+      return null;
+    }
+  } else if (NON_DOWNLOAD_CONTENT_TYPES.has(mimeType) || ext === null || !extensions.includes(ext)) {
     return null;
   }
 

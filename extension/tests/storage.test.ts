@@ -520,6 +520,47 @@ describe("Pairing, context menu, and active downloads", () => {
     assert.equal(saved.authToken, "paired-token-xyz");
   });
 
+  test("handlePollPairing rejects instead of reporting approved when storage.local.set fails", async () => {
+    const localArea = new InMemoryStorageArea();
+    let failWrites = false;
+    const storage: ExtensionStorageBackend = {
+      local: {
+        get: (keys) => localArea.get(keys),
+        remove: (keys) => localArea.remove(keys),
+        async set(items) {
+          if (failWrites) {
+            throw new Error("QuotaExceededError");
+          }
+          return localArea.set(items);
+        },
+      },
+      session: new InMemoryStorageArea(),
+    };
+    const rt = await createTestContext({
+      storage,
+      install: true,
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.4.6" }),
+        "POST /api/v1/pair/request": jsonResponse({ request_id: "req-fail", code: "111222" }),
+        "GET /api/v1/pair/status/req-fail": jsonResponse({
+          status: "approved",
+          token: "should-not-report-approved",
+        }),
+      },
+    });
+
+    await handleStartPairing(rt.deps);
+    failWrites = true;
+
+    let rejected = false;
+    try {
+      await handlePollPairing(rt.deps);
+    } catch (err) {
+      rejected = err instanceof Error && /QuotaExceededError/.test(err.message);
+    }
+    assert.equal(rejected, true);
+  });
+
   test("zero-click native bootstrap persists extension token without HTTP pairing", async () => {
     const sent: Array<{ app: string; message: object }> = [];
     const rt = await createTestContext({

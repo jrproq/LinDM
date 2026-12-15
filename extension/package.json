@@ -12,7 +12,7 @@
     "build": "npm run build:all",
     "validate:manifests": "node scripts/validate-manifests.mjs",
     "lint": "npm run typecheck && npm run validate:manifests",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js"
+    "test": "npm run build:all && npm run validate:manifests && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.287",

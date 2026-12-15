@@ -6,7 +6,6 @@ import {
 } from "./messaging.js";
 import {
   DEFAULT_EXTENSIONS,
-  DEFAULT_SETTINGS,
   isValidPort,
   normalizeExtensions,
   PersistedSettings,
@@ -89,7 +88,7 @@ export async function initOptions(): Promise<void> {
     saveStatus,
   } = dom;
 
-  let currentEnabled = DEFAULT_SETTINGS.enabled;
+  let tokenDirty = false;
 
   const updatePreviews = (): void => {
     const portNum = Number(portInput.value);
@@ -105,9 +104,9 @@ export async function initOptions(): Promise<void> {
       await sendExtensionMessage({ kind: "get_settings" }),
       "Extension did not respond."
     );
-    currentEnabled = loaded.enabled;
     portInput.value = String(loaded.daemonPort);
     tokenInput.value = loaded.authToken;
+    tokenDirty = false;
     extensionsInput.value = loaded.extensions.join(", ");
     minSizeInput.value = String(Math.floor(loaded.minSizeBytes / 1024));
     updatePreviews();
@@ -123,20 +122,25 @@ export async function initOptions(): Promise<void> {
   }
 
   portInput.addEventListener("input", () => {
+    portInput.removeAttribute("aria-invalid");
     portError.classList.add("hidden");
     updatePreviews();
   });
 
   minSizeInput.addEventListener("input", () => {
+    minSizeInput.removeAttribute("aria-invalid");
     minSizeError.classList.add("hidden");
     updatePreviews();
+  });
+
+  tokenInput.addEventListener("input", () => {
+    tokenDirty = true;
   });
 
   toggleTokenBtn.addEventListener("click", () => {
     const showing = tokenInput.type === "text";
     tokenInput.type = showing ? "password" : "text";
     toggleTokenBtn.textContent = showing ? "Show" : "Hide";
-    toggleTokenBtn.setAttribute("aria-pressed", String(!showing));
   });
 
   resetExtBtn.addEventListener("click", () => {
@@ -148,10 +152,12 @@ export async function initOptions(): Promise<void> {
   testBtn.addEventListener("click", async () => {
     const portNum = Number(portInput.value);
     if (!isValidPort(portNum)) {
+      portInput.setAttribute("aria-invalid", "true");
       portError.textContent = "Enter a valid port number between 1 and 65535.";
       portError.classList.remove("hidden");
       return;
     }
+    portInput.removeAttribute("aria-invalid");
 
     testBtn.disabled = true;
     testStatus.classList.remove("hidden");
@@ -171,6 +177,8 @@ export async function initOptions(): Promise<void> {
 
   formEl.addEventListener("submit", async (event) => {
     event.preventDefault();
+    portInput.removeAttribute("aria-invalid");
+    minSizeInput.removeAttribute("aria-invalid");
     portError.classList.add("hidden");
     minSizeError.classList.add("hidden");
     saveStatus.textContent = "";
@@ -180,12 +188,14 @@ export async function initOptions(): Promise<void> {
     let valid = true;
 
     if (!isValidPort(portNum)) {
+      portInput.setAttribute("aria-invalid", "true");
       portError.textContent = "Enter a whole port number between 1 and 65535.";
       portError.classList.remove("hidden");
       valid = false;
     }
 
     if (!Number.isFinite(kbNum) || kbNum < 0) {
+      minSizeInput.setAttribute("aria-invalid", "true");
       minSizeError.textContent = "Enter 0 or a positive size in KB.";
       minSizeError.classList.remove("hidden");
       valid = false;
@@ -197,12 +207,11 @@ export async function initOptions(): Promise<void> {
       return;
     }
 
-    const next: PersistedSettings = {
-      enabled: currentEnabled,
+    const next: Partial<PersistedSettings> = {
       daemonPort: portNum,
-      authToken: tokenInput.value.trim(),
       extensions: normalizeExtensions(extensionsInput.value),
       minSizeBytes: Math.floor(kbNum) * 1024,
+      ...(tokenDirty ? { authToken: tokenInput.value.trim() } : {}),
     };
 
     saveBtn.disabled = true;
@@ -214,6 +223,8 @@ export async function initOptions(): Promise<void> {
         await sendExtensionMessage({ kind: "save_settings", settings: next }),
         "Extension did not respond."
       );
+      tokenInput.value = saved.authToken;
+      tokenDirty = false;
       extensionsInput.value = saved.extensions.join(", ");
       minSizeInput.value = String(Math.floor(saved.minSizeBytes / 1024));
       updatePreviews();

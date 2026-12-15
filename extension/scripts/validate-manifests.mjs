@@ -72,6 +72,11 @@ async function loadAndValidateManifest(target, actionKey) {
 async function validateChrome() {
   const { distDir, manifest } = await loadAndValidateManifest("chrome", "action");
   assert.equal(manifest.manifest_version, 3, "[chrome] manifest_version must be 3");
+  assert.equal(
+    manifest.minimum_chrome_version,
+    "123",
+    '[chrome] minimum_chrome_version must be "123"'
+  );
   assert.equal(manifest.browser_action, undefined, "[chrome] MV3 manifest must not declare browser_action");
   assert.ok(Array.isArray(manifest.host_permissions), "[chrome] host_permissions must be an array");
   for (const host of REQUIRED_HOST_PERMISSIONS) {
@@ -141,6 +146,11 @@ async function validateFirefox() {
     manifest.browser_specific_settings?.gecko?.data_collection_permissions?.required,
     ["none"],
     '[firefox] browser_specific_settings.gecko.data_collection_permissions.required must be ["none"]'
+  );
+  assert.equal(
+    manifest.browser_specific_settings?.gecko_android,
+    undefined,
+    "[firefox] desktop extension manifest must not declare browser_specific_settings.gecko_android"
   );
   console.log("PASS dist/firefox/manifest.json schema & assets valid");
 }
