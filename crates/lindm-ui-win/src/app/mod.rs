@@ -1,0 +1,885 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use eframe::egui;
+use lindm_client::{
+    apply_never_show_completion_dialog, clipboard_download_url, completion_dialog_subtitle,
+    count_label, detect_newly_started_ids, filter_view_ids, format_batch_status, format_bytes,
+    format_conns, format_eta, format_eta_verbose, format_pairing_banner_label,
+    format_progress_downloaded, format_progress_file_size, format_progress_status,
+    format_progress_window_title, format_properties_file_size, format_properties_status,
+    format_speed, format_speed_precise, format_status_label, format_timestamp_utc,
+    is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed,
+    persist_disable_completion_dialog, redownload_request, segment_bar_slices,
+    should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
+    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
+    RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse, ABOUT_LINKS,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+};
+use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
+use lindm_core::{
+    validate_download_url, PersistedStatus, ProxyMode, Settings, SpawnMode, MAX_CONNECTIONS,
+    MIN_CONNECTIONS,
+};
+use tokio::sync::mpsc;
+
+use crate::cli::{StartupAction, UiCliOptions};
+use crate::icon::{generate_rgba_icon, ICON_SIZE};
+use crate::instance::{
+    bind_instance_with_commands, send_ui_command, InstanceCommand, InstanceGuard, UI_INSTANCE_FILE,
+};
+use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
+use crate::state::{
+    decide_close_action, AtomicFlagGuard, CloseAction, ColumnSpan, FilterTab, PropertiesDraft,
+    RaiseAction, RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TABLE_PAD_X,
+};
+use crate::theme::egui_theme::{
+    apply_theme, banner_frame, chrome_frame, primary_button, resolve_system_dark, secondary_button,
+    status_bar_frame, tab_button,
+};
+use crate::theme::{ResolvedTheme, ThemePalette, ThemePreference};
+
+const RAISE_PULSE_INTERVAL: Duration = Duration::from_millis(16);
+
+fn build_runtime(worker_threads: usize) -> anyhow::Result<Arc<tokio::runtime::Runtime>> {
+    Ok(Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .enable_all()
+            .build()
+            .context("failed to initialize async runtime")?,
+    ))
+}
+
+fn app_icon() -> Arc<egui::IconData> {
+    Arc::new(egui::IconData {
+        rgba: generate_rgba_icon(),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+    })
+}
+
+fn spawn_daemon_event_bridge<M, F>(
+    rt: &Arc<tokio::runtime::Runtime>,
+    endpoint: DaemonEndpoint,
+    initial_client: Option<DaemonClient>,
+    tx: mpsc::UnboundedSender<M>,
+    ctx: egui::Context,
+    map: F,
+) where
+    M: Send + 'static,
+    F: Fn(DaemonEvent) -> M + Send + 'static,
+{
+    let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
+    rt.spawn(async move {
+        DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, daemon_tx).await;
+    });
+    rt.spawn(async move {
+        while let Some(ev) = daemon_rx.recv().await {
+            if tx.send(map(ev)).is_err() {
+                break;
+            }
+            while let Ok(next_ev) = daemon_rx.try_recv() {
+                if tx.send(map(next_ev)).is_err() {
+                    return;
+                }
+            }
+            ctx.request_repaint();
+        }
+    });
+}
+
+pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
+    if let Some(completed_id) = opts.completed_id {
+        return run_completed_dialog(opts.endpoint, completed_id);
+    }
+    if let Some(progress_id) = opts.progress_id {
+        return run_progress_dialog(opts.endpoint, progress_id);
+    }
+
+    let instance_cmd = match opts.startup_action {
+        Some(StartupAction::AddUrl) => InstanceCommand::OpenAddUrl,
+        Some(StartupAction::Settings) => InstanceCommand::OpenSettings,
+        None => InstanceCommand::Focus,
+    };
+    if send_ui_command(&opts.endpoint.config_dir, instance_cmd) {
+        return Ok(());
+    }
+
+    let rt = build_runtime(2)?;
+    let endpoint = opts.endpoint;
+    let startup_action = opts.startup_action;
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 600.0])
+            .with_min_inner_size([768.0, 440.0])
+            .with_icon(app_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "LinDM",
+        native_options,
+        Box::new(move |cc| {
+            Ok(Box::new(MainWindowApp::new(
+                cc.egui_ctx.clone(),
+                endpoint,
+                rt,
+                startup_action,
+            )))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("eframe error: {err}"))
+}
+
+mod actions;
+mod chrome;
+mod downloads_table;
+mod modals;
+mod settings_view;
+mod standalone;
+
+use standalone::{
+    apply_raise_action, render_completion_contents, run_completed_dialog, run_progress_dialog,
+    CompletionAction,
+};
+
+#[derive(Clone, Copy)]
+enum FolderPickTarget {
+    DownloadDir,
+    TempDir,
+}
+
+enum UiMessage {
+    Daemon(DaemonEvent),
+    Status(String),
+    AddDownloadResult(Result<DownloadItem, String>),
+    UrlUpdated(Result<DownloadItem, String>),
+    SettingsRefreshed(Result<Settings, String>),
+    SettingsSaved(Result<Settings, String>),
+    HealthLoaded(Result<String, String>),
+    UpdateChecked {
+        manual: bool,
+        result: Result<UpdateCheckResponse, String>,
+    },
+    DismissSaved(Result<Settings, String>),
+    FolderPicked(FolderPickTarget, Option<PathBuf>),
+    PairingResolved {
+        approve: bool,
+        result: Result<(), String>,
+    },
+    FocusWindow,
+    OpenAddUrl,
+    OpenSettings,
+    ShutdownComplete,
+}
+
+struct CompletionPopup {
+    item: DownloadItem,
+    never_show: bool,
+}
+
+#[derive(Default)]
+struct AddUrlModal {
+    open: bool,
+    focus_url: bool,
+    url: String,
+    filename: String,
+    referer: String,
+    checksum: String,
+    error: Option<String>,
+    submitting: bool,
+}
+
+struct RemoveModal {
+    ids: Vec<String>,
+    first_filename: String,
+    completed_snapshot: HashSet<String>,
+    mode: RemoveMode,
+}
+
+struct MainWindowApp {
+    endpoint: DaemonEndpoint,
+    rt: Arc<tokio::runtime::Runtime>,
+    _instance_guard: Option<InstanceGuard>,
+    client: Option<DaemonClient>,
+    tx: mpsc::UnboundedSender<UiMessage>,
+    rx: mpsc::UnboundedReceiver<UiMessage>,
+    model: DownloadTableModel,
+    selection: SelectionState,
+    settings: Settings,
+    settings_draft: SettingsDraft,
+    settings_tab: SettingsTab,
+    settings_error: Option<String>,
+    settings_loading: bool,
+    settings_saving: bool,
+    token_copy_feedback: Option<String>,
+    picking_folder: bool,
+    show_settings: bool,
+    daemon_version: Option<String>,
+    update_checking: bool,
+    update_status_text: Option<String>,
+    pending_update: Option<(String, String)>,
+    startup_update_checked: bool,
+    filter_tab: FilterTab,
+    search_open: bool,
+    focus_search: bool,
+    search_query: String,
+    add_modal: AddUrlModal,
+    remove_modal: Option<RemoveModal>,
+    properties_modal: Option<PropertiesDraft>,
+    progress_window_ids: Vec<String>,
+    progress_raise_pulses: HashMap<String, RaisePulse>,
+    main_raise_pulse: Option<RaisePulse>,
+    pairing_queue: PairingQueue,
+    pairing_in_flight: bool,
+    completion_popups: VecDeque<CompletionPopup>,
+    confirm_quit_active: bool,
+    shutting_down: bool,
+    allow_close: bool,
+    tray_bootstrapped: bool,
+    refresh_in_flight: Arc<AtomicBool>,
+    connected: bool,
+    status_text: String,
+    theme_pref: ThemePreference,
+    resolved_theme: ResolvedTheme,
+    palette: ThemePalette,
+    last_system_dark: bool,
+}
+
+impl MainWindowApp {
+    fn new(
+        ctx: egui::Context,
+        endpoint: DaemonEndpoint,
+        rt: Arc<tokio::runtime::Runtime>,
+        startup_action: Option<StartupAction>,
+    ) -> Self {
+        let last_system_dark = resolve_system_dark(&ctx);
+        let theme_pref = ThemePreference::System;
+        let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
+
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let focus_ctx = ctx.clone();
+        let ipc_tx = tx.clone();
+        let instance_guard =
+            bind_instance_with_commands(&endpoint.config_dir, UI_INSTANCE_FILE, move |cmd| {
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match cmd {
+                    InstanceCommand::Focus => {
+                        let _ = ipc_tx.send(UiMessage::FocusWindow);
+                    }
+                    InstanceCommand::OpenAddUrl => {
+                        let _ = ipc_tx.send(UiMessage::OpenAddUrl);
+                    }
+                    InstanceCommand::OpenSettings => {
+                        let _ = ipc_tx.send(UiMessage::OpenSettings);
+                    }
+                    InstanceCommand::Ping => {}
+                }
+                focus_ctx.request_repaint();
+            })
+            .ok();
+
+        spawn_daemon_event_bridge(
+            &rt,
+            endpoint.clone(),
+            None,
+            tx.clone(),
+            ctx,
+            UiMessage::Daemon,
+        );
+
+        let settings = Settings::default();
+        let settings_draft = SettingsDraft::from_settings(&settings);
+        let mut add_modal = AddUrlModal::default();
+        let mut show_settings = false;
+        match startup_action {
+            Some(StartupAction::AddUrl) => {
+                add_modal.open = true;
+                add_modal.focus_url = true;
+            }
+            Some(StartupAction::Settings) => {
+                show_settings = true;
+            }
+            None => {}
+        }
+
+        Self {
+            endpoint,
+            rt,
+            _instance_guard: instance_guard,
+            client: None,
+            tx,
+            rx,
+            model: DownloadTableModel::default(),
+            selection: SelectionState::default(),
+            settings,
+            settings_draft,
+            settings_tab: SettingsTab::General,
+            settings_error: None,
+            settings_loading: show_settings,
+            settings_saving: false,
+            token_copy_feedback: None,
+            picking_folder: false,
+            show_settings,
+            daemon_version: None,
+            update_checking: false,
+            update_status_text: None,
+            pending_update: None,
+            startup_update_checked: false,
+            filter_tab: FilterTab::All,
+            search_open: false,
+            focus_search: false,
+            search_query: String::new(),
+            add_modal,
+            remove_modal: None,
+            properties_modal: None,
+            progress_window_ids: Vec::new(),
+            progress_raise_pulses: HashMap::new(),
+            main_raise_pulse: None,
+            pairing_queue: PairingQueue::default(),
+            pairing_in_flight: false,
+            completion_popups: VecDeque::new(),
+            confirm_quit_active: false,
+            shutting_down: false,
+            allow_close: false,
+            tray_bootstrapped: false,
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            connected: false,
+            status_text: "Connecting to LinDM...".to_string(),
+            theme_pref,
+            resolved_theme,
+            palette,
+            last_system_dark,
+        }
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let system_dark = resolve_system_dark(ctx);
+        if self.theme_pref == ThemePreference::System && system_dark != self.last_system_dark {
+            self.last_system_dark = system_dark;
+            let (resolved, palette) = apply_theme(ctx, self.theme_pref);
+            self.resolved_theme = resolved;
+            self.palette = palette;
+        }
+    }
+
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.theme_pref = self.theme_pref.toggle(self.resolved_theme);
+        let (resolved, palette) = apply_theme(ctx, self.theme_pref);
+        self.resolved_theme = resolved;
+        self.palette = palette;
+    }
+
+    fn open_add_url_modal(&mut self, prefill_url: Option<String>) {
+        self.add_modal.open = true;
+        self.add_modal.focus_url = true;
+        self.add_modal.error = None;
+        if let Some(url) = prefill_url {
+            self.add_modal.url = url;
+        }
+    }
+
+    fn open_settings_view(&mut self, ctx: &egui::Context) {
+        self.open_settings_tab(ctx, SettingsTab::General);
+    }
+
+    fn open_settings_tab(&mut self, ctx: &egui::Context, tab: SettingsTab) {
+        self.show_settings = true;
+        self.settings_tab = tab;
+        self.settings_draft = SettingsDraft::from_settings(&self.settings);
+        self.settings_error = None;
+        self.token_copy_feedback = None;
+        self.refresh_settings(ctx);
+        self.refresh_daemon_health(ctx);
+    }
+
+    fn drain_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                UiMessage::Daemon(ev) => self.handle_daemon_event(ctx, ev),
+                UiMessage::Status(text) => self.status_text = text,
+                UiMessage::AddDownloadResult(res) => {
+                    self.add_modal.submitting = false;
+                    match res {
+                        Ok(item) => {
+                            let id = item.id.clone();
+                            let started_active = item.status != PersistedStatus::Completed;
+                            let done = self.model.upsert_item(item);
+                            if let Some(completed) = done {
+                                self.enqueue_completion_popup(completed);
+                            } else if started_active && self.settings.general.show_progress_window {
+                                self.open_progress_window(&id);
+                            }
+                            self.add_modal = AddUrlModal::default();
+                            self.status_text = "Download started".to_string();
+                        }
+                        Err(err) => {
+                            self.add_modal.error = Some(err);
+                        }
+                    }
+                }
+                UiMessage::UrlUpdated(res) => match res {
+                    Ok(item) => {
+                        self.model.upsert_item(item);
+                        self.properties_modal = None;
+                        self.status_text = "Download URL updated".to_string();
+                    }
+                    Err(err) => {
+                        if let Some(modal) = &mut self.properties_modal {
+                            modal.saving = false;
+                            modal.error = Some(err);
+                        }
+                    }
+                },
+                UiMessage::SettingsRefreshed(res) => {
+                    self.settings_loading = false;
+                    match res {
+                        Ok(fresh) => {
+                            self.settings_draft = SettingsDraft::from_settings(&fresh);
+                            self.settings = fresh;
+                            self.settings_error = None;
+                        }
+                        Err(err) => {
+                            self.settings_error =
+                                Some(format!("Could not refresh settings: {err}"));
+                        }
+                    }
+                }
+                UiMessage::SettingsSaved(res) => {
+                    self.settings_saving = false;
+                    match res {
+                        Ok(saved) => {
+                            if saved.general.close_to_tray {
+                                self.spawn_tray_async();
+                            }
+                            self.settings_draft = SettingsDraft::from_settings(&saved);
+                            self.settings = saved;
+                            self.settings_error = None;
+                            self.show_settings = false;
+                            self.status_text = "Settings saved".to_string();
+                        }
+                        Err(err) => {
+                            self.settings_error = Some(err);
+                        }
+                    }
+                }
+                UiMessage::HealthLoaded(res) => {
+                    self.daemon_version = res.ok();
+                }
+                UiMessage::UpdateChecked { manual, result } => {
+                    if manual {
+                        self.update_checking = false;
+                    }
+                    match result {
+                        Ok(info) => {
+                            if info.update_available {
+                                if let Some(latest) = info.latest_version {
+                                    if manual {
+                                        self.update_status_text =
+                                            Some(format!("LinDM v{latest} is available"));
+                                    }
+                                    if self.settings.general.dismissed_update_version.as_deref()
+                                        != Some(latest.as_str())
+                                    {
+                                        self.pending_update = Some((latest, info.release_url));
+                                    }
+                                } else if manual {
+                                    self.update_status_text = Some("Update available".to_string());
+                                }
+                            } else if manual {
+                                self.update_status_text = Some("Up to date".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_status_text =
+                                    Some(format!("Update check failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                UiMessage::DismissSaved(res) => {
+                    if let Ok(saved) = res {
+                        self.settings = saved;
+                    }
+                }
+                UiMessage::FolderPicked(target, picked) => {
+                    self.picking_folder = false;
+                    if let Some(dir) = picked {
+                        let text = dir.to_string_lossy().into_owned();
+                        match target {
+                            FolderPickTarget::DownloadDir => {
+                                self.settings_draft.download_dir = text;
+                            }
+                            FolderPickTarget::TempDir => {
+                                self.settings_draft.temp_dir = text;
+                            }
+                        }
+                    }
+                }
+                UiMessage::PairingResolved { approve, result } => {
+                    self.pairing_in_flight = false;
+                    let _ = self
+                        .pairing_queue
+                        .finish_active_and_next(Instant::now(), PAIRING_BANNER_TTL);
+                    match result {
+                        Ok(()) => {
+                            self.status_text = if approve {
+                                "Browser extension connected".to_string()
+                            } else {
+                                "Connection request denied".to_string()
+                            };
+                        }
+                        Err(err) => {
+                            self.status_text = format!("Connection update failed: {err}");
+                        }
+                    }
+                }
+                UiMessage::FocusWindow => {
+                    self.main_raise_pulse = Some(RaisePulse::start());
+                }
+                UiMessage::OpenAddUrl => {
+                    self.main_raise_pulse = Some(RaisePulse::start());
+                    self.show_settings = false;
+                    self.open_add_url_modal(None);
+                }
+                UiMessage::OpenSettings => {
+                    self.main_raise_pulse = Some(RaisePulse::start());
+                    self.open_settings_view(ctx);
+                }
+                UiMessage::ShutdownComplete => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn handle_daemon_event(&mut self, ctx: &egui::Context, ev: DaemonEvent) {
+        match ev {
+            DaemonEvent::Connected => {
+                self.connected = true;
+                self.status_text = "Connected".to_string();
+            }
+            DaemonEvent::ClientUpdated(client) => {
+                self.client = Some(client);
+                self.refresh_daemon_health(ctx);
+                if self.show_settings {
+                    self.refresh_settings(ctx);
+                }
+            }
+            DaemonEvent::Disconnected(reason) => {
+                self.connected = false;
+                self.status_text = format!("Disconnected from LinDM ({reason}); retrying...");
+            }
+            DaemonEvent::DownloadsLoaded(items) => {
+                let was_initialized = self.model.is_initialized();
+                let prev_ids: HashSet<String> =
+                    self.model.iter().map(|v| v.item.id.clone()).collect();
+                let newly_started = detect_newly_started_ids(was_initialized, &prev_ids, &items);
+                let completed = self.model.sync_downloads(items);
+                let existing: HashSet<String> =
+                    self.model.iter().map(|v| v.item.id.clone()).collect();
+                self.selection.retain_existing(&existing);
+                self.progress_window_ids.retain(|id| {
+                    self.model
+                        .get(id)
+                        .is_some_and(|v| v.item.status != PersistedStatus::Completed)
+                });
+                self.progress_raise_pulses
+                    .retain(|id, _| self.progress_window_ids.iter().any(|open| open == id));
+                if self.settings.general.show_progress_window {
+                    for id in newly_started {
+                        self.open_progress_window(&id);
+                    }
+                }
+                for item in completed {
+                    self.enqueue_completion_popup(item);
+                }
+            }
+            DaemonEvent::Progress(frame) => {
+                let (needs_refresh, completed) = self.model.apply_progress(&frame);
+                if frame.status == "cancelled" {
+                    self.progress_window_ids
+                        .retain(|id| id != &frame.download_id);
+                    self.progress_raise_pulses.remove(&frame.download_id);
+                    let existing: HashSet<String> =
+                        self.model.iter().map(|v| v.item.id.clone()).collect();
+                    self.selection.retain_existing(&existing);
+                }
+                if needs_refresh {
+                    self.refresh_downloads(ctx);
+                }
+                if let Some(item) = completed {
+                    self.enqueue_completion_popup(item);
+                }
+            }
+            DaemonEvent::SettingsLoaded(settings) => {
+                if !self.tray_bootstrapped && settings.general.close_to_tray {
+                    self.tray_bootstrapped = true;
+                    self.spawn_tray_async();
+                }
+                let should_check =
+                    !self.startup_update_checked && settings.general.check_updates_on_startup;
+                if !self.show_settings {
+                    self.settings_draft = SettingsDraft::from_settings(&settings);
+                }
+                self.settings = settings;
+                if should_check {
+                    self.startup_update_checked = true;
+                    self.check_updates_async(ctx, false);
+                }
+            }
+            DaemonEvent::PairingRequested(req) => {
+                if self.pairing_queue.enqueue(req, Instant::now()).is_some() {
+                    ctx.request_repaint_after(PAIRING_APPROVE_DELAY);
+                }
+                self.status_text = "Browser extension wants to connect".to_string();
+            }
+            DaemonEvent::Shutdown => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn visible_ids(&self) -> Vec<String> {
+        let query_lower = self.search_query.trim().to_lowercase();
+        self.model
+            .iter()
+            .filter(|v| self.filter_tab.matches(v.item.status) && matches_search(v, &query_lower))
+            .map(|v| v.item.id.clone())
+            .collect()
+    }
+
+    fn selected_views(&self) -> Vec<&DownloadView> {
+        self.model
+            .iter()
+            .filter(|v| self.selection.is_selected(&v.item.id))
+            .collect()
+    }
+
+    fn open_progress_window(&mut self, id: &str) {
+        if !self
+            .progress_window_ids
+            .iter()
+            .any(|existing| existing == id)
+        {
+            self.progress_window_ids.push(id.to_string());
+        }
+        self.progress_raise_pulses
+            .insert(id.to_string(), RaisePulse::start());
+    }
+
+    fn step_main_raise_pulse(&mut self, ctx: &egui::Context) {
+        let Some(pulse) = &mut self.main_raise_pulse else {
+            return;
+        };
+        let action = pulse.step();
+        apply_raise_action(ctx, action);
+        if matches!(action, RaiseAction::RestoreNormal | RaiseAction::Done) {
+            self.main_raise_pulse = None;
+        }
+    }
+
+    fn open_properties_modal(&mut self, id: &str) {
+        if let Some(view) = self.model.get(id) {
+            self.properties_modal = Some(PropertiesDraft::from_item(&view.item));
+        }
+    }
+
+    fn enqueue_completion_popup(&mut self, item: DownloadItem) {
+        self.progress_window_ids.retain(|id| id != &item.id);
+        self.progress_raise_pulses.remove(&item.id);
+        self.status_text = format!("Completed: {}", item.filename);
+        if self.settings.general.show_completion_dialog {
+            self.completion_popups.push_back(CompletionPopup {
+                item,
+                never_show: false,
+            });
+        }
+    }
+
+    fn has_active_modal(&self) -> bool {
+        self.add_modal.open
+            || self.remove_modal.is_some()
+            || self.properties_modal.is_some()
+            || self.confirm_quit_active
+            || !self.completion_popups.is_empty()
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.properties_modal.is_some() {
+                self.properties_modal = None;
+                return;
+            }
+            if self.remove_modal.is_some() {
+                self.remove_modal = None;
+                return;
+            }
+            if self.confirm_quit_active {
+                self.confirm_quit_active = false;
+                return;
+            }
+            if self.add_modal.open {
+                self.add_modal.open = false;
+                return;
+            }
+            if let Some(popped) = self.completion_popups.pop_front() {
+                if popped.never_show {
+                    self.disable_completion_dialog(ctx);
+                }
+                return;
+            }
+            if self.search_open {
+                self.search_query.clear();
+                self.search_open = false;
+                return;
+            }
+            if self.show_settings {
+                self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_error = None;
+                self.show_settings = false;
+                return;
+            }
+        }
+
+        if self.has_active_modal() {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            if self.show_settings {
+                self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_error = None;
+                self.show_settings = false;
+            } else {
+                self.open_settings_view(ctx);
+            }
+            return;
+        }
+
+        if self.show_settings || wants_kb {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.open_add_url_modal(None);
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.search_open = true;
+            self.focus_search = true;
+            return;
+        }
+
+        let pasted_url = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Paste(text) => clipboard_download_url(text),
+                _ => None,
+            })
+        });
+        if let Some(url) = pasted_url {
+            self.open_add_url_modal(Some(url));
+            return;
+        }
+
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::A,
+            )
+        }) {
+            self.selection.clear();
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            let visible = self.visible_ids();
+            self.selection.select_all(&visible);
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            let views = self.selected_views();
+            let summary = SelectionSummary::from_views(&views);
+            if summary.pausable > 0 {
+                let ids = filter_view_ids(views, is_pausable_status);
+                self.run_batch_pause(ctx, ids);
+            } else if summary.resumable > 0 {
+                let ids = filter_view_ids(views, is_resumable_status);
+                self.run_batch_resume(ctx, ids);
+            }
+            return;
+        }
+
+        let shift_delete =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete));
+        let plain_delete = !shift_delete
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+        if shift_delete || plain_delete {
+            let visible = self.visible_ids();
+            let ids = self.selection.ids_in_order(&visible);
+            if !ids.is_empty() {
+                let mode = if shift_delete {
+                    RemoveMode::RemoveAndDeleteFile
+                } else {
+                    RemoveMode::RemoveFromList
+                };
+                self.open_remove_modal_for_ids(ids, mode);
+            }
+        }
+    }
+}
+
+impl eframe::App for MainWindowApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
+        self.drain_messages(ctx);
+        self.step_main_raise_pulse(ctx);
+        self.prune_expired_pairing(ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            match decide_close_action(
+                self.settings.general.close_to_tray,
+                self.model.active_count(),
+            ) {
+                CloseAction::ExitUiOnly => {}
+                CloseAction::ConfirmActiveDownloads => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.confirm_quit_active = true;
+                }
+                CloseAction::ShutdownAll => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.begin_shutdown_all(ctx);
+                }
+            }
+        }
+
+        self.handle_shortcuts(ctx);
+        self.render_top_bar(ctx);
+        self.render_search_bar(ctx);
+        self.render_pairing_banner(ctx);
+        self.render_update_banner(ctx);
+        self.render_status_bar(ctx);
+        if self.show_settings {
+            self.render_settings_view(ctx);
+        } else {
+            self.render_downloads_view(ctx);
+        }
+        self.render_modals(ctx);
+        self.render_progress_viewports(ctx);
+    }
+}
