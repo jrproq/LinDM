@@ -274,27 +274,26 @@ impl MainWindowApp {
             .frame(status_bar_frame(&palette))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(&self.status_text);
+                    if !self.status_text.is_empty() {
+                        ui.label(&self.status_text);
+                    }
                     if selected > 0 && !self.show_settings {
-                        ui.separator();
+                        if !self.status_text.is_empty() {
+                            ui.separator();
+                        }
                         ui.label(
                             egui::RichText::new(format!("{selected} selected"))
                                 .color(palette.text_muted.to_color32()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let conn_color = if self.connected {
-                            palette.success.to_color32()
-                        } else {
-                            palette.text_muted.to_color32()
-                        };
-                        let conn_text = if self.connected {
-                            format!("Connected | 127.0.0.1:{}", self.endpoint.port)
-                        } else {
-                            format!("Disconnected | 127.0.0.1:{}", self.endpoint.port)
-                        };
-                        ui.label(egui::RichText::new(conn_text).monospace().color(conn_color));
-                        ui.separator();
+                        if !self.connected {
+                            ui.label(
+                                egui::RichText::new("Disconnected")
+                                    .color(palette.error.to_color32()),
+                            );
+                            ui.separator();
+                        }
                         let summary_text = format!("{active} active / {total} total");
                         ui.label(
                             egui::RichText::new(summary_text)

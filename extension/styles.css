@@ -187,12 +187,6 @@ textarea:disabled {
   color: var(--err-text);
 }
 
-.endpoint-text {
-  font-size: 0.8125rem;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-
 .alert-banner {
   padding: 10px 12px;
   border-radius: var(--radius-sm);

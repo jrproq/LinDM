@@ -1,5 +1,5 @@
 {
-  "manifest_version": 3,
+  "manifest_version": 2,
   "name": "LinDM Companion",
   "version": "0.4.6",
   "description": "Send browser downloads and page media to the LinDM download manager.",
@@ -11,12 +11,9 @@
     "webRequestBlocking",
     "contextMenus",
     "alarms",
-    "nativeMessaging"
-  ],
-  "host_permissions": [
-    "<all_urls>",
-    "http://*/*",
-    "https://*/*"
+    "tabs",
+    "nativeMessaging",
+    "<all_urls>"
   ],
   "icons": {
     "16": "icons/icon-16.png",
@@ -27,9 +24,10 @@
   "background": {
     "scripts": [
       "background.js"
-    ]
+    ],
+    "persistent": true
   },
-  "action": {
+  "browser_action": {
     "default_title": "LinDM Companion",
     "default_popup": "popup.html",
     "default_icon": {

@@ -13,7 +13,7 @@ pub const UI_INSTANCE_FILE: &str = "ui.instance";
 pub const TRAY_INSTANCE_FILE: &str = "tray.instance";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
-const IO_TIMEOUT: Duration = Duration::from_millis(300);
+const IO_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_REQUEST_LINE_BYTES: u64 = 256;
 const MAX_REPLY_LINE_BYTES: u64 = 64;
 
@@ -72,7 +72,7 @@ impl Drop for InstanceGuard {
 
 pub fn send_instance_command(config_dir: &Path, filename: &str, cmd: InstanceCommand) -> bool {
     let path = config_dir.join(filename);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = lindm_core::retry_transient_fs(|| fs::read_to_string(&path)) else {
         return false;
     };
     let mut parts = raw.split_whitespace();

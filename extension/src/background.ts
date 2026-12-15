@@ -1020,13 +1020,16 @@ function getRuntimeDependencies(): BackgroundDependencies {
     },
     action: {
       async setBadge(tabId: number, count: number): Promise<void> {
-        if (!api.action?.setBadgeText) {
+        const badgeApi =
+          api.action ??
+          (api as unknown as { browserAction?: typeof api.action }).browserAction;
+        if (!badgeApi?.setBadgeText) {
           return;
         }
         const text = count > 0 ? String(count) : "";
-        await api.action.setBadgeText({ tabId, text });
-        if (count > 0 && api.action.setBadgeBackgroundColor) {
-          await api.action.setBadgeBackgroundColor({ tabId, color: BADGE_BG_COLOR });
+        await badgeApi.setBadgeText({ tabId, text });
+        if (count > 0 && badgeApi.setBadgeBackgroundColor) {
+          await badgeApi.setBadgeBackgroundColor({ tabId, color: BADGE_BG_COLOR });
         }
       },
     },
@@ -1191,6 +1194,13 @@ export function isTrustedExtensionSender(
   return true;
 }
 
+export function shouldAttachBlockingHeaderListener(
+  target: string | undefined,
+  hasAllUrlsPermission: boolean
+): boolean {
+  return target === "firefox" && hasAllUrlsPermission;
+}
+
 const runtimeApi = getExtensionApi();
 if (runtimeApi?.runtime && runtimeApi.storage) {
   runtimeApi.runtime.onInstalled.addListener(() => {
@@ -1261,11 +1271,9 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     ["responseHeaders"]
   );
 
+  const targetName = typeof __LINDM_TARGET__ !== "undefined" ? __LINDM_TARGET__ : undefined;
   const isFirefoxBlockingCapable =
-    typeof __LINDM_TARGET__ !== "undefined" &&
-    __LINDM_TARGET__ === "firefox" &&
-    Boolean(runtimeApi.webRequest?.onHeadersReceived) &&
-    Boolean(runtimeApi.permissions?.contains);
+    targetName === "firefox" && Boolean(runtimeApi.webRequest?.onHeadersReceived);
 
   if (isFirefoxBlockingCapable && runtimeApi.webRequest?.onHeadersReceived) {
     const blockingListener = (
@@ -1297,18 +1305,23 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     ) => chrome.webRequest.BlockingResponse | undefined;
 
     const syncBlockingHeaderListener = async (): Promise<void> => {
-      if (!runtimeApi.permissions?.contains || !runtimeApi.webRequest?.onHeadersReceived) {
+      if (!runtimeApi.webRequest?.onHeadersReceived) {
         return;
       }
-      let granted = false;
-      try {
-        granted = await runtimeApi.permissions.contains(ALL_URLS_PERMISSION);
-      } catch {
-        granted = false;
+      // Firefox MV2 grants <all_urls> on install; still verify at runtime so manual
+      // permission revocation falls back cleanly to downloads.onCreated.
+      let hasAllUrls = true;
+      if (runtimeApi.permissions?.contains) {
+        try {
+          hasAllUrls = await runtimeApi.permissions.contains(ALL_URLS_PERMISSION);
+        } catch {
+          hasAllUrls = false;
+        }
       }
       const event = runtimeApi.webRequest.onHeadersReceived;
       const attached = event.hasListener(typedBlockingListener);
-      if (granted && !attached) {
+      const shouldAttach = shouldAttachBlockingHeaderListener(targetName, hasAllUrls);
+      if (shouldAttach && !attached) {
         try {
           event.addListener(
             typedBlockingListener,
@@ -1316,7 +1329,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
             ["blocking", "responseHeaders"]
           );
         } catch {}
-      } else if (!granted && attached) {
+      } else if (!shouldAttach && attached) {
         event.removeListener(typedBlockingListener);
       }
     };

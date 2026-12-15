@@ -550,9 +550,9 @@ impl UiController {
         status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         status_label.add_css_class("dim-label");
 
-        let connection_label = Label::new(Some(&format!("127.0.0.1:{}", endpoint.port)));
-        connection_label.add_css_class("dim-label");
-        connection_label.add_css_class("lindm-numeric");
+        let connection_label = Label::new(None);
+        connection_label.add_css_class("error");
+        connection_label.set_visible(false);
 
         status_bar.append(&status_label);
         status_bar.append(&connection_label);
@@ -1137,25 +1137,25 @@ impl UiController {
             let initial_client = match connect_res {
                 Ok(Ok(client)) => {
                     *ctrl_init.client.borrow_mut() = Some(client.clone());
-                    ctrl_init.status_label.set_text("Connected");
-                    ctrl_init.connection_label.set_text(&format!(
-                        "Connected • 127.0.0.1:{}",
-                        ctrl_init.endpoint.port
-                    ));
+                    ctrl_init.status_label.set_text("");
+                    ctrl_init.connection_label.set_text("");
+                    ctrl_init.connection_label.set_visible(false);
                     Some(client)
                 }
                 Ok(Err(err)) => {
-                    ctrl_init.connection_label.set_text("Reconnecting…");
+                    ctrl_init.connection_label.set_text("Disconnected");
+                    ctrl_init.connection_label.set_visible(true);
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Could not connect to LinDM: {err}; retrying…"));
+                        .set_text(&format!("Could not connect to LinDM: {err}; retrying..."));
                     None
                 }
                 Err(err) => {
-                    ctrl_init.connection_label.set_text("Reconnecting…");
+                    ctrl_init.connection_label.set_text("Disconnected");
+                    ctrl_init.connection_label.set_visible(true);
                     ctrl_init
                         .status_label
-                        .set_text(&format!("Startup task error: {err}; retrying…"));
+                        .set_text(&format!("Startup task error: {err}; retrying..."));
                     None
                 }
             };
@@ -1205,17 +1205,18 @@ impl UiController {
     fn handle_daemon_event(self: &Rc<Self>, ev: DaemonEvent) {
         match ev {
             DaemonEvent::Connected => {
-                self.connection_label
-                    .set_text(&format!("Connected • 127.0.0.1:{}", self.endpoint.port));
-                self.status_label.set_text("Connected");
+                self.connection_label.set_text("");
+                self.connection_label.set_visible(false);
+                self.status_label.set_text("");
             }
             DaemonEvent::ClientUpdated(client) => {
                 *self.client.borrow_mut() = Some(client);
             }
             DaemonEvent::Disconnected(reason) => {
-                self.connection_label.set_text("Reconnecting…");
+                self.connection_label.set_text("Disconnected");
+                self.connection_label.set_visible(true);
                 self.status_label
-                    .set_text(&format!("Disconnected from LinDM ({reason}); retrying…"));
+                    .set_text(&format!("Disconnected from LinDM ({reason}); retrying..."));
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let (was_initialized, prev_ids): (bool, HashSet<String>) = {

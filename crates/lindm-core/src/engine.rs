@@ -3585,9 +3585,13 @@ async fn finalize_part_file(
             .to_path_buf();
         std::fs::create_dir_all(&target_dir)?;
 
-        let mtime = last_modified
-            .as_deref()
-            .and_then(|lm| httpdate::parse_http_date(lm).ok());
+        let mtime = if preserve_server_mtime {
+            last_modified
+                .as_deref()
+                .and_then(|lm| httpdate::parse_http_date(lm).ok())
+        } else {
+            Some(std::time::SystemTime::now())
+        };
 
         #[cfg(windows)]
         let _ = apply_zone_identifier(&part_path, &host_url, referer.as_deref());

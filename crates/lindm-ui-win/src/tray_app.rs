@@ -7,7 +7,7 @@ use lindm_client::{
     detect_newly_started_ids, filter_view_ids, is_pausable_status, is_resumable_status,
     DaemonClient, DaemonEndpoint, DaemonEvent, DownloadTableModel,
 };
-use lindm_core::Settings;
+use lindm_core::{PersistedStatus, Settings};
 use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -23,7 +23,10 @@ use crate::instance::{
     InstanceGuard, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
 use crate::shell::{ensure_daemon_running, spawn_ui, UiLaunchMode};
-use crate::state::{should_tray_spawn_popup, AtomicFlagGuard};
+use crate::state::{
+    should_tray_spawn_popup, should_tray_spawn_progress_window, AtomicFlagGuard,
+    ProgressDispatchTracker,
+};
 
 #[derive(Clone, Copy)]
 enum TrayMenuAction {
@@ -105,6 +108,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         tray: None,
         last_tooltip_active: Some(0),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
+        progress_dispatch: ProgressDispatchTracker::default(),
         menu_actions: HashMap::new(),
         quitting: false,
     };
@@ -125,6 +129,7 @@ struct TrayApp {
     tray: Option<TrayIcon>,
     last_tooltip_active: Option<usize>,
     refresh_in_flight: Arc<AtomicBool>,
+    progress_dispatch: ProgressDispatchTracker,
     menu_actions: HashMap<MenuId, TrayMenuAction>,
     quitting: bool,
 }
@@ -170,10 +175,15 @@ impl TrayApp {
         }
     }
 
-    fn maybe_spawn_progress(&self, download_id: &str) {
-        let ui_open = is_instance_running(&self.endpoint.config_dir, UI_INSTANCE_FILE);
-        if should_tray_spawn_popup(self.settings.general.show_progress_window, ui_open) {
-            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Progress(download_id));
+    fn maybe_spawn_progress(&mut self, download_id: &str) {
+        if should_tray_spawn_progress_window(
+            &mut self.progress_dispatch,
+            &self.endpoint.config_dir,
+            download_id,
+            self.settings.general.show_progress_window,
+        ) && spawn_ui(&self.endpoint, UiLaunchMode::Progress(download_id)).is_err()
+        {
+            self.progress_dispatch.release(download_id);
         }
     }
 
@@ -343,21 +353,33 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
                     let newly_started =
                         detect_newly_started_ids(was_initialized, &prev_ids, &items);
                     let completed = self.model.sync_downloads(items);
+                    let active_ids: HashSet<String> = self
+                        .model
+                        .iter()
+                        .filter(|v| v.item.status != PersistedStatus::Completed)
+                        .map(|v| v.item.id.clone())
+                        .collect();
+                    self.progress_dispatch.retain_existing(&active_ids);
                     self.update_tooltip();
                     for id in newly_started {
                         self.maybe_spawn_progress(&id);
                     }
                     for item in completed {
+                        self.progress_dispatch.release(&item.id);
                         self.maybe_spawn_completion(&item.id);
                     }
                 }
                 DaemonEvent::Progress(frame) => {
                     let (needs_refresh, completed) = self.model.apply_progress(&frame);
+                    if frame.status == "cancelled" {
+                        self.progress_dispatch.release(&frame.download_id);
+                    }
                     self.update_tooltip();
                     if needs_refresh {
                         self.refresh_downloads();
                     }
                     if let Some(item) = completed {
+                        self.progress_dispatch.release(&item.id);
                         self.maybe_spawn_completion(&item.id);
                     }
                 }

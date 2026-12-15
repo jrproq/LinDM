@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -34,8 +34,12 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    decide_close_action, AtomicFlagGuard, CloseAction, ColumnSpan, FilterTab, PropertiesDraft,
-    RaiseAction, RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TABLE_PAD_X,
+    decide_close_action, should_standalone_progress_run, AtomicFlagGuard, CloseAction, ColumnSpan,
+    FilterTab, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse, SelectionState,
+    SettingsDraft, TableColumnLayout, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y,
+    PROGRESS_GRID_SPACING_Y, PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN,
+    PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H, PROGRESS_WINDOW_HEIGHT,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_PAD_X,
 };
 use crate::theme::egui_theme::{
     apply_theme, banner_frame, chrome_frame, primary_button, resolve_system_dark, secondary_button,
@@ -113,6 +117,37 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     let rt = build_runtime(2)?;
     let endpoint = opts.endpoint;
     let startup_action = opts.startup_action;
+
+    // Bind the main UI instance lock before creating the window so lindm-tray
+    // never races and spawns standalone progress windows while MainWindowApp owns them.
+    let (tx, rx) = mpsc::unbounded_channel();
+    let ipc_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let ipc_ctx_cb = Arc::clone(&ipc_ctx);
+    let ipc_tx = tx.clone();
+    let instance_guard =
+        bind_instance_with_commands(&endpoint.config_dir, UI_INSTANCE_FILE, move |cmd| {
+            if let Some(focus_ctx) = ipc_ctx_cb.get() {
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            match cmd {
+                InstanceCommand::Focus => {
+                    let _ = ipc_tx.send(UiMessage::FocusWindow);
+                }
+                InstanceCommand::OpenAddUrl => {
+                    let _ = ipc_tx.send(UiMessage::OpenAddUrl);
+                }
+                InstanceCommand::OpenSettings => {
+                    let _ = ipc_tx.send(UiMessage::OpenSettings);
+                }
+                InstanceCommand::Ping => {}
+            }
+            if let Some(focus_ctx) = ipc_ctx_cb.get() {
+                focus_ctx.request_repaint();
+            }
+        })?;
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 600.0])
@@ -125,11 +160,15 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
         "LinDM",
         native_options,
         Box::new(move |cc| {
+            let _ = ipc_ctx.set(cc.egui_ctx.clone());
             Ok(Box::new(MainWindowApp::new(
                 cc.egui_ctx.clone(),
                 endpoint,
                 rt,
                 startup_action,
+                instance_guard,
+                tx,
+                rx,
             )))
         }),
     )
@@ -205,7 +244,7 @@ struct RemoveModal {
 struct MainWindowApp {
     endpoint: DaemonEndpoint,
     rt: Arc<tokio::runtime::Runtime>,
-    _instance_guard: Option<InstanceGuard>,
+    _instance_guard: InstanceGuard,
     client: Option<DaemonClient>,
     tx: mpsc::UnboundedSender<UiMessage>,
     rx: mpsc::UnboundedReceiver<UiMessage>,
@@ -233,6 +272,7 @@ struct MainWindowApp {
     remove_modal: Option<RemoveModal>,
     properties_modal: Option<PropertiesDraft>,
     progress_window_ids: Vec<String>,
+    progress_opened_ids: ProgressDispatchTracker,
     progress_raise_pulses: HashMap<String, RaisePulse>,
     main_raise_pulse: Option<RaisePulse>,
     pairing_queue: PairingQueue,
@@ -257,35 +297,13 @@ impl MainWindowApp {
         endpoint: DaemonEndpoint,
         rt: Arc<tokio::runtime::Runtime>,
         startup_action: Option<StartupAction>,
+        instance_guard: InstanceGuard,
+        tx: mpsc::UnboundedSender<UiMessage>,
+        rx: mpsc::UnboundedReceiver<UiMessage>,
     ) -> Self {
         let last_system_dark = resolve_system_dark(&ctx);
         let theme_pref = ThemePreference::System;
         let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
-
-        let (tx, rx) = mpsc::unbounded_channel();
-
-        let focus_ctx = ctx.clone();
-        let ipc_tx = tx.clone();
-        let instance_guard =
-            bind_instance_with_commands(&endpoint.config_dir, UI_INSTANCE_FILE, move |cmd| {
-                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                match cmd {
-                    InstanceCommand::Focus => {
-                        let _ = ipc_tx.send(UiMessage::FocusWindow);
-                    }
-                    InstanceCommand::OpenAddUrl => {
-                        let _ = ipc_tx.send(UiMessage::OpenAddUrl);
-                    }
-                    InstanceCommand::OpenSettings => {
-                        let _ = ipc_tx.send(UiMessage::OpenSettings);
-                    }
-                    InstanceCommand::Ping => {}
-                }
-                focus_ctx.request_repaint();
-            })
-            .ok();
 
         spawn_daemon_event_bridge(
             &rt,
@@ -342,6 +360,7 @@ impl MainWindowApp {
             remove_modal: None,
             properties_modal: None,
             progress_window_ids: Vec::new(),
+            progress_opened_ids: ProgressDispatchTracker::default(),
             progress_raise_pulses: HashMap::new(),
             main_raise_pulse: None,
             pairing_queue: PairingQueue::default(),
@@ -567,7 +586,7 @@ impl MainWindowApp {
         match ev {
             DaemonEvent::Connected => {
                 self.connected = true;
-                self.status_text = "Connected".to_string();
+                self.status_text.clear();
             }
             DaemonEvent::ClientUpdated(client) => {
                 self.client = Some(client);
@@ -589,11 +608,16 @@ impl MainWindowApp {
                 let existing: HashSet<String> =
                     self.model.iter().map(|v| v.item.id.clone()).collect();
                 self.selection.retain_existing(&existing);
-                self.progress_window_ids.retain(|id| {
-                    self.model
-                        .get(id)
-                        .is_some_and(|v| v.item.status != PersistedStatus::Completed)
-                });
+                let active_non_completed: HashSet<String> = self
+                    .model
+                    .iter()
+                    .filter(|v| v.item.status != PersistedStatus::Completed)
+                    .map(|v| v.item.id.clone())
+                    .collect();
+                self.progress_opened_ids
+                    .retain_existing(&active_non_completed);
+                self.progress_window_ids
+                    .retain(|id| active_non_completed.contains(id));
                 self.progress_raise_pulses
                     .retain(|id, _| self.progress_window_ids.iter().any(|open| open == id));
                 if self.settings.general.show_progress_window {
@@ -608,6 +632,7 @@ impl MainWindowApp {
             DaemonEvent::Progress(frame) => {
                 let (needs_refresh, completed) = self.model.apply_progress(&frame);
                 if frame.status == "cancelled" {
+                    self.progress_opened_ids.release(&frame.download_id);
                     self.progress_window_ids
                         .retain(|id| id != &frame.download_id);
                     self.progress_raise_pulses.remove(&frame.download_id);
@@ -668,6 +693,9 @@ impl MainWindowApp {
     }
 
     fn open_progress_window(&mut self, id: &str) {
+        if !self.progress_opened_ids.claim_once(id) {
+            return;
+        }
         if !self
             .progress_window_ids
             .iter()
@@ -697,6 +725,7 @@ impl MainWindowApp {
     }
 
     fn enqueue_completion_popup(&mut self, item: DownloadItem) {
+        self.progress_opened_ids.release(&item.id);
         self.progress_window_ids.retain(|id| id != &item.id);
         self.progress_raise_pulses.remove(&item.id);
         self.status_text = format!("Completed: {}", item.filename);

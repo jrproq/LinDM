@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -9,6 +9,8 @@ use lindm_core::{
     PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
     MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
+
+use crate::instance::{is_instance_running, UI_INSTANCE_FILE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
@@ -29,6 +31,118 @@ pub fn decide_close_action(close_to_tray: bool, active_downloads: usize) -> Clos
 
 pub fn should_tray_spawn_popup(enabled: bool, main_ui_open: bool) -> bool {
     enabled && !main_ui_open
+}
+
+pub fn should_standalone_progress_run(config_dir: &Path) -> bool {
+    !is_instance_running(config_dir, UI_INSTANCE_FILE)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ProgressDispatchTracker {
+    claimed_ids: HashSet<String>,
+}
+
+impl ProgressDispatchTracker {
+    pub fn claim_once(&mut self, download_id: &str) -> bool {
+        self.claimed_ids.insert(download_id.to_string())
+    }
+
+    pub fn claim_tray_spawn(
+        &mut self,
+        download_id: &str,
+        enabled: bool,
+        main_ui_open: bool,
+    ) -> bool {
+        if !should_tray_spawn_popup(enabled, main_ui_open) {
+            return false;
+        }
+        self.claim_once(download_id)
+    }
+
+    pub fn release(&mut self, download_id: &str) {
+        self.claimed_ids.remove(download_id);
+    }
+
+    pub fn retain_existing(&mut self, existing: &HashSet<String>) {
+        self.claimed_ids.retain(|id| existing.contains(id));
+    }
+
+    pub fn is_claimed(&self, download_id: &str) -> bool {
+        self.claimed_ids.contains(download_id)
+    }
+}
+
+pub fn should_tray_spawn_progress_window(
+    tracker: &mut ProgressDispatchTracker,
+    config_dir: &Path,
+    download_id: &str,
+    enabled: bool,
+) -> bool {
+    let main_ui_open = is_instance_running(config_dir, UI_INSTANCE_FILE);
+    tracker.claim_tray_spawn(download_id, enabled, main_ui_open)
+}
+
+pub const PROGRESS_WINDOW_WIDTH: f32 = 540.0;
+pub const PROGRESS_WINDOW_HEIGHT: f32 = 436.0;
+pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 480.0;
+pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 420.0;
+pub const PROGRESS_BODY_MARGIN: i8 = 14;
+pub const PROGRESS_FOOTER_PAD_Y: i8 = 10;
+pub const PROGRESS_BUTTON_MIN_H: f32 = 30.0;
+pub const PROGRESS_GRID_ROWS: usize = 7;
+pub const PROGRESS_GRID_URL_ROW_H: f32 = 30.0;
+pub const PROGRESS_GRID_ROW_H: f32 = 28.0;
+pub const PROGRESS_GRID_SPACING_Y: f32 = 6.0;
+pub const PROGRESS_ITEM_SPACING_Y: f32 = 6.0;
+pub const PROGRESS_SECTION_GAP_MAIN: f32 = 10.0;
+pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 8.0;
+pub const PROGRESS_MAIN_BAR_H: f32 = 10.0;
+pub const PROGRESS_SEGMENTS_LABEL_H: f32 = 18.0;
+pub const PROGRESS_SEGMENTS_BAR_H: f32 = 14.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgressWindowLayout {
+    pub viewport_height: f32,
+    pub footer_height: f32,
+    pub footer_top: f32,
+    pub segments_bar_bottom: f32,
+    pub body_required_height: f32,
+}
+
+impl ProgressWindowLayout {
+    pub fn compute(viewport_height: f32) -> Self {
+        let footer_height = f32::from(PROGRESS_FOOTER_PAD_Y) * 2.0 + PROGRESS_BUTTON_MIN_H + 2.0;
+        let footer_top = (viewport_height - footer_height).max(0.0);
+        let non_url_rows = PROGRESS_GRID_ROWS.saturating_sub(1) as f32;
+        let grid_height = PROGRESS_GRID_URL_ROW_H
+            + non_url_rows * PROGRESS_GRID_ROW_H
+            + non_url_rows * PROGRESS_GRID_SPACING_Y;
+        let body_margin = f32::from(PROGRESS_BODY_MARGIN);
+        let segments_bar_bottom = body_margin
+            + grid_height
+            + PROGRESS_SECTION_GAP_MAIN
+            + PROGRESS_ITEM_SPACING_Y * 2.0
+            + PROGRESS_MAIN_BAR_H
+            + PROGRESS_SECTION_GAP_SEGMENTS
+            + PROGRESS_ITEM_SPACING_Y * 2.0
+            + PROGRESS_SEGMENTS_LABEL_H
+            + PROGRESS_ITEM_SPACING_Y
+            + PROGRESS_SEGMENTS_BAR_H;
+        let body_required_height = segments_bar_bottom + body_margin;
+
+        Self {
+            viewport_height,
+            footer_height,
+            footer_top,
+            segments_bar_bottom,
+            body_required_height,
+        }
+    }
+
+    pub fn fits_without_clipping(self) -> bool {
+        self.body_required_height <= self.footer_top
+            && self.footer_height >= PROGRESS_BUTTON_MIN_H + f32::from(PROGRESS_FOOTER_PAD_Y) * 2.0
+    }
 }
 
 pub const TABLE_PAD_X: f32 = 12.0;

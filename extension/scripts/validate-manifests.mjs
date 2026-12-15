@@ -15,9 +15,18 @@ async function assertNonEmptyFile(filePath, label) {
   assert.ok(info.isFile() && info.size > 0, `${label} must be a non-empty file: ${filePath}`);
 }
 
-async function validateCommonManifest(target, distDir, manifest) {
+async function validateIconMap(ctx, distDir, label, iconMap) {
+  assert.ok(iconMap && typeof iconMap === "object", `${ctx} ${label} must be an object`);
+  for (const size of REQUIRED_ICON_SIZES) {
+    const iconPath = iconMap[size];
+    assert.equal(typeof iconPath, "string", `${ctx} ${label}.${size} must be a string`);
+    assert.ok(iconPath.endsWith(".png"), `${ctx} ${label}.${size} must reference a PNG`);
+    await assertNonEmptyFile(path.join(distDir, iconPath), `${ctx} ${label}.${size}`);
+  }
+}
+
+async function validateCommonManifest(target, distDir, manifest, actionKey) {
   const ctx = `[${target}]`;
-  assert.equal(manifest.manifest_version, 3, `${ctx} manifest_version must be 3`);
   assert.equal(typeof manifest.name, "string", `${ctx} name must be a string`);
   assert.ok(manifest.name.trim().length > 0, `${ctx} name must be non-empty`);
   assert.match(manifest.version ?? "", /^\d+\.\d+\.\d+$/, `${ctx} version must be semver`);
@@ -29,26 +38,19 @@ async function validateCommonManifest(target, distDir, manifest) {
   }
   assert.ok(!manifest.permissions.includes("activeTab"), `${ctx} must not declare redundant permission "activeTab"`);
 
-  assert.ok(Array.isArray(manifest.host_permissions), `${ctx} host_permissions must be an array`);
-  for (const host of REQUIRED_HOST_PERMISSIONS) {
-    assert.ok(manifest.host_permissions.includes(host), `${ctx} missing host_permission "${host}"`);
-  }
+  await validateIconMap(ctx, distDir, "icons", manifest.icons);
+  const actionObj = manifest[actionKey];
+  await validateIconMap(ctx, distDir, `${actionKey}.default_icon`, actionObj?.default_icon);
 
-  for (const [label, iconMap] of [
-    ["icons", manifest.icons],
-    ["action.default_icon", manifest.action?.default_icon],
-  ]) {
-    assert.ok(iconMap && typeof iconMap === "object", `${ctx} ${label} must be an object`);
-    for (const size of REQUIRED_ICON_SIZES) {
-      const iconPath = iconMap[size];
-      assert.equal(typeof iconPath, "string", `${ctx} ${label}.${size} must be a string`);
-      assert.ok(iconPath.endsWith(".png"), `${ctx} ${label}.${size} must reference a PNG`);
-      await assertNonEmptyFile(path.join(distDir, iconPath), `${ctx} ${label}.${size}`);
-    }
-  }
-
-  assert.equal(typeof manifest.action?.default_popup, "string", `${ctx} action.default_popup required`);
-  await assertNonEmptyFile(path.join(distDir, manifest.action.default_popup), `${ctx} popup HTML`);
+  assert.equal(typeof actionObj?.default_popup, "string", `${ctx} ${actionKey}.default_popup required`);
+  const popupPath = path.join(distDir, actionObj.default_popup);
+  await assertNonEmptyFile(popupPath, `${ctx} popup HTML`);
+  const popupHtml = await readFile(popupPath, "utf8");
+  assert.ok(!popupHtml.includes("127.0.0.1"), `${ctx} popup HTML must not expose 127.0.0.1 clutter`);
+  assert.ok(
+    !popupHtml.includes("instant-capture-btn"),
+    `${ctx} popup HTML must not include optional instant-capture opt-in button`
+  );
 
   assert.equal(typeof manifest.options_ui?.page, "string", `${ctx} options_ui.page required`);
   await assertNonEmptyFile(path.join(distDir, manifest.options_ui.page), `${ctx} options HTML`);
@@ -58,17 +60,23 @@ async function validateCommonManifest(target, distDir, manifest) {
   }
 }
 
-async function loadAndValidateManifest(target) {
+async function loadAndValidateManifest(target, actionKey) {
   const distDir = path.join(rootDir, "dist", target);
   const manifestPath = path.join(distDir, "manifest.json");
   await assertNonEmptyFile(manifestPath, `[${target}] manifest.json`);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  await validateCommonManifest(target, distDir, manifest);
+  await validateCommonManifest(target, distDir, manifest, actionKey);
   return { distDir, manifest };
 }
 
 async function validateChrome() {
-  const { distDir, manifest } = await loadAndValidateManifest("chrome");
+  const { distDir, manifest } = await loadAndValidateManifest("chrome", "action");
+  assert.equal(manifest.manifest_version, 3, "[chrome] manifest_version must be 3");
+  assert.equal(manifest.browser_action, undefined, "[chrome] MV3 manifest must not declare browser_action");
+  assert.ok(Array.isArray(manifest.host_permissions), "[chrome] host_permissions must be an array");
+  for (const host of REQUIRED_HOST_PERMISSIONS) {
+    assert.ok(manifest.host_permissions.includes(host), `[chrome] missing host_permission "${host}"`);
+  }
   assert.ok(
     !manifest.permissions.includes("nativeMessaging"),
     '[chrome] must not declare "nativeMessaging" permission'
@@ -91,11 +99,17 @@ async function validateChrome() {
 }
 
 async function validateFirefox() {
-  const { distDir, manifest } = await loadAndValidateManifest("firefox");
-  assert.ok(
-    manifest.permissions.includes("nativeMessaging"),
-    '[firefox] missing permission "nativeMessaging"'
+  const { distDir, manifest } = await loadAndValidateManifest("firefox", "browser_action");
+  assert.equal(manifest.manifest_version, 2, "[firefox] manifest_version must be 2");
+  assert.equal(manifest.action, undefined, "[firefox] MV2 manifest must use browser_action, not action");
+  assert.equal(
+    manifest.host_permissions,
+    undefined,
+    "[firefox] MV2 manifest must declare <all_urls> in permissions, not host_permissions"
   );
+  for (const perm of ["<all_urls>", "webRequestBlocking", "tabs", "nativeMessaging"]) {
+    assert.ok(manifest.permissions.includes(perm), `[firefox] missing permission "${perm}"`);
+  }
   assert.ok(
     Array.isArray(manifest.background?.scripts) && manifest.background.scripts.length > 0,
     "[firefox] background.scripts must be a non-empty array"
@@ -103,12 +117,12 @@ async function validateFirefox() {
   assert.equal(
     manifest.background?.service_worker,
     undefined,
-    "[firefox] background.service_worker must not be set in Firefox event page manifest"
+    "[firefox] background.service_worker must not be set in Firefox MV2 manifest"
   );
   assert.equal(
     manifest.background?.persistent,
-    undefined,
-    "[firefox] MV3 event page must not declare persistent flag"
+    true,
+    "[firefox] MV2 manifest must declare background.persistent: true for webRequestBlocking"
   );
   for (const script of manifest.background.scripts) {
     await assertNonEmptyFile(path.join(distDir, script), `[firefox] background script ${script}`);
@@ -117,6 +131,11 @@ async function validateFirefox() {
     manifest.browser_specific_settings?.gecko?.id,
     EXPECTED_GECKO_ID,
     `[firefox] browser_specific_settings.gecko.id must equal "${EXPECTED_GECKO_ID}"`
+  );
+  assert.equal(
+    typeof manifest.browser_specific_settings?.gecko?.strict_min_version,
+    "string",
+    "[firefox] browser_specific_settings.gecko.strict_min_version must be set"
   );
   assert.deepEqual(
     manifest.browser_specific_settings?.gecko?.data_collection_permissions?.required,

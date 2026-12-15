@@ -323,7 +323,6 @@ fn make_settings(temp: &TempDir, max_connections: u8, bandwidth_limit_kbps: u64)
     settings.general.bandwidth_limit_kbps = bandwidth_limit_kbps;
     settings.general.download_dir = temp.path().join("downloads");
     settings.general.temp_dir = temp.path().join("tmp");
-    settings.general.preserve_server_mtime = true;
     settings
 }
 
@@ -2395,5 +2394,60 @@ async fn queued_download_adopts_content_disposition_filename_unless_explicit(
     assert_eq!(rec3.dest_path, download_dir.join("custom.bin"));
 
     let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalized_download_keeps_current_mtime_by_default_and_honors_opt_in(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(64 * 1024);
+    let (addr, _metrics, shutdown) = spawn_test_server(payload).await?;
+    let url = format!("http://{addr}/payload.bin");
+    let server_ts = httpdate::parse_http_date(TEST_LAST_MODIFIED)?;
+
+    // Default settings must NOT backdate finalized files to the old 2015 Last-Modified header.
+    let temp_default = TempDir::new()?;
+    let default_settings = make_settings(&temp_default, 2, 0);
+    assert!(!default_settings.general.preserve_server_mtime);
+    let engine_default =
+        DownloadEngine::new(default_settings, &temp_default.path().join("state.sqlite"))?;
+
+    let before = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let default_done = expect_completed(
+        engine_default
+            .download(DownloadTaskSpec {
+                url: url.clone(),
+                ..Default::default()
+            })
+            .await?,
+    );
+    let after = std::time::SystemTime::now() + Duration::from_secs(5);
+    let default_mtime = std::fs::metadata(&default_done.final_path)?.modified()?;
+    assert!(
+        default_mtime >= before && default_mtime <= after,
+        "expected current mtime between {before:?} and {after:?}, got {default_mtime:?}"
+    );
+    assert_ne!(default_mtime, server_ts);
+
+    // Opt-in preserve_server_mtime = true continues to apply the server Last-Modified timestamp.
+    let temp_opt_in = TempDir::new()?;
+    let mut opt_in_settings = make_settings(&temp_opt_in, 2, 0);
+    opt_in_settings.general.preserve_server_mtime = true;
+    let engine_opt_in =
+        DownloadEngine::new(opt_in_settings, &temp_opt_in.path().join("state.sqlite"))?;
+    let opt_in_done = expect_completed(
+        engine_opt_in
+            .download(DownloadTaskSpec {
+                url,
+                ..Default::default()
+            })
+            .await?,
+    );
+    let opt_in_mtime = std::fs::metadata(&opt_in_done.final_path)?.modified()?;
+    assert_eq!(opt_in_mtime, server_ts);
+
+    let _ = shutdown.send(());
     Ok(())
 }

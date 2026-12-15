@@ -6,6 +6,7 @@ import {
   handleBlockingHeadersReceived,
   handleDownloadCreated,
   markTabNavigated,
+  shouldAttachBlockingHeaderListener,
 } from "../src/background.js";
 import {
   cleanBrowserDuplicateFilename,
@@ -272,5 +273,13 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
     assert.deepEqual(harness.cancelledIds, [42]);
     assert.deepEqual(harness.removedFileIds, [42]);
     assert.deepEqual(harness.erasedIds, [42]);
+  });
+
+  test("attaches Firefox MV2 blocking listener only when target is firefox and <all_urls> is present", () => {
+    assert.equal(shouldAttachBlockingHeaderListener("firefox", true), true);
+    assert.equal(shouldAttachBlockingHeaderListener("firefox", false), false);
+    assert.equal(shouldAttachBlockingHeaderListener("chrome", true), false);
+    assert.equal(shouldAttachBlockingHeaderListener("chrome", false), false);
+    assert.equal(shouldAttachBlockingHeaderListener(undefined, true), false);
   });
 });

@@ -49,6 +49,7 @@ pub struct GeneralSettings {
     pub download_dir: PathBuf,
     pub create_category_folders: bool,
     pub temp_dir: PathBuf,
+    #[serde(default)]
     pub preserve_server_mtime: bool,
     pub show_completion_dialog: bool,
     #[serde(default = "default_true")]
@@ -82,7 +83,7 @@ impl Default for GeneralSettings {
             download_dir: default_download_dir(),
             create_category_folders: false,
             temp_dir: default_temp_dir(),
-            preserve_server_mtime: true,
+            preserve_server_mtime: false,
             show_completion_dialog: true,
             show_progress_window: true,
             autostart: false,
@@ -548,6 +549,7 @@ mod tests {
     #[test]
     fn close_to_tray_and_progress_window_default_to_true() {
         let defaults = Settings::default();
+        assert!(!defaults.general.preserve_server_mtime);
         assert!(defaults.general.close_to_tray);
         assert!(defaults.general.show_progress_window);
         assert!(defaults.general.check_updates_on_startup);

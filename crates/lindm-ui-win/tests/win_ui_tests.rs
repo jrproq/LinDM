@@ -14,10 +14,12 @@ use lindm_ui_win::instance::{
 };
 use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
-    decide_close_action, should_tray_spawn_popup, AtomicFlagGuard, CloseAction, FilterTab,
-    RaiseAction, RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TABLE_COL_GAP,
-    TABLE_CONNS_W, TABLE_ETA_W, TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_PROGRESS_W, TABLE_SIZE_W,
-    TABLE_SPEED_W,
+    decide_close_action, should_standalone_progress_run, should_tray_spawn_popup,
+    should_tray_spawn_progress_window, AtomicFlagGuard, CloseAction, FilterTab,
+    ProgressDispatchTracker, ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState,
+    SettingsDraft, TableColumnLayout, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_COL_GAP, TABLE_CONNS_W, TABLE_ETA_W,
+    TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_PROGRESS_W, TABLE_SIZE_W, TABLE_SPEED_W,
 };
 use lindm_ui_win::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 use tempfile::TempDir;
@@ -303,7 +305,7 @@ fn settings_draft_supports_all_three_tabs_and_credentials() -> anyhow::Result<()
     draft.download_dir = "C:\\Downloads".to_string();
     draft.temp_dir = "C:\\Temp".to_string();
     draft.create_category_folders = true;
-    draft.preserve_server_mtime = false;
+    draft.preserve_server_mtime = true;
     draft.max_concurrent_downloads = 5;
     draft.spawn_mode = SpawnMode::OneByOne;
     draft.default_ua = "LinDM-Win/1.0".to_string();
@@ -327,7 +329,7 @@ fn settings_draft_supports_all_three_tabs_and_credentials() -> anyhow::Result<()
         .map_err(|err| anyhow::anyhow!("unexpected validation error: {err}"))?;
     assert_eq!(updated.general.temp_dir, PathBuf::from("C:\\Temp"));
     assert!(updated.general.create_category_folders);
-    assert!(!updated.general.preserve_server_mtime);
+    assert!(updated.general.preserve_server_mtime);
     assert_eq!(updated.general.max_concurrent_downloads, 5);
     assert_eq!(updated.general.spawn_mode, SpawnMode::OneByOne);
     assert_eq!(updated.general.default_ua, "LinDM-Win/1.0");
@@ -498,4 +500,111 @@ fn raise_pulse_avoids_sticky_topmost() {
     assert_eq!(pulse.step(), RaiseAction::RestoreNormal);
     assert_eq!(pulse.step(), RaiseAction::Done);
     assert_eq!(pulse.step(), RaiseAction::Done);
+}
+
+#[test]
+fn progress_dispatch_suppresses_tray_when_main_ui_running_and_deduplicates_per_id(
+) -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let mut tracker = ProgressDispatchTracker::default();
+
+    // MainWindowApp alive: tray must never spawn --progress and standalone must exit.
+    {
+        let _main_guard = bind_instance_with_commands(dir.path(), UI_INSTANCE_FILE, |_| {})?;
+        assert!(!should_standalone_progress_run(dir.path()));
+        assert!(!should_tray_spawn_progress_window(
+            &mut tracker,
+            dir.path(),
+            "dl-1",
+            true
+        ));
+        assert!(!tracker.is_claimed("dl-1"));
+    }
+
+    // Tray-only mode: spawns once per download ID and deduplicates repeats.
+    assert!(should_standalone_progress_run(dir.path()));
+    assert!(!should_tray_spawn_progress_window(
+        &mut tracker,
+        dir.path(),
+        "dl-1",
+        false
+    ));
+    assert!(should_tray_spawn_progress_window(
+        &mut tracker,
+        dir.path(),
+        "dl-1",
+        true
+    ));
+    assert!(!should_tray_spawn_progress_window(
+        &mut tracker,
+        dir.path(),
+        "dl-1",
+        true
+    ));
+    assert!(should_tray_spawn_progress_window(
+        &mut tracker,
+        dir.path(),
+        "dl-2",
+        true
+    ));
+
+    // Prune completed/cancelled IDs while retaining still-active IDs.
+    let active: std::collections::HashSet<String> = ["dl-2".to_string()].into_iter().collect();
+    tracker.retain_existing(&active);
+    assert!(!tracker.is_claimed("dl-1"));
+    assert!(tracker.is_claimed("dl-2"));
+    assert!(!should_tray_spawn_progress_window(
+        &mut tracker,
+        dir.path(),
+        "dl-2",
+        true
+    ));
+    assert!(should_tray_spawn_progress_window(
+        &mut tracker,
+        dir.path(),
+        "dl-1",
+        true
+    ));
+
+    tracker.release("dl-1");
+    assert!(!tracker.is_claimed("dl-1"));
+    Ok(())
+}
+
+#[test]
+fn progress_window_layout_fits_segments_bar_and_pinned_footer_without_clipping() {
+    assert!(PROGRESS_WINDOW_WIDTH >= PROGRESS_WINDOW_MIN_WIDTH);
+    assert!(PROGRESS_WINDOW_HEIGHT >= PROGRESS_WINDOW_MIN_HEIGHT);
+
+    let min_layout = ProgressWindowLayout::compute(PROGRESS_WINDOW_MIN_HEIGHT);
+    assert!(
+        min_layout.fits_without_clipping(),
+        "minimum height {} clips progress content (required {}, footer_top {})",
+        min_layout.viewport_height,
+        min_layout.body_required_height,
+        min_layout.footer_top
+    );
+
+    let default_layout = ProgressWindowLayout::compute(PROGRESS_WINDOW_HEIGHT);
+    assert!(
+        default_layout.fits_without_clipping(),
+        "default height {} clips progress content (required {}, footer_top {})",
+        default_layout.viewport_height,
+        default_layout.body_required_height,
+        default_layout.footer_top
+    );
+    assert!(
+        default_layout.footer_top - default_layout.body_required_height >= 24.0,
+        "expected comfortable vertical breathing room above pinned footer"
+    );
+
+    // Verify the legacy 320px height would have clipped so the geometry check is non-tautological.
+    assert!(!ProgressWindowLayout::compute(320.0).fits_without_clipping());
+
+    // At 100%, 125%, and 150% Windows DPI scaling, logical layout points scale proportionally.
+    for dpi_scale in [1.0_f32, 1.25, 1.5] {
+        let physical_required = default_layout.body_required_height * dpi_scale;
+        let physical_footer_top = default_layout.footer_top * dpi_scale;
+        assert!(physical_required < physical_footer_top);
+    }
 }

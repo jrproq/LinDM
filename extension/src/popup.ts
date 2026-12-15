@@ -270,7 +270,6 @@ export async function initPopup(): Promise<void> {
     pairCodeEl: HTMLElement;
     pairStatusNoteEl: HTMLElement;
     statusEl: HTMLElement;
-    endpointEl: HTMLElement;
     toggleEl: HTMLInputElement;
     refreshBtn: HTMLButtonElement;
     optionsBtn: HTMLButtonElement;
@@ -294,7 +293,6 @@ export async function initPopup(): Promise<void> {
     pairCodeEl: "pair-code",
     pairStatusNoteEl: "pair-status-note",
     statusEl: "daemon-status",
-    endpointEl: "daemon-endpoint",
     toggleEl: "toggle-enabled",
     refreshBtn: "refresh-btn",
     optionsBtn: "open-options-btn",
@@ -322,7 +320,6 @@ export async function initPopup(): Promise<void> {
     pairCodeEl,
     pairStatusNoteEl,
     statusEl,
-    endpointEl,
     toggleEl,
     refreshBtn,
     optionsBtn,
@@ -340,7 +337,6 @@ export async function initPopup(): Promise<void> {
     handoffCountEl,
     filterSummaryEl,
   } = dom;
-  const instantCaptureBtn = document.getElementById("instant-capture-btn") as HTMLButtonElement | null;
   const updateNoticeEl = document.getElementById("desktop-update-notice");
 
   let currentTab: ActiveTabInfo = {};
@@ -456,7 +452,6 @@ export async function initPopup(): Promise<void> {
       statusEl.textContent = "Connected";
     }
 
-    endpointEl.textContent = `127.0.0.1:${snapshot.settings.daemonPort}`;
     toggleEl.checked = snapshot.settings.enabled;
     toggleEl.disabled = false;
     handoffCountEl.textContent = String(snapshot.session.activeHandoffs.length);
@@ -608,36 +603,6 @@ export async function initPopup(): Promise<void> {
       window.open("options.html", "_blank", "noopener");
     }
   });
-
-  if (
-    instantCaptureBtn &&
-    typeof __LINDM_TARGET__ !== "undefined" &&
-    __LINDM_TARGET__ === "firefox"
-  ) {
-    const api = getExtensionApi();
-    const allUrlsOrigin = { origins: ["<all_urls>"] };
-    if (api?.permissions?.contains && api.permissions.request) {
-      void api.permissions
-        .contains(allUrlsOrigin)
-        .then((granted) => {
-          instantCaptureBtn.classList.toggle("hidden", granted);
-        })
-        .catch(() => {});
-
-      instantCaptureBtn.addEventListener("click", async () => {
-        instantCaptureBtn.disabled = true;
-        try {
-          const granted = await api.permissions.request(allUrlsOrigin);
-          if (granted) {
-            instantCaptureBtn.classList.add("hidden");
-          }
-        } catch {
-        } finally {
-          instantCaptureBtn.disabled = false;
-        }
-      });
-    }
-  }
 
   await loadState(true);
 }

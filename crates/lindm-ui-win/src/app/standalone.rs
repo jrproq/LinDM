@@ -56,6 +56,10 @@ pub(super) fn run_progress_dialog(
     endpoint: DaemonEndpoint,
     download_id: String,
 ) -> anyhow::Result<()> {
+    if !should_standalone_progress_run(&endpoint.config_dir) {
+        return Ok(());
+    }
+
     let rt = build_runtime(1)?;
 
     let loaded = rt.block_on(async {
@@ -79,14 +83,18 @@ pub(super) fn run_progress_dialog(
     let Some((client, item)) = loaded else {
         return Ok(());
     };
+    if !should_standalone_progress_run(&endpoint.config_dir) {
+        return Ok(());
+    }
 
     let view = DownloadView::from_item(item);
     let initial_title = format_progress_window_title(&view);
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(initial_title.clone())
-            .with_inner_size([510.0, 320.0])
-            .with_resizable(false)
+            .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
+            .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
+            .with_resizable(true)
             .with_visible(true)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
             .with_icon(app_icon()),
@@ -161,8 +169,9 @@ impl MainWindowApp {
             let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", &id));
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([510.0, 320.0])
-                .with_resizable(false)
+                .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
+                .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
+                .with_resizable(true)
                 .with_visible(true)
                 .with_window_level(window_level);
 
@@ -266,158 +275,20 @@ fn render_progress_contents(
         return actions;
     }
 
-    egui::CentralPanel::default()
+    egui::TopBottomPanel::bottom(("progress_footer", id))
         .frame(
             egui::Frame::NONE
-                .fill(palette.surface.to_color32())
-                .inner_margin(egui::Margin::same(14)),
+                .fill(palette.chrome.to_color32())
+                .inner_margin(egui::Margin::symmetric(
+                    PROGRESS_BODY_MARGIN,
+                    PROGRESS_FOOTER_PAD_Y,
+                ))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    palette.border_subtle.to_color32(),
+                )),
         )
         .show(vp_ctx, |ui| {
-            egui::Grid::new(("progress_kv_grid", id))
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("Download URL:").color(palette.text_muted.to_color32()),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add_sized([280.0, 20.0], egui::Label::new(&view.item.url).truncate())
-                            .on_hover_text(&view.item.url);
-                        if ui.add(secondary_button("Copy")).clicked() {
-                            actions.copied_url = Some(view.item.url.clone());
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Status:").color(palette.text_muted.to_color32()));
-                    ui.label(format_progress_status(view));
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("File Size:").color(palette.text_muted.to_color32()),
-                    );
-                    ui.label(
-                        egui::RichText::new(format_progress_file_size(view.item.total_bytes))
-                            .monospace(),
-                    );
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("Downloaded:").color(palette.text_muted.to_color32()),
-                    );
-                    ui.label(egui::RichText::new(format_progress_downloaded(view)).monospace());
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Speed:").color(palette.text_muted.to_color32()));
-                    ui.label(egui::RichText::new(format_speed_precise(view.speed_bps)).monospace());
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("Remaining Time:")
-                            .color(palette.text_muted.to_color32()),
-                    );
-                    ui.label(egui::RichText::new(format_eta_verbose(view.eta_seconds)).monospace());
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("Resumable:").color(palette.text_muted.to_color32()),
-                    );
-                    ui.label(if view.item.resumable { "Yes" } else { "No" });
-                    ui.end_row();
-                });
-
-            ui.add_space(10.0);
-            let bar_w = ui.available_width();
-            let (bar_rect, _) =
-                ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
-            ui.painter().rect_filled(
-                bar_rect,
-                egui::CornerRadius::same(4),
-                palette.progress_track.to_color32(),
-            );
-            if let Some(frac) = view.progress_fraction() {
-                let fill_w = (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
-                if fill_w > 0.0 {
-                    let fill_rect = egui::Rect::from_min_size(
-                        bar_rect.min,
-                        egui::vec2(fill_w, bar_rect.height()),
-                    );
-                    ui.painter().rect_filled(
-                        fill_rect,
-                        egui::CornerRadius::same(4),
-                        palette.accent.to_color32(),
-                    );
-                }
-            } else {
-                let t = (vp_ctx.input(|i| i.time) * 0.6).fract() as f32;
-                let seg_w = bar_rect.width() * 0.25;
-                let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
-                let pulse_rect = egui::Rect::from_min_size(
-                    egui::pos2(x, bar_rect.top()),
-                    egui::vec2(seg_w, bar_rect.height()),
-                );
-                ui.painter().rect_filled(
-                    pulse_rect,
-                    egui::CornerRadius::same(4),
-                    palette.accent.to_color32(),
-                );
-                vp_ctx.request_repaint();
-            }
-
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
-                    .small()
-                    .color(palette.text_muted.to_color32()),
-            );
-            let (strip_rect, _) =
-                ui.allocate_exact_size(egui::vec2(bar_w, 14.0), egui::Sense::hover());
-            ui.painter().rect_filled(
-                strip_rect,
-                egui::CornerRadius::same(3),
-                palette.progress_track.to_color32(),
-            );
-            for (i, slice) in segment_bar_slices(&view.item.segments, view.item.total_bytes)
-                .into_iter()
-                .enumerate()
-            {
-                let x0 = strip_rect.left() + slice.start_frac as f32 * strip_rect.width();
-                let fill_w = slice.fill_frac as f32 * strip_rect.width();
-                let fill_color = if slice.completed {
-                    palette.success.to_color32()
-                } else {
-                    palette.accent.to_color32()
-                };
-                if fill_w > 0.0 {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(x0, strip_rect.top()),
-                            egui::vec2(fill_w, strip_rect.height()),
-                        ),
-                        egui::CornerRadius::same(0),
-                        fill_color,
-                    );
-                }
-                if i > 0 {
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(x0, strip_rect.top()),
-                            egui::pos2(x0, strip_rect.bottom()),
-                        ],
-                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                    );
-                }
-            }
-            ui.painter().rect_stroke(
-                strip_rect,
-                egui::CornerRadius::same(3),
-                egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                egui::StrokeKind::Inside,
-            );
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let is_active = is_pausable_status(view.item.status);
                 let toggle_label = if is_active { "Pause" } else { "Resume" };
@@ -432,6 +303,189 @@ fn render_progress_contents(
                     actions.cancel = true;
                 }
             });
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .inner_margin(egui::Margin::same(PROGRESS_BODY_MARGIN)),
+        )
+        .show(vp_ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("progress_body_scroll", id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new(("progress_kv_grid", id))
+                        .num_columns(2)
+                        .spacing([12.0, PROGRESS_GRID_SPACING_Y])
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Download URL:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.horizontal(|ui| {
+                                let url_w = (ui.available_width() - 68.0).max(180.0);
+                                ui.add_sized(
+                                    [url_w, 20.0],
+                                    egui::Label::new(&view.item.url).truncate(),
+                                )
+                                .on_hover_text(&view.item.url);
+                                if ui.add(secondary_button("Copy")).clicked() {
+                                    actions.copied_url = Some(view.item.url.clone());
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("Status:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(format_progress_status(view));
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("File Size:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(
+                                egui::RichText::new(format_progress_file_size(
+                                    view.item.total_bytes,
+                                ))
+                                .monospace(),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("Downloaded:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(
+                                egui::RichText::new(format_progress_downloaded(view)).monospace(),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("Speed:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(
+                                egui::RichText::new(format_speed_precise(view.speed_bps))
+                                    .monospace(),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("Remaining Time:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(
+                                egui::RichText::new(format_eta_verbose(view.eta_seconds))
+                                    .monospace(),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("Resumable:")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            ui.label(if view.item.resumable { "Yes" } else { "No" });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(PROGRESS_SECTION_GAP_MAIN);
+                    let bar_w = ui.available_width();
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(bar_w, PROGRESS_MAIN_BAR_H),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        egui::CornerRadius::same(4),
+                        palette.progress_track.to_color32(),
+                    );
+                    if let Some(frac) = view.progress_fraction() {
+                        let fill_w = (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
+                        if fill_w > 0.0 {
+                            let fill_rect = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                egui::vec2(fill_w, bar_rect.height()),
+                            );
+                            ui.painter().rect_filled(
+                                fill_rect,
+                                egui::CornerRadius::same(4),
+                                palette.accent.to_color32(),
+                            );
+                        }
+                    } else {
+                        let t = (vp_ctx.input(|i| i.time) * 0.6).fract() as f32;
+                        let seg_w = bar_rect.width() * 0.25;
+                        let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
+                        let pulse_rect = egui::Rect::from_min_size(
+                            egui::pos2(x, bar_rect.top()),
+                            egui::vec2(seg_w, bar_rect.height()),
+                        );
+                        ui.painter().rect_filled(
+                            pulse_rect,
+                            egui::CornerRadius::same(4),
+                            palette.accent.to_color32(),
+                        );
+                        vp_ctx.request_repaint_after(Duration::from_millis(33));
+                    }
+
+                    ui.add_space(PROGRESS_SECTION_GAP_SEGMENTS);
+                    ui.label(
+                        egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
+                            .small()
+                            .color(palette.text_muted.to_color32()),
+                    );
+                    let (strip_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(bar_w, PROGRESS_SEGMENTS_BAR_H),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(
+                        strip_rect,
+                        egui::CornerRadius::same(3),
+                        palette.progress_track.to_color32(),
+                    );
+                    for (i, slice) in segment_bar_slices(&view.item.segments, view.item.total_bytes)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let x0 = strip_rect.left() + slice.start_frac as f32 * strip_rect.width();
+                        let fill_w = slice.fill_frac as f32 * strip_rect.width();
+                        let fill_color = if slice.completed {
+                            palette.success.to_color32()
+                        } else {
+                            palette.accent.to_color32()
+                        };
+                        if fill_w > 0.0 {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(x0, strip_rect.top()),
+                                    egui::vec2(fill_w, strip_rect.height()),
+                                ),
+                                egui::CornerRadius::same(0),
+                                fill_color,
+                            );
+                        }
+                        if i > 0 {
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(x0, strip_rect.top()),
+                                    egui::pos2(x0, strip_rect.bottom()),
+                                ],
+                                egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                            );
+                        }
+                    }
+                    ui.painter().rect_stroke(
+                        strip_rect,
+                        egui::CornerRadius::same(3),
+                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                        egui::StrokeKind::Inside,
+                    );
+                });
         });
 
     actions
