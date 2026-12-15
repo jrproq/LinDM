@@ -3,24 +3,21 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use lindm_client::{DownloadItem, DownloadView, PairingRequest};
-use lindm_core::{PersistedStatus, ProxyMode, SegmentSnapshot, Settings, SpawnMode};
+use lindm_client::DownloadItem;
+use lindm_core::{PersistedStatus, ProxyMode, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
 use lindm_ui_win::cli::{parse_tray_args, parse_ui_args, StartupAction};
 use lindm_ui_win::icon::{generate_rgba_icon, ICON_SIZE};
 use lindm_ui_win::instance::{
-    bind_instance, bind_instance_with_commands, focus_existing_ui, is_instance_running,
-    send_ui_command, InstanceCommand, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
+    bind_instance_with_commands, is_instance_running, send_ui_command, InstanceCommand,
+    TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
 use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
-    completion_dialog_subtitle, count_label, decide_close_action, detect_newly_started_ids,
-    format_batch_status, format_conns, format_eta_clean, format_pairing_label_clean,
-    format_speed_clean, matches_search, should_delete_file_for, should_tray_spawn_completion,
-    should_tray_spawn_progress, snapshot_completed_ids, AtomicFlagGuard, CloseAction, FilterTab,
-    RaiseAction, RaisePulse, SelectionState, SelectionSummary, SettingsDraft, TableColumnLayout,
-    TABLE_COL_GAP, TABLE_CONNS_W, TABLE_ETA_W, TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_PROGRESS_W,
-    TABLE_SIZE_W, TABLE_SPEED_W,
+    decide_close_action, should_tray_spawn_popup, AtomicFlagGuard, CloseAction, FilterTab,
+    RaiseAction, RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TABLE_COL_GAP,
+    TABLE_CONNS_W, TABLE_ETA_W, TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_PROGRESS_W, TABLE_SIZE_W,
+    TABLE_SPEED_W,
 };
 use lindm_ui_win::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 use tempfile::TempDir;
@@ -70,10 +67,10 @@ fn close_action_and_tray_completion_decisions_match_lifecycle_rules() {
         CloseAction::ConfirmActiveDownloads
     );
 
-    assert!(should_tray_spawn_completion(true, false));
-    assert!(!should_tray_spawn_completion(true, true));
-    assert!(!should_tray_spawn_completion(false, false));
-    assert!(!should_tray_spawn_completion(false, true));
+    assert!(should_tray_spawn_popup(true, false));
+    assert!(!should_tray_spawn_popup(true, true));
+    assert!(!should_tray_spawn_popup(false, false));
+    assert!(!should_tray_spawn_popup(false, true));
 }
 
 #[test]
@@ -121,44 +118,21 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
     assert!(rgba.chunks_exact(4).any(|px| px == [48, 75, 142, 255]));
     assert!(rgba.chunks_exact(4).any(|px| px == [131, 215, 234, 255]));
     assert!(!rgba.chunks_exact(4).any(|px| px == [13, 110, 110, 255]));
-
-    let item = DownloadItem {
-        id: "dl-1".to_string(),
-        url: "https://example.com/a.zip".to_string(),
-        filename: "a.zip".to_string(),
-        dest_path: PathBuf::from("/tmp/a.zip"),
-        category: None,
-        referer: None,
-        resumable: true,
-        temp_path: None,
-        created_at: 1_700_000_000,
-        updated_at: 1_700_000_060,
-        status: PersistedStatus::Completed,
-        downloaded_bytes: 2048,
-        total_bytes: Some(2048),
-        speed_bps: 0,
-        active_workers: 0,
-        segments: vec![],
-        segment_progress: vec![],
-        last_error: None,
-        file_missing: false,
-    };
-    let subtitle = completion_dialog_subtitle(&item);
-    assert!(subtitle.contains("2.0 KB"));
-    assert!(subtitle.contains("a.zip"));
 }
 
 #[test]
 fn instance_guard_detects_running_focuses_and_cleans_up_on_drop() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
     assert!(!is_instance_running(dir.path(), UI_INSTANCE_FILE));
-    assert!(!focus_existing_ui(dir.path()));
+    assert!(!send_ui_command(dir.path(), InstanceCommand::Focus));
 
     let focuses = Arc::new(AtomicUsize::new(0));
     let focuses_cb = focuses.clone();
     {
-        let _guard = bind_instance(dir.path(), UI_INSTANCE_FILE, move || {
-            focuses_cb.fetch_add(1, Ordering::SeqCst);
+        let _guard = bind_instance_with_commands(dir.path(), UI_INSTANCE_FILE, move |cmd| {
+            if cmd == InstanceCommand::Focus {
+                focuses_cb.fetch_add(1, Ordering::SeqCst);
+            }
         })?;
         #[cfg(unix)]
         {
@@ -188,10 +162,10 @@ fn instance_guard_detects_running_focuses_and_cleans_up_on_drop() -> anyhow::Res
         }
         assert_eq!(focuses.load(Ordering::SeqCst), 0);
         assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
-        assert!(focus_existing_ui(dir.path()));
+        assert!(send_ui_command(dir.path(), InstanceCommand::Focus));
         assert_eq!(focuses.load(Ordering::SeqCst), 1);
 
-        let _tray_guard = bind_instance(dir.path(), TRAY_INSTANCE_FILE, || {})?;
+        let _tray_guard = bind_instance_with_commands(dir.path(), TRAY_INSTANCE_FILE, |_| {})?;
         assert!(is_instance_running(dir.path(), TRAY_INSTANCE_FILE));
     }
 
@@ -373,7 +347,7 @@ fn settings_draft_supports_all_three_tabs_and_credentials() -> anyhow::Result<()
 }
 
 #[test]
-fn selection_state_search_and_clean_formatters_work() {
+fn selection_state_tracks_click_shift_ctrl_and_select_all() {
     let order = vec!["a".to_string(), "b".to_string(), "c".to_string()];
     let mut sel = SelectionState::default();
     sel.click_row("a", &order, false, false);
@@ -389,96 +363,6 @@ fn selection_state_search_and_clean_formatters_work() {
     assert!(sel.is_empty());
     sel.select_all(&order);
     assert_eq!(sel.len(), 3);
-
-    let item_dl = DownloadItem {
-        id: "a".to_string(),
-        url: "https://cdn.example.com/archive.tar.gz".to_string(),
-        filename: "archive.tar.gz".to_string(),
-        dest_path: PathBuf::from("/tmp/archive.tar.gz"),
-        category: None,
-        referer: Some("https://cdn.example.com/downloads".to_string()),
-        resumable: true,
-        temp_path: Some(PathBuf::from("/tmp/a.part")),
-        created_at: 1_700_000_000,
-        updated_at: 1_700_000_010,
-        status: PersistedStatus::Downloading,
-        downloaded_bytes: 1024,
-        total_bytes: Some(4096),
-        speed_bps: 2048,
-        active_workers: 2,
-        segments: vec![
-            SegmentSnapshot {
-                segment_id: 0,
-                start_byte: 0,
-                end_byte: 2048,
-                written_byte: 1024,
-                completed: false,
-            },
-            SegmentSnapshot {
-                segment_id: 1,
-                start_byte: 2048,
-                end_byte: 4096,
-                written_byte: 4096,
-                completed: true,
-            },
-        ],
-        segment_progress: vec![],
-        last_error: None,
-        file_missing: false,
-    };
-    let item_done = DownloadItem {
-        id: "b".to_string(),
-        status: PersistedStatus::Completed,
-        filename: "done.iso".to_string(),
-        ..item_dl.clone()
-    };
-    let v_dl = DownloadView::from_item(item_dl);
-    let v_done = DownloadView::from_item(item_done);
-
-    assert!(matches_search(&v_dl, "archive"));
-    assert!(matches_search(&v_dl, "cdn.example.com"));
-    assert!(!matches_search(&v_dl, "missing"));
-
-    let summary = SelectionSummary::from_views(&[&v_dl, &v_done]);
-    assert_eq!(summary.total, 2);
-    assert_eq!(summary.pausable, 1);
-    assert_eq!(summary.completed, 1);
-    assert!(!summary.single_openable);
-
-    let completed = snapshot_completed_ids(&[&v_dl, &v_done]);
-    assert!(!should_delete_file_for("a", true, &completed));
-    assert!(should_delete_file_for("b", true, &completed));
-    assert!(!should_delete_file_for("b", false, &completed));
-
-    let mut v_missing = v_done.clone();
-    v_missing.item.id = "c".to_string();
-    v_missing.item.file_missing = true;
-    let missing_summary = SelectionSummary::from_views(&[&v_missing]);
-    assert_eq!(missing_summary.completed, 1);
-    assert_eq!(missing_summary.completed_present, 0);
-    assert!(!missing_summary.single_openable);
-    assert!(missing_summary.single_redownloadable);
-    assert!(snapshot_completed_ids(&[&v_missing]).is_empty());
-
-    assert_eq!(format_speed_clean(0), "-");
-    assert_eq!(format_eta_clean(None), "-");
-    assert_eq!(format_eta_clean(Some(65)), "01:05");
-    assert_eq!(format_conns(&v_dl), "1/2");
-    assert_eq!(count_label("Pause", 2, 3), "Pause (2)");
-    assert_eq!(
-        format_batch_status("Removed", 2, 0, " (and deleted files)"),
-        "Removed 2 downloads (and deleted files)"
-    );
-
-    let req = PairingRequest {
-        request_id: "r1".to_string(),
-        code: "123456".to_string(),
-        client_name: "Firefox".to_string(),
-        origin: "moz-extension://abc".to_string(),
-    };
-    let banner = format_pairing_label_clean(&req);
-    assert!(!banner.contains('—'));
-    assert!(banner.contains("Firefox"));
 }
 
 #[test]
@@ -608,53 +492,11 @@ fn table_column_layout_fills_width_and_keeps_metric_columns_compact() {
 }
 
 #[test]
-fn raise_pulse_and_newly_started_detection_avoid_sticky_topmost_and_startup_popups() {
+fn raise_pulse_avoids_sticky_topmost() {
     let mut pulse = RaisePulse::start();
     assert_eq!(pulse.step(), RaiseAction::RaiseTopmost);
     assert_eq!(pulse.step(), RaiseAction::RaiseTopmost);
     assert_eq!(pulse.step(), RaiseAction::RestoreNormal);
     assert_eq!(pulse.step(), RaiseAction::Done);
     assert_eq!(pulse.step(), RaiseAction::Done);
-
-    assert!(should_tray_spawn_progress(true, false));
-    assert!(!should_tray_spawn_progress(true, true));
-    assert!(!should_tray_spawn_progress(false, false));
-    assert!(!should_tray_spawn_progress(false, true));
-
-    let make_item = |id: &str, status: PersistedStatus| DownloadItem {
-        id: id.to_string(),
-        url: format!("https://example.com/{id}.bin"),
-        filename: format!("{id}.bin"),
-        dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
-        category: None,
-        referer: None,
-        resumable: true,
-        temp_path: None,
-        created_at: 0,
-        updated_at: 0,
-        status,
-        downloaded_bytes: 0,
-        total_bytes: Some(1024),
-        speed_bps: 0,
-        active_workers: 0,
-        segments: vec![],
-        segment_progress: vec![],
-        last_error: None,
-        file_missing: false,
-    };
-
-    let incoming = vec![
-        make_item("existing-dl", PersistedStatus::Downloading),
-        make_item("new-dl", PersistedStatus::Downloading),
-        make_item("new-queued", PersistedStatus::Queued),
-        make_item("new-paused", PersistedStatus::Paused),
-        make_item("new-done", PersistedStatus::Completed),
-    ];
-    let prev: std::collections::HashSet<String> = ["existing-dl".to_string()].into_iter().collect();
-
-    assert!(detect_newly_started_ids(false, &prev, &incoming).is_empty());
-    assert_eq!(
-        detect_newly_started_ids(true, &prev, &incoming),
-        vec!["new-dl".to_string(), "new-queued".to_string()]
-    );
 }

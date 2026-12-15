@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -35,6 +35,97 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const WS_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
+pub const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
+pub const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
+
+pub const ABOUT_LINKS: &[(&str, &str)] = &[
+    ("GitHub Repository", "https://github.com/jrproq/LinDM"),
+    ("Releases", "https://github.com/jrproq/LinDM/releases"),
+    ("Report an Issue", "https://github.com/jrproq/LinDM/issues"),
+    (
+        "Privacy Policy",
+        "https://jrproq.github.io/LinDM/privacy.html",
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Proxy,
+    Passwords,
+    About,
+}
+
+impl SettingsTab {
+    pub const fn page_index(self) -> u32 {
+        match self {
+            Self::General => 0,
+            Self::Proxy => 1,
+            Self::Passwords => 2,
+            Self::About => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveMode {
+    RemoveFromList,
+    DeleteFileKeepHistory,
+    RemoveAndDeleteFile,
+}
+
+impl RemoveMode {
+    pub const fn option_label(self) -> &'static str {
+        match self {
+            Self::RemoveFromList => "Remove from list (keep file on disk)",
+            Self::DeleteFileKeepHistory => "Delete file (keep in history)",
+            Self::RemoveAndDeleteFile => "Remove from list & delete file",
+        }
+    }
+
+    pub const fn warning_text(self) -> &'static str {
+        match self {
+            Self::RemoveFromList => "",
+            Self::DeleteFileKeepHistory => {
+                "Permanent: completed file(s) will be deleted from disk. History entries remain marked File missing."
+            }
+            Self::RemoveAndDeleteFile => {
+                "Permanent: history entries will be removed and completed file(s) will be deleted from disk."
+            }
+        }
+    }
+
+    pub const fn confirm_label(self) -> &'static str {
+        match self {
+            Self::RemoveFromList => "Remove from list",
+            Self::DeleteFileKeepHistory => "Delete file",
+            Self::RemoveAndDeleteFile => "Remove & delete file",
+        }
+    }
+}
+
+pub fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub fn parent_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path)
+}
+
+pub fn redownload_request(item: &DownloadItem) -> CreateDownloadRequest {
+    CreateDownloadRequest {
+        url: item.url.clone(),
+        filename: Some(item.filename.clone()),
+        referer: item.referer.clone(),
+        category: item.category.clone(),
+        ..Default::default()
+    }
+}
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -45,7 +136,79 @@ pub struct DaemonEndpoint {
     pub daemon_bin: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EndpointArgs {
+    pub port: u16,
+    pub config_dir: Option<PathBuf>,
+    pub custom_target: bool,
+}
+
+impl EndpointArgs {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let raw_port = std::env::var("LINDM_PORT").ok();
+        let raw_dir = std::env::var("LINDM_CONFIG_DIR").ok();
+        let custom_target = raw_port.is_some() || raw_dir.is_some();
+        let port = match raw_port {
+            Some(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("invalid LINDM_PORT value `{raw}`"))?,
+            _ => DEFAULT_DAEMON_PORT,
+        };
+        let config_dir = raw_dir.and_then(|raw| non_empty_trimmed(&raw).map(PathBuf::from));
+        Ok(Self {
+            port,
+            config_dir,
+            custom_target,
+        })
+    }
+
+    pub fn try_consume<I>(&mut self, arg: &str, iter: &mut I) -> anyhow::Result<bool>
+    where
+        I: Iterator<Item = String>,
+    {
+        match arg {
+            "--port" | "-p" => {
+                let value = iter.next().context("expected port number after --port")?;
+                self.port = value
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid --port value `{value}`"))?;
+                self.custom_target = true;
+                Ok(true)
+            }
+            "--config-dir" => {
+                let value = iter
+                    .next()
+                    .context("expected directory path after --config-dir")?;
+                self.config_dir = Some(PathBuf::from(value));
+                self.custom_target = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn resolve(self) -> anyhow::Result<(DaemonEndpoint, bool)> {
+        let config_dir = match self.config_dir {
+            Some(dir) => dir,
+            None => default_config_dir()?,
+        };
+        Ok((
+            DaemonEndpoint {
+                port: self.port,
+                config_dir,
+                daemon_bin: None,
+            },
+            self.custom_target,
+        ))
+    }
+}
+
 impl DaemonEndpoint {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Ok(EndpointArgs::from_env()?.resolve()?.0)
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://{DAEMON_HOST}:{}", self.port)
     }
@@ -510,6 +673,16 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub async fn shutdown_if_running(client: Option<Self>, endpoint: DaemonEndpoint) {
+        let resolved = match client {
+            Some(c) => Some(c),
+            None => Self::try_connect_existing(endpoint).await.ok().flatten(),
+        };
+        if let Some(c) = resolved {
+            let _ = c.shutdown_daemon().await;
+        }
+    }
+
     pub async fn run_events_loop_from_endpoint(
         endpoint: DaemonEndpoint,
         mut client: Option<DaemonClient>,
@@ -853,6 +1026,156 @@ impl DownloadTableModel {
     }
 }
 
+pub fn is_pausable_status(status: PersistedStatus) -> bool {
+    matches!(
+        status,
+        PersistedStatus::Downloading | PersistedStatus::Queued
+    )
+}
+
+pub fn is_resumable_status(status: PersistedStatus) -> bool {
+    matches!(status, PersistedStatus::Paused | PersistedStatus::Failed)
+}
+
+pub fn filter_view_ids<'a>(
+    views: impl IntoIterator<Item = &'a DownloadView>,
+    pred: impl Fn(PersistedStatus) -> bool,
+) -> Vec<String> {
+    views
+        .into_iter()
+        .filter(|v| pred(v.item.status))
+        .map(|v| v.item.id.clone())
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionSummary {
+    pub total: usize,
+    pub pausable: usize,
+    pub resumable: usize,
+    pub completed: usize,
+    pub completed_present: usize,
+    pub single_openable: bool,
+    pub single_redownloadable: bool,
+}
+
+impl SelectionSummary {
+    pub fn from_views(views: &[&DownloadView]) -> Self {
+        let mut s = Self {
+            total: views.len(),
+            ..Self::default()
+        };
+        for v in views {
+            match v.item.status {
+                PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
+                PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
+                PersistedStatus::Completed => {
+                    s.completed += 1;
+                    if !v.item.file_missing {
+                        s.completed_present += 1;
+                    }
+                }
+            }
+        }
+        s.single_openable = s.total == 1 && s.completed_present == 1;
+        s.single_redownloadable = s.total == 1 && s.completed == 1;
+        s
+    }
+}
+
+pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
+    views
+        .iter()
+        .filter(|v| v.item.status == PersistedStatus::Completed && !v.item.file_missing)
+        .map(|v| v.item.id.clone())
+        .collect()
+}
+
+pub fn should_delete_file_for(
+    id: &str,
+    delete_disk: bool,
+    completed_snapshot: &HashSet<String>,
+) -> bool {
+    delete_disk && completed_snapshot.contains(id)
+}
+
+pub fn detect_newly_started_ids(
+    was_initialized: bool,
+    prev_ids: &HashSet<String>,
+    incoming: &[DownloadItem],
+) -> Vec<String> {
+    if !was_initialized {
+        return Vec::new();
+    }
+    incoming
+        .iter()
+        .filter(|item| !prev_ids.contains(&item.id) && is_pausable_status(item.status))
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+pub fn matches_search(view: &DownloadView, query_lower: &str) -> bool {
+    query_lower.is_empty()
+        || view.item.filename.to_lowercase().contains(query_lower)
+        || view.item.url.to_lowercase().contains(query_lower)
+}
+
+pub fn count_label(base: &str, count: usize, total: usize) -> String {
+    if total > 1 && count > 0 {
+        format!("{base} ({count})")
+    } else {
+        base.to_string()
+    }
+}
+
+pub fn format_batch_status(verb: &str, ok: usize, failed: usize, suffix: &str) -> String {
+    let noun = if ok == 1 { "download" } else { "downloads" };
+    match (ok, failed) {
+        (0, f) => format!("{verb} failed ({f} failed)"),
+        (n, 0) => format!("{verb} {n} {noun}{suffix}"),
+        (n, f) => format!("{verb} {n} {noun}{suffix} ({f} failed)"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentBarSlice {
+    pub start_frac: f64,
+    pub span_frac: f64,
+    pub fill_frac: f64,
+    pub completed: bool,
+}
+
+pub fn segment_bar_slices(
+    segs: &[SegmentSnapshot],
+    total_bytes: Option<u64>,
+) -> Vec<SegmentBarSlice> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let total_span = total_bytes
+        .filter(|&t| t > 0)
+        .or_else(|| segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0));
+    let seg_count = segs.len() as f64;
+    segs.iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            let (start_frac, span_frac) = match total_span {
+                Some(total) if seg.end_byte > seg.start_byte => (
+                    seg.start_byte as f64 / total as f64,
+                    (seg.end_byte - seg.start_byte) as f64 / total as f64,
+                ),
+                _ => (i as f64 / seg_count, 1.0 / seg_count),
+            };
+            SegmentBarSlice {
+                start_frac,
+                span_frac,
+                fill_frac: (span_frac * segment_fraction(seg)).max(0.0),
+                completed: seg.completed,
+            }
+        })
+        .collect()
+}
+
 pub fn segment_fraction(seg: &SegmentSnapshot) -> f64 {
     if seg.completed {
         return 1.0;
@@ -917,6 +1240,14 @@ pub fn format_exact_bytes(bytes: u64) -> String {
     )
 }
 
+pub fn format_speed(bps: u64) -> String {
+    if bps == 0 {
+        "-".to_string()
+    } else {
+        format!("{}/s", format_bytes(bps))
+    }
+}
+
 pub fn format_speed_precise(bps: u64) -> String {
     if bps == 0 {
         "-".to_string()
@@ -978,7 +1309,7 @@ pub fn format_timestamp_utc(unix_secs: i64) -> String {
 
 pub fn format_eta(eta_seconds: Option<u64>) -> String {
     let Some(secs) = eta_seconds else {
-        return "—".to_string();
+        return "-".to_string();
     };
     if secs >= 3600 {
         format!(
@@ -992,6 +1323,111 @@ pub fn format_eta(eta_seconds: Option<u64>) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+pub fn format_conns(view: &DownloadView) -> String {
+    let active = view.active_connections();
+    let total = view.item.segments.len().max(active);
+    if total > 0 {
+        format!("{active}/{total}")
+    } else {
+        "-".to_string()
+    }
+}
+
+pub fn completion_dialog_subtitle(item: &DownloadItem) -> String {
+    let size = format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes));
+    format!("{size} | Saved to {}", item.dest_path.display())
+}
+
+pub fn format_progress_status(view: &DownloadView) -> String {
+    if view.verifying {
+        return "Verifying...".to_string();
+    }
+    match view.item.status {
+        PersistedStatus::Downloading => "Downloading...".to_string(),
+        PersistedStatus::Queued => "Queued".to_string(),
+        PersistedStatus::Paused => "Paused".to_string(),
+        PersistedStatus::Completed => "Completed".to_string(),
+        PersistedStatus::Failed => match &view.item.last_error {
+            Some(err) => format!("Error: {err}"),
+            None => "Error".to_string(),
+        },
+    }
+}
+
+pub fn format_progress_file_size(total_bytes: Option<u64>) -> String {
+    match total_bytes {
+        Some(total) => format_bytes_precise(total),
+        None => "Unknown".to_string(),
+    }
+}
+
+pub fn format_progress_downloaded(view: &DownloadView) -> String {
+    match view.progress_fraction() {
+        Some(frac) => format!(
+            "{} ({:.2}%)",
+            format_bytes_precise(view.item.downloaded_bytes),
+            (frac * 100.0).clamp(0.0, 100.0)
+        ),
+        None => format_bytes_precise(view.item.downloaded_bytes),
+    }
+}
+
+pub fn format_properties_file_size(item: &DownloadItem) -> String {
+    match item.total_bytes {
+        Some(total) => format_exact_bytes(total),
+        None if item.downloaded_bytes > 0 => format!(
+            "Unknown ({} downloaded)",
+            format_exact_bytes(item.downloaded_bytes)
+        ),
+        None => "Unknown".to_string(),
+    }
+}
+
+pub fn format_properties_status(item: &DownloadItem) -> &'static str {
+    match item.status {
+        PersistedStatus::Completed if item.file_missing => "File missing",
+        PersistedStatus::Completed => "Completed",
+        PersistedStatus::Downloading => "Downloading",
+        PersistedStatus::Queued => "Queued",
+        PersistedStatus::Paused => "Paused",
+        PersistedStatus::Failed => "Failed",
+    }
+}
+
+pub fn run_daemon_check(
+    binary_name: &str,
+    endpoint: DaemonEndpoint,
+    verify_api: bool,
+) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start check runtime")?;
+    let (health, count) = rt.block_on(async {
+        let client = DaemonClient::connect_or_spawn(endpoint).await?;
+        let health = client.health().await?;
+        let count = if verify_api {
+            let downloads = client.list_downloads().await?;
+            let _settings = client.get_settings().await?;
+            Some(downloads.len())
+        } else {
+            None
+        };
+        anyhow::Ok((health, count))
+    })?;
+    match count {
+        Some(count) => println!(
+            "{binary_name} connected to lindm-daemon v{} (status={}, downloads={count})",
+            health.version, health.status
+        ),
+        None => println!(
+            "{binary_name} connected to lindm-daemon v{} (status={})",
+            health.version, health.status
+        ),
+    }
+    Ok(())
 }
 
 pub fn format_status_label(view: &DownloadView) -> String {
@@ -1053,6 +1489,18 @@ fn daemon_binary_name() -> &'static str {
     }
 }
 
+pub fn resolve_sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn resolve_daemon_binary(override_path: Option<&Path>) -> PathBuf {
     if let Some(explicit) = override_path {
         return explicit.to_path_buf();
@@ -1063,16 +1511,7 @@ fn resolve_daemon_binary(override_path: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let bin_name = daemon_binary_name();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from(bin_name)
+    resolve_sibling_binary(daemon_binary_name())
 }
 
 fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {

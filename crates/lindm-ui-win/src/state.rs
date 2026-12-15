@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use lindm_client::{format_bytes, DownloadItem, DownloadView, PairingRequest};
+use lindm_client::{is_pausable_status, is_resumable_status, DownloadItem};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
@@ -27,33 +27,8 @@ pub fn decide_close_action(close_to_tray: bool, active_downloads: usize) -> Clos
     }
 }
 
-pub fn should_tray_spawn_completion(show_completion_dialog: bool, main_ui_open: bool) -> bool {
-    show_completion_dialog && !main_ui_open
-}
-
-pub fn should_tray_spawn_progress(show_progress_window: bool, main_ui_open: bool) -> bool {
-    show_progress_window && !main_ui_open
-}
-
-pub fn detect_newly_started_ids(
-    was_initialized: bool,
-    prev_ids: &HashSet<String>,
-    incoming: &[DownloadItem],
-) -> Vec<String> {
-    if !was_initialized {
-        return Vec::new();
-    }
-    incoming
-        .iter()
-        .filter(|item| {
-            !prev_ids.contains(&item.id)
-                && matches!(
-                    item.status,
-                    PersistedStatus::Downloading | PersistedStatus::Queued
-                )
-        })
-        .map(|item| item.id.clone())
-        .collect()
+pub fn should_tray_spawn_popup(enabled: bool, main_ui_open: bool) -> bool {
+    enabled && !main_ui_open
 }
 
 pub const TABLE_PAD_X: f32 = 12.0;
@@ -180,23 +155,11 @@ impl FilterTab {
     pub fn matches(self, status: PersistedStatus) -> bool {
         match self {
             Self::All => true,
-            Self::Active => matches!(
-                status,
-                PersistedStatus::Downloading | PersistedStatus::Queued
-            ),
-            Self::Paused => matches!(status, PersistedStatus::Paused | PersistedStatus::Failed),
+            Self::Active => is_pausable_status(status),
+            Self::Paused => is_resumable_status(status),
             Self::Completed => status == PersistedStatus::Completed,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    General,
-    Proxy,
-    Passwords,
-    About,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,126 +370,6 @@ impl SelectionState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SelectionSummary {
-    pub total: usize,
-    pub pausable: usize,
-    pub resumable: usize,
-    pub completed: usize,
-    pub completed_present: usize,
-    pub single_openable: bool,
-    pub single_redownloadable: bool,
-}
-
-impl SelectionSummary {
-    pub fn from_views(views: &[&DownloadView]) -> Self {
-        let mut s = Self {
-            total: views.len(),
-            ..Self::default()
-        };
-        for v in views {
-            match v.item.status {
-                PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
-                PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
-                PersistedStatus::Completed => {
-                    s.completed += 1;
-                    if !v.item.file_missing {
-                        s.completed_present += 1;
-                    }
-                }
-            }
-        }
-        s.single_openable = s.total == 1 && s.completed_present == 1;
-        s.single_redownloadable = s.total == 1 && s.completed == 1;
-        s
-    }
-}
-
-pub fn snapshot_completed_ids(views: &[&DownloadView]) -> HashSet<String> {
-    views
-        .iter()
-        .filter(|v| v.item.status == PersistedStatus::Completed && !v.item.file_missing)
-        .map(|v| v.item.id.clone())
-        .collect()
-}
-
-pub fn should_delete_file_for(
-    id: &str,
-    delete_disk: bool,
-    completed_snapshot: &HashSet<String>,
-) -> bool {
-    delete_disk && completed_snapshot.contains(id)
-}
-
-pub fn matches_search(view: &DownloadView, query_lower: &str) -> bool {
-    query_lower.is_empty()
-        || view.item.filename.to_lowercase().contains(query_lower)
-        || view.item.url.to_lowercase().contains(query_lower)
-}
-
-pub fn count_label(base: &str, count: usize, total: usize) -> String {
-    if total > 1 && count > 0 {
-        format!("{base} ({count})")
-    } else {
-        base.to_string()
-    }
-}
-
-pub fn format_batch_status(verb: &str, ok: usize, failed: usize, suffix: &str) -> String {
-    let noun = if ok == 1 { "download" } else { "downloads" };
-    match (ok, failed) {
-        (0, f) => format!("{verb} failed ({f} failed)"),
-        (n, 0) => format!("{verb} {n} {noun}{suffix}"),
-        (n, f) => format!("{verb} {n} {noun}{suffix} ({f} failed)"),
-    }
-}
-
-pub fn format_speed_clean(bps: u64) -> String {
-    if bps == 0 {
-        "-".to_string()
-    } else {
-        format!("{}/s", format_bytes(bps))
-    }
-}
-
-pub fn format_eta_clean(eta_seconds: Option<u64>) -> String {
-    let Some(secs) = eta_seconds else {
-        return "-".to_string();
-    };
-    if secs >= 3600 {
-        format!(
-            "{:02}:{:02}:{:02}",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        )
-    } else if secs >= 60 {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
-pub fn format_conns(view: &DownloadView) -> String {
-    let active = view.active_connections();
-    let total = view.item.segments.len();
-    if total > 0 {
-        format!("{active}/{total}")
-    } else if active > 0 {
-        format!("{active}/{active}")
-    } else {
-        "-".to_string()
-    }
-}
-
-pub fn format_pairing_label_clean(req: &PairingRequest) -> String {
-    if req.origin.is_empty() {
-        format!("Connect {} | Code:", req.client_name)
-    } else {
-        format!("Connect {} ({}) | Code:", req.client_name, req.origin)
-    }
-}
-
 pub struct AtomicFlagGuard {
     flag: Arc<AtomicBool>,
 }
@@ -545,15 +388,6 @@ impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
     }
-}
-
-pub fn completion_dialog_subtitle(item: &DownloadItem) -> String {
-    let size = item
-        .total_bytes
-        .or(Some(item.downloaded_bytes))
-        .map(format_bytes)
-        .unwrap_or_else(|| "Unknown size".to_string());
-    format!("{size} | Saved to {}", item.dest_path.display())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

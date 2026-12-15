@@ -27,7 +27,7 @@ fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
     assert_eq!(format_bytes(1024), "1.0 KB");
     assert_eq!(format_bytes(2048), "2.0 KB");
     assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
-    assert_eq!(format_eta(None), "—");
+    assert_eq!(format_eta(None), "-");
     assert_eq!(format_eta(Some(42)), "42s");
     assert_eq!(format_eta(Some(65)), "01:05");
     assert_eq!(format_eta(Some(125)), "02:05");
@@ -299,5 +299,279 @@ fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result
     assert!(queue.enqueue(req.clone(), now).is_some());
     assert!(queue.enqueue(req.clone(), now).is_none());
     assert_eq!(queue.queued_len(), 0);
+    Ok(())
+}
+
+#[test]
+fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow::Result<()> {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use lindm_client::{
+        clipboard_download_url, completion_dialog_subtitle, count_label, detect_newly_started_ids,
+        filter_view_ids, format_batch_status, format_conns, format_pairing_banner_label,
+        format_progress_downloaded, format_progress_file_size, format_progress_status,
+        format_properties_file_size, format_properties_status, format_speed, format_status_label,
+        is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed, parent_folder,
+        redownload_request, segment_bar_slices, should_delete_file_for, snapshot_completed_ids,
+        DownloadItem, DownloadView, EndpointArgs, RemoveMode, SelectionSummary, SettingsTab,
+        ABOUT_LINKS, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    };
+    use lindm_core::{PersistedStatus, SegmentSnapshot};
+
+    let make_item = |id: &str, status: PersistedStatus| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://cdn.example.com/{id}.bin"),
+        filename: format!("{id}.bin"),
+        dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+        category: Some("archives".to_string()),
+        referer: Some("https://cdn.example.com/downloads".to_string()),
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_060,
+        status,
+        downloaded_bytes: 0,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+        segment_progress: vec![],
+        last_error: None,
+        file_missing: false,
+    };
+    let make_view =
+        |id: &str, status: PersistedStatus| DownloadView::from_item(make_item(id, status));
+
+    let empty = SelectionSummary::from_views(&[]);
+    assert_eq!(empty, SelectionSummary::default());
+    assert!(!empty.single_openable);
+
+    let done = make_view("d1", PersistedStatus::Completed);
+    let single_done = SelectionSummary::from_views(&[&done]);
+    assert_eq!(single_done.total, 1);
+    assert_eq!(single_done.completed, 1);
+    assert!(single_done.single_openable);
+
+    let mut active = make_view("a1", PersistedStatus::Downloading);
+    active.item.filename = "archive.tar.gz".to_string();
+    active.item.url = "https://cdn.example.com/archive.tar.gz".to_string();
+    active.item.downloaded_bytes = 1024;
+    active.item.total_bytes = Some(4096);
+    active.item.active_workers = 2;
+    active.item.segments = vec![
+        SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            end_byte: 2048,
+            written_byte: 1024,
+            completed: false,
+        },
+        SegmentSnapshot {
+            segment_id: 1,
+            start_byte: 2048,
+            end_byte: 4096,
+            written_byte: 4096,
+            completed: true,
+        },
+    ];
+    let single_active = SelectionSummary::from_views(&[&active]);
+    assert_eq!(single_active.pausable, 1);
+    assert!(!single_active.single_openable);
+
+    let queued = make_view("q1", PersistedStatus::Queued);
+    let paused = make_view("p1", PersistedStatus::Paused);
+    let failed = make_view("f1", PersistedStatus::Failed);
+    let multi = SelectionSummary::from_views(&[&done, &active, &queued, &paused, &failed]);
+    assert_eq!(multi.total, 5);
+    assert_eq!(multi.pausable, 2);
+    assert_eq!(multi.resumable, 2);
+    assert_eq!(multi.completed, 1);
+    assert!(!multi.single_openable);
+
+    let done2 = make_view("d2", PersistedStatus::Completed);
+    assert!(!SelectionSummary::from_views(&[&done, &done2]).single_openable);
+
+    assert_eq!(
+        filter_view_ids(
+            [&done, &active, &queued, &paused, &failed],
+            is_pausable_status
+        ),
+        vec!["a1".to_string(), "q1".to_string()]
+    );
+    assert_eq!(
+        filter_view_ids(
+            [&done, &active, &queued, &paused, &failed],
+            is_resumable_status
+        ),
+        vec!["p1".to_string(), "f1".to_string()]
+    );
+
+    let snap = snapshot_completed_ids(&[&done, &active]);
+    assert!(should_delete_file_for("d1", true, &snap));
+    assert!(!should_delete_file_for("a1", true, &snap));
+    assert!(!should_delete_file_for("d1", false, &snap));
+
+    let mut missing_done = make_view("d_missing", PersistedStatus::Completed);
+    missing_done.item.file_missing = true;
+    assert_eq!(format_status_label(&missing_done), "File missing");
+    let missing_summary = SelectionSummary::from_views(&[&missing_done]);
+    assert_eq!(missing_summary.completed, 1);
+    assert_eq!(missing_summary.completed_present, 0);
+    assert!(!missing_summary.single_openable);
+    assert!(missing_summary.single_redownloadable);
+    let missing_snap = snapshot_completed_ids(&[&missing_done]);
+    assert!(missing_snap.is_empty());
+    assert!(!should_delete_file_for("d_missing", true, &missing_snap));
+
+    let incoming = vec![
+        make_item("old-active", PersistedStatus::Downloading),
+        make_item("fresh-active", PersistedStatus::Downloading),
+        make_item("fresh-queued", PersistedStatus::Queued),
+        make_item("fresh-paused", PersistedStatus::Paused),
+        make_item("fresh-completed", PersistedStatus::Completed),
+    ];
+    let prev: HashSet<String> = ["old-active".to_string()].into_iter().collect();
+    assert!(detect_newly_started_ids(false, &prev, &incoming).is_empty());
+    assert_eq!(
+        detect_newly_started_ids(true, &prev, &incoming),
+        vec!["fresh-active".to_string(), "fresh-queued".to_string()]
+    );
+
+    assert!(matches_search(&active, "archive"));
+    assert!(matches_search(&active, "cdn.example.com"));
+    assert!(!matches_search(&active, "missing"));
+
+    assert_eq!(
+        clipboard_download_url("  https://example.com/archive.tar.gz\n"),
+        Some("https://example.com/archive.tar.gz".to_string())
+    );
+    assert_eq!(
+        clipboard_download_url("http://files.example.org/a.iso"),
+        Some("http://files.example.org/a.iso".to_string())
+    );
+    assert_eq!(clipboard_download_url("ftp://example.com/a.iso"), None);
+    assert_eq!(clipboard_download_url("not a url at all"), None);
+    assert_eq!(clipboard_download_url("   "), None);
+
+    let chrome_banner = format_pairing_banner_label(&PairingRequest {
+        request_id: "r1".to_string(),
+        code: "123456".to_string(),
+        client_name: "Chrome Extension".to_string(),
+        origin: "chrome-extension://abcdefghijklmnop".to_string(),
+    });
+    assert!(chrome_banner.contains("Chrome Extension"));
+    assert!(chrome_banner.contains("chrome-extension://abcdefghijklmnop"));
+    assert!(!chrome_banner.contains('\u{2014}'));
+
+    let ff_banner = format_pairing_banner_label(&PairingRequest {
+        request_id: "r2".to_string(),
+        code: "654321".to_string(),
+        client_name: "Firefox".to_string(),
+        origin: "moz-extension://abc".to_string(),
+    });
+    assert!(!ff_banner.contains('\u{2014}'));
+    assert!(ff_banner.contains("Firefox"));
+
+    let no_origin_banner = format_pairing_banner_label(&PairingRequest {
+        request_id: "r3".to_string(),
+        code: "111111".to_string(),
+        client_name: "Browser".to_string(),
+        origin: String::new(),
+    });
+    assert_eq!(no_origin_banner, "Connect Browser | Code:");
+
+    assert_eq!(format_speed(0), "-");
+    assert_eq!(format_speed(2048), "2.0 KB/s");
+    assert_eq!(format_conns(&active), "1/2");
+    assert_eq!(format_conns(&done), "-");
+    assert_eq!(count_label("Pause", 2, 3), "Pause (2)");
+    assert_eq!(count_label("Pause", 1, 1), "Pause");
+    assert_eq!(
+        format_batch_status("Removed", 2, 0, " (and deleted files)"),
+        "Removed 2 downloads (and deleted files)"
+    );
+    assert_eq!(
+        format_batch_status("Paused", 0, 2, ""),
+        "Paused failed (2 failed)"
+    );
+    assert_eq!(
+        format_batch_status("Resumed", 1, 1, ""),
+        "Resumed 1 download (1 failed)"
+    );
+
+    let mut completed_item = make_item("dl-1", PersistedStatus::Completed);
+    completed_item.filename = "a.zip".to_string();
+    completed_item.dest_path = PathBuf::from("/tmp/a.zip");
+    completed_item.downloaded_bytes = 2048;
+    completed_item.total_bytes = Some(2048);
+    let subtitle = completion_dialog_subtitle(&completed_item);
+    assert!(subtitle.contains("2.0 KB"));
+    assert!(subtitle.contains("a.zip"));
+
+    assert_eq!(format_progress_status(&active), "Downloading...");
+    assert_eq!(format_progress_file_size(Some(4096)), "4.00 KB");
+    assert_eq!(format_progress_file_size(None), "Unknown");
+    assert_eq!(format_progress_downloaded(&active), "1.00 KB (25.00%)");
+    assert_eq!(
+        format_properties_file_size(&completed_item),
+        "2,048 bytes (2.00 KB)"
+    );
+    assert_eq!(format_properties_status(&missing_done.item), "File missing");
+
+    let slices = segment_bar_slices(&active.item.segments, active.item.total_bytes);
+    assert_eq!(slices.len(), 2);
+    assert!((slices[0].start_frac - 0.0).abs() < f64::EPSILON);
+    assert!((slices[0].fill_frac - 0.25).abs() < f64::EPSILON);
+    assert!(!slices[0].completed);
+    assert!((slices[1].start_frac - 0.5).abs() < f64::EPSILON);
+    assert!((slices[1].fill_frac - 0.5).abs() < f64::EPSILON);
+    assert!(slices[1].completed);
+
+    assert_eq!(SettingsTab::General.page_index(), 0);
+    assert_eq!(SettingsTab::About.page_index(), 3);
+    assert_eq!(RemoveMode::RemoveFromList.warning_text(), "");
+    assert!(!RemoveMode::DeleteFileKeepHistory.warning_text().is_empty());
+    assert_eq!(
+        RemoveMode::RemoveAndDeleteFile.confirm_label(),
+        "Remove & delete file"
+    );
+    assert_eq!(non_empty_trimmed("  abc  "), Some("abc".to_string()));
+    assert_eq!(non_empty_trimmed("   "), None);
+    assert_eq!(parent_folder(Path::new("/tmp/a.zip")), Path::new("/tmp"));
+
+    let redl = redownload_request(&completed_item);
+    assert_eq!(redl.url, completed_item.url);
+    assert_eq!(redl.filename.as_deref(), Some("a.zip"));
+    assert_eq!(redl.referer, completed_item.referer);
+    assert_eq!(redl.category, completed_item.category);
+
+    assert_eq!(PAIRING_APPROVE_DELAY, Duration::from_millis(500));
+    assert_eq!(PAIRING_BANNER_TTL, Duration::from_secs(120));
+    assert_eq!(ABOUT_LINKS.len(), 4);
+
+    let mut ep_args = EndpointArgs {
+        port: 47291,
+        config_dir: None,
+        custom_target: false,
+    };
+    let mut iter = vec![
+        "-p".to_string(),
+        "49999".to_string(),
+        "--config-dir".to_string(),
+        "/tmp/lindm-cfg".to_string(),
+        "--check".to_string(),
+    ]
+    .into_iter();
+    let arg1 = iter.next().ok_or_else(|| anyhow::anyhow!("missing arg1"))?;
+    assert!(ep_args.try_consume(&arg1, &mut iter)?);
+    let arg2 = iter.next().ok_or_else(|| anyhow::anyhow!("missing arg2"))?;
+    assert!(ep_args.try_consume(&arg2, &mut iter)?);
+    let arg3 = iter.next().ok_or_else(|| anyhow::anyhow!("missing arg3"))?;
+    assert!(!ep_args.try_consume(&arg3, &mut iter)?);
+    let (ep, custom) = ep_args.resolve()?;
+    assert!(custom);
+    assert_eq!(ep.port, 49999);
+    assert_eq!(ep.config_dir, PathBuf::from("/tmp/lindm-cfg"));
     Ok(())
 }

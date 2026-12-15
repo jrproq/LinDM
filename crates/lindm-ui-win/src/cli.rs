@@ -1,7 +1,5 @@
-use std::path::PathBuf;
-
 use anyhow::{bail, Context};
-use lindm_client::{default_config_dir, DaemonEndpoint, DEFAULT_DAEMON_PORT};
+use lindm_client::{non_empty_trimmed, DaemonEndpoint, EndpointArgs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupAction {
@@ -24,29 +22,21 @@ pub struct TrayCliOptions {
     pub check_only: bool,
 }
 
-fn env_port() -> anyhow::Result<u16> {
-    match std::env::var("LINDM_PORT") {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .trim()
-            .parse::<u16>()
-            .with_context(|| format!("invalid LINDM_PORT value `{raw}`")),
-        _ => Ok(DEFAULT_DAEMON_PORT),
-    }
-}
-
-fn env_config_dir() -> Option<PathBuf> {
-    match std::env::var("LINDM_CONFIG_DIR") {
-        Ok(raw) if !raw.trim().is_empty() => Some(PathBuf::from(raw.trim())),
-        _ => None,
-    }
+fn parse_non_empty_id<I>(flag: &str, iter: &mut I) -> anyhow::Result<String>
+where
+    I: Iterator<Item = String>,
+{
+    let value = iter
+        .next()
+        .with_context(|| format!("expected download id after {flag}"))?;
+    non_empty_trimmed(&value).with_context(|| format!("{flag} download id must not be empty"))
 }
 
 pub fn parse_ui_args<I>(args: I) -> anyhow::Result<UiCliOptions>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut port = env_port()?;
-    let mut config_dir = env_config_dir();
+    let mut endpoint_args = EndpointArgs::from_env()?;
     let mut completed_id = None;
     let mut progress_id = None;
     let mut startup_action = None;
@@ -54,38 +44,15 @@ where
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if endpoint_args.try_consume(&arg, &mut iter)? {
+            continue;
+        }
         match arg.as_str() {
-            "--port" | "-p" => {
-                let value = iter.next().context("expected port number after --port")?;
-                port = value
-                    .parse::<u16>()
-                    .with_context(|| format!("invalid --port value `{value}`"))?;
-            }
-            "--config-dir" => {
-                let value = iter
-                    .next()
-                    .context("expected directory path after --config-dir")?;
-                config_dir = Some(PathBuf::from(value));
-            }
             "--completed" => {
-                let value = iter
-                    .next()
-                    .context("expected download id after --completed")?;
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    bail!("--completed download id must not be empty");
-                }
-                completed_id = Some(trimmed.to_string());
+                completed_id = Some(parse_non_empty_id("--completed", &mut iter)?);
             }
             "--progress" => {
-                let value = iter
-                    .next()
-                    .context("expected download id after --progress")?;
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    bail!("--progress download id must not be empty");
-                }
-                progress_id = Some(trimmed.to_string());
+                progress_id = Some(parse_non_empty_id("--progress", &mut iter)?);
             }
             "--add-url" => {
                 startup_action = Some(StartupAction::AddUrl);
@@ -100,17 +67,9 @@ where
         }
     }
 
-    let resolved_dir = match config_dir {
-        Some(dir) => dir,
-        None => default_config_dir()?,
-    };
-
+    let (endpoint, _) = endpoint_args.resolve()?;
     Ok(UiCliOptions {
-        endpoint: DaemonEndpoint {
-            port,
-            config_dir: resolved_dir,
-            daemon_bin: None,
-        },
+        endpoint,
         completed_id,
         progress_id,
         startup_action,
@@ -122,25 +81,15 @@ pub fn parse_tray_args<I>(args: I) -> anyhow::Result<TrayCliOptions>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut port = env_port()?;
-    let mut config_dir = env_config_dir();
+    let mut endpoint_args = EndpointArgs::from_env()?;
     let mut check_only = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if endpoint_args.try_consume(&arg, &mut iter)? {
+            continue;
+        }
         match arg.as_str() {
-            "--port" | "-p" => {
-                let value = iter.next().context("expected port number after --port")?;
-                port = value
-                    .parse::<u16>()
-                    .with_context(|| format!("invalid --port value `{value}`"))?;
-            }
-            "--config-dir" => {
-                let value = iter
-                    .next()
-                    .context("expected directory path after --config-dir")?;
-                config_dir = Some(PathBuf::from(value));
-            }
             "--check" => {
                 check_only = true;
             }
@@ -148,17 +97,9 @@ where
         }
     }
 
-    let resolved_dir = match config_dir {
-        Some(dir) => dir,
-        None => default_config_dir()?,
-    };
-
+    let (endpoint, _) = endpoint_args.resolve()?;
     Ok(TrayCliOptions {
-        endpoint: DaemonEndpoint {
-            port,
-            config_dir: resolved_dir,
-            daemon_bin: None,
-        },
+        endpoint,
         check_only,
     })
 }

@@ -7,11 +7,18 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use eframe::egui;
 use lindm_client::{
-    apply_never_show_completion_dialog, clipboard_download_url, format_bytes, format_bytes_precise,
-    format_eta_verbose, format_exact_bytes, format_progress_window_title, format_speed_precise,
-    format_status_label, format_timestamp_utc, persist_disable_completion_dialog, segment_fraction,
-    CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
-    DownloadTableModel, DownloadView, PairingQueue, UpdateCheckResponse,
+    apply_never_show_completion_dialog, clipboard_download_url, completion_dialog_subtitle,
+    count_label, detect_newly_started_ids, filter_view_ids, format_batch_status, format_bytes,
+    format_conns, format_eta, format_eta_verbose, format_pairing_banner_label,
+    format_progress_downloaded, format_progress_file_size, format_progress_status,
+    format_progress_window_title, format_properties_file_size, format_properties_status,
+    format_speed, format_speed_precise, format_status_label, format_timestamp_utc,
+    is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed,
+    persist_disable_completion_dialog, redownload_request, segment_bar_slices,
+    should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
+    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
+    RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse, ABOUT_LINKS,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
@@ -27,11 +34,8 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    completion_dialog_subtitle, count_label, decide_close_action, detect_newly_started_ids,
-    format_batch_status, format_conns, format_eta_clean, format_pairing_label_clean,
-    format_speed_clean, matches_search, should_delete_file_for, snapshot_completed_ids,
-    AtomicFlagGuard, CloseAction, ColumnSpan, FilterTab, PropertiesDraft, RaiseAction, RaisePulse,
-    SelectionState, SelectionSummary, SettingsDraft, SettingsTab, TableColumnLayout, TABLE_PAD_X,
+    decide_close_action, AtomicFlagGuard, CloseAction, ColumnSpan, FilterTab, PropertiesDraft,
+    RaiseAction, RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TABLE_PAD_X,
 };
 use crate::theme::egui_theme::{
     apply_theme, banner_frame, chrome_frame, primary_button, resolve_system_dark, secondary_button,
@@ -39,9 +43,55 @@ use crate::theme::egui_theme::{
 };
 use crate::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 
-const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
-const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
 const RAISE_PULSE_INTERVAL: Duration = Duration::from_millis(16);
+
+fn build_runtime(worker_threads: usize) -> anyhow::Result<Arc<tokio::runtime::Runtime>> {
+    Ok(Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .enable_all()
+            .build()
+            .context("failed to initialize async runtime")?,
+    ))
+}
+
+fn app_icon() -> Arc<egui::IconData> {
+    Arc::new(egui::IconData {
+        rgba: generate_rgba_icon(),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+    })
+}
+
+fn spawn_daemon_event_bridge<M, F>(
+    rt: &Arc<tokio::runtime::Runtime>,
+    endpoint: DaemonEndpoint,
+    initial_client: Option<DaemonClient>,
+    tx: mpsc::UnboundedSender<M>,
+    ctx: egui::Context,
+    map: F,
+) where
+    M: Send + 'static,
+    F: Fn(DaemonEvent) -> M + Send + 'static,
+{
+    let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
+    rt.spawn(async move {
+        DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, daemon_tx).await;
+    });
+    rt.spawn(async move {
+        while let Some(ev) = daemon_rx.recv().await {
+            if tx.send(map(ev)).is_err() {
+                break;
+            }
+            while let Ok(next_ev) = daemon_rx.try_recv() {
+                if tx.send(map(next_ev)).is_err() {
+                    return;
+                }
+            }
+            ctx.request_repaint();
+        }
+    });
+}
 
 pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     if let Some(completed_id) = opts.completed_id {
@@ -60,26 +110,14 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .context("failed to initialize async runtime")?,
-    );
-
+    let rt = build_runtime(2)?;
     let endpoint = opts.endpoint;
     let startup_action = opts.startup_action;
-    let icon = Arc::new(egui::IconData {
-        rgba: generate_rgba_icon(),
-        width: ICON_SIZE,
-        height: ICON_SIZE,
-    });
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 600.0])
             .with_min_inner_size([768.0, 440.0])
-            .with_icon(icon),
+            .with_icon(app_icon()),
         ..Default::default()
     };
 
@@ -99,13 +137,7 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
 }
 
 fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow::Result<()> {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .context("failed to initialize async runtime")?,
-    );
+    let rt = build_runtime(1)?;
 
     let loaded = rt.block_on(async {
         let Some(client) = DaemonClient::try_connect_existing(endpoint).await? else {
@@ -126,16 +158,11 @@ fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow
         return Ok(());
     }
 
-    let icon = Arc::new(egui::IconData {
-        rgba: generate_rgba_icon(),
-        width: ICON_SIZE,
-        height: ICON_SIZE,
-    });
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([480.0, 210.0])
             .with_resizable(false)
-            .with_icon(icon),
+            .with_icon(app_icon()),
         ..Default::default()
     };
 
@@ -159,13 +186,7 @@ fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow
 }
 
 fn run_progress_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow::Result<()> {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .context("failed to initialize async runtime")?,
-    );
+    let rt = build_runtime(1)?;
 
     let loaded = rt.block_on(async {
         let Some(client) = DaemonClient::try_connect_existing(endpoint.clone()).await? else {
@@ -191,11 +212,6 @@ fn run_progress_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow:
 
     let view = DownloadView::from_item(item);
     let initial_title = format_progress_window_title(&view);
-    let icon = Arc::new(egui::IconData {
-        rgba: generate_rgba_icon(),
-        width: ICON_SIZE,
-        height: ICON_SIZE,
-    });
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(initial_title.clone())
@@ -203,7 +219,7 @@ fn run_progress_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow:
             .with_resizable(false)
             .with_visible(true)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_icon(icon),
+            .with_icon(app_icon()),
         ..Default::default()
     };
 
@@ -213,32 +229,15 @@ fn run_progress_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow:
         native_options,
         Box::new(move |cc| {
             let (_resolved, palette) = apply_theme(&cc.egui_ctx, ThemePreference::System);
-            let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-            let loop_endpoint = endpoint.clone();
-            let loop_client = client.clone();
-            rt.spawn(async move {
-                DaemonClient::run_events_loop_from_endpoint(
-                    loop_endpoint,
-                    Some(loop_client),
-                    daemon_tx,
-                )
-                .await;
-            });
-            let repaint_ctx = cc.egui_ctx.clone();
-            rt.spawn(async move {
-                while let Some(ev) = daemon_rx.recv().await {
-                    if ev_tx.send(ev).is_err() {
-                        break;
-                    }
-                    while let Ok(next_ev) = daemon_rx.try_recv() {
-                        if ev_tx.send(next_ev).is_err() {
-                            return;
-                        }
-                    }
-                    repaint_ctx.request_repaint();
-                }
-            });
+            spawn_daemon_event_bridge(
+                &rt,
+                endpoint.clone(),
+                Some(client.clone()),
+                ev_tx,
+                cc.egui_ctx.clone(),
+                |ev| ev,
+            );
 
             let mut model = DownloadTableModel::default();
             model.upsert_item(view.item);
@@ -302,13 +301,6 @@ struct AddUrlModal {
     checksum: String,
     error: Option<String>,
     submitting: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RemoveMode {
-    RemoveFromList,
-    DeleteFileKeepHistory,
-    RemoveAndDeleteFile,
 }
 
 struct RemoveModal {
@@ -403,27 +395,14 @@ impl MainWindowApp {
             })
             .ok();
 
-        let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
-        let loop_endpoint = endpoint.clone();
-        rt.spawn(async move {
-            DaemonClient::run_events_loop_from_endpoint(loop_endpoint, None, daemon_tx).await;
-        });
-
-        let bridge_tx = tx.clone();
-        let bridge_ctx = ctx;
-        rt.spawn(async move {
-            while let Some(ev) = daemon_rx.recv().await {
-                if bridge_tx.send(UiMessage::Daemon(ev)).is_err() {
-                    break;
-                }
-                while let Ok(next_ev) = daemon_rx.try_recv() {
-                    if bridge_tx.send(UiMessage::Daemon(next_ev)).is_err() {
-                        return;
-                    }
-                }
-                bridge_ctx.request_repaint();
-            }
-        });
+        spawn_daemon_event_bridge(
+            &rt,
+            endpoint.clone(),
+            None,
+            tx.clone(),
+            ctx,
+            UiMessage::Daemon,
+        );
 
         let settings = Settings::default();
         let settings_draft = SettingsDraft::from_settings(&settings);
@@ -990,7 +969,17 @@ impl MainWindowApp {
         });
     }
 
-    fn run_batch_pause(&self, ctx: &egui::Context, ids: Vec<String>) {
+    fn run_batch_op<F, Fut>(
+        &self,
+        ctx: &egui::Context,
+        ids: Vec<String>,
+        verb: &'static str,
+        suffix: &'static str,
+        mut op: F,
+    ) where
+        F: FnMut(DaemonClient, String) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
         if ids.is_empty() {
             return;
         }
@@ -1003,14 +992,14 @@ impl MainWindowApp {
             let mut ok = 0usize;
             let mut failed = 0usize;
             for id in ids {
-                if client.pause_download(&id).await.is_ok() {
+                if op(client.clone(), id).await {
                     ok += 1;
                 } else {
                     failed += 1;
                 }
             }
             let _ = tx.send(UiMessage::Status(format_batch_status(
-                "Paused", ok, failed, "",
+                verb, ok, failed, suffix,
             )));
             if let Ok(items) = client.list_downloads().await {
                 let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
@@ -1019,32 +1008,15 @@ impl MainWindowApp {
         });
     }
 
+    fn run_batch_pause(&self, ctx: &egui::Context, ids: Vec<String>) {
+        self.run_batch_op(ctx, ids, "Paused", "", |client, id| async move {
+            client.pause_download(&id).await.is_ok()
+        });
+    }
+
     fn run_batch_resume(&self, ctx: &egui::Context, ids: Vec<String>) {
-        if ids.is_empty() {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let tx = self.tx.clone();
-        let repaint_ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let mut ok = 0usize;
-            let mut failed = 0usize;
-            for id in ids {
-                if client.resume_download(&id).await.is_ok() {
-                    ok += 1;
-                } else {
-                    failed += 1;
-                }
-            }
-            let _ = tx.send(UiMessage::Status(format_batch_status(
-                "Resumed", ok, failed, "",
-            )));
-            if let Ok(items) = client.list_downloads().await {
-                let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
-            }
-            repaint_ctx.request_repaint();
+        self.run_batch_op(ctx, ids, "Resumed", "", |client, id| async move {
+            client.resume_download(&id).await.is_ok()
         });
     }
 
@@ -1055,74 +1027,30 @@ impl MainWindowApp {
         delete_files: bool,
         completed_snapshot: HashSet<String>,
     ) {
-        if ids.is_empty() {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            return;
+        let suffix = if delete_files {
+            " (and deleted files)"
+        } else {
+            ""
         };
-        let tx = self.tx.clone();
-        let repaint_ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let mut ok = 0usize;
-            let mut failed = 0usize;
-            for id in ids {
-                let delete_disk = should_delete_file_for(&id, delete_files, &completed_snapshot);
-                if client
+        self.run_batch_op(ctx, ids, "Removed", suffix, move |client, id| {
+            let delete_disk = should_delete_file_for(&id, delete_files, &completed_snapshot);
+            async move {
+                client
                     .cancel_download_with_options(&id, delete_disk)
                     .await
                     .is_ok()
-                {
-                    ok += 1;
-                } else {
-                    failed += 1;
-                }
             }
-            let suffix = if delete_files {
-                " (and deleted files)"
-            } else {
-                ""
-            };
-            let _ = tx.send(UiMessage::Status(format_batch_status(
-                "Removed", ok, failed, suffix,
-            )));
-            if let Ok(items) = client.list_downloads().await {
-                let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
-            }
-            repaint_ctx.request_repaint();
         });
     }
 
     fn run_batch_delete_files_only(&self, ctx: &egui::Context, ids: Vec<String>) {
-        if ids.is_empty() {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let tx = self.tx.clone();
-        let repaint_ctx = ctx.clone();
-        self.rt.spawn(async move {
-            let mut ok = 0usize;
-            let mut failed = 0usize;
-            for id in ids {
-                if client.delete_download_file(&id).await.is_ok() {
-                    ok += 1;
-                } else {
-                    failed += 1;
-                }
-            }
-            let _ = tx.send(UiMessage::Status(format_batch_status(
-                "Deleted file for",
-                ok,
-                failed,
-                " (kept in history)",
-            )));
-            if let Ok(items) = client.list_downloads().await {
-                let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
-            }
-            repaint_ctx.request_repaint();
-        });
+        self.run_batch_op(
+            ctx,
+            ids,
+            "Deleted file for",
+            " (kept in history)",
+            |client, id| async move { client.delete_download_file(&id).await.is_ok() },
+        );
     }
 
     fn run_redownload(&self, ctx: &egui::Context, id: &str) {
@@ -1132,13 +1060,7 @@ impl MainWindowApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let req = CreateDownloadRequest {
-            url: item.url,
-            filename: Some(item.filename),
-            referer: item.referer,
-            category: item.category,
-            ..Default::default()
-        };
+        let req = redownload_request(&item);
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
@@ -1193,9 +1115,9 @@ impl MainWindowApp {
         };
         let req = CreateDownloadRequest {
             url: raw_url,
-            filename: non_empty(&self.add_modal.filename),
-            referer: non_empty(&self.add_modal.referer),
-            checksum: non_empty(&self.add_modal.checksum),
+            filename: non_empty_trimmed(&self.add_modal.filename),
+            referer: non_empty_trimmed(&self.add_modal.referer),
+            checksum: non_empty_trimmed(&self.add_modal.checksum),
             ..Default::default()
         };
         self.add_modal.submitting = true;
@@ -1300,16 +1222,7 @@ impl MainWindowApp {
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
-            let resolved = match client {
-                Some(c) => Some(c),
-                None => DaemonClient::try_connect_existing(endpoint)
-                    .await
-                    .ok()
-                    .flatten(),
-            };
-            if let Some(c) = resolved {
-                let _ = c.shutdown_daemon().await;
-            }
+            DaemonClient::shutdown_if_running(client, endpoint).await;
             let _ = tx.send(UiMessage::ShutdownComplete);
             repaint_ctx.request_repaint();
         });
@@ -1447,28 +1360,10 @@ impl MainWindowApp {
             let views = self.selected_views();
             let summary = SelectionSummary::from_views(&views);
             if summary.pausable > 0 {
-                let ids: Vec<String> = views
-                    .iter()
-                    .filter(|v| {
-                        matches!(
-                            v.item.status,
-                            PersistedStatus::Downloading | PersistedStatus::Queued
-                        )
-                    })
-                    .map(|v| v.item.id.clone())
-                    .collect();
+                let ids = filter_view_ids(views, is_pausable_status);
                 self.run_batch_pause(ctx, ids);
             } else if summary.resumable > 0 {
-                let ids: Vec<String> = views
-                    .iter()
-                    .filter(|v| {
-                        matches!(
-                            v.item.status,
-                            PersistedStatus::Paused | PersistedStatus::Failed
-                        )
-                    })
-                    .map(|v| v.item.id.clone())
-                    .collect();
+                let ids = filter_view_ids(views, is_resumable_status);
                 self.run_batch_resume(ctx, ids);
             }
             return;
@@ -1502,26 +1397,8 @@ impl MainWindowApp {
 
         let selected_views = self.selected_views();
         let summary = SelectionSummary::from_views(&selected_views);
-        let pause_ids: Vec<String> = selected_views
-            .iter()
-            .filter(|v| {
-                matches!(
-                    v.item.status,
-                    PersistedStatus::Downloading | PersistedStatus::Queued
-                )
-            })
-            .map(|v| v.item.id.clone())
-            .collect();
-        let resume_ids: Vec<String> = selected_views
-            .iter()
-            .filter(|v| {
-                matches!(
-                    v.item.status,
-                    PersistedStatus::Paused | PersistedStatus::Failed
-                )
-            })
-            .map(|v| v.item.id.clone())
-            .collect();
+        let pause_ids = filter_view_ids(selected_views.iter().copied(), is_pausable_status);
+        let resume_ids = filter_view_ids(selected_views.iter().copied(), is_resumable_status);
         let visible_selected_ids = self.selection.ids_in_order(&self.visible_ids());
         let palette = self.palette;
 
@@ -1708,7 +1585,7 @@ impl MainWindowApp {
             .frame(banner_frame(&palette))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format_pairing_label_clean(&req));
+                    ui.label(format_pairing_banner_label(&req));
                     ui.label(
                         egui::RichText::new(&req.code)
                             .monospace()
@@ -2055,7 +1932,7 @@ impl MainWindowApp {
                                 &palette,
                             );
 
-                            let speed_text = format_speed_clean(view.speed_bps);
+                            let speed_text = format_speed(view.speed_bps);
                             let speed_color = if view.speed_bps > 0 {
                                 palette.text.to_color32()
                             } else {
@@ -2069,7 +1946,7 @@ impl MainWindowApp {
                                 speed_color,
                             );
 
-                            let eta_text = format_eta_clean(view.eta_seconds);
+                            let eta_text = format_eta(view.eta_seconds);
                             let eta_color = if view.eta_seconds.is_some() {
                                 palette.text.to_color32()
                             } else {
@@ -2110,18 +1987,11 @@ impl MainWindowApp {
                             row_resp
                                 .on_hover_text(hover_path)
                                 .context_menu(|ui| {
-                                    if matches!(
-                                        status,
-                                        PersistedStatus::Downloading | PersistedStatus::Queued
-                                    ) && ui.button("Pause").clicked()
-                                    {
+                                    if is_pausable_status(status) && ui.button("Pause").clicked() {
                                         context_pause = Some(vec![row_id.clone()]);
                                         ui.close_menu();
                                     }
-                                    if matches!(
-                                        status,
-                                        PersistedStatus::Paused | PersistedStatus::Failed
-                                    ) && ui.button("Resume").clicked()
+                                    if is_resumable_status(status) && ui.button("Resume").clicked()
                                     {
                                         context_resume = Some(vec![row_id.clone()]);
                                         ui.close_menu();
@@ -2729,15 +2599,7 @@ impl MainWindowApp {
         ui.add_space(14.0);
         ui.label(egui::RichText::new("Links").strong());
         ui.add_space(4.0);
-        for (label, url) in [
-            ("GitHub Repository", "https://github.com/jrproq/LinDM"),
-            ("Releases", "https://github.com/jrproq/LinDM/releases"),
-            ("Report an Issue", "https://github.com/jrproq/LinDM/issues"),
-            (
-                "Privacy Policy",
-                "https://jrproq.github.io/LinDM/privacy.html",
-            ),
-        ] {
+        for &(label, url) in ABOUT_LINKS {
             if ui.link(label).clicked() {
                 open_http_url(url);
             }
@@ -2859,43 +2721,25 @@ impl MainWindowApp {
                     ui.label(message);
                     if has_completed {
                         ui.add_space(8.0);
-                        ui.radio_value(
-                            &mut modal.mode,
+                        for mode in [
                             RemoveMode::RemoveFromList,
-                            "Remove from list (keep file on disk)",
-                        );
-                        ui.radio_value(
-                            &mut modal.mode,
                             RemoveMode::DeleteFileKeepHistory,
-                            "Delete file (keep in history)",
-                        );
-                        ui.radio_value(
-                            &mut modal.mode,
                             RemoveMode::RemoveAndDeleteFile,
-                            "Remove from list & delete file",
-                        );
-                        if modal.mode == RemoveMode::DeleteFileKeepHistory {
+                        ] {
+                            ui.radio_value(&mut modal.mode, mode, mode.option_label());
+                        }
+                        let warn = modal.mode.warning_text();
+                        if !warn.is_empty() {
                             ui.add_space(4.0);
-                            ui.colored_label(
-                                palette.error.to_color32(),
-                                "Permanent: file(s) will be deleted from disk. History entries remain marked File missing.",
-                            );
-                        } else if modal.mode == RemoveMode::RemoveAndDeleteFile {
-                            ui.add_space(4.0);
-                            ui.colored_label(
-                                palette.error.to_color32(),
-                                "Permanent: history entries will be removed and file(s) will be deleted from disk.",
-                            );
+                            ui.colored_label(palette.error.to_color32(), warn);
                         }
                     }
                     ui.add_space(10.0);
-                    let confirm_label = match modal.mode {
-                        RemoveMode::RemoveFromList => "Remove from list",
-                        RemoveMode::DeleteFileKeepHistory => "Delete file",
-                        RemoveMode::RemoveAndDeleteFile => "Remove & delete file",
-                    };
                     ui.horizontal(|ui| {
-                        if ui.add(primary_button(confirm_label, &palette)).clicked() {
+                        if ui
+                            .add(primary_button(modal.mode.confirm_label(), &palette))
+                            .clicked()
+                        {
                             confirm = true;
                         }
                         if ui.add(secondary_button("Cancel")).clicked() {
@@ -2930,11 +2774,7 @@ impl MainWindowApp {
 
         if let Some(front) = self.completion_popups.front_mut() {
             let mut open = true;
-            let mut dismissed = false;
-            let mut do_open_file = false;
-            let mut do_open_folder = false;
-            let subtitle = completion_dialog_subtitle(&front.item);
-            let filename = front.item.filename.clone();
+            let mut action = CompletionAction::None;
             let dest_path = front.item.dest_path.clone();
 
             egui::Window::new("Download Complete")
@@ -2943,40 +2783,27 @@ impl MainWindowApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(&filename).strong());
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(subtitle).color(palette.text_muted.to_color32()));
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut front.never_show, "Never show this again");
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(primary_button("Open File", &palette)).clicked() {
-                            do_open_file = true;
-                            dismissed = true;
-                        }
-                        if ui.add(secondary_button("Open Folder")).clicked() {
-                            do_open_folder = true;
-                            dismissed = true;
-                        }
-                        if ui.add(secondary_button("Close")).clicked() {
-                            dismissed = true;
-                        }
-                    });
+                    action = render_completion_contents(
+                        ui,
+                        &front.item,
+                        &mut front.never_show,
+                        &palette,
+                    );
                 });
 
-            if !open {
-                dismissed = true;
+            if !open && action == CompletionAction::None {
+                action = CompletionAction::Close;
             }
-            if dismissed {
+            if action != CompletionAction::None {
                 if let Some(popped) = self.completion_popups.pop_front() {
                     if popped.never_show {
                         self.disable_completion_dialog(ctx);
                     }
                 }
-                if do_open_file {
-                    open_file(&dest_path);
-                } else if do_open_folder {
-                    open_folder(&dest_path);
+                match action {
+                    CompletionAction::OpenFile => open_file(&dest_path),
+                    CompletionAction::OpenFolder => open_folder(&dest_path),
+                    CompletionAction::Close | CompletionAction::None => {}
                 }
             }
         }
@@ -3019,15 +2846,10 @@ impl MainWindowApp {
                                     egui::RichText::new("File Size:")
                                         .color(palette.text_muted.to_color32()),
                                 );
-                                let size_text = match item.total_bytes {
-                                    Some(total) => format_exact_bytes(total),
-                                    None if item.downloaded_bytes > 0 => format!(
-                                        "Unknown ({} downloaded)",
-                                        format_exact_bytes(item.downloaded_bytes)
-                                    ),
-                                    None => "Unknown".to_string(),
-                                };
-                                ui.label(egui::RichText::new(size_text).monospace());
+                                ui.label(
+                                    egui::RichText::new(format_properties_file_size(&item))
+                                        .monospace(),
+                                );
                                 ui.end_row();
 
                                 ui.label(
@@ -3035,16 +2857,7 @@ impl MainWindowApp {
                                         .color(palette.text_muted.to_color32()),
                                 );
                                 ui.vertical(|ui| {
-                                    let status_text = match item.status {
-                                        PersistedStatus::Completed if item.file_missing => {
-                                            "File missing"
-                                        }
-                                        PersistedStatus::Completed => "Completed",
-                                        PersistedStatus::Downloading => "Downloading",
-                                        PersistedStatus::Queued => "Queued",
-                                        PersistedStatus::Paused => "Paused",
-                                        PersistedStatus::Failed => "Failed",
-                                    };
+                                    let status_text = format_properties_status(&item);
                                     if item.status == PersistedStatus::Completed
                                         && item.file_missing
                                     {
@@ -3457,66 +3270,33 @@ fn render_progress_contents(
                     ui.end_row();
 
                     ui.label(egui::RichText::new("Status:").color(palette.text_muted.to_color32()));
-                    let status_text = if view.verifying {
-                        "Verifying...".to_string()
-                    } else {
-                        match view.item.status {
-                            PersistedStatus::Downloading => "Downloading...".to_string(),
-                            PersistedStatus::Queued => "Queued".to_string(),
-                            PersistedStatus::Paused => "Paused".to_string(),
-                            PersistedStatus::Completed => "Completed".to_string(),
-                            PersistedStatus::Failed => match &view.item.last_error {
-                                Some(err) => format!("Error: {err}"),
-                                None => "Error".to_string(),
-                            },
-                        }
-                    };
-                    ui.label(status_text);
+                    ui.label(format_progress_status(view));
                     ui.end_row();
 
                     ui.label(
                         egui::RichText::new("File Size:").color(palette.text_muted.to_color32()),
                     );
-                    let size_text = match view.item.total_bytes {
-                        Some(total) => format_bytes_precise(total),
-                        None => "Unknown".to_string(),
-                    };
-                    ui.label(egui::RichText::new(size_text).monospace());
+                    ui.label(
+                        egui::RichText::new(format_progress_file_size(view.item.total_bytes))
+                            .monospace(),
+                    );
                     ui.end_row();
 
                     ui.label(
                         egui::RichText::new("Downloaded:").color(palette.text_muted.to_color32()),
                     );
-                    let dl_text = match view.progress_fraction() {
-                        Some(frac) => format!(
-                            "{} ({:.2}%)",
-                            format_bytes_precise(view.item.downloaded_bytes),
-                            (frac * 100.0).clamp(0.0, 100.0)
-                        ),
-                        None => format_bytes_precise(view.item.downloaded_bytes),
-                    };
-                    ui.label(egui::RichText::new(dl_text).monospace());
+                    ui.label(egui::RichText::new(format_progress_downloaded(view)).monospace());
                     ui.end_row();
 
                     ui.label(egui::RichText::new("Speed:").color(palette.text_muted.to_color32()));
-                    let speed_text = if view.item.status == PersistedStatus::Downloading {
-                        format_speed_precise(view.speed_bps)
-                    } else {
-                        "-".to_string()
-                    };
-                    ui.label(egui::RichText::new(speed_text).monospace());
+                    ui.label(egui::RichText::new(format_speed_precise(view.speed_bps)).monospace());
                     ui.end_row();
 
                     ui.label(
                         egui::RichText::new("Remaining Time:")
                             .color(palette.text_muted.to_color32()),
                     );
-                    let eta_text = if view.item.status == PersistedStatus::Downloading {
-                        format_eta_verbose(view.eta_seconds)
-                    } else {
-                        "-".to_string()
-                    };
-                    ui.label(egui::RichText::new(eta_text).monospace());
+                    ui.label(egui::RichText::new(format_eta_verbose(view.eta_seconds)).monospace());
                     ui.end_row();
 
                     ui.label(
@@ -3577,53 +3357,35 @@ fn render_progress_contents(
                 egui::CornerRadius::same(3),
                 palette.progress_track.to_color32(),
             );
-            let segs = &view.item.segments;
-            if !segs.is_empty() {
-                let total_span = view
-                    .item
-                    .total_bytes
-                    .filter(|&t| t > 0)
-                    .or_else(|| segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0));
-                let seg_count = segs.len() as f32;
-                for (i, seg) in segs.iter().enumerate() {
-                    let (x0, span_w) = match total_span {
-                        Some(total) if seg.end_byte > seg.start_byte => {
-                            let sx = strip_rect.left()
-                                + (seg.start_byte as f32 / total as f32) * strip_rect.width();
-                            let sw = ((seg.end_byte - seg.start_byte) as f32 / total as f32)
-                                * strip_rect.width();
-                            (sx, sw)
-                        }
-                        _ => (
-                            strip_rect.left() + (i as f32 / seg_count) * strip_rect.width(),
-                            strip_rect.width() / seg_count,
+            for (i, slice) in segment_bar_slices(&view.item.segments, view.item.total_bytes)
+                .into_iter()
+                .enumerate()
+            {
+                let x0 = strip_rect.left() + slice.start_frac as f32 * strip_rect.width();
+                let fill_w = slice.fill_frac as f32 * strip_rect.width();
+                let fill_color = if slice.completed {
+                    palette.success.to_color32()
+                } else {
+                    palette.accent.to_color32()
+                };
+                if fill_w > 0.0 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(x0, strip_rect.top()),
+                            egui::vec2(fill_w, strip_rect.height()),
                         ),
-                    };
-                    let fill_w = (span_w * segment_fraction(seg) as f32).max(0.0);
-                    let fill_color = if seg.completed {
-                        palette.success.to_color32()
-                    } else {
-                        palette.accent.to_color32()
-                    };
-                    if fill_w > 0.0 {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(x0, strip_rect.top()),
-                                egui::vec2(fill_w, strip_rect.height()),
-                            ),
-                            egui::CornerRadius::same(0),
-                            fill_color,
-                        );
-                    }
-                    if i > 0 {
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(x0, strip_rect.top()),
-                                egui::pos2(x0, strip_rect.bottom()),
-                            ],
-                            egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                        );
-                    }
+                        egui::CornerRadius::same(0),
+                        fill_color,
+                    );
+                }
+                if i > 0 {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x0, strip_rect.top()),
+                            egui::pos2(x0, strip_rect.bottom()),
+                        ],
+                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                    );
                 }
             }
             ui.painter().rect_stroke(
@@ -3637,10 +3399,7 @@ fn render_progress_contents(
             ui.separator();
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let is_active = matches!(
-                    view.item.status,
-                    PersistedStatus::Downloading | PersistedStatus::Queued
-                );
+                let is_active = is_pausable_status(view.item.status);
                 let toggle_label = if is_active { "Pause" } else { "Resume" };
                 if ui.add(secondary_button(toggle_label)).clicked() {
                     if is_active {
@@ -3753,6 +3512,44 @@ impl eframe::App for StandaloneProgressApp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionAction {
+    None,
+    Close,
+    OpenFile,
+    OpenFolder,
+}
+
+fn render_completion_contents(
+    ui: &mut egui::Ui,
+    item: &DownloadItem,
+    never_show: &mut bool,
+    palette: &ThemePalette,
+) -> CompletionAction {
+    ui.label(egui::RichText::new(&item.filename).strong().size(15.0));
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(completion_dialog_subtitle(item))
+            .color(palette.text_muted.to_color32()),
+    );
+    ui.add_space(10.0);
+    ui.checkbox(never_show, "Never show this again");
+    ui.add_space(12.0);
+    let mut action = CompletionAction::None;
+    ui.horizontal(|ui| {
+        if ui.add(primary_button("Open File", palette)).clicked() {
+            action = CompletionAction::OpenFile;
+        }
+        if ui.add(secondary_button("Open Folder")).clicked() {
+            action = CompletionAction::OpenFolder;
+        }
+        if ui.add(secondary_button("Close")).clicked() {
+            action = CompletionAction::Close;
+        }
+    });
+    action
+}
+
 struct StandaloneCompletionApp {
     rt: Arc<tokio::runtime::Runtime>,
     client: DaemonClient,
@@ -3786,11 +3583,8 @@ impl eframe::App for StandaloneCompletionApp {
             return;
         }
 
-        let subtitle = completion_dialog_subtitle(&self.item);
         let palette = self.palette;
-        let mut close_now = false;
-        let mut do_open_file = false;
-        let mut do_open_folder = false;
+        let mut action = CompletionAction::None;
 
         egui::CentralPanel::default()
             .frame(
@@ -3799,33 +3593,15 @@ impl eframe::App for StandaloneCompletionApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new(&self.item.filename).strong().size(15.0));
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(subtitle).color(palette.text_muted.to_color32()));
-                ui.add_space(12.0);
-                ui.checkbox(&mut self.never_show, "Never show this again");
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui.add(primary_button("Open File", &palette)).clicked() {
-                        do_open_file = true;
-                        close_now = true;
-                    }
-                    if ui.add(secondary_button("Open Folder")).clicked() {
-                        do_open_folder = true;
-                        close_now = true;
-                    }
-                    if ui.add(secondary_button("Close")).clicked() {
-                        close_now = true;
-                    }
-                });
+                action = render_completion_contents(ui, &self.item, &mut self.never_show, &palette);
             });
 
-        if close_now {
+        if action != CompletionAction::None {
             self.persist_never_show_if_checked();
-            if do_open_file {
-                open_file(&self.item.dest_path);
-            } else if do_open_folder {
-                open_folder(&self.item.dest_path);
+            match action {
+                CompletionAction::OpenFile => open_file(&self.item.dest_path),
+                CompletionAction::OpenFolder => open_folder(&self.item.dest_path),
+                CompletionAction::Close | CompletionAction::None => {}
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3839,13 +3615,7 @@ fn column_rect(inner: egui::Rect, span: ColumnSpan) -> egui::Rect {
     )
 }
 
-fn header_cell(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    align: egui::Align,
-    palette: &ThemePalette,
-) {
+fn aligned_cell(ui: &mut egui::Ui, rect: egui::Rect, align: egui::Align, text: egui::RichText) {
     let layout = if align == egui::Align::Max {
         egui::Layout::right_to_left(egui::Align::Center)
     } else {
@@ -3853,15 +3623,24 @@ fn header_cell(
     };
     let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
     cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-    cell_ui.add(
-        egui::Label::new(
-            egui::RichText::new(text)
-                .small()
-                .strong()
-                .color(palette.text_muted.to_color32()),
-        )
-        .truncate()
-        .selectable(false),
+    cell_ui.add(egui::Label::new(text).truncate().selectable(false));
+}
+
+fn header_cell(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    text: &str,
+    align: egui::Align,
+    palette: &ThemePalette,
+) {
+    aligned_cell(
+        ui,
+        rect,
+        align,
+        egui::RichText::new(text)
+            .small()
+            .strong()
+            .color(palette.text_muted.to_color32()),
     );
 }
 
@@ -3872,17 +3651,11 @@ fn mono_cell(
     align: egui::Align,
     color: egui::Color32,
 ) {
-    let layout = if align == egui::Align::Max {
-        egui::Layout::right_to_left(egui::Align::Center)
-    } else {
-        egui::Layout::left_to_right(egui::Align::Center)
-    };
-    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-    cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-    cell_ui.add(
-        egui::Label::new(egui::RichText::new(text).monospace().color(color))
-            .truncate()
-            .selectable(false),
+    aligned_cell(
+        ui,
+        rect,
+        align,
+        egui::RichText::new(text).monospace().color(color),
     );
 }
 
@@ -3952,13 +3725,4 @@ fn render_progress_cell(
     let label_rect =
         egui::Rect::from_min_max(egui::pos2(rect.left() + bar_w + gap, rect.top()), rect.max);
     mono_cell(ui, label_rect, &label_text, egui::Align::Max, label_color);
-}
-
-fn non_empty(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
 }

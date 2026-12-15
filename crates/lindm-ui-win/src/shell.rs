@@ -1,9 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::Context;
-use lindm_client::{DaemonClient, DaemonEndpoint};
+use lindm_client::{parent_folder, resolve_sibling_binary, DaemonClient, DaemonEndpoint};
 
 use crate::cli::StartupAction;
 use crate::instance::{is_instance_running, TRAY_INSTANCE_FILE};
@@ -64,42 +66,16 @@ pub fn tray_binary_name() -> &'static str {
     }
 }
 
-pub fn resolve_sibling_binary(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(name);
-            if sibling.is_file() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from(name)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLaunchMode<'a> {
+    Normal,
+    Completed(&'a str),
+    Progress(&'a str),
+    Action(StartupAction),
 }
 
-pub fn spawn_ui(endpoint: &DaemonEndpoint, completed_id: Option<&str>) -> anyhow::Result<()> {
-    spawn_ui_args(endpoint, completed_id, None, None)
-}
-
-pub fn spawn_ui_progress(endpoint: &DaemonEndpoint, download_id: &str) -> anyhow::Result<()> {
-    spawn_ui_args(endpoint, None, Some(download_id), None)
-}
-
-pub fn spawn_ui_with_action(
-    endpoint: &DaemonEndpoint,
-    completed_id: Option<&str>,
-    action: Option<StartupAction>,
-) -> anyhow::Result<()> {
-    spawn_ui_args(endpoint, completed_id, None, action)
-}
-
-fn spawn_ui_args(
-    endpoint: &DaemonEndpoint,
-    completed_id: Option<&str>,
-    progress_id: Option<&str>,
-    action: Option<StartupAction>,
-) -> anyhow::Result<()> {
-    let bin = resolve_sibling_binary(ui_binary_name());
-    let mut cmd = Command::new(&bin);
+fn build_daemon_child_cmd(bin: &Path, endpoint: &DaemonEndpoint) -> Command {
+    let mut cmd = Command::new(bin);
     cmd.arg("--port")
         .arg(endpoint.port.to_string())
         .arg("--config-dir")
@@ -107,25 +83,31 @@ fn spawn_ui_args(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(id) = completed_id {
-        cmd.arg("--completed").arg(id);
-    }
-    if let Some(id) = progress_id {
-        cmd.arg("--progress").arg(id);
-    }
-    match action {
-        Some(StartupAction::AddUrl) => {
-            cmd.arg("--add-url");
-        }
-        Some(StartupAction::Settings) => {
-            cmd.arg("--settings");
-        }
-        None => {}
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub fn spawn_ui(endpoint: &DaemonEndpoint, mode: UiLaunchMode<'_>) -> anyhow::Result<()> {
+    let bin = resolve_sibling_binary(ui_binary_name());
+    let mut cmd = build_daemon_child_cmd(&bin, endpoint);
+    match mode {
+        UiLaunchMode::Normal => {}
+        UiLaunchMode::Completed(id) => {
+            cmd.arg("--completed").arg(id);
+        }
+        UiLaunchMode::Progress(id) => {
+            cmd.arg("--progress").arg(id);
+        }
+        UiLaunchMode::Action(StartupAction::AddUrl) => {
+            cmd.arg("--add-url");
+        }
+        UiLaunchMode::Action(StartupAction::Settings) => {
+            cmd.arg("--settings");
+        }
     }
     cmd.spawn()
         .with_context(|| format!("failed to spawn {}", bin.display()))?;
@@ -137,20 +119,7 @@ pub fn spawn_tray_if_needed(endpoint: &DaemonEndpoint) {
         return;
     }
     let bin = resolve_sibling_binary(tray_binary_name());
-    let mut cmd = Command::new(&bin);
-    cmd.arg("--port")
-        .arg(endpoint.port.to_string())
-        .arg("--config-dir")
-        .arg(&endpoint.config_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let _ = cmd.spawn();
+    let _ = build_daemon_child_cmd(&bin, endpoint).spawn();
 }
 
 pub use lindm_client::is_safe_open_path;
@@ -193,11 +162,7 @@ pub fn open_file(path: &Path) {
 }
 
 pub fn open_folder(dest_path: &Path) {
-    let target = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(dest_path);
-    open_file(target);
+    open_file(parent_folder(dest_path));
 }
 
 pub fn open_http_url(raw_url: &str) {

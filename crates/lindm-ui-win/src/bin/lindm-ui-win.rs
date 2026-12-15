@@ -2,29 +2,14 @@
 
 use std::process::ExitCode;
 
-use anyhow::Context;
-use lindm_client::DaemonClient;
+use lindm_client::run_daemon_check;
 use lindm_ui_win::cli::parse_ui_args;
 
 fn main() -> anyhow::Result<ExitCode> {
     let opts = parse_ui_args(std::env::args().skip(1))?;
 
     if opts.check_only {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("failed to start check runtime")?;
-        let (health, count) = rt.block_on(async {
-            let client = DaemonClient::connect_or_spawn(opts.endpoint).await?;
-            let health = client.health().await?;
-            let downloads = client.list_downloads().await?;
-            let _settings = client.get_settings().await?;
-            anyhow::Ok((health, downloads.len()))
-        })?;
-        println!(
-            "lindm-ui-win connected to lindm-daemon v{} (status={}, downloads={count})",
-            health.version, health.status
-        );
+        run_daemon_check("lindm-ui-win", opts.endpoint, true)?;
         return Ok(ExitCode::SUCCESS);
     }
 

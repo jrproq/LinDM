@@ -106,27 +106,8 @@ pub fn is_instance_running(config_dir: &Path, filename: &str) -> bool {
     send_instance_command(config_dir, filename, InstanceCommand::Ping)
 }
 
-pub fn focus_existing_ui(config_dir: &Path) -> bool {
-    send_instance_command(config_dir, UI_INSTANCE_FILE, InstanceCommand::Focus)
-}
-
 pub fn send_ui_command(config_dir: &Path, cmd: InstanceCommand) -> bool {
     send_instance_command(config_dir, UI_INSTANCE_FILE, cmd)
-}
-
-pub fn bind_instance<F>(
-    config_dir: &Path,
-    filename: &str,
-    on_focus: F,
-) -> anyhow::Result<InstanceGuard>
-where
-    F: Fn() + Send + 'static,
-{
-    bind_instance_with_commands(config_dir, filename, move |cmd| {
-        if cmd == InstanceCommand::Focus {
-            on_focus();
-        }
-    })
 }
 
 pub fn bind_instance_with_commands<F>(

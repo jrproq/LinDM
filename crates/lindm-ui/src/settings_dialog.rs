@@ -1,15 +1,16 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
     LinkButton, ListBox, Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode,
     SpinButton, StringList, Window,
 };
+pub use lindm_client::SettingsTab;
+use lindm_client::ABOUT_LINKS;
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
@@ -17,25 +18,7 @@ use lindm_core::{
 };
 
 use crate::client::{DaemonClient, DaemonEndpoint};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsTab {
-    General,
-    Proxy,
-    Passwords,
-    About,
-}
-
-impl SettingsTab {
-    pub fn page_index(self) -> u32 {
-        match self {
-            Self::General => 0,
-            Self::Proxy => 1,
-            Self::Passwords => 2,
-            Self::About => 3,
-        }
-    }
-}
+use crate::window::{attach_escape_close, copy_to_clipboard, set_margins, spawn_rt_local};
 
 pub fn open_settings_dialog<F>(
     parent: &Window,
@@ -58,10 +41,7 @@ where
         .build();
 
     let root = GtkBox::new(Orientation::Vertical, 10);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
+    set_margins(&root, 12);
 
     let notebook = Notebook::new();
     notebook.set_vexpand(true);
@@ -105,21 +85,23 @@ where
     let cancel_dialog = dialog.clone();
     cancel_btn.connect_clicked(move |_| cancel_dialog.close());
 
+    let base_settings = Rc::new(RefCell::new(initial));
+
     {
         let client_get = client.clone();
-        let rt_get = rt.clone();
+        let base_get = base_settings.clone();
         let general_apply = general_ui.clone();
         let proxy_apply = proxy_ui.clone();
         let passwords_apply = passwords_ui.clone();
         let about_apply = about_ui.clone();
         let status_get = status_label.clone();
 
-        gtk4::glib::MainContext::default().spawn_local(async move {
-            let res = rt_get
-                .spawn(async move { client_get.get_settings().await })
-                .await;
-            match res {
+        spawn_rt_local(
+            &rt,
+            async move { client_get.get_settings().await },
+            move |res| match res {
                 Ok(Ok(fresh)) => {
+                    *base_get.borrow_mut() = fresh.clone();
                     general_apply.apply(&fresh.general);
                     proxy_apply.apply(&fresh.proxy);
                     passwords_apply.apply(&fresh.passwords);
@@ -132,8 +114,8 @@ where
                 Err(err) => {
                     status_get.set_text(&format!("Settings task failed: {err}"));
                 }
-            }
-        });
+            },
+        );
     }
 
     let on_saved = Rc::new(on_saved);
@@ -141,14 +123,14 @@ where
     let save_status = status_label.clone();
     let save_btn_clone = save_btn.clone();
     let about_collect = about_ui.clone();
+    let base_save = base_settings.clone();
     save_btn.connect_clicked(move |_| {
-        let mut general = general_ui.collect();
-        general.check_updates_on_startup = about_collect.check_updates_on_startup.is_active();
-        let candidate = Settings {
-            general,
-            proxy: proxy_ui.collect(),
-            passwords: passwords_ui.collect(),
-        };
+        let mut candidate = base_save.borrow().clone();
+        general_ui.apply_to(&mut candidate.general);
+        candidate.general.check_updates_on_startup =
+            about_collect.check_updates_on_startup.is_active();
+        candidate.proxy = proxy_ui.collect();
+        candidate.passwords = passwords_ui.collect();
 
         if let Err(err) = candidate.validate() {
             save_status.set_text(&format!("Invalid settings: {err}"));
@@ -159,17 +141,15 @@ where
         save_status.set_text("Saving…");
 
         let client_put = client.clone();
-        let rt_put = rt.clone();
         let dialog_put = save_dialog.clone();
         let status_put = save_status.clone();
         let btn_put = save_btn_clone.clone();
         let on_saved_put = on_saved.clone();
 
-        gtk4::glib::MainContext::default().spawn_local(async move {
-            let res = rt_put
-                .spawn(async move { client_put.update_settings(&candidate).await })
-                .await;
-            match res {
+        spawn_rt_local(
+            &rt,
+            async move { client_put.update_settings(&candidate).await },
+            move |res| match res {
                 Ok(Ok(saved)) => {
                     on_saved_put(saved);
                     dialog_put.close();
@@ -182,22 +162,13 @@ where
                     status_put.set_text(&format!("Save task failed: {err}"));
                     btn_put.set_sensitive(true);
                 }
-            }
-        });
+            },
+        );
     });
 
-    crate::window::attach_escape_close(&dialog);
+    attach_escape_close(&dialog);
     dialog.present();
     (dialog, notebook)
-}
-
-#[derive(Clone, Default)]
-struct UpdateMetaCache {
-    last_update_check_ts: Option<i64>,
-    last_update_etag: Option<String>,
-    last_known_latest_version: Option<String>,
-    last_known_release_url: Option<String>,
-    dismissed_update_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -216,8 +187,6 @@ struct GeneralTab {
     show_progress_window: CheckButton,
     show_completion_dialog: CheckButton,
     autostart: CheckButton,
-    close_to_tray: Rc<Cell<bool>>,
-    update_meta: Rc<RefCell<UpdateMetaCache>>,
 }
 
 impl GeneralTab {
@@ -244,51 +213,31 @@ impl GeneralTab {
         self.show_completion_dialog
             .set_active(g.show_completion_dialog);
         self.autostart.set_active(g.autostart);
-        self.close_to_tray.set(g.close_to_tray);
-        *self.update_meta.borrow_mut() = UpdateMetaCache {
-            last_update_check_ts: g.last_update_check_ts,
-            last_update_etag: g.last_update_etag.clone(),
-            last_known_latest_version: g.last_known_latest_version.clone(),
-            last_known_release_url: g.last_known_release_url.clone(),
-            dismissed_update_version: g.dismissed_update_version.clone(),
-        };
     }
 
-    fn collect(&self) -> GeneralSettings {
-        let spawn_mode = match self.spawn_mode.selected() {
+    fn apply_to(&self, g: &mut GeneralSettings) {
+        g.max_connections =
+            self.max_connections
+                .value_as_int()
+                .clamp(i32::from(MIN_CONNECTIONS), i32::from(MAX_CONNECTIONS)) as u8;
+        g.max_concurrent_downloads = self.max_concurrent_downloads.value_as_int().clamp(
+            i32::from(MIN_CONCURRENT_DOWNLOADS),
+            i32::from(MAX_CONCURRENT_DOWNLOADS),
+        ) as u8;
+        g.spawn_mode = match self.spawn_mode.selected() {
             1 => SpawnMode::OneByOne,
             _ => SpawnMode::AllAtOnce,
         };
-        let meta = self.update_meta.borrow().clone();
-        GeneralSettings {
-            max_connections: self
-                .max_connections
-                .value_as_int()
-                .clamp(i32::from(MIN_CONNECTIONS), i32::from(MAX_CONNECTIONS))
-                as u8,
-            max_concurrent_downloads: self.max_concurrent_downloads.value_as_int().clamp(
-                i32::from(MIN_CONCURRENT_DOWNLOADS),
-                i32::from(MAX_CONCURRENT_DOWNLOADS),
-            ) as u8,
-            spawn_mode,
-            bandwidth_limit_kbps: self.bandwidth_limit.value_as_int().max(0) as u64,
-            default_ua: self.default_ua.text().trim().to_string(),
-            force_default_ua: self.force_default_ua.is_active(),
-            download_dir: PathBuf::from(self.download_dir.text().trim()),
-            create_category_folders: self.create_category_folders.is_active(),
-            temp_dir: PathBuf::from(self.temp_dir.text().trim()),
-            preserve_server_mtime: self.preserve_server_mtime.is_active(),
-            show_completion_dialog: self.show_completion_dialog.is_active(),
-            show_progress_window: self.show_progress_window.is_active(),
-            autostart: self.autostart.is_active(),
-            close_to_tray: self.close_to_tray.get(),
-            check_updates_on_startup: true,
-            last_update_check_ts: meta.last_update_check_ts,
-            last_update_etag: meta.last_update_etag,
-            last_known_latest_version: meta.last_known_latest_version,
-            last_known_release_url: meta.last_known_release_url,
-            dismissed_update_version: meta.dismissed_update_version,
-        }
+        g.bandwidth_limit_kbps = self.bandwidth_limit.value_as_int().max(0) as u64;
+        g.default_ua = self.default_ua.text().trim().to_string();
+        g.force_default_ua = self.force_default_ua.is_active();
+        g.download_dir = PathBuf::from(self.download_dir.text().trim());
+        g.create_category_folders = self.create_category_folders.is_active();
+        g.temp_dir = PathBuf::from(self.temp_dir.text().trim());
+        g.preserve_server_mtime = self.preserve_server_mtime.is_active();
+        g.show_completion_dialog = self.show_completion_dialog.is_active();
+        g.show_progress_window = self.show_progress_window.is_active();
+        g.autostart = self.autostart.is_active();
     }
 }
 
@@ -353,8 +302,7 @@ fn build_general_tab(
     let feedback_clone = copy_feedback.clone();
     copy_token_btn.connect_clicked(move |_| match endpoint.read_extension_token() {
         Ok(ext_token) => {
-            if let Some(display) = gdk::Display::default() {
-                display.clipboard().set_text(&ext_token);
+            if copy_to_clipboard(&ext_token) {
                 feedback_clone.set_text("Copied to clipboard");
             } else {
                 feedback_clone.set_text("Clipboard unavailable");
@@ -405,8 +353,6 @@ fn build_general_tab(
         show_progress_window,
         show_completion_dialog,
         autostart,
-        close_to_tray: Rc::new(Cell::new(initial.close_to_tray)),
-        update_meta: Rc::new(RefCell::new(UpdateMetaCache::default())),
     };
     tab.apply(initial);
     tab
@@ -602,10 +548,7 @@ impl PasswordsTab {
 
 fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
     let container = GtkBox::new(Orientation::Vertical, 10);
-    container.set_margin_top(12);
-    container.set_margin_bottom(12);
-    container.set_margin_start(12);
-    container.set_margin_end(12);
+    set_margins(&container, 12);
 
     let hint = Label::new(Some("Saved site logins (matched automatically by domain):"));
     hint.set_halign(Align::Start);
@@ -687,10 +630,7 @@ fn build_about_tab(
     rt: Arc<tokio::runtime::Runtime>,
 ) -> AboutTab {
     let content = GtkBox::new(Orientation::Vertical, 12);
-    content.set_margin_top(14);
-    content.set_margin_bottom(14);
-    content.set_margin_start(14);
-    content.set_margin_end(14);
+    set_margins(&content, 14);
 
     let title = Label::new(Some("LinDM"));
     title.set_halign(Align::Start);
@@ -731,17 +671,15 @@ fn build_about_tab(
 
     {
         let client_health = client.clone();
-        let rt_health = rt.clone();
         let daemon_ver_lbl = daemon_ver.clone();
-        gtk4::glib::MainContext::default().spawn_local(async move {
-            let res = rt_health
-                .spawn(async move { client_health.health().await })
-                .await;
-            match res {
+        spawn_rt_local(
+            &rt,
+            async move { client_health.health().await },
+            move |res| match res {
                 Ok(Ok(health)) => daemon_ver_lbl.set_text(&format!("v{}", health.version)),
                 _ => daemon_ver_lbl.set_text("Unavailable"),
-            }
-        });
+            },
+        );
     }
 
     let updates_heading = Label::new(Some("Updates"));
@@ -772,34 +710,34 @@ fn build_about_tab(
             btn_clone.set_sensitive(false);
             result_clone.set_text("Checking for updates...");
             let client_chk = client.clone();
-            let rt_chk = rt.clone();
             let btn_done = btn_clone.clone();
             let result_done = result_clone.clone();
-            gtk4::glib::MainContext::default().spawn_local(async move {
-                let res = rt_chk
-                    .spawn(async move { client_chk.check_updates(true).await })
-                    .await;
-                match res {
-                    Ok(Ok(info)) => {
-                        if info.update_available {
-                            if let Some(latest) = info.latest_version {
-                                result_done.set_text(&format!("LinDM v{latest} is available"));
+            spawn_rt_local(
+                &rt,
+                async move { client_chk.check_updates(true).await },
+                move |res| {
+                    match res {
+                        Ok(Ok(info)) => {
+                            if info.update_available {
+                                if let Some(latest) = info.latest_version {
+                                    result_done.set_text(&format!("LinDM v{latest} is available"));
+                                } else {
+                                    result_done.set_text("Update available");
+                                }
                             } else {
-                                result_done.set_text("Update available");
+                                result_done.set_text("Up to date");
                             }
-                        } else {
-                            result_done.set_text("Up to date");
+                        }
+                        Ok(Err(err)) => {
+                            result_done.set_text(&format!("Update check failed: {err}"));
+                        }
+                        Err(err) => {
+                            result_done.set_text(&format!("Update check task failed: {err}"));
                         }
                     }
-                    Ok(Err(err)) => {
-                        result_done.set_text(&format!("Update check failed: {err}"));
-                    }
-                    Err(err) => {
-                        result_done.set_text(&format!("Update check task failed: {err}"));
-                    }
-                }
-                btn_done.set_sensitive(true);
-            });
+                    btn_done.set_sensitive(true);
+                },
+            );
         });
     }
 
@@ -810,15 +748,7 @@ fn build_about_tab(
     content.append(&links_heading);
 
     let links_box = GtkBox::new(Orientation::Vertical, 2);
-    for (label, uri) in [
-        ("GitHub Repository", "https://github.com/jrproq/LinDM"),
-        ("Releases", "https://github.com/jrproq/LinDM/releases"),
-        ("Report an Issue", "https://github.com/jrproq/LinDM/issues"),
-        (
-            "Privacy Policy",
-            "https://jrproq.github.io/LinDM/privacy.html",
-        ),
-    ] {
+    for &(label, uri) in ABOUT_LINKS {
         let link = LinkButton::with_label(uri, label);
         link.set_halign(Align::Start);
         links_box.append(&link);
@@ -840,10 +770,7 @@ fn make_form_grid() -> Grid {
     let grid = Grid::new();
     grid.set_row_spacing(8);
     grid.set_column_spacing(12);
-    grid.set_margin_top(12);
-    grid.set_margin_bottom(12);
-    grid.set_margin_start(12);
-    grid.set_margin_end(12);
+    set_margins(&grid, 12);
     grid
 }
 

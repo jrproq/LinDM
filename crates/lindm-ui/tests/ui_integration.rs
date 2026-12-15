@@ -438,111 +438,13 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
 }
 
 #[test]
-fn selection_summary_and_clipboard_url_validation() {
-    use lindm_ui::window::{clipboard_download_url, SelectionSummary};
-    use lindm_ui::DownloadView;
-
-    let make_view = |id: &str, status: PersistedStatus| {
-        DownloadView::from_item(DownloadItem {
-            id: id.to_string(),
-            url: format!("https://example.com/{id}.bin"),
-            filename: format!("{id}.bin"),
-            dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
-            category: None,
-            referer: None,
-            resumable: false,
-            temp_path: None,
-            created_at: 0,
-            updated_at: 0,
-            status,
-            downloaded_bytes: 0,
-            total_bytes: Some(100),
-            speed_bps: 0,
-            active_workers: 0,
-            segments: vec![],
-            segment_progress: vec![],
-            last_error: None,
-            file_missing: false,
-        })
-    };
-
-    let empty = SelectionSummary::from_views(&[]);
-    assert_eq!(empty, SelectionSummary::default());
-    assert!(!empty.single_openable);
-
-    let done = make_view("d1", PersistedStatus::Completed);
-    let single_done = SelectionSummary::from_views(&[&done]);
-    assert_eq!(single_done.total, 1);
-    assert_eq!(single_done.completed, 1);
-    assert!(single_done.single_openable);
-
-    let active = make_view("a1", PersistedStatus::Downloading);
-    let single_active = SelectionSummary::from_views(&[&active]);
-    assert_eq!(single_active.pausable, 1);
-    assert!(!single_active.single_openable);
-
-    let queued = make_view("q1", PersistedStatus::Queued);
-    let paused = make_view("p1", PersistedStatus::Paused);
-    let failed = make_view("f1", PersistedStatus::Failed);
-    let multi = SelectionSummary::from_views(&[&done, &active, &queued, &paused, &failed]);
-    assert_eq!(multi.total, 5);
-    assert_eq!(multi.pausable, 2);
-    assert_eq!(multi.resumable, 2);
-    assert_eq!(multi.completed, 1);
-    assert!(!multi.single_openable);
-
-    let done2 = make_view("d2", PersistedStatus::Completed);
-    assert!(!SelectionSummary::from_views(&[&done, &done2]).single_openable);
-
-    assert_eq!(
-        clipboard_download_url("  https://example.com/archive.tar.gz\n"),
-        Some("https://example.com/archive.tar.gz".to_string())
-    );
-    assert_eq!(
-        clipboard_download_url("http://files.example.org/a.iso"),
-        Some("http://files.example.org/a.iso".to_string())
-    );
-    assert_eq!(clipboard_download_url("ftp://example.com/a.iso"), None);
-    assert_eq!(clipboard_download_url("not a url at all"), None);
-    assert_eq!(clipboard_download_url("   "), None);
-
-    let banner = lindm_ui::window::format_pairing_banner_label(&PairingRequest {
-        request_id: "r1".to_string(),
-        code: "123456".to_string(),
-        client_name: "Chrome Extension".to_string(),
-        origin: "chrome-extension://abcdefghijklmnop".to_string(),
-    });
-    assert!(banner.contains("Chrome Extension"));
-    assert!(banner.contains("chrome-extension://abcdefghijklmnop"));
-
+fn completion_notification_args_separates_untrusted_payload_with_double_dash() {
     let args = lindm_ui::tray::completion_notification_args(
         "-t 0 --icon=evil.bin",
         std::path::Path::new("/tmp/-t 0 --icon=evil.bin"),
     );
     assert_eq!(args[2], "--");
     assert_eq!(args[3], "Download Complete");
-
-    let snap = lindm_ui::window::snapshot_completed_ids(&[&done, &active]);
-    assert!(lindm_ui::window::should_delete_file_for("d1", true, &snap));
-    assert!(!lindm_ui::window::should_delete_file_for("a1", true, &snap));
-    assert!(!lindm_ui::window::should_delete_file_for(
-        "d1", false, &snap
-    ));
-
-    let mut missing_done = make_view("d_missing", PersistedStatus::Completed);
-    missing_done.item.file_missing = true;
-    assert_eq!(format_status_label(&missing_done), "File missing");
-    let missing_summary = SelectionSummary::from_views(&[&missing_done]);
-    assert_eq!(missing_summary.completed, 1);
-    assert_eq!(missing_summary.completed_present, 0);
-    assert!(!missing_summary.single_openable);
-    assert!(missing_summary.single_redownloadable);
-    let missing_snap = lindm_ui::window::snapshot_completed_ids(&[&missing_done]);
-    assert!(!lindm_ui::window::should_delete_file_for(
-        "d_missing",
-        true,
-        &missing_snap
-    ));
 }
 
 #[test]
@@ -556,46 +458,4 @@ fn progress_window_group_isolation_helper_separates_modal_groups() {
         assert!(group.list_windows().contains(&progress));
         assert!(!group.list_windows().contains(&modal));
     }
-}
-
-#[test]
-fn detect_newly_started_ids_ignores_startup_and_existing_downloads() {
-    use std::collections::HashSet;
-
-    let make_item = |id: &str, status: PersistedStatus| DownloadItem {
-        id: id.to_string(),
-        url: format!("https://example.com/{id}.bin"),
-        filename: format!("{id}.bin"),
-        dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
-        category: None,
-        referer: None,
-        resumable: true,
-        temp_path: None,
-        created_at: 0,
-        updated_at: 0,
-        status,
-        downloaded_bytes: 0,
-        total_bytes: Some(1024),
-        speed_bps: 0,
-        active_workers: 0,
-        segments: vec![],
-        segment_progress: vec![],
-        last_error: None,
-        file_missing: false,
-    };
-
-    let items = vec![
-        make_item("old-active", PersistedStatus::Downloading),
-        make_item("fresh-active", PersistedStatus::Downloading),
-        make_item("fresh-queued", PersistedStatus::Queued),
-        make_item("fresh-paused", PersistedStatus::Paused),
-        make_item("fresh-completed", PersistedStatus::Completed),
-    ];
-    let prev: HashSet<String> = ["old-active".to_string()].into_iter().collect();
-
-    assert!(lindm_ui::window::detect_newly_started_ids(false, &prev, &items).is_empty());
-    assert_eq!(
-        lindm_ui::window::detect_newly_started_ids(true, &prev, &items),
-        vec!["fresh-active".to_string(), "fresh-queued".to_string()]
-    );
 }

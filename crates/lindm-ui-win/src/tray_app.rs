@@ -1,10 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::Context;
-use lindm_client::{DaemonClient, DaemonEndpoint, DaemonEvent, DownloadTableModel};
-use lindm_core::{PersistedStatus, Settings};
+use lindm_client::{
+    detect_newly_started_ids, filter_view_ids, is_pausable_status, is_resumable_status,
+    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadTableModel,
+};
+use lindm_core::Settings;
 use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -16,14 +19,21 @@ use winit::window::WindowId;
 use crate::cli::{StartupAction, TrayCliOptions};
 use crate::icon::{generate_rgba_icon, ICON_SIZE};
 use crate::instance::{
-    bind_instance, focus_existing_ui, is_instance_running, send_ui_command, InstanceCommand,
+    bind_instance_with_commands, is_instance_running, send_ui_command, InstanceCommand,
     InstanceGuard, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
-use crate::shell::{ensure_daemon_running, spawn_ui, spawn_ui_progress, spawn_ui_with_action};
-use crate::state::{
-    detect_newly_started_ids, should_tray_spawn_completion, should_tray_spawn_progress,
-    AtomicFlagGuard,
-};
+use crate::shell::{ensure_daemon_running, spawn_ui, UiLaunchMode};
+use crate::state::{should_tray_spawn_popup, AtomicFlagGuard};
+
+#[derive(Clone, Copy)]
+enum TrayMenuAction {
+    Open,
+    AddUrl,
+    Settings,
+    PauseAll,
+    ResumeAll,
+    Quit,
+}
 
 enum TrayUserEvent {
     Tray(TrayIconEvent),
@@ -37,7 +47,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         return Ok(());
     }
     let _instance_guard: InstanceGuard =
-        bind_instance(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE, || {})?;
+        bind_instance_with_commands(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE, |_| {})?;
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -95,12 +105,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         tray: None,
         last_tooltip_active: Some(0),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
-        open_id: None,
-        add_url_id: None,
-        settings_id: None,
-        pause_all_id: None,
-        resume_all_id: None,
-        quit_id: None,
+        menu_actions: HashMap::new(),
         quitting: false,
     };
 
@@ -120,19 +125,14 @@ struct TrayApp {
     tray: Option<TrayIcon>,
     last_tooltip_active: Option<usize>,
     refresh_in_flight: Arc<AtomicBool>,
-    open_id: Option<MenuId>,
-    add_url_id: Option<MenuId>,
-    settings_id: Option<MenuId>,
-    pause_all_id: Option<MenuId>,
-    resume_all_id: Option<MenuId>,
-    quit_id: Option<MenuId>,
+    menu_actions: HashMap<MenuId, TrayMenuAction>,
     quitting: bool,
 }
 
 impl TrayApp {
     fn open_or_focus_ui(&self) {
-        if !focus_existing_ui(&self.endpoint.config_dir) {
-            let _ = spawn_ui(&self.endpoint, None);
+        if !send_ui_command(&self.endpoint.config_dir, InstanceCommand::Focus) {
+            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Normal);
         }
     }
 
@@ -142,7 +142,7 @@ impl TrayApp {
             StartupAction::Settings => InstanceCommand::OpenSettings,
         };
         if !send_ui_command(&self.endpoint.config_dir, cmd) {
-            let _ = spawn_ui_with_action(&self.endpoint, None, Some(action));
+            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Action(action));
         }
     }
 
@@ -165,58 +165,35 @@ impl TrayApp {
 
     fn maybe_spawn_completion(&self, download_id: &str) {
         let ui_open = is_instance_running(&self.endpoint.config_dir, UI_INSTANCE_FILE);
-        if should_tray_spawn_completion(self.settings.general.show_completion_dialog, ui_open) {
-            let _ = spawn_ui(&self.endpoint, Some(download_id));
+        if should_tray_spawn_popup(self.settings.general.show_completion_dialog, ui_open) {
+            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Completed(download_id));
         }
     }
 
     fn maybe_spawn_progress(&self, download_id: &str) {
         let ui_open = is_instance_running(&self.endpoint.config_dir, UI_INSTANCE_FILE);
-        if should_tray_spawn_progress(self.settings.general.show_progress_window, ui_open) {
-            let _ = spawn_ui_progress(&self.endpoint, download_id);
+        if should_tray_spawn_popup(self.settings.general.show_progress_window, ui_open) {
+            let _ = spawn_ui(&self.endpoint, UiLaunchMode::Progress(download_id));
         }
     }
 
-    fn pause_all(&self) {
+    fn run_all(&self, pause: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let ids: Vec<String> = self
-            .model
-            .iter()
-            .filter(|v| {
-                matches!(
-                    v.item.status,
-                    PersistedStatus::Downloading | PersistedStatus::Queued
-                )
-            })
-            .map(|v| v.item.id.clone())
-            .collect();
-        self.rt.spawn(async move {
-            for id in ids {
-                let _ = client.pause_download(&id).await;
-            }
-        });
-    }
-
-    fn resume_all(&self) {
-        let Some(client) = self.client.clone() else {
-            return;
+        let pred = if pause {
+            is_pausable_status
+        } else {
+            is_resumable_status
         };
-        let ids: Vec<String> = self
-            .model
-            .iter()
-            .filter(|v| {
-                matches!(
-                    v.item.status,
-                    PersistedStatus::Paused | PersistedStatus::Failed
-                )
-            })
-            .map(|v| v.item.id.clone())
-            .collect();
+        let ids = filter_view_ids(self.model.iter(), pred);
         self.rt.spawn(async move {
             for id in ids {
-                let _ = client.resume_download(&id).await;
+                if pause {
+                    let _ = client.pause_download(&id).await;
+                } else {
+                    let _ = client.resume_download(&id).await;
+                }
             }
         });
     }
@@ -230,16 +207,7 @@ impl TrayApp {
         let endpoint = self.endpoint.clone();
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
-            let resolved = match client {
-                Some(c) => Some(c),
-                None => DaemonClient::try_connect_existing(endpoint)
-                    .await
-                    .ok()
-                    .flatten(),
-            };
-            if let Some(c) = resolved {
-                let _ = c.shutdown_daemon().await;
-            }
+            DaemonClient::shutdown_if_running(client, endpoint).await;
             let _ = proxy.send_event(TrayUserEvent::Exit);
         });
     }
@@ -298,12 +266,16 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
             return;
         }
 
-        self.open_id = Some(open_item.id().clone());
-        self.add_url_id = Some(add_url_item.id().clone());
-        self.settings_id = Some(settings_item.id().clone());
-        self.pause_all_id = Some(pause_item.id().clone());
-        self.resume_all_id = Some(resume_item.id().clone());
-        self.quit_id = Some(quit_item.id().clone());
+        self.menu_actions = [
+            (open_item.id().clone(), TrayMenuAction::Open),
+            (add_url_item.id().clone(), TrayMenuAction::AddUrl),
+            (settings_item.id().clone(), TrayMenuAction::Settings),
+            (pause_item.id().clone(), TrayMenuAction::PauseAll),
+            (resume_item.id().clone(), TrayMenuAction::ResumeAll),
+            (quit_item.id().clone(), TrayMenuAction::Quit),
+        ]
+        .into_iter()
+        .collect();
 
         let Ok(icon) = Icon::from_rgba(generate_rgba_icon(), ICON_SIZE, ICON_SIZE) else {
             event_loop.exit();
@@ -344,19 +316,17 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
             }
             TrayUserEvent::Tray(_) => {}
             TrayUserEvent::Menu(menu_ev) => {
-                let id = menu_ev.id();
-                if self.open_id.as_ref() == Some(id) {
-                    self.open_or_focus_ui();
-                } else if self.add_url_id.as_ref() == Some(id) {
-                    self.open_ui_with_action(StartupAction::AddUrl);
-                } else if self.settings_id.as_ref() == Some(id) {
-                    self.open_ui_with_action(StartupAction::Settings);
-                } else if self.pause_all_id.as_ref() == Some(id) {
-                    self.pause_all();
-                } else if self.resume_all_id.as_ref() == Some(id) {
-                    self.resume_all();
-                } else if self.quit_id.as_ref() == Some(id) {
-                    self.quit_all();
+                if let Some(action) = self.menu_actions.get(menu_ev.id()).copied() {
+                    match action {
+                        TrayMenuAction::Open => self.open_or_focus_ui(),
+                        TrayMenuAction::AddUrl => self.open_ui_with_action(StartupAction::AddUrl),
+                        TrayMenuAction::Settings => {
+                            self.open_ui_with_action(StartupAction::Settings);
+                        }
+                        TrayMenuAction::PauseAll => self.run_all(true),
+                        TrayMenuAction::ResumeAll => self.run_all(false),
+                        TrayMenuAction::Quit => self.quit_all(),
+                    }
                 }
             }
             TrayUserEvent::Daemon(ev) => match *ev {
