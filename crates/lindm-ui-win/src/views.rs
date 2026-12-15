@@ -489,8 +489,7 @@ pub fn render_settings_panel(
                 if state.loading {
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("Refreshing...")
-                            .color(palette.text_muted.to_color32()),
+                        egui::RichText::new("Refreshing...").color(palette.text_muted.to_color32()),
                     );
                 }
             });
@@ -700,11 +699,7 @@ fn render_settings_general_tab(
     });
 }
 
-fn render_settings_proxy_tab(
-    ui: &mut egui::Ui,
-    draft: &mut SettingsDraft,
-    palette: &ThemePalette,
-) {
+fn render_settings_proxy_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &ThemePalette) {
     let proxy_enabled = draft.proxy_mode != ProxyMode::None;
     let auth_enabled = proxy_enabled && draft.proxy_use_auth;
 
@@ -947,7 +942,11 @@ pub fn render_properties_modal(
 
     let resp = egui::Modal::new(egui::Id::new("properties_modal")).show(ctx, |ui| {
         ui.set_width(modal_w);
-        ui.label(egui::RichText::new("Download Properties").strong().size(15.0));
+        ui.label(
+            egui::RichText::new("Download Properties")
+                .strong()
+                .size(15.0),
+        );
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new(middle_truncate(&item.filename, 60))
@@ -1251,10 +1250,7 @@ pub fn render_update_banner(
                     if ui.add(toolbar_button("Dismiss", false, palette)).clicked() {
                         action = UpdateBannerAction::Dismiss;
                     }
-                    if ui
-                        .add(primary_button("Download Update", palette))
-                        .clicked()
-                    {
+                    if ui.add(primary_button("Download Update", palette)).clicked() {
                         action = UpdateBannerAction::OpenRelease;
                     }
                 });

@@ -28,11 +28,10 @@ use lindm_client::{
     format_speed_precise, format_table_size, format_table_status, is_pausable_status,
     is_resumable_status, last_try_timestamp, load_ui_theme, matches_search, non_empty_trimmed,
     parent_folder, persist_disable_completion_dialog, redownload_request,
-    sanitize_disconnect_message, segment_bar_slices,
-    segment_fraction, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
-    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
-    PairingQueue, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, UiTheme,
-    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    sanitize_disconnect_message, segment_bar_slices, segment_fraction, should_delete_file_for,
+    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
+    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, PairingRequest, RemoveMode,
+    SelectionSummary, SettingsTab, UiTheme, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -3369,13 +3368,12 @@ pub fn exercise_progress_window_open_and_close(endpoint: DaemonEndpoint) -> anyh
     let sample = |id: &str| DownloadItem {
         id: id.to_string(),
         url: "https://example.com/file.bin".to_string(),
-        final_url: None,
         referer: None,
         filename: format!("{id}.bin"),
         dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
         temp_path: None,
+        category: None,
         resumable: true,
-        checksum: None,
         created_at: 1,
         updated_at: 1,
         status: PersistedStatus::Downloading,

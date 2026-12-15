@@ -109,7 +109,8 @@ fn decode_hex<const N: usize>(raw: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
         *slot = (((pair[0] as char).to_digit(16)? << 4) | (pair[1] as char).to_digit(16)?) as u8;
     }
     Some(out)

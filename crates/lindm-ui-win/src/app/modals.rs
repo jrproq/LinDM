@@ -52,7 +52,10 @@ impl MainWindowApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_modal.checksum)
                                 .desired_width(380.0)
-                                .hint_text(hint_text("Optional sha256:... or sha512:...", &palette)),
+                                .hint_text(hint_text(
+                                    "Optional sha256:... or sha512:...",
+                                    &palette,
+                                )),
                         );
                         ui.end_row();
                     });
@@ -132,12 +135,8 @@ impl MainWindowApp {
                 ui.set_min_width(360.0);
                 ui.label(egui::RichText::new("Download Complete").strong().size(15.0));
                 ui.add_space(6.0);
-                action = render_completion_modal_body(
-                    ui,
-                    &front.item,
-                    &mut front.never_show,
-                    &palette,
-                );
+                action =
+                    render_completion_modal_body(ui, &front.item, &mut front.never_show, &palette);
             });
 
             if resp.should_close() && action == CompletionAction::None {

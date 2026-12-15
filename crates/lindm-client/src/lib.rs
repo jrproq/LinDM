@@ -1662,6 +1662,41 @@ pub fn middle_truncate(text: &str, max_chars: usize) -> String {
     let head_len = keep / 2;
     let tail_len = keep - head_len;
     let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
+    format!("{head}...{tail}")
+}
+
+/// Maps raw transport/daemon disconnect errors into concise user-facing text
+/// without leaking loopback endpoint URLs or repeating "Disconnected".
+pub fn sanitize_disconnect_message(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("127.0.0.1")
+        || lower.contains("localhost")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ws://")
+        || lower.contains("connection refused")
+        || lower.contains("error sending request")
+    {
+        return "Background service unavailable; retrying...".to_string();
+    }
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("disconnected") {
+        "Background service unavailable; retrying...".to_string()
+    } else {
+        format!("{trimmed}; retrying...")
+    }
+}
+
+pub fn middle_truncate(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 5 {
+        return text.to_string();
+    }
+    let keep = max_chars - 3;
+    let head_len = keep / 2;
+    let tail_len = keep - head_len;
+    let head: String = text.chars().take(head_len).collect();
     let tail: String = text
         .chars()
         .skip(count.saturating_sub(tail_len))
@@ -1830,12 +1865,7 @@ fn daemon_binary_name() -> &'static str {
 }
 
 pub fn resolve_sibling_binary(name: &str) -> Option<PathBuf> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return None;
     }
     if let Ok(exe) = std::env::current_exe() {

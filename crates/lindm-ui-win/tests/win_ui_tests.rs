@@ -115,9 +115,9 @@ fn settings_draft_updates_fields_and_preserves_unexposed_settings() -> anyhow::R
 fn icon_and_windows_font_candidates_work() {
     let rgba = generate_rgba_icon();
     assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
-    assert!(rgba.chunks_exact(4).any(|px| px == [48, 75, 142, 255]));
-    assert!(rgba.chunks_exact(4).any(|px| px == [131, 215, 234, 255]));
-    assert!(!rgba.chunks_exact(4).any(|px| px == [13, 110, 110, 255]));
+    assert!(rgba.as_chunks::<4>().0.contains(&[48, 75, 142, 255]));
+    assert!(rgba.as_chunks::<4>().0.contains(&[131, 215, 234, 255]));
+    assert!(!rgba.as_chunks::<4>().0.contains(&[13, 110, 110, 255]));
 
     let default_paths = windows_font_candidates(None, "segoeui.ttf");
     assert_eq!(default_paths.len(), 1);

@@ -118,18 +118,9 @@ fn standalone_completion_120_char_path_never_clips_actions() {
                 );
             harness.run();
 
-            for label in [
-                "Open File",
-                "Open Folder",
-                "Close",
-                "Never show this again",
-            ] {
+            for label in ["Open File", "Open Folder", "Close", "Never show this again"] {
                 let node = harness.get_by_label(label);
-                assert_node_within_viewport(
-                    &node,
-                    size,
-                    &format!("{label} ({theme:?} @ {ppp}x)"),
-                );
+                assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
         }
     }
@@ -204,11 +195,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
 
             for label in ["Save", "Cancel", "Approve", "Deny", "System"] {
                 let node = harness.get_by_label(label);
-                assert_node_within_viewport(
-                    &node,
-                    size,
-                    &format!("{label} ({theme:?} @ {ppp}x)"),
-                );
+                assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
         }
     }
@@ -240,11 +227,7 @@ fn properties_modal_worst_case_never_clips_footer_at_768x440() {
 
             for label in ["Save", "OK"] {
                 let node = harness.get_by_label(label);
-                assert_node_within_viewport(
-                    &node,
-                    size,
-                    &format!("{label} ({theme:?} @ {ppp}x)"),
-                );
+                assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
         }
     }
@@ -253,7 +236,8 @@ fn properties_modal_worst_case_never_clips_footer_at_768x440() {
 #[test]
 fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
     let size = egui::vec2(PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT);
-    let active_view = DownloadView::from_item(sample_download("dl-prog", PersistedStatus::Downloading));
+    let active_view =
+        DownloadView::from_item(sample_download("dl-prog", PersistedStatus::Downloading));
 
     for theme in THEMES {
         for ppp in SCALE_FACTORS {
@@ -271,11 +255,7 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
 
             for label in ["Pause", "Cancel"] {
                 let node = harness.get_by_label(label);
-                assert_node_within_viewport(
-                    &node,
-                    size,
-                    &format!("{label} ({theme:?} @ {ppp}x)"),
-                );
+                assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
         }
     }

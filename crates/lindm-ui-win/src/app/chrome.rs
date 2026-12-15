@@ -147,7 +147,10 @@ impl MainWindowApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .desired_width((ui.available_width() - 130.0).max(200.0))
-                            .hint_text(hint_text("Filter by filename or URL (Esc to close)", &palette)),
+                            .hint_text(hint_text(
+                                "Filter by filename or URL (Esc to close)",
+                                &palette,
+                            )),
                     );
                     if self.focus_search {
                         resp.request_focus();
