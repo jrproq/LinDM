@@ -16,7 +16,7 @@ fn test_server_config(dir: &TempDir, port: u16) -> ServerConfig {
         config_dir: dir.path().to_path_buf(),
         autostart_path: Some(dir.path().join("lindm-daemon.desktop")),
         exec_path: Some("/usr/bin/lindm-daemon".to_string()),
-        initial_settings: None,
+        ..ServerConfig::default()
     }
 }
 
@@ -41,7 +41,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     };
@@ -77,7 +76,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
                 completed: false,
             },
         ],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     };
@@ -110,7 +108,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
                 completed: false,
             },
         ],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -133,7 +130,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -150,7 +146,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: Some(0),
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -174,7 +169,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -190,7 +184,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 999,
         eta_seconds: Some(10),
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -209,7 +202,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
-        segment_progress: vec![],
         last_error: Some("checksum mismatch".to_string()),
         file_missing: false,
     });
@@ -226,7 +218,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });

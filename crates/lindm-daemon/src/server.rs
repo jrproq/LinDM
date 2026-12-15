@@ -23,12 +23,12 @@ use axum::{Extension, Json, Router};
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
-    is_newer_version, parse_semver, validate_download_url, CancelResponse, CheckpointStore,
-    CoreError, CreateDownloadRequest, DownloadEngine, DownloadHandle, DownloadItem,
-    DownloadOutcome, DownloadProgress, DownloadTaskSpec, ErrorBody, HealthResponse,
+    is_newer_version, parse_semver, sum_segment_bytes, validate_download_url, CancelResponse,
+    CheckpointStore, CoreError, CreateDownloadRequest, DownloadEngine, DownloadHandle,
+    DownloadItem, DownloadOutcome, DownloadProgress, DownloadTaskSpec, ErrorBody, HealthResponse,
     PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
-    PairingRequestedEvent, PersistedDownload, PersistedStatus, ProgressFrame, SegmentProgress,
-    SegmentSnapshot, Settings, UpdateCheckResponse, UpdateDownloadUrlRequest,
+    PairingRequestedEvent, PersistedDownload, PersistedStatus, ProgressFrame, Settings,
+    UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -43,7 +43,7 @@ use crate::autostart::{
     default_autostart_path, set_autostart_at, set_autostart_for_session, DEFAULT_DAEMON_EXEC,
 };
 
-pub const DEFAULT_PORT: u16 = 47291;
+pub use lindm_core::DEFAULT_PORT;
 
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -80,6 +80,24 @@ pub struct ServerConfig {
     pub autostart_path: Option<PathBuf>,
     pub exec_path: Option<String>,
     pub initial_settings: Option<Settings>,
+    pub pairing_ttl: Duration,
+    pub update_api_url: Option<String>,
+    pub update_fallback_url: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            config_dir: PathBuf::new(),
+            autostart_path: None,
+            exec_path: None,
+            initial_settings: None,
+            pairing_ttl: PAIRING_TTL,
+            update_api_url: None,
+            update_fallback_url: None,
+        }
+    }
 }
 
 impl ServerConfig {
@@ -102,7 +120,7 @@ impl ServerConfig {
             config_dir: default_config_dir()?,
             autostart_path: Some(default_autostart_path()?),
             exec_path: Some(exec_path),
-            initial_settings: None,
+            ..Self::default()
         })
     }
 }
@@ -120,15 +138,11 @@ pub struct RunningDaemon {
 impl RunningDaemon {
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let _ = self.shutdown_tx.send(true);
-        self.join_handle
-            .await
-            .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
+        self.join_handle.await.context("server task join error")?
     }
 
     pub async fn wait(self) -> anyhow::Result<()> {
-        self.join_handle
-            .await
-            .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
+        self.join_handle.await.context("server task join error")?
     }
 
     pub async fn wait_until<F>(self, signal: F) -> anyhow::Result<()>
@@ -141,24 +155,22 @@ impl RunningDaemon {
             sig = signal => {
                 sig?;
                 let _ = shutdown_tx.send(true);
-                join_handle
-                    .await
-                    .map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
+                join_handle.await.context("server task join error")?
             }
             res = &mut join_handle => {
-                res.map_err(|err| anyhow::anyhow!("server task join error: {err}"))?
+                res.context("server task join error")?
             }
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 struct ShutdownWsEvent {
     #[serde(rename = "type")]
     kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 enum WsEvent {
     Progress(ProgressFrame),
@@ -268,52 +280,106 @@ impl DaemonInner {
     }
 }
 
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    fn bad_gateway(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, message)
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl From<CoreError> for ApiError {
+    fn from(err: CoreError) -> Self {
+        let status = match &err {
+            CoreError::InvalidUrl(_) | CoreError::InvalidConfig { .. } => StatusCode::BAD_REQUEST,
+            CoreError::DownloadNotFound(_) => StatusCode::NOT_FOUND,
+            CoreError::ValidatorMismatch { .. } | CoreError::InvalidState(_) => {
+                StatusCode::CONFLICT
+            }
+            CoreError::ChecksumMismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            CoreError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            CoreError::Http(_) | CoreError::HttpStatus { .. } => StatusCode::BAD_GATEWAY,
+            CoreError::Io(_) | CoreError::Database(_) | CoreError::WorkerJoin(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn run_store<T, F>(store: &CheckpointStore, op: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(CheckpointStore) -> Result<T, CoreError> + Send + 'static,
+{
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || op(store))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(ApiError::from)
+}
+
 async fn load_item_response(
     state: &AppState,
     id: &str,
     status: StatusCode,
     live: Option<DownloadProgress>,
-) -> Response {
-    let store = state.store.clone();
+) -> Result<Response, ApiError> {
     let id_owned = id.to_string();
-    match tokio::task::spawn_blocking(move || store.load_download(&id_owned)).await {
-        Ok(Ok(rec)) => (status, Json(build_download_item(state, rec, live))).into_response(),
-        Ok(Err(err)) => core_error_response(err),
-        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
+    let rec = run_store(&state.store, move |store| store.load_download(&id_owned)).await?;
+    Ok((status, Json(build_download_item(state, rec, live))).into_response())
 }
 
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon> {
-    start_server_with_pairing_ttl(config, PAIRING_TTL).await
-}
-
-pub async fn start_server_with_pairing_ttl(
-    config: ServerConfig,
-    pairing_ttl: Duration,
-) -> anyhow::Result<RunningDaemon> {
-    start_server_with_options(
-        config,
-        pairing_ttl,
-        GITHUB_RELEASES_API_URL.to_string(),
-        GITHUB_RELEASES_LATEST_URL.to_string(),
-    )
-    .await
-}
-
-pub async fn start_server_with_update_urls(
-    config: ServerConfig,
-    update_api_url: String,
-    update_fallback_url: String,
-) -> anyhow::Result<RunningDaemon> {
-    start_server_with_options(config, PAIRING_TTL, update_api_url, update_fallback_url).await
-}
-
-async fn start_server_with_options(
-    config: ServerConfig,
-    pairing_ttl: Duration,
-    update_api_url: String,
-    update_fallback_url: String,
-) -> anyhow::Result<RunningDaemon> {
+    let pairing_ttl = config.pairing_ttl;
+    let update_api_url = config
+        .update_api_url
+        .unwrap_or_else(|| GITHUB_RELEASES_API_URL.to_string());
+    let update_fallback_url = config
+        .update_fallback_url
+        .unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string());
     ensure_private_dir(&config.config_dir).with_context(|| {
         format!(
             "failed to create daemon config directory {}",
@@ -586,40 +652,32 @@ async fn require_master_scope(req: Request, next: Next) -> Response {
 async fn create_download(
     State(state): State<AppState>,
     Json(req): Json<CreateDownloadRequest>,
-) -> Response {
-    if let Err(err) = validate_download_url(&req.url) {
-        return api_error(StatusCode::BAD_REQUEST, err.to_string());
-    }
+) -> Result<Response, ApiError> {
+    validate_download_url(&req.url)?;
     if req.headers.len() > MAX_DOWNLOAD_HEADERS {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("too many custom headers (max {MAX_DOWNLOAD_HEADERS})"),
-        );
+        return Err(ApiError::bad_request(format!(
+            "too many custom headers (max {MAX_DOWNLOAD_HEADERS})"
+        )));
     }
     for (name, value) in &req.headers {
         if name.len() > MAX_DOWNLOAD_HEADER_NAME_BYTES
             || value.len() > MAX_DOWNLOAD_HEADER_VALUE_BYTES
         {
-            return api_error(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "custom header name or value exceeds size limit",
-            );
+            ));
         }
     }
-    let checksum = match req
+    let checksum = req
         .checksum
         .as_deref()
         .map(ExpectedChecksum::parse)
-        .transpose()
-    {
-        Ok(parsed) => parsed.map(|c| c.to_canonical()),
-        Err(err) => return core_error_response(err),
-    };
+        .transpose()?
+        .map(|c| c.to_canonical());
 
-    let download_id = match random_hex_16() {
-        Ok(hex) => format!("dl-{hex}"),
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
+    let download_id = random_hex_16()
+        .map(|hex| format!("dl-{hex}"))
+        .map_err(|err| ApiError::internal(err.to_string()))?;
 
     let (engine, start_guard) = {
         let mut guard = state.lock_inner();
@@ -653,10 +711,7 @@ async fn create_download(
     };
 
     let Some(start_guard) = start_guard else {
-        let record = match engine.enqueue_record(spec).await {
-            Ok(rec) => rec,
-            Err(err) => return core_error_response(err),
-        };
+        let record = engine.enqueue_record(spec).await?;
         {
             let mut guard = state.lock_inner();
             if !extra_headers.is_empty() {
@@ -668,30 +723,27 @@ async fn create_download(
         }
         emit_status_frame(&state, &record, PersistedStatus::Queued);
         promote_queued(&state);
-        return (
+        return Ok((
             StatusCode::CREATED,
             Json(build_download_item(&state, record, None)),
         )
-            .into_response();
+            .into_response());
     };
 
-    let (state_chk, id_chk) = (state.clone(), download_id.clone());
     let (handle, join_handle) = match engine
-        .start_download_with_cancel(spec, move || {
-            state_chk.lock_inner().cancelled_starting.contains(&id_chk)
-        })
+        .start_download_with_cancel(spec, cancel_starting_checker(&state, &download_id))
         .await
     {
         Ok(Some(pair)) => pair,
         Ok(None) => {
             drop(start_guard);
             promote_queued(&state);
-            return api_error(StatusCode::NOT_FOUND, "download was cancelled");
+            return Err(ApiError::not_found("download was cancelled"));
         }
         Err(err) => {
             drop(start_guard);
             promote_queued(&state);
-            return core_error_response(err);
+            return Err(ApiError::from(err));
         }
     };
 
@@ -702,41 +754,21 @@ async fn create_download(
             .insert(download_id.clone(), extra_headers);
     }
 
-    let outcome = register_active_or_abort(&state, handle.clone(), join_handle).await;
-    drop(start_guard);
-    match outcome {
-        RegisterOutcome::Active => {
-            load_item_response(
-                &state,
-                &download_id,
-                StatusCode::CREATED,
-                Some(handle.progress()),
-            )
-            .await
-        }
-        RegisterOutcome::Paused => {
-            promote_queued(&state);
-            load_item_response(&state, &download_id, StatusCode::CREATED, None).await
-        }
-        RegisterOutcome::Cancelled => {
-            promote_queued(&state);
-            api_error(StatusCode::NOT_FOUND, "download was cancelled")
-        }
-    }
+    finish_started_download(
+        &state,
+        &download_id,
+        StatusCode::CREATED,
+        handle,
+        join_handle,
+        start_guard,
+    )
+    .await
 }
 
-async fn list_downloads(State(state): State<AppState>) -> Response {
-    let store = state.store.clone();
-    let records = match tokio::task::spawn_blocking(move || store.list_downloads()).await {
-        Ok(Ok(list)) => list,
-        Ok(Err(err)) => return core_error_response(err),
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to list downloads: {err}"),
-            );
-        }
-    };
+async fn list_downloads(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<DownloadItem>>, ApiError> {
+    let records = run_store(&state.store, |store| store.list_downloads()).await?;
 
     let items: Vec<DownloadItem> = {
         let guard = state.lock_inner();
@@ -752,10 +784,13 @@ async fn list_downloads(State(state): State<AppState>) -> Response {
             .collect()
     };
 
-    Json(items).into_response()
+    Ok(Json(items))
 }
 
-async fn pause_download(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn pause_download(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
     let (active_pair, was_queued, was_starting) = {
         let mut guard = state.lock_inner();
         let active = guard
@@ -777,9 +812,8 @@ async fn pause_download(State(state): State<AppState>, AxumPath(id): AxumPath<St
         let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
     }
 
-    let store = state.store.clone();
     let id_for_load = id.clone();
-    match tokio::task::spawn_blocking(move || -> Result<(PersistedDownload, bool), CoreError> {
+    let (record, to_paused) = run_store(&state.store, move |store| {
         let mut record = store.load_download(&id_for_load)?;
         let to_paused = !was_active
             && record.status != PersistedStatus::Completed
@@ -790,33 +824,25 @@ async fn pause_download(State(state): State<AppState>, AxumPath(id): AxumPath<St
         }
         Ok((record, to_paused))
     })
-    .await
-    {
-        Ok(Ok((record, to_paused))) => {
-            if to_paused {
-                emit_status_frame(&state, &record, PersistedStatus::Paused);
-            }
-            let item = build_download_item(&state, record, None);
-            (StatusCode::OK, Json(item)).into_response()
-        }
-        Ok(Err(err)) => core_error_response(err),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load paused download: {err}"),
-        ),
+    .await?;
+
+    if to_paused {
+        emit_status_frame(&state, &record, PersistedStatus::Paused);
     }
+    let item = build_download_item(&state, record, None);
+    Ok((StatusCode::OK, Json(item)))
 }
 
 async fn resume_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let (already_live, already_queued, start_bundle) = {
         let mut guard = state.lock_inner();
         if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
             (Some(live), false, None)
         } else if guard.starting.contains(&id) {
-            return api_error(StatusCode::CONFLICT, "download is already resuming");
+            return Err(ApiError::conflict("download is already resuming"));
         } else if guard.queue.iter().any(|q| q == &id) {
             (None, true, None)
         } else if guard.active.len() + guard.starting.len()
@@ -846,22 +872,16 @@ async fn resume_download(
     }
 
     let Some((engine, override_spec, start_guard)) = start_bundle else {
-        let store = state.store.clone();
         let id_q = id.clone();
-        let record = match tokio::task::spawn_blocking(move || {
+        let record = run_store(&state.store, move |store| {
             let mut rec = store.load_download(&id_q)?;
             if rec.status != PersistedStatus::Completed {
                 store.save_segments_and_status(&id_q, PersistedStatus::Queued, &[])?;
                 rec.status = PersistedStatus::Queued;
             }
-            Ok::<PersistedDownload, CoreError>(rec)
+            Ok(rec)
         })
-        .await
-        {
-            Ok(Ok(rec)) => rec,
-            Ok(Err(err)) => return core_error_response(err),
-            Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        };
+        .await?;
         if record.status != PersistedStatus::Completed {
             {
                 let mut guard = state.lock_inner();
@@ -875,63 +895,22 @@ async fn resume_download(
             emit_status_frame(&state, &record, PersistedStatus::Queued);
             promote_queued(&state);
         }
-        return (
+        return Ok((
             StatusCode::OK,
             Json(build_download_item(&state, record, None)),
         )
-            .into_response();
+            .into_response());
     };
 
-    let (state_chk, id_chk) = (state.clone(), id.clone());
-    let (handle, join_handle) = match engine
-        .start_persisted_with_cancel(&id, override_spec, move || {
-            state_chk.lock_inner().cancelled_starting.contains(&id_chk)
-        })
-        .await
-    {
-        Ok(Some(pair)) => pair,
-        Ok(None) => {
-            drop(start_guard);
-            promote_queued(&state);
-            return api_error(StatusCode::NOT_FOUND, "download was cancelled");
-        }
-        Err(err) => {
-            let cancelled = {
-                let mut guard = state.lock_inner();
-                guard.extra_headers.remove(&id);
-                guard.cancelled_starting.remove(&id)
-            };
-            if !cancelled {
-                let (store, id_fail, err_msg) = (state.store.clone(), id.clone(), err.to_string());
-                let failed = tokio::task::spawn_blocking(move || {
-                    let mut rec = store.load_download(&id_fail)?;
-                    store.save_failed_download(&id_fail, &[], &err_msg)?;
-                    rec.last_error = Some(err_msg);
-                    Ok::<PersistedDownload, CoreError>(rec)
-                })
-                .await;
-                if let Ok(Ok(rec)) = failed {
-                    emit_status_frame(&state, &rec, PersistedStatus::Failed);
-                }
-            }
-            drop(start_guard);
-            promote_queued(&state);
-            return core_error_response(err);
-        }
-    };
-    let outcome = register_active_or_abort(&state, handle.clone(), join_handle).await;
-    drop(start_guard);
-    match outcome {
-        RegisterOutcome::Active => {
+    match start_persisted_download(&state, &id, engine, override_spec, start_guard).await? {
+        Some((RegisterOutcome::Active, handle)) => {
             load_item_response(&state, &id, StatusCode::OK, Some(handle.progress())).await
         }
-        RegisterOutcome::Paused => {
-            promote_queued(&state);
+        Some((RegisterOutcome::Paused, _)) => {
             load_item_response(&state, &id, StatusCode::OK, None).await
         }
-        RegisterOutcome::Cancelled => {
-            promote_queued(&state);
-            api_error(StatusCode::NOT_FOUND, "download was cancelled")
+        Some((RegisterOutcome::Cancelled, _)) | None => {
+            Err(ApiError::not_found("download was cancelled"))
         }
     }
 }
@@ -941,16 +920,15 @@ async fn cancel_download(
     Extension(scope): Extension<AuthScope>,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
-) -> Response {
+) -> Result<(StatusCode, Json<CancelResponse>), ApiError> {
     let delete_file = (!body.is_empty())
         .then(|| serde_json::from_slice::<CancelDownloadRequest>(&body).ok())
         .flatten()
         .is_some_and(|req| req.delete_file);
     if delete_file && scope != AuthScope::Master {
-        return api_error(
-            StatusCode::FORBIDDEN,
+        return Err(ApiError::forbidden(
             "master token required to delete files from disk",
-        );
+        ));
     }
     let (active_pair, was_starting) = {
         let mut guard = state.lock_inner();
@@ -971,50 +949,24 @@ async fn cancel_download(
         let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
     }
 
-    let store = state.store.clone();
     let id_for_cancel = id.clone();
-    let (record, deleted_from_disk) = match tokio::task::spawn_blocking(
-        move || -> Result<(PersistedDownload, bool), CoreError> {
-            let rec = store.load_download(&id_for_cancel)?;
-            let _ = remove_file_if_exists(&rec.part_path);
-            let deleted = if delete_file && rec.status == PersistedStatus::Completed {
-                remove_completed_regular_file(&rec.dest_path)?
-            } else {
-                false
-            };
-            let _ = store.delete_download(&id_for_cancel)?;
-            Ok((rec, deleted))
-        },
-    )
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(CoreError::DownloadNotFound(_))) if was_starting => {
-            {
-                let mut guard = state.lock_inner();
-                guard.active.remove(&id);
-                guard.queue.retain(|q| q != &id);
-                guard.extra_headers.remove(&id);
+    let cancelled = run_store(&state.store, move |store| {
+        match store.load_download(&id_for_cancel) {
+            Ok(rec) => {
+                let _ = remove_file_if_exists(&rec.part_path);
+                let deleted = if delete_file && rec.status == PersistedStatus::Completed {
+                    remove_completed_regular_file(&rec.dest_path)?
+                } else {
+                    false
+                };
+                let _ = store.delete_download(&id_for_cancel)?;
+                Ok(Some((rec, deleted)))
             }
-            promote_queued(&state);
-            return (
-                StatusCode::OK,
-                Json(CancelResponse {
-                    id,
-                    status: "cancelled".to_string(),
-                    deleted_from_disk: false,
-                }),
-            )
-                .into_response();
+            Err(CoreError::DownloadNotFound(_)) if was_starting => Ok(None),
+            Err(err) => Err(err),
         }
-        Ok(Err(err)) => return core_error_response(err),
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to cancel download: {err}"),
-            );
-        }
-    };
+    })
+    .await?;
 
     {
         let mut guard = state.lock_inner();
@@ -1024,63 +976,52 @@ async fn cancel_download(
     }
 
     promote_queued(&state);
-    emit_record_frame(&state, &record, "cancelled");
+    let deleted_from_disk = if let Some((record, deleted)) = cancelled {
+        emit_record_frame(&state, &record, "cancelled");
+        deleted
+    } else {
+        false
+    };
 
-    (
+    Ok((
         StatusCode::OK,
         Json(CancelResponse {
             id,
             status: "cancelled".to_string(),
             deleted_from_disk,
         }),
-    )
-        .into_response()
+    ))
 }
 
 async fn delete_download_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    let store = state.store.clone();
+) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
     let id_for_delete = id.clone();
-    let record =
-        match tokio::task::spawn_blocking(move || -> Result<PersistedDownload, CoreError> {
-            let rec = store.load_download(&id_for_delete)?;
-            if rec.status != PersistedStatus::Completed {
-                return Err(CoreError::InvalidState(
-                    "only completed download files can be deleted while keeping history"
-                        .to_string(),
-                ));
-            }
-            let _ = remove_completed_regular_file(&rec.dest_path)?;
-            Ok(rec)
-        })
-        .await
-        {
-            Ok(Ok(rec)) => rec,
-            Ok(Err(err)) => return core_error_response(err),
-            Err(err) => {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to delete download file: {err}"),
-                );
-            }
-        };
+    let record = run_store(&state.store, move |store| {
+        let rec = store.load_download(&id_for_delete)?;
+        if rec.status != PersistedStatus::Completed {
+            return Err(CoreError::InvalidState(
+                "only completed download files can be deleted while keeping history".to_string(),
+            ));
+        }
+        let _ = remove_completed_regular_file(&rec.dest_path)?;
+        Ok(rec)
+    })
+    .await?;
 
     emit_record_frame(&state, &record, "completed");
     let item = build_download_item(&state, record, None);
-    (StatusCode::OK, Json(item)).into_response()
+    Ok((StatusCode::OK, Json(item)))
 }
 
 async fn update_download_url(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateDownloadUrlRequest>,
-) -> Response {
+) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
     let trimmed = req.url.trim().to_string();
-    if let Err(err) = validate_download_url(&trimmed) {
-        return api_error(StatusCode::BAD_REQUEST, err.to_string());
-    }
+    validate_download_url(&trimmed)?;
     let busy = {
         let guard = state.lock_inner();
         guard.active.contains_key(&id)
@@ -1088,25 +1029,17 @@ async fn update_download_url(
             || guard.queue.iter().any(|q| q == &id)
     };
     if busy {
-        return api_error(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "URL cannot be edited while download is active or queued",
-        );
+        ));
     }
-    let store = state.store.clone();
     let id_owned = id.clone();
-    match tokio::task::spawn_blocking(move || store.update_download_url(&id_owned, &trimmed)).await
-    {
-        Ok(Ok(record)) => {
-            let item = build_download_item(&state, record, None);
-            (StatusCode::OK, Json(item)).into_response()
-        }
-        Ok(Err(err)) => core_error_response(err),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to update download URL: {err}"),
-        ),
-    }
+    let record = run_store(&state.store, move |store| {
+        store.update_download_url(&id_owned, &trimmed)
+    })
+    .await?;
+    let item = build_download_item(&state, record, None);
+    Ok((StatusCode::OK, Json(item)))
 }
 
 async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
@@ -1217,10 +1150,30 @@ async fn fallback_check_release_redirect(
     Ok((latest_version, release_url))
 }
 
+fn build_update_check_response(
+    current_version: String,
+    latest_version: Option<String>,
+    release_url: Option<String>,
+    checked_at: i64,
+    from_cache: bool,
+) -> Json<UpdateCheckResponse> {
+    let update_available = latest_version
+        .as_deref()
+        .is_some_and(|v| is_newer_version(&current_version, v));
+    Json(UpdateCheckResponse {
+        current_version,
+        latest_version,
+        update_available,
+        release_url: release_url.unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string()),
+        checked_at,
+        from_cache,
+    })
+}
+
 async fn check_updates(
     State(state): State<AppState>,
     Query(query): Query<UpdateCheckQuery>,
-) -> Response {
+) -> Result<Json<UpdateCheckResponse>, ApiError> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let now_ts = current_unix_ts();
 
@@ -1238,35 +1191,22 @@ async fn check_updates(
     if !query.force {
         if let Some(ts) = last_ts {
             if now_ts >= ts && now_ts.saturating_sub(ts) < UPDATE_CHECK_COOLDOWN_SECS {
-                let update_available = last_version
-                    .as_deref()
-                    .is_some_and(|v| is_newer_version(&current_version, v));
-                return Json(UpdateCheckResponse {
+                return Ok(build_update_check_response(
                     current_version,
-                    latest_version: last_version,
-                    update_available,
-                    release_url: last_url.unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string()),
-                    checked_at: ts,
-                    from_cache: true,
-                })
-                .into_response();
+                    last_version,
+                    last_url,
+                    ts,
+                    true,
+                ));
             }
         }
     }
 
     let user_agent = format!("LinDM/{current_version}");
-    let client = match reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(UPDATE_CHECK_TIMEOUT)
         .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to build HTTP client: {err}"),
-            );
-        }
-    };
+        .map_err(|err| ApiError::internal(format!("failed to build HTTP client: {err}")))?;
 
     let mut req = client
         .get(state.update_api_url.as_str())
@@ -1276,68 +1216,51 @@ async fn check_updates(
         req = req.header(reqwest::header::IF_NONE_MATCH, etag);
     }
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(err) => {
-            return api_error(
-                StatusCode::BAD_GATEWAY,
-                format!("failed to check for updates: {err}"),
-            );
-        }
-    };
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| ApiError::bad_gateway(format!("failed to check for updates: {err}")))?;
 
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         persist_update_metadata(&state, now_ts, None, None, None).await;
-        let update_available = last_version
-            .as_deref()
-            .is_some_and(|v| is_newer_version(&current_version, v));
-        return Json(UpdateCheckResponse {
+        return Ok(build_update_check_response(
             current_version,
-            latest_version: last_version,
-            update_available,
-            release_url: last_url.unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string()),
-            checked_at: now_ts,
-            from_cache: true,
-        })
-        .into_response();
+            last_version,
+            last_url,
+            now_ts,
+            true,
+        ));
     }
 
     if resp.status() == reqwest::StatusCode::FORBIDDEN
         || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
     {
-        match fallback_check_release_redirect(state.update_fallback_url.as_str(), &user_agent).await
-        {
-            Ok((latest_version, release_url)) => {
-                let update_available = latest_version
-                    .as_deref()
-                    .is_some_and(|v| is_newer_version(&current_version, v));
-                persist_update_metadata(
-                    &state,
-                    now_ts,
-                    None,
-                    latest_version.clone(),
-                    Some(release_url.clone()),
-                )
-                .await;
-                return Json(UpdateCheckResponse {
-                    current_version,
-                    latest_version,
-                    update_available,
-                    release_url,
-                    checked_at: now_ts,
-                    from_cache: false,
-                })
-                .into_response();
-            }
-            Err(err) => return api_error(StatusCode::BAD_GATEWAY, err),
-        }
+        let (latest_version, release_url) =
+            fallback_check_release_redirect(state.update_fallback_url.as_str(), &user_agent)
+                .await
+                .map_err(ApiError::bad_gateway)?;
+        persist_update_metadata(
+            &state,
+            now_ts,
+            None,
+            latest_version.clone(),
+            Some(release_url.clone()),
+        )
+        .await;
+        return Ok(build_update_check_response(
+            current_version,
+            latest_version,
+            Some(release_url),
+            now_ts,
+            false,
+        ));
     }
 
     if !resp.status().is_success() {
-        return api_error(
-            StatusCode::BAD_GATEWAY,
-            format!("GitHub Releases returned HTTP {}", resp.status().as_u16()),
-        );
+        return Err(ApiError::bad_gateway(format!(
+            "GitHub Releases returned HTTP {}",
+            resp.status().as_u16()
+        )));
     }
 
     let next_etag = resp
@@ -1346,15 +1269,9 @@ async fn check_updates(
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
 
-    let payload: GitHubReleasePayload = match resp.json().await {
-        Ok(p) => p,
-        Err(err) => {
-            return api_error(
-                StatusCode::BAD_GATEWAY,
-                format!("failed to parse GitHub Releases response: {err}"),
-            );
-        }
-    };
+    let payload: GitHubReleasePayload = resp.json().await.map_err(|err| {
+        ApiError::bad_gateway(format!("failed to parse GitHub Releases response: {err}"))
+    })?;
 
     let latest_version = if payload.draft || payload.prerelease {
         None
@@ -1365,9 +1282,6 @@ async fn check_updates(
         .html_url
         .filter(|u| validate_download_url(u).is_ok())
         .unwrap_or_else(|| GITHUB_RELEASES_LATEST_URL.to_string());
-    let update_available = latest_version
-        .as_deref()
-        .is_some_and(|v| is_newer_version(&current_version, v));
 
     persist_update_metadata(
         &state,
@@ -1378,39 +1292,23 @@ async fn check_updates(
     )
     .await;
 
-    Json(UpdateCheckResponse {
+    Ok(build_update_check_response(
         current_version,
         latest_version,
-        update_available,
-        release_url,
-        checked_at: now_ts,
-        from_cache: false,
-    })
-    .into_response()
+        Some(release_url),
+        now_ts,
+        false,
+    ))
 }
 
 async fn update_settings(
     State(state): State<AppState>,
     Json(new_settings): Json<Settings>,
-) -> Response {
-    if let Err(err) = new_settings.validate() {
-        return core_error_response(err);
-    }
-
-    let new_engine = match DownloadEngine::with_store(new_settings.clone(), state.store.clone()) {
-        Ok(engine) => engine,
-        Err(err) => return core_error_response(err),
-    };
-
-    let serialized = match serde_json::to_vec_pretty(&new_settings) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to serialize settings: {err}"),
-            );
-        }
-    };
+) -> Result<(StatusCode, Json<Settings>), ApiError> {
+    new_settings.validate()?;
+    let new_engine = DownloadEngine::with_store(new_settings.clone(), state.store.clone())?;
+    let serialized = serde_json::to_vec_pretty(&new_settings)
+        .map_err(|err| ApiError::internal(format!("failed to serialize settings: {err}")))?;
 
     let settings_path = state.settings_path.clone();
     let autostart_path = state.autostart_path.clone();
@@ -1418,7 +1316,7 @@ async fn update_settings(
     let autostart_enabled = new_settings.general.autostart;
     let prev_autostart = state.lock_inner().settings.general.autostart;
 
-    let persist_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         if autostart_enabled != prev_autostart {
             if let Some(desktop_path) = autostart_path {
                 let is_default = default_autostart_path()
@@ -1434,23 +1332,9 @@ async fn update_settings(
         write_private_file(&settings_path, &serialized)?;
         Ok(())
     })
-    .await;
-
-    match persist_res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to persist settings: {err}"),
-            );
-        }
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to persist settings: {err}"),
-            );
-        }
-    }
+    .await
+    .map_err(|err| ApiError::internal(format!("failed to persist settings: {err}")))?
+    .map_err(|err| ApiError::internal(format!("failed to persist settings: {err}")))?;
 
     {
         let mut guard = state.lock_inner();
@@ -1464,7 +1348,7 @@ async fn update_settings(
 
     promote_queued(&state);
 
-    (StatusCode::OK, Json(new_settings)).into_response()
+    Ok((StatusCode::OK, Json(new_settings)))
 }
 
 async fn events_ws(
@@ -1825,14 +1709,14 @@ async fn pairing_status(
 async fn approve_pairing(
     State(state): State<AppState>,
     AxumPath(request_id): AxumPath<String>,
-) -> Response {
+) -> Result<(StatusCode, Json<PairDecisionResponse>), ApiError> {
     resolve_pairing(&state, request_id, PairingState::Approved, "approved")
 }
 
 async fn deny_pairing(
     State(state): State<AppState>,
     AxumPath(request_id): AxumPath<String>,
-) -> Response {
+) -> Result<(StatusCode, Json<PairDecisionResponse>), ApiError> {
     resolve_pairing(&state, request_id, PairingState::Denied, "denied")
 }
 
@@ -1841,30 +1725,26 @@ fn resolve_pairing(
     request_id: String,
     target_state: PairingState,
     status_label: &str,
-) -> Response {
+) -> Result<(StatusCode, Json<PairDecisionResponse>), ApiError> {
     let now = Instant::now();
     let mut guard = state.lock_inner();
     prune_expired_pairings(&mut guard.pairings, now);
 
     let Some(entry) = guard.pairings.get_mut(&request_id) else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "pairing request not found or expired",
-        );
+        return Err(ApiError::not_found("pairing request not found or expired"));
     };
     if entry.status != PairingState::Pending {
-        return api_error(StatusCode::CONFLICT, "pairing request already resolved");
+        return Err(ApiError::conflict("pairing request already resolved"));
     }
     entry.status = target_state;
 
-    (
+    Ok((
         StatusCode::OK,
         Json(PairDecisionResponse {
             request_id,
             status: status_label.to_string(),
         }),
-    )
-        .into_response()
+    ))
 }
 
 fn publish_ws_event(state: &AppState, event: &WsEvent) {
@@ -1880,14 +1760,6 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
     if state.events_tx.receiver_count() == 0 {
         return;
     }
-    let seg_status = match status {
-        "queued" => PersistedStatus::Queued,
-        "downloading" | "verifying" => PersistedStatus::Downloading,
-        "paused" => PersistedStatus::Paused,
-        "completed" => PersistedStatus::Completed,
-        _ => PersistedStatus::Failed,
-    };
-    let segment_progress = build_segment_progress(&record.segments, seg_status);
     let file_missing = status == "completed" && !record.dest_path.is_file();
     publish_ws_event(
         state,
@@ -1899,7 +1771,6 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
             total_speed_bps: 0,
             eta_seconds: None,
             segments: record.segments.clone(),
-            segment_progress,
             last_error: if status == "failed" {
                 record.last_error.clone()
             } else {
@@ -1912,6 +1783,87 @@ fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str)
 
 fn emit_status_frame(state: &AppState, record: &PersistedDownload, status: PersistedStatus) {
     emit_record_frame(state, record, status.as_str());
+}
+
+fn cancel_starting_checker(state: &AppState, id: &str) -> impl Fn() -> bool + Send + Sync {
+    let (state_chk, id_chk) = (state.clone(), id.to_string());
+    move || state_chk.lock_inner().cancelled_starting.contains(&id_chk)
+}
+
+async fn finish_started_download(
+    state: &AppState,
+    id: &str,
+    status: StatusCode,
+    handle: DownloadHandle,
+    join_handle: tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+    start_guard: StartGuard,
+) -> Result<Response, ApiError> {
+    let outcome = register_active_or_abort(state, handle.clone(), join_handle).await;
+    drop(start_guard);
+    match outcome {
+        RegisterOutcome::Active => {
+            load_item_response(state, id, status, Some(handle.progress())).await
+        }
+        RegisterOutcome::Paused => {
+            promote_queued(state);
+            load_item_response(state, id, status, None).await
+        }
+        RegisterOutcome::Cancelled => {
+            promote_queued(state);
+            Err(ApiError::not_found("download was cancelled"))
+        }
+    }
+}
+
+async fn start_persisted_download(
+    state: &AppState,
+    id: &str,
+    engine: DownloadEngine,
+    override_spec: Option<DownloadTaskSpec>,
+    start_guard: StartGuard,
+) -> Result<Option<(RegisterOutcome, DownloadHandle)>, CoreError> {
+    match engine
+        .start_persisted_with_cancel(id, override_spec, cancel_starting_checker(state, id))
+        .await
+    {
+        Ok(Some((handle, join_handle))) => {
+            let outcome = register_active_or_abort(state, handle.clone(), join_handle).await;
+            drop(start_guard);
+            if outcome != RegisterOutcome::Active {
+                promote_queued(state);
+            }
+            Ok(Some((outcome, handle)))
+        }
+        Ok(None) => {
+            drop(start_guard);
+            promote_queued(state);
+            Ok(None)
+        }
+        Err(err) => {
+            let cancelled = {
+                let mut guard = state.lock_inner();
+                guard.extra_headers.remove(id);
+                guard.cancelled_starting.remove(id)
+            };
+            if !cancelled {
+                let (store, id_fail, err_msg) =
+                    (state.store.clone(), id.to_string(), err.to_string());
+                let failed = tokio::task::spawn_blocking(move || {
+                    let mut rec = store.load_download(&id_fail)?;
+                    store.save_failed_download(&id_fail, &[], &err_msg)?;
+                    rec.last_error = Some(err_msg);
+                    Ok::<PersistedDownload, CoreError>(rec)
+                })
+                .await;
+                if let Ok(Ok(rec)) = failed {
+                    emit_status_frame(state, &rec, PersistedStatus::Failed);
+                }
+            }
+            drop(start_guard);
+            promote_queued(state);
+            Err(err)
+        }
+    }
 }
 
 fn promote_queued(state: &AppState) {
@@ -1943,48 +1895,8 @@ fn promote_queued(state: &AppState) {
     for (id, engine, override_spec, start_guard) in to_start {
         let state_clone = state.clone();
         tokio::spawn(async move {
-            let (state_chk, id_chk) = (state_clone.clone(), id.clone());
-            match engine
-                .start_persisted_with_cancel(&id, override_spec, move || {
-                    state_chk.lock_inner().cancelled_starting.contains(&id_chk)
-                })
-                .await
-            {
-                Ok(Some((handle, join_handle))) => {
-                    let outcome = register_active_or_abort(&state_clone, handle, join_handle).await;
-                    drop(start_guard);
-                    if outcome != RegisterOutcome::Active {
-                        promote_queued(&state_clone);
-                    }
-                }
-                Ok(None) => {
-                    drop(start_guard);
-                    promote_queued(&state_clone);
-                }
-                Err(err) => {
-                    let cancelled = {
-                        let mut guard = state_clone.lock_inner();
-                        guard.extra_headers.remove(&id);
-                        guard.cancelled_starting.remove(&id)
-                    };
-                    if !cancelled {
-                        let (store, id_fail, err_msg) =
-                            (state_clone.store.clone(), id.clone(), err.to_string());
-                        let failed = tokio::task::spawn_blocking(move || {
-                            let mut rec = store.load_download(&id_fail)?;
-                            store.save_failed_download(&id_fail, &[], &err_msg)?;
-                            rec.last_error = Some(err_msg);
-                            Ok::<PersistedDownload, CoreError>(rec)
-                        })
-                        .await;
-                        if let Ok(Ok(rec)) = failed {
-                            emit_status_frame(&state_clone, &rec, PersistedStatus::Failed);
-                        }
-                    }
-                    drop(start_guard);
-                    promote_queued(&state_clone);
-                }
-            }
+            let _ = start_persisted_download(&state_clone, &id, engine, override_spec, start_guard)
+                .await;
         });
     }
 }
@@ -2098,7 +2010,6 @@ async fn register_active_or_abort(
                 None
             };
 
-            let segment_progress = build_segment_progress(&progress.segments, status);
             publish_ws_event(
                 &watcher_state,
                 &WsEvent::Progress(ProgressFrame {
@@ -2109,7 +2020,6 @@ async fn register_active_or_abort(
                     total_speed_bps,
                     eta_seconds,
                     segments: progress.segments,
-                    segment_progress,
                     last_error,
                     file_missing: false,
                 }),
@@ -2202,7 +2112,6 @@ fn emit_progress_tick(state: &AppState) {
                 let eta_seconds =
                     compute_eta(progress.downloaded_bytes, progress.total_bytes, speed_bps);
 
-                let segment_progress = build_segment_progress(&progress.segments, progress.status);
                 out.push(ProgressFrame {
                     download_id: id.clone(),
                     status: if progress.verifying {
@@ -2215,7 +2124,6 @@ fn emit_progress_tick(state: &AppState) {
                     total_speed_bps: speed_bps,
                     eta_seconds,
                     segments: progress.segments,
-                    segment_progress,
                     last_error: None,
                     file_missing: false,
                 });
@@ -2294,108 +2202,80 @@ fn build_download_item(
     merge_download_item(record, live, speed_bps)
 }
 
-fn build_segment_progress(
-    segments: &[SegmentSnapshot],
-    status: PersistedStatus,
-) -> Vec<SegmentProgress> {
-    segments
-        .iter()
-        .map(|seg| SegmentProgress::from_snapshot(seg, status))
-        .collect()
-}
-
-fn temp_path_for(record: &PersistedDownload, status: PersistedStatus) -> Option<PathBuf> {
-    if status == PersistedStatus::Completed || record.part_path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(record.part_path.clone())
-    }
-}
-
 fn merge_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
     speed_bps: u64,
 ) -> DownloadItem {
-    match live {
-        Some(progress) => {
-            let segments = if progress.segments.is_empty() {
-                record.segments.clone()
-            } else {
-                progress.segments
-            };
-            let segment_progress = build_segment_progress(&segments, progress.status);
-            let temp_path = temp_path_for(&record, progress.status);
-            let file_missing =
-                progress.status == PersistedStatus::Completed && !record.dest_path.is_file();
-            DownloadItem {
-                id: record.id,
-                url: record.url,
-                filename: record.filename,
-                dest_path: record.dest_path,
-                category: record.category,
-                referer: record.referer,
-                resumable: record.accept_ranges,
-                temp_path,
-                created_at: record.created_at,
-                updated_at: record.updated_at,
-                status: progress.status,
-                downloaded_bytes: progress.downloaded_bytes,
-                total_bytes: progress.total_bytes.or(record.total_size),
-                speed_bps,
-                active_workers: progress.active_workers,
-                segments,
-                segment_progress,
-                last_error: if progress.status == PersistedStatus::Failed {
+    let (status, downloaded_bytes, total_bytes, speed_bps, active_workers, segments, last_error) =
+        match live {
+            Some(progress) => {
+                let segments = if progress.segments.is_empty() {
+                    record.segments
+                } else {
+                    progress.segments
+                };
+                let last_error = if progress.status == PersistedStatus::Failed {
                     record.last_error
                 } else {
                     None
-                },
-                file_missing,
+                };
+                (
+                    progress.status,
+                    progress.downloaded_bytes,
+                    progress.total_bytes.or(record.total_size),
+                    speed_bps,
+                    progress.active_workers,
+                    segments,
+                    last_error,
+                )
             }
-        }
-        None => {
-            let downloaded_bytes = if record.status == PersistedStatus::Completed {
-                record
-                    .total_size
-                    .unwrap_or_else(|| sum_segment_bytes(&record.segments))
-            } else {
-                sum_segment_bytes(&record.segments)
-            };
-            let segment_progress = build_segment_progress(&record.segments, record.status);
-            let temp_path = temp_path_for(&record, record.status);
-            let file_missing =
-                record.status == PersistedStatus::Completed && !record.dest_path.is_file();
-            DownloadItem {
-                id: record.id,
-                url: record.url,
-                filename: record.filename,
-                dest_path: record.dest_path,
-                category: record.category,
-                referer: record.referer,
-                resumable: record.accept_ranges,
-                temp_path,
-                created_at: record.created_at,
-                updated_at: record.updated_at,
-                status: record.status,
-                downloaded_bytes,
-                total_bytes: record.total_size,
-                speed_bps: 0,
-                active_workers: 0,
-                segments: record.segments,
-                segment_progress,
-                last_error: record.last_error,
-                file_missing,
+            None => {
+                let downloaded_bytes = if record.status == PersistedStatus::Completed {
+                    record
+                        .total_size
+                        .unwrap_or_else(|| sum_segment_bytes(&record.segments))
+                } else {
+                    sum_segment_bytes(&record.segments)
+                };
+                (
+                    record.status,
+                    downloaded_bytes,
+                    record.total_size,
+                    0,
+                    0,
+                    record.segments,
+                    record.last_error,
+                )
             }
-        }
+        };
+    let temp_path =
+        if status == PersistedStatus::Completed || record.part_path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(record.part_path)
+        };
+    let file_missing = status == PersistedStatus::Completed && !record.dest_path.is_file();
+    DownloadItem {
+        id: record.id,
+        url: record.url,
+        filename: record.filename,
+        dest_path: record.dest_path,
+        category: record.category,
+        referer: record.referer,
+        resumable: record.accept_ranges,
+        temp_path,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        status,
+        downloaded_bytes,
+        total_bytes,
+        speed_bps,
+        active_workers,
+        segments,
+        last_error,
+        file_missing,
     }
-}
-
-fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
-    segments
-        .iter()
-        .map(|s| s.written_byte.saturating_sub(s.start_byte))
-        .sum()
 }
 
 fn load_settings(path: &Path, fallback: Option<Settings>) -> anyhow::Result<Settings> {
@@ -2434,28 +2314,7 @@ fn remove_completed_regular_file(path: &Path) -> Result<bool, CoreError> {
 }
 
 fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(ErrorBody {
-            error: message.into(),
-        }),
-    )
-        .into_response()
-}
-
-fn core_error_response(err: CoreError) -> Response {
-    let status = match &err {
-        CoreError::InvalidUrl(_) | CoreError::InvalidConfig { .. } => StatusCode::BAD_REQUEST,
-        CoreError::DownloadNotFound(_) => StatusCode::NOT_FOUND,
-        CoreError::ValidatorMismatch { .. } | CoreError::InvalidState(_) => StatusCode::CONFLICT,
-        CoreError::ChecksumMismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        CoreError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-        CoreError::Http(_) | CoreError::HttpStatus { .. } => StatusCode::BAD_GATEWAY,
-        CoreError::Io(_) | CoreError::Database(_) | CoreError::WorkerJoin(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    };
-    api_error(status, err.to_string())
+    ApiError::new(status, message).into_response()
 }
 
 #[cfg(test)]

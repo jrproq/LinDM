@@ -35,24 +35,26 @@ pub struct ProbeResult {
     pub filename: Option<String>,
 }
 
-impl ProbeResult {
-    pub fn suggested_filename(&self) -> String {
-        if let Some(name) = self.filename.as_deref().and_then(sanitize_filename) {
-            return name;
-        }
-
-        if let Ok(parsed) = Url::parse(&self.final_url) {
-            if let Some(segments) = parsed.path_segments() {
-                if let Some(last) = segments.rev().find(|seg| !seg.is_empty()) {
-                    let decoded = percent_decode(last);
-                    if let Some(name) = sanitize_filename(&decoded) {
-                        return name;
-                    }
+pub(crate) fn suggested_filename_from_url(url: &str) -> String {
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(segments) = parsed.path_segments() {
+            if let Some(last) = segments.rev().find(|seg| !seg.is_empty()) {
+                let decoded = percent_decode(last);
+                if let Some(name) = sanitize_filename(&decoded) {
+                    return name;
                 }
             }
         }
+    }
+    "download.bin".to_string()
+}
 
-        "download.bin".to_string()
+impl ProbeResult {
+    pub fn suggested_filename(&self) -> String {
+        self.filename
+            .as_deref()
+            .and_then(sanitize_filename)
+            .unwrap_or_else(|| suggested_filename_from_url(&self.final_url))
     }
 }
 
@@ -172,14 +174,18 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     build_http_client_with_redirect(settings, redirect_policy)
 }
 
-pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
-    let (Ok(origin), Ok(target)) = (Url::parse(origin_url), Url::parse(target_url)) else {
-        return false;
-    };
+fn same_origin_urls(origin: &Url, target: &Url) -> bool {
     origin.host().is_some()
         && origin.scheme() == target.scheme()
         && origin.host() == target.host()
         && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+pub(crate) fn same_origin(origin_url: &str, target_url: &str) -> bool {
+    let (Ok(origin), Ok(target)) = (Url::parse(origin_url), Url::parse(target_url)) else {
+        return false;
+    };
+    same_origin_urls(&origin, &target)
 }
 
 fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
@@ -189,7 +195,7 @@ fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
     {
         return None;
     }
-    if same_origin(referer, target_url) {
+    if same_origin_urls(&ref_url, &target) {
         Some(referer.to_string())
     } else {
         Some(format!("{}/", ref_url.origin().ascii_serialization()))
@@ -511,41 +517,40 @@ pub async fn probe_url(
         break;
     }
 
-    let resp = {
-        let mut attempt = 0usize;
-        loop {
-            let resp = send_probe_with_redirects(
-                &probe_client,
-                Method::GET,
-                origin_url,
-                Some("bytes=0-0"),
-                settings,
-                options,
-            )
-            .await
-            .map_err(|err| match err {
-                ProbeHopError::Transport(e) => CoreError::from(e),
-                ProbeHopError::Hard(e) => e,
-            })?;
-            if is_rate_limit_status(resp.status()) {
-                wait_probe_rate_limit("GET", &resp, attempt, 17).await?;
-                attempt += 1;
-                continue;
-            }
-            break resp;
+    let mut get_resp = None;
+    for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
+        let resp = send_probe_with_redirects(
+            &probe_client,
+            Method::GET,
+            origin_url,
+            Some("bytes=0-0"),
+            settings,
+            options,
+        )
+        .await
+        .map_err(|err| match err {
+            ProbeHopError::Transport(e) => CoreError::from(e),
+            ProbeHopError::Hard(e) => e,
+        })?;
+        if is_rate_limit_status(resp.status()) {
+            wait_probe_rate_limit("GET", &resp, attempt, 17).await?;
+            continue;
         }
+        get_resp = Some(resp);
+        break;
+    }
+    let Some(resp) = get_resp else {
+        return Err(CoreError::InvalidState(
+            "GET probe retry loop exited without response".to_string(),
+        ));
     };
     let status = resp.status();
     let final_url = resp.url().as_str();
     let headers = resp.headers();
 
     if status == StatusCode::PARTIAL_CONTENT {
-        let total_from_range = headers
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total);
         let mut result = extract_from_headers(final_url, headers);
-        result.content_length = total_from_range.or(result.content_length);
+        result.content_length = content_range_total(headers).or(result.content_length);
         result.accept_ranges = true;
         return Ok(merge_probe_results(result, head_partial));
     }
@@ -557,17 +562,11 @@ pub async fn probe_url(
         return Ok(merge_probe_results(result, head_partial));
     }
 
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        let total = headers
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total);
-        if total == Some(0) {
-            let mut result = extract_from_headers(final_url, headers);
-            result.content_length = Some(0);
-            result.accept_ranges = false;
-            return Ok(merge_probe_results(result, head_partial));
-        }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE && content_range_total(headers) == Some(0) {
+        let mut result = extract_from_headers(final_url, headers);
+        result.content_length = Some(0);
+        result.accept_ranges = false;
+        return Ok(merge_probe_results(result, head_partial));
     }
 
     if let Some(partial) = head_partial {
@@ -638,6 +637,13 @@ fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn content_range_total(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total)
 }
 
 pub fn parse_content_range_total(header_value: &str) -> Option<u64> {
@@ -743,8 +749,11 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
                 i += 3;
                 continue;
             }
@@ -753,15 +762,6 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 const MAX_FILENAME_BYTES: usize = 160;

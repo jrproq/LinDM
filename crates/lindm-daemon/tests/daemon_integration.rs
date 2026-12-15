@@ -24,10 +24,9 @@ use lindm_core::{CheckpointStore, PersistedDownload, PersistedStatus, SegmentSna
 #[cfg(unix)]
 use lindm_daemon::{is_autostart_enabled_at, set_autostart_at};
 use lindm_daemon::{
-    load_or_create_token, start_server, start_server_with_pairing_ttl, CancelResponse,
-    CreateDownloadRequest, DownloadItem, HealthResponse, PairRequestBody, PairRequestResponse,
-    PairStatusResponse, PairingRequestedEvent, ProgressFrame, RunningDaemon, ServerConfig,
-    AUTH_TOKEN_FILENAME,
+    load_or_create_token, start_server, CancelResponse, CreateDownloadRequest, DownloadItem,
+    HealthResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
+    PairingRequestedEvent, ProgressFrame, RunningDaemon, ServerConfig, AUTH_TOKEN_FILENAME,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -301,6 +300,7 @@ fn test_server_config(temp: &TempDir, bandwidth_limit_kbps: u64) -> ServerConfig
         autostart_path,
         exec_path,
         initial_settings: Some(settings),
+        ..ServerConfig::default()
     }
 }
 
@@ -963,9 +963,9 @@ async fn daemon_pairing_rejects_non_extension_origins_and_delivers_token_once() 
 #[tokio::test]
 async fn daemon_pairing_denies_and_expires_cleanly() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let daemon =
-        start_server_with_pairing_ttl(test_server_config(&temp, 0), Duration::from_millis(150))
-            .await?;
+    let mut cfg = test_server_config(&temp, 0);
+    cfg.pairing_ttl = Duration::from_millis(150);
+    let daemon = start_server(cfg).await?;
     let base = format!("http://{}", daemon.addr);
     let client = reqwest::Client::new();
     let ext_origin = "moz-extension://12345678-1234-1234-1234-123456789abc";
@@ -2171,8 +2171,13 @@ async fn patch_download_url_validates_scheme_and_state_and_exposes_metadata() ->
     assert!(paused_item.temp_path.is_some());
     assert!(paused_item.created_at > 0);
     assert!(paused_item.updated_at > 0);
-    assert_eq!(paused_item.segment_progress.len(), 1);
-    assert_eq!(paused_item.segment_progress[0].downloaded_bytes, 1024);
+    assert_eq!(paused_item.segments.len(), 1);
+    assert_eq!(
+        paused_item.segments[0]
+            .written_byte
+            .saturating_sub(paused_item.segments[0].start_byte),
+        1024
+    );
 
     let done_item = list
         .iter()
@@ -2605,10 +2610,12 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
     });
 
     let temp = TempDir::new()?;
-    let cfg = test_server_config(&temp, 0);
-    let api_url = format!("http://{mock_addr}/repos/jrproq/LinDM/releases/latest");
-    let fallback_url = format!("http://{mock_addr}/jrproq/LinDM/releases/latest");
-    let daemon = lindm_daemon::start_server_with_update_urls(cfg, api_url, fallback_url).await?;
+    let mut cfg = test_server_config(&temp, 0);
+    cfg.update_api_url = Some(format!(
+        "http://{mock_addr}/repos/jrproq/LinDM/releases/latest"
+    ));
+    cfg.update_fallback_url = Some(format!("http://{mock_addr}/jrproq/LinDM/releases/latest"));
+    let daemon = start_server(cfg).await?;
     let api = TestApi::new(&daemon);
 
     let health_resp = reqwest::Client::new()

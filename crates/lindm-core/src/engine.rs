@@ -22,8 +22,8 @@ use crate::error::CoreError;
 use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
     apply_request_settings, build_http_client, exponential_backoff_with_jitter,
-    is_rate_limit_status, probe_url, retry_after_from_headers, sanitize_filename, ProbeOptions,
-    ProbeResult,
+    is_rate_limit_status, probe_url, retry_after_from_headers, sanitize_filename,
+    suggested_filename_from_url, ProbeOptions, ProbeResult,
 };
 use crate::throttle::BandwidthThrottle;
 use crate::{ensure_private_dir, retry_transient_fs, validate_download_url};
@@ -145,7 +145,7 @@ impl PersistedStatus {
         }
     }
 
-    fn parse(raw: &str) -> Result<Self, CoreError> {
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
         match raw {
             "queued" => Ok(Self::Queued),
             "downloading" => Ok(Self::Downloading),
@@ -166,6 +166,13 @@ pub struct SegmentSnapshot {
     pub written_byte: u64,
     pub end_byte: u64,
     pub completed: bool,
+}
+
+pub fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
+    segments
+        .iter()
+        .map(|s| s.written_byte.saturating_sub(s.start_byte))
+        .sum()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,11 +334,9 @@ impl CheckpointStore {
 
         let existing_cols: HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut cols = HashSet::new();
-            for item in rows {
-                cols.insert(item?);
-            }
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<HashSet<_>, _>>()?;
             cols
         };
         for col in [
@@ -484,14 +489,7 @@ impl CheckpointStore {
 
         let row_opt = guard
             .query_row(
-                "
-                SELECT id, url, final_url, filename, dest_path, part_path,
-                       total_size, accept_ranges, etag, last_modified,
-                       category, referer, user_agent, cookies,
-                       expected_checksum, last_error, status, created_at, updated_at
-                FROM downloads
-                WHERE id = ?1
-                ",
+                &format!("SELECT {DOWNLOAD_SELECT_COLS} FROM downloads WHERE id = ?1"),
                 params![download_id],
                 DownloadRowRecord::from_row,
             )
@@ -510,25 +508,9 @@ impl CheckpointStore {
             ",
         )?;
 
-        let rows = stmt.query_map(params![download_id], |row| {
-            let segment_id: i64 = row.get(0)?;
-            let start_byte: i64 = row.get(1)?;
-            let written_byte: i64 = row.get(2)?;
-            let end_byte: i64 = row.get(3)?;
-            let completed: i64 = row.get(4)?;
-            Ok(SegmentSnapshot {
-                segment_id: segment_id.max(0) as u32,
-                start_byte: start_byte.max(0) as u64,
-                written_byte: written_byte.max(0) as u64,
-                end_byte: end_byte.max(0) as u64,
-                completed: completed != 0,
-            })
-        })?;
-
-        let mut segments = Vec::new();
-        for item in rows {
-            segments.push(item?);
-        }
+        let segments = stmt
+            .query_map(params![download_id], |row| segment_from_row(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
 
         rec.into_persisted(segments)
     }
@@ -536,21 +518,12 @@ impl CheckpointStore {
     pub fn list_downloads(&self) -> Result<Vec<PersistedDownload>, CoreError> {
         let guard = self.lock_conn();
 
-        let mut dl_stmt = guard.prepare(
-            "
-            SELECT id, url, final_url, filename, dest_path, part_path,
-                   total_size, accept_ranges, etag, last_modified,
-                   category, referer, user_agent, cookies,
-                   expected_checksum, last_error, status, created_at, updated_at
-            FROM downloads
-            ORDER BY created_at DESC, id ASC
-            ",
-        )?;
-        let dl_rows = dl_stmt.query_map([], DownloadRowRecord::from_row)?;
-        let mut records = Vec::new();
-        for item in dl_rows {
-            records.push(item?);
-        }
+        let mut dl_stmt = guard.prepare(&format!(
+            "SELECT {DOWNLOAD_SELECT_COLS} FROM downloads ORDER BY created_at DESC, id ASC"
+        ))?;
+        let records = dl_stmt
+            .query_map([], DownloadRowRecord::from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut seg_stmt = guard.prepare(
             "
@@ -560,22 +533,7 @@ impl CheckpointStore {
             ",
         )?;
         let seg_rows = seg_stmt.query_map([], |row| {
-            let download_id: String = row.get(0)?;
-            let segment_id: i64 = row.get(1)?;
-            let start_byte: i64 = row.get(2)?;
-            let written_byte: i64 = row.get(3)?;
-            let end_byte: i64 = row.get(4)?;
-            let completed: i64 = row.get(5)?;
-            Ok((
-                download_id,
-                SegmentSnapshot {
-                    segment_id: segment_id.max(0) as u32,
-                    start_byte: start_byte.max(0) as u64,
-                    written_byte: written_byte.max(0) as u64,
-                    end_byte: end_byte.max(0) as u64,
-                    completed: completed != 0,
-                },
-            ))
+            Ok((row.get::<_, String>(0)?, segment_from_row(row, 1)?))
         })?;
 
         let mut segments_by_id: HashMap<String, Vec<SegmentSnapshot>> = HashMap::new();
@@ -647,6 +605,25 @@ impl CheckpointStore {
         }
         self.load_download(download_id)
     }
+}
+
+const DOWNLOAD_SELECT_COLS: &str = "id, url, final_url, filename, dest_path, part_path, \
+    total_size, accept_ranges, etag, last_modified, category, referer, user_agent, cookies, \
+    expected_checksum, last_error, status, created_at, updated_at";
+
+fn segment_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<SegmentSnapshot> {
+    let segment_id: i64 = row.get(offset)?;
+    let start_byte: i64 = row.get(offset + 1)?;
+    let written_byte: i64 = row.get(offset + 2)?;
+    let end_byte: i64 = row.get(offset + 3)?;
+    let completed: i64 = row.get(offset + 4)?;
+    Ok(SegmentSnapshot {
+        segment_id: segment_id.max(0) as u32,
+        start_byte: start_byte.max(0) as u64,
+        written_byte: written_byte.max(0) as u64,
+        end_byte: end_byte.max(0) as u64,
+        completed: completed != 0,
+    })
 }
 
 struct DownloadRowRecord {
@@ -840,12 +817,22 @@ fn query_reserved_dest_paths(
 ) -> Result<HashSet<String>, CoreError> {
     let mut stmt =
         conn.prepare("SELECT dest_path FROM downloads WHERE status != 'completed' AND id != ?1")?;
-    let rows = stmt.query_map(params![exclude_id], |row| row.get::<_, String>(0))?;
-    let mut reserved = HashSet::new();
-    for item in rows {
-        reserved.insert(normalize_reserved_key(&item?));
-    }
+    let reserved = stmt
+        .query_map(params![exclude_id], |row| {
+            Ok(normalize_reserved_key(&row.get::<_, String>(0)?))
+        })?
+        .collect::<Result<HashSet<_>, _>>()?;
     Ok(reserved)
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, CoreError>
+where
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
 }
 
 #[derive(Clone, Debug)]
@@ -894,20 +881,16 @@ impl DownloadEngine {
             .as_deref()
             .and_then(sanitize_download_id)
             .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4()));
-        let fallback_probe = ProbeResult {
-            final_url: spec.url.clone(),
-            content_length: None,
-            accept_ranges: false,
-            etag: None,
-            last_modified: None,
-            filename: None,
-        };
-        let p = probe.unwrap_or(&fallback_probe);
         let filename = spec
             .filename
             .as_deref()
             .and_then(sanitize_filename)
-            .unwrap_or_else(|| p.suggested_filename());
+            .unwrap_or_else(|| {
+                probe.map_or_else(
+                    || suggested_filename_from_url(&spec.url),
+                    ProbeResult::suggested_filename,
+                )
+            });
         let target_dir = match spec.category.as_deref().and_then(sanitize_filename) {
             Some(category) => self.settings.general.download_dir.join(category),
             None => self.settings.general.target_directory_for(&filename),
@@ -929,12 +912,12 @@ impl DownloadEngine {
                 .join(format!("{download_id}.part")),
             id: download_id,
             url: spec.url.clone(),
-            final_url: p.final_url.clone(),
+            final_url: probe.map_or_else(|| spec.url.clone(), |p| p.final_url.clone()),
             filename,
-            total_size: p.content_length,
-            accept_ranges: p.accept_ranges,
-            etag: p.etag.clone(),
-            last_modified: p.last_modified.clone(),
+            total_size: probe.and_then(|p| p.content_length),
+            accept_ranges: probe.is_some_and(|p| p.accept_ranges),
+            etag: probe.and_then(|p| p.etag.clone()),
+            last_modified: probe.and_then(|p| p.last_modified.clone()),
             category: spec.category.clone(),
             referer: spec.referer.clone(),
             user_agent: spec.user_agent.clone(),
@@ -955,12 +938,11 @@ impl DownloadEngine {
         target_dir: PathBuf,
     ) -> Result<PersistedDownload, CoreError> {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || -> Result<PersistedDownload, CoreError> {
+        run_blocking(move || {
             store.save_new_download_with_unique_dest(&mut record, &target_dir)?;
             Ok(record)
         })
         .await
-        .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
     }
 
     pub async fn start_download(
@@ -1062,9 +1044,7 @@ impl DownloadEngine {
     > {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
-        let mut record = tokio::task::spawn_blocking(move || store_clone.load_download(&id_owned))
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let mut record = run_blocking(move || store_clone.load_download(&id_owned)).await?;
 
         if record.status == PersistedStatus::Completed
             || !record.segments.is_empty()
@@ -1128,22 +1108,13 @@ impl DownloadEngine {
             self.settings.general.spawn_mode,
         );
 
-        let store_clone = self.store.clone();
         if let Some(new_name) = probed_filename {
             record.filename = new_name;
-            let mut record_for_save = record;
-            record = tokio::task::spawn_blocking(move || {
-                store_clone
-                    .save_new_download_with_unique_dest(&mut record_for_save, &target_dir)?;
-                Ok::<PersistedDownload, CoreError>(record_for_save)
-            })
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+            record = self.persist_new_record(record, target_dir).await?;
         } else {
+            let store_clone = self.store.clone();
             let record_for_save = record.clone();
-            tokio::task::spawn_blocking(move || store_clone.save_download(&record_for_save))
-                .await
-                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+            run_blocking(move || store_clone.save_download(&record_for_save)).await?;
         }
 
         Ok(Some(self.spawn_run(record, options, limit_kbps)))
@@ -1170,9 +1141,7 @@ impl DownloadEngine {
     > {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
-        let mut record = tokio::task::spawn_blocking(move || store_clone.load_download(&id_owned))
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let mut record = run_blocking(move || store_clone.load_download(&id_owned)).await?;
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
 
@@ -1182,13 +1151,9 @@ impl DownloadEngine {
             .unwrap_or(self.settings.general.bandwidth_limit_kbps);
 
         if record.status == PersistedStatus::Completed {
-            let total = record.total_size.unwrap_or_else(|| {
-                record
-                    .segments
-                    .iter()
-                    .map(|s| s.written_byte.saturating_sub(s.start_byte))
-                    .sum()
-            });
+            let total = record
+                .total_size
+                .unwrap_or_else(|| sum_segment_bytes(&record.segments));
             let (cancel_tx, _cancel_rx) = watch::channel(false);
             let initial_progress = make_progress(
                 &record.id,
@@ -1229,7 +1194,7 @@ impl DownloadEngine {
         if !record.accept_ranges {
             let part_path = record.part_path.clone();
             let total_size = fresh_probe.content_length;
-            tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+            run_blocking(move || {
                 if let Some(parent) = part_path.parent() {
                     if !parent.as_os_str().is_empty() {
                         ensure_private_dir(parent)?;
@@ -1241,8 +1206,7 @@ impl DownloadEngine {
                 }
                 Ok(())
             })
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+            .await?;
 
             record.total_size = fresh_probe.content_length;
             record.segments = build_initial_segments(
@@ -1254,7 +1218,7 @@ impl DownloadEngine {
         } else {
             let part_path = record.part_path.clone();
             let expected_size = record.total_size;
-            tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+            run_blocking(move || {
                 let file = match open_part_file_existing(&part_path, false, true) {
                     Ok(f) => f,
                     Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -1277,8 +1241,7 @@ impl DownloadEngine {
                 }
                 Ok(())
             })
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+            .await?;
         }
 
         if is_cancelled() {
@@ -1290,9 +1253,7 @@ impl DownloadEngine {
         record.status = PersistedStatus::Downloading;
         let store_clone = self.store.clone();
         let record_for_save = record.clone();
-        tokio::task::spawn_blocking(move || store_clone.save_download(&record_for_save))
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        run_blocking(move || store_clone.save_download(&record_for_save)).await?;
 
         Ok(Some(self.spawn_run(record, options, limit_kbps)))
     }
@@ -1317,11 +1278,7 @@ impl DownloadEngine {
         tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
     ) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let initial_downloaded: u64 = record
-            .segments
-            .iter()
-            .map(|s| s.written_byte.saturating_sub(s.start_byte))
-            .sum();
+        let initial_downloaded = sum_segment_bytes(&record.segments);
 
         let initial_progress = make_progress(
             &record.id,
@@ -1365,12 +1322,8 @@ impl DownloadEngine {
             segments.clone(),
             err.to_string(),
         );
-        let _ =
-            tokio::task::spawn_blocking(move || store.save_failed_download(&id, &segs, &msg)).await;
-        let downloaded: u64 = segments
-            .iter()
-            .map(|s| s.written_byte.saturating_sub(s.start_byte))
-            .sum();
+        let _ = run_blocking(move || store.save_failed_download(&id, &segs, &msg)).await;
+        let downloaded = sum_segment_bytes(&segments);
         progress_tx.send_replace(make_progress(
             &record.id,
             downloaded,
@@ -1390,11 +1343,8 @@ impl DownloadEngine {
         progress_tx: &watch::Sender<DownloadProgress>,
     ) -> Result<DownloadOutcome, CoreError> {
         let (store, id, segs) = (self.store.clone(), record.id.clone(), segments.clone());
-        tokio::task::spawn_blocking(move || {
-            store.save_segments_and_status(&id, PersistedStatus::Paused, &segs)
-        })
-        .await
-        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        run_blocking(move || store.save_segments_and_status(&id, PersistedStatus::Paused, &segs))
+            .await?;
         let progress = make_progress(
             &record.id,
             downloaded_bytes,
@@ -1461,11 +1411,8 @@ impl DownloadEngine {
             done.segments.clone(),
             final_path.clone(),
         );
-        tokio::task::spawn_blocking(move || {
-            store.save_completed_download(&id, &final_name, &path_db, &segs)
-        })
-        .await
-        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        run_blocking(move || store.save_completed_download(&id, &final_name, &path_db, &segs))
+            .await?;
         progress_tx.send_replace(make_progress(
             &record.id,
             done.total_bytes,
@@ -1506,10 +1453,10 @@ impl DownloadEngine {
         }
 
         let part_path = record.part_path.clone();
-        let file =
-            tokio::task::spawn_blocking(move || open_part_file_existing(&part_path, true, true))
-                .await
-                .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+        let file = run_blocking(move || {
+            open_part_file_existing(&part_path, true, true).map_err(CoreError::from)
+        })
+        .await?;
         let shared_file = Arc::new(file);
 
         let result = if let Some(total_size) = record.total_size.filter(|_| record.accept_ranges) {
@@ -1536,31 +1483,17 @@ impl DownloadEngine {
         };
 
         let file_for_sync = shared_file.clone();
-        let sync_res = tokio::task::spawn_blocking(move || file_for_sync.sync_data())
-            .await
-            .map_err(|err| CoreError::WorkerJoin(err.to_string()))?;
+        let sync_res =
+            run_blocking(move || file_for_sync.sync_data().map_err(CoreError::from)).await;
         drop(shared_file);
 
         match result {
-            Ok(RunResult::Completed {
-                total_bytes,
-                segmented,
-                peak_connections,
-                work_steals,
-                segments,
-            }) => {
-                if let Err(io_err) = sync_res {
+            Ok(RunResult::Completed(done)) => {
+                if let Err(err) = sync_res {
                     return Err(self
-                        .persist_failure(&record, segments, &progress_tx, CoreError::from(io_err))
+                        .persist_failure(&record, done.segments, &progress_tx, err)
                         .await);
                 }
-                let done = RunCompleted {
-                    total_bytes,
-                    segmented,
-                    peak_connections,
-                    work_steals,
-                    segments,
-                };
                 self.verify_and_finalize(&record, done, cancel_rx, &progress_tx)
                     .await
             }
@@ -1568,9 +1501,9 @@ impl DownloadEngine {
                 downloaded_bytes,
                 segments,
             }) => {
-                if let Err(io_err) = sync_res {
+                if let Err(err) = sync_res {
                     return Err(self
-                        .persist_failure(&record, segments, &progress_tx, CoreError::from(io_err))
+                        .persist_failure(&record, segments, &progress_tx, err)
                         .await);
                 }
                 self.persist_paused(&record, downloaded_bytes, segments, &progress_tx)
@@ -1626,10 +1559,11 @@ impl DownloadEngine {
                         };
                         let store = ckpt_store.clone();
                         let id = Arc::clone(&ckpt_id);
-                        let res = tokio::task::spawn_blocking(move || {
+                        let res = run_blocking(move || {
                             store.save_segments_and_status(&id, PersistedStatus::Downloading, &snaps)
-                        }).await;
-                        if matches!(res, Ok(Ok(()))) {
+                        })
+                        .await;
+                        if res.is_ok() {
                             last_persisted_gen = gen;
                         }
                     }
@@ -1737,13 +1671,13 @@ impl DownloadEngine {
             ));
         }
 
-        Ok(RunResult::Completed {
+        Ok(RunResult::Completed(RunCompleted {
             total_bytes: total_size,
             segmented: true,
             peak_connections: coordinator.peak_connections(),
             work_steals: coordinator.work_steals(),
             segments,
-        })
+        }))
     }
 
     async fn run_single_stream(
@@ -1872,20 +1806,8 @@ impl DownloadEngine {
                     }
                 }
                 _ = wait_for_cancel(&mut cancel_rx) => {
-                    match flush_write_buf(&file, &mut write_buf, offset).await {
-                        Ok(flushed) => {
-                            offset += flushed as u64;
-                            let snap = single_segment_snapshot(offset, record.total_size, false);
-                            return Ok(RunResult::Paused {
-                                downloaded_bytes: offset,
-                                segments: vec![snap],
-                            });
-                        }
-                        Err(err) => {
-                            let snap = single_segment_snapshot(offset, record.total_size, false);
-                            return Err((err, vec![snap]));
-                        }
-                    }
+                    return flush_single_and_pause(&file, &mut write_buf, offset, record.total_size)
+                        .await;
                 }
             };
 
@@ -1910,91 +1832,64 @@ impl DownloadEngine {
             }
 
             if !throttle.acquire_or_cancel(chunk.len(), &cancel_rx).await {
-                match flush_write_buf(&file, &mut write_buf, offset).await {
-                    Ok(flushed) => {
-                        offset += flushed as u64;
-                        let snap = single_segment_snapshot(offset, record.total_size, false);
-                        return Ok(RunResult::Paused {
-                            downloaded_bytes: offset,
-                            segments: vec![snap],
-                        });
-                    }
-                    Err(err) => {
-                        let snap = single_segment_snapshot(offset, record.total_size, false);
-                        return Err((err, vec![snap]));
-                    }
-                }
+                return flush_single_and_pause(&file, &mut write_buf, offset, record.total_size)
+                    .await;
             }
 
             if !write_buf.is_empty() && write_buf.len() + chunk.len() > WRITE_BUFFER_BYTES {
-                match flush_write_buf(&file, &mut write_buf, offset).await {
-                    Ok(flushed) => {
-                        offset += flushed as u64;
-                        host_gate.record_clean_bytes(flushed as u64);
-                        publish_single(offset, &mut last_publish, false);
-                    }
-                    Err(err) => {
-                        let snap = single_segment_snapshot(offset, record.total_size, false);
-                        return Err((err, vec![snap]));
-                    }
-                }
+                flush_single_progress(
+                    &file,
+                    &mut write_buf,
+                    &mut offset,
+                    record.total_size,
+                    &host_gate,
+                    |off| publish_single(off, &mut last_publish, false),
+                )
+                .await?;
             }
 
             if write_buf.is_empty() && chunk.len() >= WRITE_BUFFER_BYTES {
                 let write_len = chunk.len() as u64;
                 let write_file = Arc::clone(&file);
                 let write_offset = offset;
-                let write_res = tokio::task::spawn_blocking(move || {
-                    write_all_at(&write_file, &chunk, write_offset)
+                run_blocking(move || {
+                    write_all_at(&write_file, &chunk, write_offset).map_err(CoreError::from)
                 })
-                .await;
-
-                match write_res {
-                    Ok(Ok(())) => {
-                        offset += write_len;
-                        host_gate.record_clean_bytes(write_len);
-                        publish_single(offset, &mut last_publish, false);
-                    }
-                    Ok(Err(io_err)) => {
-                        let snap = single_segment_snapshot(offset, record.total_size, false);
-                        return Err((CoreError::from(io_err), vec![snap]));
-                    }
-                    Err(join_err) => {
-                        let snap = single_segment_snapshot(offset, record.total_size, false);
-                        return Err((CoreError::WorkerJoin(join_err.to_string()), vec![snap]));
-                    }
-                }
+                .await
+                .map_err(|err| {
+                    (
+                        err,
+                        vec![single_segment_snapshot(offset, record.total_size, false)],
+                    )
+                })?;
+                offset += write_len;
+                host_gate.record_clean_bytes(write_len);
+                publish_single(offset, &mut last_publish, false);
             } else {
                 write_buf.extend_from_slice(&chunk);
                 if write_buf.len() >= WRITE_BUFFER_BYTES {
-                    match flush_write_buf(&file, &mut write_buf, offset).await {
-                        Ok(flushed) => {
-                            offset += flushed as u64;
-                            host_gate.record_clean_bytes(flushed as u64);
-                            publish_single(offset, &mut last_publish, false);
-                        }
-                        Err(err) => {
-                            let snap = single_segment_snapshot(offset, record.total_size, false);
-                            return Err((err, vec![snap]));
-                        }
-                    }
+                    flush_single_progress(
+                        &file,
+                        &mut write_buf,
+                        &mut offset,
+                        record.total_size,
+                        &host_gate,
+                        |off| publish_single(off, &mut last_publish, false),
+                    )
+                    .await?;
                 }
             }
         }
 
-        match flush_write_buf(&file, &mut write_buf, offset).await {
-            Ok(flushed) => {
-                if flushed > 0 {
-                    offset += flushed as u64;
-                    host_gate.record_clean_bytes(flushed as u64);
-                    publish_single(offset, &mut last_publish, true);
-                }
-            }
-            Err(err) => {
-                let snap = single_segment_snapshot(offset, record.total_size, false);
-                return Err((err, vec![snap]));
-            }
-        }
+        flush_single_progress(
+            &file,
+            &mut write_buf,
+            &mut offset,
+            record.total_size,
+            &host_gate,
+            |off| publish_single(off, &mut last_publish, true),
+        )
+        .await?;
 
         if let Some(expected) = record.total_size {
             if offset != expected {
@@ -2019,13 +1914,13 @@ impl DownloadEngine {
             completed: true,
         };
 
-        Ok(RunResult::Completed {
+        Ok(RunResult::Completed(RunCompleted {
             total_bytes: offset,
             segmented: false,
             peak_connections: 1,
             work_steals: 0,
             segments: vec![snap],
-        })
+        }))
     }
 }
 
@@ -2088,7 +1983,7 @@ async fn verify_part_checksum(
         }
     });
     let flag_worker = Arc::clone(&cancel_flag);
-    let res = tokio::task::spawn_blocking(move || -> Result<bool, CoreError> {
+    let res = run_blocking(move || {
         let mut file = open_part_file_existing(&part_path, true, false)?;
         let mut buf = vec![0u8; WRITE_BUFFER_BYTES];
         let (alg, want, got) = match &expected {
@@ -2114,10 +2009,54 @@ async fn verify_part_checksum(
         }
         Ok(true)
     })
-    .await
-    .map_err(|err| CoreError::WorkerJoin(err.to_string()))?;
+    .await;
     bridge.abort();
     res
+}
+
+async fn flush_single_and_pause(
+    file: &Arc<File>,
+    write_buf: &mut Vec<u8>,
+    offset: u64,
+    total_size: Option<u64>,
+) -> Result<RunResult, (CoreError, Vec<SegmentSnapshot>)> {
+    let flushed = flush_write_buf(file, write_buf, offset)
+        .await
+        .map_err(|err| {
+            (
+                err,
+                vec![single_segment_snapshot(offset, total_size, false)],
+            )
+        })?;
+    let new_offset = offset + flushed as u64;
+    Ok(RunResult::Paused {
+        downloaded_bytes: new_offset,
+        segments: vec![single_segment_snapshot(new_offset, total_size, false)],
+    })
+}
+
+async fn flush_single_progress(
+    file: &Arc<File>,
+    write_buf: &mut Vec<u8>,
+    offset: &mut u64,
+    total_size: Option<u64>,
+    host_gate: &HostGate,
+    publish: impl FnOnce(u64),
+) -> Result<(), (CoreError, Vec<SegmentSnapshot>)> {
+    let flushed = flush_write_buf(file, write_buf, *offset)
+        .await
+        .map_err(|err| {
+            (
+                err,
+                vec![single_segment_snapshot(*offset, total_size, false)],
+            )
+        })?;
+    if flushed > 0 {
+        *offset += flushed as u64;
+        host_gate.record_clean_bytes(flushed as u64);
+        publish(*offset);
+    }
+    Ok(())
 }
 
 fn single_segment_snapshot(
@@ -2135,13 +2074,7 @@ fn single_segment_snapshot(
 }
 
 enum RunResult {
-    Completed {
-        total_bytes: u64,
-        segmented: bool,
-        peak_connections: usize,
-        work_steals: usize,
-        segments: Vec<SegmentSnapshot>,
-    },
+    Completed(RunCompleted),
     Paused {
         downloaded_bytes: u64,
         segments: Vec<SegmentSnapshot>,
@@ -2164,11 +2097,6 @@ struct LiveSegment {
     end: u64,
     status: SegmentStatus,
     last_activity: Instant,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WorkAssignment {
-    segment_id: u32,
 }
 
 enum ChunkPlan {
@@ -2265,11 +2193,24 @@ impl Coordinator {
         }
     }
 
-    fn acquire_work(&self) -> Option<WorkAssignment> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordinatorInner> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn steal_midpoint(&self, seg: &LiveSegment) -> Option<u64> {
+        if seg.status != SegmentStatus::Active {
+            return None;
+        }
+        let remaining = seg.end.saturating_sub(seg.cursor);
+        if remaining < self.min_steal_remaining_bytes {
+            return None;
+        }
+        let midpoint = (seg.cursor + remaining / 2) & !4095u64;
+        (midpoint > seg.cursor && midpoint < seg.end).then_some(midpoint)
+    }
+
+    fn acquire_work(&self) -> Option<u32> {
+        let mut guard = self.lock_state();
         let now = Instant::now();
 
         if let Some(seg) = guard
@@ -2280,27 +2221,20 @@ impl Coordinator {
             seg.status = SegmentStatus::Active;
             seg.cursor = seg.written;
             seg.last_activity = now;
-            let assignment = WorkAssignment { segment_id: seg.id };
+            let seg_id = seg.id;
             guard.active_workers += 1;
             guard.peak_connections = guard.peak_connections.max(guard.active_workers);
             self.publish_locked(&mut guard, true);
-            return Some(assignment);
+            return Some(seg_id);
         }
 
         let (idx, midpoint) = guard
             .segments
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.status == SegmentStatus::Active)
             .filter_map(|(idx, s)| {
+                let midpoint = self.steal_midpoint(s)?;
                 let remaining = s.end.saturating_sub(s.cursor);
-                if remaining < self.min_steal_remaining_bytes {
-                    return None;
-                }
-                let midpoint = (s.cursor + remaining / 2) & !4095u64;
-                if midpoint <= s.cursor || midpoint >= s.end {
-                    return None;
-                }
                 let idle = now.saturating_duration_since(s.last_activity);
                 let is_stalled = idle >= self.stall_steal_threshold;
                 Some((idx, midpoint, is_stalled, idle, remaining))
@@ -2342,14 +2276,11 @@ impl Coordinator {
         guard.dirty_gen = guard.dirty_gen.wrapping_add(1);
         self.publish_locked(&mut guard, true);
 
-        Some(WorkAssignment { segment_id: new_id })
+        Some(new_id)
     }
 
     fn claim_chunk_write(&self, segment_id: u32, chunk_len: usize) -> ChunkPlan {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_state();
 
         let Some(seg) = guard.segments.iter_mut().find(|s| s.id == segment_id) else {
             return ChunkPlan::Done;
@@ -2373,10 +2304,7 @@ impl Coordinator {
     }
 
     fn commit_chunk_write(&self, segment_id: u32, written_len: usize) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_state();
 
         let mut finished = false;
         if let Some(seg) = guard.segments.iter_mut().find(|s| s.id == segment_id) {
@@ -2395,10 +2323,7 @@ impl Coordinator {
     }
 
     fn release_segment(&self, segment_id: u32) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_state();
         if let Some(seg) = guard.segments.iter_mut().find(|s| s.id == segment_id) {
             seg.cursor = seg.written;
             if seg.status != SegmentStatus::Completed {
@@ -2410,10 +2335,7 @@ impl Coordinator {
     }
 
     fn current_segment_bounds(&self, segment_id: u32) -> Option<(u64, u64)> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_state();
         guard
             .segments
             .iter()
@@ -2422,10 +2344,7 @@ impl Coordinator {
     }
 
     fn is_all_complete(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_state();
         !guard.segments.is_empty()
             && guard
                 .segments
@@ -2434,35 +2353,15 @@ impl Coordinator {
     }
 
     fn has_acquirable_work(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .segments
-            .iter()
-            .any(|s| s.status == SegmentStatus::Pending && s.written < s.end)
-        {
-            return true;
-        }
+        let guard = self.lock_state();
         guard.segments.iter().any(|s| {
-            if s.status != SegmentStatus::Active {
-                return false;
-            }
-            let remaining = s.end.saturating_sub(s.cursor);
-            if remaining < self.min_steal_remaining_bytes {
-                return false;
-            }
-            let midpoint = (s.cursor + remaining / 2) & !4095u64;
-            midpoint > s.cursor && midpoint < s.end
+            (s.status == SegmentStatus::Pending && s.written < s.end)
+                || self.steal_midpoint(s).is_some()
         })
     }
 
     fn downloaded_bytes(&self) -> u64 {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_state();
         guard
             .segments
             .iter()
@@ -2471,34 +2370,20 @@ impl Coordinator {
     }
 
     fn peak_connections(&self) -> usize {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.peak_connections
+        self.lock_state().peak_connections
     }
 
     fn work_steals(&self) -> usize {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.work_steals
+        self.lock_state().work_steals
     }
 
     fn snapshot_segments(&self) -> Vec<SegmentSnapshot> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_state();
         snapshot_segments_locked(&guard)
     }
 
     fn snapshot_if_dirty(&self, last_persisted_gen: u64) -> Option<(u64, Vec<SegmentSnapshot>)> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.lock_state();
         if guard.dirty_gen == last_persisted_gen {
             return None;
         }
@@ -2582,13 +2467,14 @@ impl HostRateLimiter {
         Self::default()
     }
 
+    fn lock_hosts(&self) -> std::sync::MutexGuard<'_, HashMap<HostKey, Arc<HostGate>>> {
+        self.hosts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn gate_for(&self, raw_url: &str, max_cap: usize) -> Arc<HostGate> {
         let key = HostKey::from_url(raw_url);
         let clamped_cap = max_cap.clamp(1, usize::from(MAX_CONNECTIONS));
-        let mut map = self
-            .hosts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut map = self.lock_hosts();
 
         if let Some(existing) = map.get(&key) {
             existing.update_max_cap(clamped_cap);
@@ -2632,11 +2518,7 @@ struct HostPermit {
 impl Drop for HostPermit {
     fn drop(&mut self) {
         {
-            let mut guard = self
-                .gate
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.gate.lock_state();
             guard.in_flight = guard.in_flight.saturating_sub(1);
         }
 
@@ -2664,21 +2546,20 @@ impl HostGate {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, AimdState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn has_active_cooldown(&self, now: Instant) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.cooldown_until.is_some_and(|until| until > now)
+        self.lock_state()
+            .cooldown_until
+            .is_some_and(|until| until > now)
     }
 
     fn update_max_cap(&self, max_cap: usize) {
         let mut notify = false;
         {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.lock_state();
             let cap = max_cap.clamp(1, usize::from(MAX_CONNECTIONS));
             if cap > guard.max_cap {
                 guard.max_cap = cap;
@@ -2709,10 +2590,7 @@ impl HostGate {
             notified.as_mut().enable();
 
             let wait_until = {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = self.lock_state();
                 let now = Instant::now();
                 let active_cooldown = match guard.cooldown_until {
                     Some(until) if until > now => Some(until),
@@ -2755,10 +2633,7 @@ impl HostGate {
 
     fn record_rate_limit_at(&self, retry_after: Option<Duration>, now: Instant) {
         {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.lock_state();
             let within_debounce = guard
                 .last_decrease_at
                 .is_some_and(|last| now.saturating_duration_since(last) < AIMD_MD_DEBOUNCE);
@@ -2802,10 +2677,7 @@ impl HostGate {
             return;
         }
         let increased = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.lock_state();
             if !Self::ai_eligible_locked(&mut guard, now) {
                 return;
             }
@@ -2832,10 +2704,7 @@ impl HostGate {
             return;
         }
         let increased = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.lock_state();
             if !Self::ai_eligible_locked(&mut guard, now) {
                 return;
             }
@@ -2928,15 +2797,13 @@ fn spawn_segment_worker(
                 return Ok(());
             };
 
-            let Some(assignment) = ctx.shared.coordinator.acquire_work() else {
+            let Some(segment_id) = ctx.shared.coordinator.acquire_work() else {
                 drop(permit);
                 return Ok(());
             };
 
-            let outcome = download_segment_loop(&mut ctx, assignment, &mut write_buf).await;
-            ctx.shared
-                .coordinator
-                .release_segment(assignment.segment_id);
+            let outcome = download_segment_loop(&mut ctx, segment_id, &mut write_buf).await;
+            ctx.shared.coordinator.release_segment(segment_id);
 
             match outcome {
                 Ok(SegmentOutcome::Finished) => {
@@ -3051,7 +2918,7 @@ fn is_retryable_http_error(err: &reqwest::Error) -> bool {
 
 async fn download_segment_loop(
     ctx: &mut WorkerContext,
-    assignment: WorkAssignment,
+    segment_id: u32,
     write_buf: &mut Vec<u8>,
 ) -> Result<SegmentOutcome, CoreError> {
     write_buf.clear();
@@ -3062,11 +2929,7 @@ async fn download_segment_loop(
             return Ok(SegmentOutcome::Paused);
         }
 
-        let Some((written, end)) = ctx
-            .shared
-            .coordinator
-            .current_segment_bounds(assignment.segment_id)
-        else {
+        let Some((written, end)) = ctx.shared.coordinator.current_segment_bounds(segment_id) else {
             return Ok(SegmentOutcome::Finished);
         };
 
@@ -3105,8 +2968,7 @@ async fn download_segment_loop(
                         retries += 1;
                         if retries > MAX_SEGMENT_RETRIES {
                             return Err(CoreError::InvalidState(format!(
-                                "segment {} timed out connecting after {} retries",
-                                assignment.segment_id, MAX_SEGMENT_RETRIES
+                                "segment {segment_id} timed out connecting after {MAX_SEGMENT_RETRIES} retries",
                             )));
                         }
                         continue;
@@ -3199,7 +3061,7 @@ async fn download_segment_loop(
 
         let stop = loop {
             if *ctx.cancel_rx.borrow() {
-                flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
+                flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset).await?;
                 return Ok(SegmentOutcome::Paused);
             }
 
@@ -3223,7 +3085,7 @@ async fn download_segment_loop(
                     }
                 }
                 _ = wait_for_cancel(&mut ctx.cancel_rx) => {
-                    flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset)
+                    flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset)
                         .await?;
                     return Ok(SegmentOutcome::Paused);
                 }
@@ -3244,14 +3106,14 @@ async fn download_segment_loop(
                 .acquire_or_cancel(est_len, &ctx.cancel_rx)
                 .await
             {
-                flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
+                flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset).await?;
                 return Ok(SegmentOutcome::Paused);
             }
 
             match ctx
                 .shared
                 .coordinator
-                .claim_chunk_write(assignment.segment_id, chunk.len())
+                .claim_chunk_write(segment_id, chunk.len())
             {
                 ChunkPlan::Done => {
                     break ChunkLoopStop::Completed;
@@ -3265,8 +3127,7 @@ async fn download_segment_loop(
                     if !write_buf.is_empty()
                         && (write_buf.len() + len > WRITE_BUFFER_BYTES
                             || buf_offset.map(|b| b + write_buf.len() as u64) != Some(offset))
-                        && flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset)
-                            .await?
+                        && flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset).await?
                     {
                         break ChunkLoopStop::Completed;
                     }
@@ -3274,16 +3135,12 @@ async fn download_segment_loop(
                     if write_buf.is_empty() && len >= WRITE_BUFFER_BYTES {
                         let file = Arc::clone(&ctx.shared.file);
                         let data: Bytes = chunk;
-                        tokio::task::spawn_blocking(move || {
-                            write_all_at(&file, &data[..len], offset)
+                        run_blocking(move || {
+                            write_all_at(&file, &data[..len], offset).map_err(CoreError::from)
                         })
-                        .await
-                        .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
+                        .await?;
 
-                        let finished = ctx
-                            .shared
-                            .coordinator
-                            .commit_chunk_write(assignment.segment_id, len);
+                        let finished = ctx.shared.coordinator.commit_chunk_write(segment_id, len);
                         ctx.shared.host_gate.record_clean_bytes(len as u64);
                         if finished {
                             break ChunkLoopStop::Completed;
@@ -3296,13 +3153,8 @@ async fn download_segment_loop(
                         if (write_buf.len() >= WRITE_BUFFER_BYTES
                             || remaining == 0
                             || len < chunk.len())
-                            && flush_segment_buf(
-                                ctx,
-                                assignment.segment_id,
-                                write_buf,
-                                &mut buf_offset,
-                            )
-                            .await?
+                            && flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset)
+                                .await?
                         {
                             break ChunkLoopStop::Completed;
                         }
@@ -3312,16 +3164,14 @@ async fn download_segment_loop(
         };
 
         let flushed_complete =
-            flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
+            flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset).await?;
 
         if flushed_complete {
             return Ok(SegmentOutcome::Finished);
         }
 
-        if let Some((now_written, now_end)) = ctx
-            .shared
-            .coordinator
-            .current_segment_bounds(assignment.segment_id)
+        if let Some((now_written, now_end)) =
+            ctx.shared.coordinator.current_segment_bounds(segment_id)
         {
             if now_written >= now_end {
                 return Ok(SegmentOutcome::Finished);
@@ -3340,8 +3190,7 @@ async fn download_segment_loop(
                 retries += 1;
                 if retries > MAX_SEGMENT_RETRIES {
                     return Err(CoreError::InvalidState(format!(
-                        "segment {} stalled after {} retries",
-                        assignment.segment_id, MAX_SEGMENT_RETRIES
+                        "segment {segment_id} stalled after {MAX_SEGMENT_RETRIES} retries",
                     )));
                 }
             }
@@ -3349,8 +3198,7 @@ async fn download_segment_loop(
                 retries += 1;
                 if retries > MAX_SEGMENT_RETRIES {
                     return Err(CoreError::InvalidState(format!(
-                        "segment {} terminated prematurely after {} retries",
-                        assignment.segment_id, MAX_SEGMENT_RETRIES
+                        "segment {segment_id} terminated prematurely after {MAX_SEGMENT_RETRIES} retries",
                     )));
                 }
             }
@@ -3624,15 +3472,7 @@ fn numbered_filename(filename: &str, n: usize) -> String {
 }
 
 fn is_url_fallback_filename(url: &str, dir: &Path, current_filename: &str) -> bool {
-    let fallback = ProbeResult {
-        final_url: url.to_string(),
-        content_length: None,
-        accept_ranges: false,
-        etag: None,
-        last_modified: None,
-        filename: None,
-    }
-    .suggested_filename();
+    let fallback = suggested_filename_from_url(url);
     let fitted = fit_filename_to_dir(dir, &fallback);
     if current_filename == fitted {
         return true;
@@ -3737,7 +3577,7 @@ async fn finalize_part_file(
         None
     };
 
-    tokio::task::spawn_blocking(move || -> Result<(String, PathBuf), CoreError> {
+    run_blocking(move || {
         let target_dir = dest_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -3846,7 +3686,6 @@ async fn finalize_part_file(
         )))
     })
     .await
-    .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
 }
 
 fn probe_options_for_record(
@@ -3873,7 +3712,7 @@ async fn prepare_part_file_async(
     part_path: PathBuf,
     total_size: Option<u64>,
 ) -> Result<(), CoreError> {
-    tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+    run_blocking(move || {
         ensure_private_dir(&temp_dir)?;
         std::fs::create_dir_all(&target_dir)?;
         let file = open_part_file_create(&part_path)?;
@@ -3883,7 +3722,6 @@ async fn prepare_part_file_async(
         Ok(())
     })
     .await
-    .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
 }
 
 fn open_part_file_create(path: &Path) -> std::io::Result<File> {
@@ -4133,28 +3971,27 @@ mod tests {
             end_byte: 1024 * 1024,
             completed: false,
         }];
-        let (tx, mut rx) = watch::channel(DownloadProgress {
-            download_id: "dl-throttle-pub".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(1024 * 1024),
-            active_workers: 0,
-            segments: initial.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx, mut rx) = watch::channel(make_progress(
+            "dl-throttle-pub",
+            0,
+            Some(1024 * 1024),
+            initial.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord = Coordinator::new("dl-throttle-pub".into(), Some(1024 * 1024), &initial, tx);
 
         let work = coord.acquire_work().unwrap();
         assert!(rx.has_changed().unwrap());
         let _ = rx.borrow_and_update();
 
-        assert!(!coord.commit_chunk_write(work.segment_id, 4096));
+        assert!(!coord.commit_chunk_write(work, 4096));
         assert!(
             !rx.has_changed().unwrap(),
             "routine commit within 50ms of previous publish should be throttled"
         );
 
-        assert!(coord.commit_chunk_write(work.segment_id, 1024 * 1024 - 4096));
+        assert!(coord.commit_chunk_write(work, 1024 * 1024 - 4096));
         assert!(
             rx.has_changed().unwrap(),
             "segment completion transition must publish immediately"
@@ -4171,19 +4008,18 @@ mod tests {
             end_byte: 64 * 1024,
             completed: false,
         }];
-        let (tx, _rx) = watch::channel(DownloadProgress {
-            download_id: "dl-claim".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(64 * 1024),
-            active_workers: 0,
-            segments: initial.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx, _rx) = watch::channel(make_progress(
+            "dl-claim",
+            0,
+            Some(64 * 1024),
+            initial.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord = Coordinator::new("dl-claim".into(), Some(64 * 1024), &initial, tx);
         let work = coord.acquire_work().unwrap();
 
-        match coord.claim_chunk_write(work.segment_id, 64 * 1024) {
+        match coord.claim_chunk_write(work, 64 * 1024) {
             ChunkPlan::Write {
                 offset: 0,
                 len: 65536,
@@ -4193,7 +4029,7 @@ mod tests {
         }
 
         assert!(matches!(
-            coord.claim_chunk_write(work.segment_id, 1024),
+            coord.claim_chunk_write(work, 1024),
             ChunkPlan::Done
         ));
         assert!(
@@ -4202,7 +4038,7 @@ mod tests {
         );
         assert!(!coord.snapshot_segments()[0].completed);
 
-        assert!(coord.commit_chunk_write(work.segment_id, 64 * 1024));
+        assert!(coord.commit_chunk_write(work, 64 * 1024));
         assert!(coord.is_all_complete());
         assert!(coord.snapshot_segments()[0].completed);
     }
@@ -4216,15 +4052,14 @@ mod tests {
             end_byte: 1536 * 1024,
             completed: false,
         }];
-        let (tx1, _rx1) = watch::channel(DownloadProgress {
-            download_id: "dl-small".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(1536 * 1024),
-            active_workers: 0,
-            segments: small.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx1, _rx1) = watch::channel(make_progress(
+            "dl-small",
+            0,
+            Some(1536 * 1024),
+            small.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord1 = Coordinator::new("dl-small".into(), Some(1536 * 1024), &small, tx1);
         let _w0 = coord1.acquire_work().unwrap();
         assert!(
@@ -4239,27 +4074,23 @@ mod tests {
             end_byte: 5 * 1024 * 1024,
             completed: false,
         }];
-        let (tx2, _rx2) = watch::channel(DownloadProgress {
-            download_id: "dl-large".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(5 * 1024 * 1024),
-            active_workers: 0,
-            segments: large.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx2, _rx2) = watch::channel(make_progress(
+            "dl-large",
+            0,
+            Some(5 * 1024 * 1024),
+            large.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord2 = Coordinator::new("dl-large".into(), Some(5 * 1024 * 1024), &large, tx2);
         let w0 = coord2.acquire_work().unwrap();
-        let _ = coord2.claim_chunk_write(w0.segment_id, 1234);
+        let _ = coord2.claim_chunk_write(w0, 1234);
 
         let stolen = coord2
             .acquire_work()
             .expect("expected 5 MiB segment to be stolen");
         let snaps = coord2.snapshot_segments();
-        let stolen_seg = snaps
-            .iter()
-            .find(|s| s.segment_id == stolen.segment_id)
-            .unwrap();
+        let stolen_seg = snaps.iter().find(|s| s.segment_id == stolen).unwrap();
         assert_eq!(
             stolen_seg.start_byte % 4096,
             0,
@@ -4278,15 +4109,14 @@ mod tests {
             end_byte: 4 * 1024 * 1024,
             completed: false,
         }];
-        let (tx, _rx) = watch::channel(DownloadProgress {
-            download_id: "dl-dirty".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(4 * 1024 * 1024),
-            active_workers: 0,
-            segments: initial.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx, _rx) = watch::channel(make_progress(
+            "dl-dirty",
+            0,
+            Some(4 * 1024 * 1024),
+            initial.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord = Coordinator::with_steal_config(
             "dl-dirty".into(),
             Some(4 * 1024 * 1024),
@@ -4301,8 +4131,8 @@ mod tests {
         let w0 = coord.acquire_work().unwrap();
         assert!(coord.snapshot_if_dirty(0).is_none());
 
-        let _ = coord.claim_chunk_write(w0.segment_id, 4096);
-        assert!(!coord.commit_chunk_write(w0.segment_id, 4096));
+        let _ = coord.claim_chunk_write(w0, 4096);
+        assert!(!coord.commit_chunk_write(w0, 4096));
         let (gen1, snaps1) = coord.snapshot_if_dirty(0).expect("commit must dirty state");
         assert_eq!(snaps1[0].written_byte, 4096);
         assert!(coord.snapshot_if_dirty(gen1).is_none());
@@ -4413,15 +4243,14 @@ mod tests {
                 completed: false,
             },
         ];
-        let (tx, _rx) = watch::channel(DownloadProgress {
-            download_id: "dl-stall-prio".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(13 * 1024 * 1024 + 512 * 1024),
-            active_workers: 0,
-            segments: initial.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx, _rx) = watch::channel(make_progress(
+            "dl-stall-prio",
+            0,
+            Some(13 * 1024 * 1024 + 512 * 1024),
+            initial.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord = Coordinator::with_steal_config(
             "dl-stall-prio".into(),
             Some(13 * 1024 * 1024 + 512 * 1024),
@@ -4434,7 +4263,7 @@ mod tests {
         let w0 = coord.acquire_work().unwrap();
         let w1 = coord.acquire_work().unwrap();
         let w2 = coord.acquire_work().unwrap();
-        assert_eq!((w0.segment_id, w1.segment_id, w2.segment_id), (0, 1, 2));
+        assert_eq!((w0, w1, w2), (0, 1, 2));
 
         {
             let mut guard = coord.state.lock().unwrap();
@@ -4446,10 +4275,7 @@ mod tests {
 
         let steal1 = coord.acquire_work().unwrap();
         let snaps = coord.snapshot_segments();
-        let s1 = snaps
-            .iter()
-            .find(|s| s.segment_id == steal1.segment_id)
-            .unwrap();
+        let s1 = snaps.iter().find(|s| s.segment_id == steal1).unwrap();
         assert!(
             s1.start_byte > 12 * 1024 * 1024 && s1.end_byte == 13 * 1024 * 1024 + 512 * 1024,
             "expected steal from longest-idle seg 2, got {s1:?}"
@@ -4457,10 +4283,7 @@ mod tests {
 
         let steal2 = coord.acquire_work().unwrap();
         let snaps = coord.snapshot_segments();
-        let s2 = snaps
-            .iter()
-            .find(|s| s.segment_id == steal2.segment_id)
-            .unwrap();
+        let s2 = snaps.iter().find(|s| s.segment_id == steal2).unwrap();
         assert!(
             s2.start_byte > 8 * 1024 * 1024 && s2.end_byte == 12 * 1024 * 1024,
             "expected steal from second longest-idle seg 1, got {s2:?}"
@@ -4584,15 +4407,14 @@ mod tests {
             end_byte: total_size as u64,
             completed: false,
         }];
-        let (tx, _rx) = watch::channel(DownloadProgress {
-            download_id: "dl-stall".into(),
-            downloaded_bytes: 0,
-            total_bytes: Some(total_size as u64),
-            active_workers: 0,
-            segments: initial.clone(),
-            status: PersistedStatus::Downloading,
-            verifying: false,
-        });
+        let (tx, _rx) = watch::channel(make_progress(
+            "dl-stall",
+            0,
+            Some(total_size as u64),
+            initial.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
         let coord = Arc::new(Coordinator::new(
             "dl-stall".into(),
             Some(total_size as u64),

@@ -12,10 +12,11 @@ use lindm_core::{
     PairingRequestedEvent, PersistedStatus, SegmentSnapshot, Settings, UpdateDownloadUrlRequest,
 };
 pub use lindm_core::{
-    CreateDownloadRequest, DownloadItem, ProgressFrame, SegmentProgress, SegmentState,
-    UpdateCheckResponse,
+    CreateDownloadRequest, DownloadItem, ProgressFrame, UpdateCheckResponse, AUTH_TOKEN_FILENAME,
+    DEFAULT_PORT, EXTENSION_TOKEN_FILENAME,
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -23,11 +24,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 pub const DAEMON_HOST: &str = "127.0.0.1";
 
-pub const DEFAULT_DAEMON_PORT: u16 = 47291;
-
-pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
-
-pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
+pub const DEFAULT_DAEMON_PORT: u16 = DEFAULT_PORT;
 
 const SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(80);
@@ -384,6 +381,14 @@ struct WsTypeEnvelope {
     kind: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum IncomingWsMessage {
+    Progress(ProgressFrame),
+    PairingRequested(PairingRequestedEvent),
+    Control(WsTypeEnvelope),
+}
+
 #[derive(Debug, Clone)]
 pub enum DaemonEvent {
     Connected,
@@ -399,7 +404,6 @@ pub enum DaemonEvent {
 #[derive(Clone)]
 pub struct DaemonClient {
     endpoint: DaemonEndpoint,
-    token: String,
     auth_header: HeaderValue,
     http: reqwest::Client,
 }
@@ -420,10 +424,31 @@ impl DaemonClient {
 
         if !check_health(&probe_http, &health_url).await {
             spawn_daemon(&endpoint)?;
-            wait_for_health(&probe_http, &health_url, SPAWN_WAIT_TIMEOUT).await?;
+            poll_until(
+                SPAWN_WAIT_TIMEOUT,
+                || format!("timed out waiting for lindm-daemon at {health_url}"),
+                || async { check_health(&probe_http, &health_url).await.then_some(()) },
+            )
+            .await?;
         }
 
-        let token = wait_for_token(&endpoint.token_path(), SPAWN_WAIT_TIMEOUT).await?;
+        let token_path = endpoint.token_path();
+        let token = poll_until(
+            SPAWN_WAIT_TIMEOUT,
+            || {
+                format!(
+                    "timed out waiting for daemon auth token at {}",
+                    token_path.display()
+                )
+            },
+            || async {
+                tokio::fs::read_to_string(&token_path)
+                    .await
+                    .ok()
+                    .and_then(|raw| non_empty_trimmed(&raw))
+            },
+        )
+        .await?;
         Self::with_token(endpoint, token)
     }
 
@@ -454,7 +479,6 @@ impl DaemonClient {
         let http = build_http_client(HTTP_TIMEOUT)?;
         Ok(Self {
             endpoint,
-            token,
             auth_header,
             http,
         })
@@ -465,7 +489,53 @@ impl DaemonClient {
     }
 
     pub fn token(&self) -> &str {
-        &self.token
+        self.auth_header
+            .to_str()
+            .ok()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("")
+    }
+
+    async fn send_authed<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> anyhow::Result<T> {
+        let url = format!("{}{path}", self.endpoint.base_url());
+        let resp = self
+            .http
+            .request(method.clone(), &url)
+            .header(AUTHORIZATION, self.auth_header.clone())
+            .send()
+            .await
+            .with_context(|| format!("{method} {url} failed"))?;
+        parse_json_response(resp).await
+    }
+
+    async fn send_authed_json<B: Serialize + ?Sized, T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
+        let url = format!("{}{path}", self.endpoint.base_url());
+        let resp = self
+            .http
+            .request(method.clone(), &url)
+            .header(AUTHORIZATION, self.auth_header.clone())
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("{method} {url} failed"))?;
+        parse_json_response(resp).await
+    }
+
+    async fn resolve_pairing(&self, action: &str, request_id: &str) -> anyhow::Result<()> {
+        validate_path_segment("pairing request id", request_id)?;
+        let _: PairDecisionResponse = self
+            .send_authed(Method::POST, &format!("/api/v1/pair/{action}/{request_id}"))
+            .await?;
+        Ok(())
     }
 
     pub async fn health(&self) -> anyhow::Result<HealthResponse> {
@@ -480,57 +550,27 @@ impl DaemonClient {
     }
 
     pub async fn list_downloads(&self) -> anyhow::Result<Vec<DownloadItem>> {
-        let url = format!("{}/api/v1/downloads", self.endpoint.base_url());
-        let resp = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
-            .await
-            .with_context(|| format!("GET {url} failed"))?;
-        parse_json_response(resp).await
+        self.send_authed(Method::GET, "/api/v1/downloads").await
     }
 
     pub async fn create_download(
         &self,
         req: &CreateDownloadRequest,
     ) -> anyhow::Result<DownloadItem> {
-        let url = format!("{}/api/v1/downloads", self.endpoint.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .json(req)
-            .send()
+        self.send_authed_json(Method::POST, "/api/v1/downloads", req)
             .await
-            .with_context(|| format!("POST {url} failed"))?;
-        parse_json_response(resp).await
     }
 
     pub async fn pause_download(&self, id: &str) -> anyhow::Result<DownloadItem> {
         validate_path_segment("download id", id)?;
-        let url = format!("{}/api/v1/downloads/{id}/pause", self.endpoint.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
+        self.send_authed(Method::POST, &format!("/api/v1/downloads/{id}/pause"))
             .await
-            .with_context(|| format!("POST {url} failed"))?;
-        parse_json_response(resp).await
     }
 
     pub async fn resume_download(&self, id: &str) -> anyhow::Result<DownloadItem> {
         validate_path_segment("download id", id)?;
-        let url = format!("{}/api/v1/downloads/{id}/resume", self.endpoint.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
+        self.send_authed(Method::POST, &format!("/api/v1/downloads/{id}/resume"))
             .await
-            .with_context(|| format!("POST {url} failed"))?;
-        parse_json_response(resp).await
     }
 
     pub async fn cancel_download_with_options(
@@ -539,29 +579,18 @@ impl DaemonClient {
         delete_file: bool,
     ) -> anyhow::Result<CancelResponse> {
         validate_path_segment("download id", id)?;
-        let url = format!("{}/api/v1/downloads/{id}/cancel", self.endpoint.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .json(&CancelDownloadRequest { delete_file })
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
-        parse_json_response(resp).await
+        self.send_authed_json(
+            Method::POST,
+            &format!("/api/v1/downloads/{id}/cancel"),
+            &CancelDownloadRequest { delete_file },
+        )
+        .await
     }
 
     pub async fn delete_download_file(&self, id: &str) -> anyhow::Result<DownloadItem> {
         validate_path_segment("download id", id)?;
-        let url = format!("{}/api/v1/downloads/{id}/file", self.endpoint.base_url());
-        let resp = self
-            .http
-            .delete(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
+        self.send_authed(Method::DELETE, &format!("/api/v1/downloads/{id}/file"))
             .await
-            .with_context(|| format!("DELETE {url} failed"))?;
-        parse_json_response(resp).await
     }
 
     pub async fn update_download_url(
@@ -571,105 +600,44 @@ impl DaemonClient {
     ) -> anyhow::Result<DownloadItem> {
         validate_path_segment("download id", id)?;
         validate_download_url(new_url)?;
-        let url = format!("{}/api/v1/downloads/{id}/url", self.endpoint.base_url());
-        let resp = self
-            .http
-            .patch(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .json(&UpdateDownloadUrlRequest {
+        self.send_authed_json(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{id}/url"),
+            &UpdateDownloadUrlRequest {
                 url: new_url.trim().to_string(),
-            })
-            .send()
-            .await
-            .with_context(|| format!("PATCH {url} failed"))?;
-        parse_json_response(resp).await
+            },
+        )
+        .await
     }
 
     pub async fn get_settings(&self) -> anyhow::Result<Settings> {
-        let url = format!("{}/api/v1/settings", self.endpoint.base_url());
-        let resp = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
-            .await
-            .with_context(|| format!("GET {url} failed"))?;
-        parse_json_response(resp).await
+        self.send_authed(Method::GET, "/api/v1/settings").await
     }
 
     pub async fn update_settings(&self, settings: &Settings) -> anyhow::Result<Settings> {
-        let url = format!("{}/api/v1/settings", self.endpoint.base_url());
-        let resp = self
-            .http
-            .put(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .json(settings)
-            .send()
+        self.send_authed_json(Method::PUT, "/api/v1/settings", settings)
             .await
-            .with_context(|| format!("PUT {url} failed"))?;
-        parse_json_response(resp).await
     }
 
     pub async fn check_updates(&self, force: bool) -> anyhow::Result<UpdateCheckResponse> {
-        let url = if force {
-            format!(
-                "{}/api/v1/updates/check?force=true",
-                self.endpoint.base_url()
-            )
+        let path = if force {
+            "/api/v1/updates/check?force=true"
         } else {
-            format!("{}/api/v1/updates/check", self.endpoint.base_url())
+            "/api/v1/updates/check"
         };
-        let resp = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
-            .await
-            .with_context(|| format!("GET {url} failed"))?;
-        parse_json_response(resp).await
+        self.send_authed(Method::GET, path).await
     }
 
     pub async fn approve_pairing(&self, request_id: &str) -> anyhow::Result<()> {
-        validate_path_segment("pairing request id", request_id)?;
-        let url = format!(
-            "{}/api/v1/pair/approve/{request_id}",
-            self.endpoint.base_url()
-        );
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
-        let _: PairDecisionResponse = parse_json_response(resp).await?;
-        Ok(())
+        self.resolve_pairing("approve", request_id).await
     }
 
     pub async fn deny_pairing(&self, request_id: &str) -> anyhow::Result<()> {
-        validate_path_segment("pairing request id", request_id)?;
-        let url = format!("{}/api/v1/pair/deny/{request_id}", self.endpoint.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
-        let _: PairDecisionResponse = parse_json_response(resp).await?;
-        Ok(())
+        self.resolve_pairing("deny", request_id).await
     }
 
     pub async fn shutdown_daemon(&self) -> anyhow::Result<()> {
-        let url = format!("{}/api/v1/shutdown", self.endpoint.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .send()
-            .await
-            .with_context(|| format!("POST {url} failed"))?;
-        let _: serde_json::Value = parse_json_response(resp).await?;
+        let _: serde_json::Value = self.send_authed(Method::POST, "/api/v1/shutdown").await?;
         Ok(())
     }
 
@@ -760,33 +728,42 @@ impl DaemonClient {
             }
             match msg {
                 Ok(WsMessage::Text(text)) => {
-                    if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
-                        if tx.send(DaemonEvent::Progress(frame)).is_err() {
-                            break;
-                        }
-                    } else if let Ok(ev) = serde_json::from_str::<PairingRequestedEvent>(&text) {
-                        if ev.kind == "pairing_requested"
-                            && tx
-                                .send(DaemonEvent::PairingRequested(PairingRequest {
-                                    request_id: ev.request_id,
-                                    code: ev.code,
-                                    client_name: ev.client_name,
-                                    origin: ev.origin,
-                                }))
-                                .is_err()
-                        {
-                            break;
-                        }
-                    } else if let Ok(ev) = serde_json::from_str::<WsTypeEnvelope>(&text) {
-                        if ev.kind == "resync" {
-                            if let Ok(downloads) = self.list_downloads().await {
-                                if tx.send(DaemonEvent::DownloadsLoaded(downloads)).is_err() {
+                    if let Ok(incoming) = serde_json::from_str::<IncomingWsMessage>(&text) {
+                        match incoming {
+                            IncomingWsMessage::Progress(frame) => {
+                                if tx.send(DaemonEvent::Progress(frame)).is_err() {
                                     break;
                                 }
                             }
-                        } else if ev.kind == "shutdown" {
-                            let _ = tx.send(DaemonEvent::Shutdown);
-                            return Ok(true);
+                            IncomingWsMessage::PairingRequested(ev) => {
+                                if ev.kind == "pairing_requested"
+                                    && tx
+                                        .send(DaemonEvent::PairingRequested(PairingRequest {
+                                            request_id: ev.request_id,
+                                            code: ev.code,
+                                            client_name: ev.client_name,
+                                            origin: ev.origin,
+                                        }))
+                                        .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            IncomingWsMessage::Control(ev) => match ev.kind.as_str() {
+                                "resync" => {
+                                    if let Ok(downloads) = self.list_downloads().await {
+                                        if tx.send(DaemonEvent::DownloadsLoaded(downloads)).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                "shutdown" => {
+                                    let _ = tx.send(DaemonEvent::Shutdown);
+                                    return Ok(true);
+                                }
+                                _ => {}
+                            },
                         }
                     }
                 }
@@ -943,7 +920,12 @@ impl DownloadTableModel {
 
         let prev_status = view.item.status;
         view.verifying = frame.status == "verifying";
-        if let Some(parsed) = parse_status_str(&frame.status) {
+        let parsed_status = if view.verifying {
+            Some(PersistedStatus::Downloading)
+        } else {
+            PersistedStatus::parse(&frame.status).ok()
+        };
+        if let Some(parsed) = parsed_status {
             view.item.status = parsed;
         }
         view.item.downloaded_bytes = frame.downloaded_bytes;
@@ -952,16 +934,6 @@ impl DownloadTableModel {
         }
         if !frame.segments.is_empty() {
             view.item.segments = frame.segments.clone();
-        }
-        if !frame.segment_progress.is_empty() {
-            view.item.segment_progress = frame.segment_progress.clone();
-        } else if !view.item.segments.is_empty() {
-            view.item.segment_progress = view
-                .item
-                .segments
-                .iter()
-                .map(|seg| SegmentProgress::from_snapshot(seg, view.item.status))
-                .collect();
         }
         if view.item.status == PersistedStatus::Completed {
             view.item.temp_path = None;
@@ -1188,7 +1160,7 @@ pub fn segment_fraction(seg: &SegmentSnapshot) -> f64 {
     (done as f64 / span as f64).clamp(0.0, 1.0)
 }
 
-pub fn format_bytes(bytes: u64) -> String {
+fn format_bytes_with(bytes: u64, sub_gb_decimals: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -1196,28 +1168,20 @@ pub fn format_bytes(bytes: u64) -> String {
     if b >= GB {
         format!("{:.2} GB", b / GB)
     } else if b >= MB {
-        format!("{:.1} MB", b / MB)
+        format!("{:.*} MB", sub_gb_decimals, b / MB)
     } else if b >= KB {
-        format!("{:.1} KB", b / KB)
+        format!("{:.*} KB", sub_gb_decimals, b / KB)
     } else {
         format!("{bytes} B")
     }
 }
 
+pub fn format_bytes(bytes: u64) -> String {
+    format_bytes_with(bytes, 1)
+}
+
 pub fn format_bytes_precise(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.2} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
+    format_bytes_with(bytes, 2)
 }
 
 pub fn format_with_commas(value: u64) -> String {
@@ -1455,17 +1419,6 @@ pub fn format_status_label(view: &DownloadView) -> String {
     }
 }
 
-fn parse_status_str(raw: &str) -> Option<PersistedStatus> {
-    match raw {
-        "queued" => Some(PersistedStatus::Queued),
-        "downloading" | "verifying" => Some(PersistedStatus::Downloading),
-        "paused" => Some(PersistedStatus::Paused),
-        "completed" => Some(PersistedStatus::Completed),
-        "failed" => Some(PersistedStatus::Failed),
-        _ => None,
-    }
-}
-
 fn build_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -1539,37 +1492,21 @@ fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_for_health(
-    http: &reqwest::Client,
-    health_url: &str,
+async fn poll_until<T, Fut>(
     timeout: Duration,
-) -> anyhow::Result<()> {
+    timeout_msg: impl FnOnce() -> String,
+    mut poll: impl FnMut() -> Fut,
+) -> anyhow::Result<T>
+where
+    Fut: std::future::Future<Output = Option<T>>,
+{
     let deadline = Instant::now() + timeout;
     loop {
-        if check_health(http, health_url).await {
-            return Ok(());
+        if let Some(val) = poll().await {
+            return Ok(val);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for lindm-daemon at {health_url}");
-        }
-        tokio::time::sleep(SPAWN_POLL_INTERVAL).await;
-    }
-}
-
-async fn wait_for_token(token_path: &Path, timeout: Duration) -> anyhow::Result<String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(raw) = tokio::fs::read_to_string(token_path).await {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "timed out waiting for daemon auth token at {}",
-                token_path.display()
-            );
+            bail!("{}", timeout_msg());
         }
         tokio::time::sleep(SPAWN_POLL_INTERVAL).await;
     }
@@ -1615,4 +1552,40 @@ fn validate_path_segment(label: &str, value: &str) -> anyhow::Result<()> {
         bail!("invalid {label}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_ws_message_decodes_all_event_types_with_exact_parity() {
+        let progress_json = r#"{"download_id":"dl-1","status":"downloading","downloaded_bytes":512,"total_bytes":1024,"total_speed_bps":256,"eta_seconds":2,"segments":[]}"#;
+        assert!(matches!(
+            serde_json::from_str::<IncomingWsMessage>(progress_json),
+            Ok(IncomingWsMessage::Progress(f)) if f.download_id == "dl-1" && f.downloaded_bytes == 512
+        ));
+
+        let pair_json = r#"{"type":"pairing_requested","request_id":"req-1","code":"123456","client_name":"Chrome","origin":"chrome-extension://abc"}"#;
+        assert!(matches!(
+            serde_json::from_str::<IncomingWsMessage>(pair_json),
+            Ok(IncomingWsMessage::PairingRequested(ev))
+                if ev.kind == "pairing_requested" && ev.request_id == "req-1" && ev.code == "123456"
+        ));
+
+        let resync_json = r#"{"type":"resync"}"#;
+        assert!(matches!(
+            serde_json::from_str::<IncomingWsMessage>(resync_json),
+            Ok(IncomingWsMessage::Control(ev)) if ev.kind == "resync"
+        ));
+
+        let shutdown_json = r#"{"type":"shutdown"}"#;
+        assert!(matches!(
+            serde_json::from_str::<IncomingWsMessage>(shutdown_json),
+            Ok(IncomingWsMessage::Control(ev)) if ev.kind == "shutdown"
+        ));
+
+        assert!(serde_json::from_str::<IncomingWsMessage>(r#"{"unknown":1}"#).is_err());
+        assert!(serde_json::from_str::<IncomingWsMessage>("not json").is_err());
+    }
 }

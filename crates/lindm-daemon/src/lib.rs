@@ -10,7 +10,4 @@ pub use lindm_core::{
     PairRequestResponse, PairStatusResponse, PairingRequestedEvent, ProgressFrame,
 };
 pub use native_host::run_native_host;
-pub use server::{
-    start_server, start_server_with_pairing_ttl, start_server_with_update_urls, RunningDaemon,
-    ServerConfig, DEFAULT_PORT,
-};
+pub use server::{start_server, RunningDaemon, ServerConfig, DEFAULT_PORT};

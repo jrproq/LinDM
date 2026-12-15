@@ -112,7 +112,7 @@ impl BandwidthThrottle {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let mut wait = self.reserve(bytes);
+        let mut wait = self.wait_after_deduct(bytes);
         if wait.is_zero() {
             return !*cancel.borrow();
         }
@@ -131,7 +131,7 @@ impl BandwidthThrottle {
                     }
                     notified.set(self.inner.config_notify.notified());
                     notified.as_mut().enable();
-                    wait = self.remaining_wait();
+                    wait = self.wait_after_deduct(0);
                 }
                 changed = cancel_rx.changed() => {
                     match changed {
@@ -139,7 +139,7 @@ impl BandwidthThrottle {
                             if *cancel_rx.borrow() {
                                 return false;
                             }
-                            wait = self.remaining_wait();
+                            wait = self.wait_after_deduct(0);
                         }
                         Err(_) => return false,
                     }
@@ -148,17 +148,6 @@ impl BandwidthThrottle {
         }
 
         !*cancel.borrow()
-    }
-
-    fn reserve(&self, bytes: usize) -> Duration {
-        if bytes == 0 {
-            return Duration::ZERO;
-        }
-        self.wait_after_deduct(bytes)
-    }
-
-    fn remaining_wait(&self) -> Duration {
-        self.wait_after_deduct(0)
     }
 
     fn wait_after_deduct(&self, bytes: usize) -> Duration {

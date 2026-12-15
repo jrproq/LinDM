@@ -21,15 +21,7 @@ const fn default_max_concurrent_downloads() -> u8 {
     DEFAULT_MAX_CONCURRENT_DOWNLOADS
 }
 
-const fn default_close_to_tray() -> bool {
-    true
-}
-
-const fn default_show_progress_window() -> bool {
-    true
-}
-
-const fn default_check_updates_on_startup() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -59,12 +51,12 @@ pub struct GeneralSettings {
     pub temp_dir: PathBuf,
     pub preserve_server_mtime: bool,
     pub show_completion_dialog: bool,
-    #[serde(default = "default_show_progress_window")]
+    #[serde(default = "default_true")]
     pub show_progress_window: bool,
     pub autostart: bool,
-    #[serde(default = "default_close_to_tray")]
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
-    #[serde(default = "default_check_updates_on_startup")]
+    #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_ts: Option<i64>,
@@ -107,15 +99,15 @@ impl Default for GeneralSettings {
 
 impl GeneralSettings {
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.max_connections < MIN_CONNECTIONS || self.max_connections > MAX_CONNECTIONS {
+        if !(MIN_CONNECTIONS..=MAX_CONNECTIONS).contains(&self.max_connections) {
             return Err(CoreError::InvalidConfig {
                 field: "general.max_connections",
                 reason: format!("must be between {MIN_CONNECTIONS} and {MAX_CONNECTIONS}"),
             });
         }
 
-        if self.max_concurrent_downloads < MIN_CONCURRENT_DOWNLOADS
-            || self.max_concurrent_downloads > MAX_CONCURRENT_DOWNLOADS
+        if !(MIN_CONCURRENT_DOWNLOADS..=MAX_CONCURRENT_DOWNLOADS)
+            .contains(&self.max_concurrent_downloads)
         {
             return Err(CoreError::InvalidConfig {
                 field: "general.max_concurrent_downloads",
@@ -289,7 +281,9 @@ impl PasswordStore {
                 if let Some(suffix) = candidate.strip_prefix("*.") {
                     if !suffix.is_empty()
                         && !suffix.starts_with('.')
-                        && normalized_host.ends_with(&format!(".{suffix}"))
+                        && normalized_host
+                            .strip_suffix(suffix)
+                            .is_some_and(|prefix| prefix.ends_with('.'))
                     {
                         return Some((suffix.len(), entry));
                     }
@@ -351,15 +345,19 @@ impl Settings {
     }
 }
 
+fn non_empty_trimmed_str(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[cfg(any(windows, test))]
 fn resolve_windows_config_dir(
     local_app_data: Option<&str>,
     user_profile: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(dir) = non_empty_trimmed_str(local_app_data) {
         return Some(PathBuf::from(dir).join("lindm"));
     }
-    if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(profile) = non_empty_trimmed_str(user_profile) {
         return Some(
             PathBuf::from(profile)
                 .join("AppData")
@@ -372,10 +370,10 @@ fn resolve_windows_config_dir(
 
 #[cfg(any(not(windows), test))]
 fn resolve_unix_config_dir(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(xdg) = non_empty_trimmed_str(xdg_config_home) {
         return Some(PathBuf::from(xdg).join("lindm"));
     }
-    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(h) = non_empty_trimmed_str(home) {
         return Some(PathBuf::from(h).join(".config").join("lindm"));
     }
     None
@@ -390,10 +388,10 @@ fn resolve_windows_download_dir(
     if let Some(dir) = known_downloads.filter(|p| !p.as_os_str().is_empty()) {
         return dir;
     }
-    if let Some(profile) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(profile) = non_empty_trimmed_str(user_profile) {
         return PathBuf::from(profile).join("Downloads");
     }
-    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(h) = non_empty_trimmed_str(home) {
         return PathBuf::from(h).join("Downloads");
     }
     PathBuf::from("Downloads")
@@ -439,11 +437,8 @@ fn default_download_dir() -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("Downloads");
-            }
+        if let Some(home) = non_empty_trimmed_str(std::env::var("HOME").ok().as_deref()) {
+            return PathBuf::from(home).join("Downloads");
         }
         PathBuf::from("Downloads")
     }
@@ -456,20 +451,14 @@ fn default_temp_dir() -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("lindm").join("parts");
-            }
+        if let Some(xdg) = non_empty_trimmed_str(std::env::var("XDG_CACHE_HOME").ok().as_deref()) {
+            return PathBuf::from(xdg).join("lindm").join("parts");
         }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed)
-                    .join(".cache")
-                    .join("lindm")
-                    .join("parts");
-            }
+        if let Some(home) = non_empty_trimmed_str(std::env::var("HOME").ok().as_deref()) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("lindm")
+                .join("parts");
         }
         PathBuf::from("lindm").join("parts")
     }

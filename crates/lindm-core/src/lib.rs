@@ -9,19 +9,25 @@ pub mod error;
 pub mod probe;
 pub mod throttle;
 
+pub const DEFAULT_PORT: u16 = 47291;
+
+pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
+
+pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
+
 pub use api::{
     CancelResponse, CreateDownloadRequest, DownloadItem, ErrorBody, HealthResponse,
     PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
-    PairingRequestedEvent, ProgressFrame, SegmentProgress, SegmentState, UpdateCheckResponse,
-    UpdateDownloadUrlRequest,
+    PairingRequestedEvent, ProgressFrame, UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 pub use config::{
     default_config_dir, try_default_config_dir, GeneralSettings, PasswordStore, ProxyAuth,
     ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 pub use engine::{
-    CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle, DownloadOutcome,
-    DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus, SegmentSnapshot,
+    sum_segment_bytes, CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle,
+    DownloadOutcome, DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus,
+    SegmentSnapshot,
 };
 pub use error::CoreError;
 pub use probe::{
@@ -43,19 +49,15 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    if major_str.is_empty()
-        || minor_str.is_empty()
-        || patch_str.is_empty()
-        || !major_str.bytes().all(|b| b.is_ascii_digit())
-        || !minor_str.bytes().all(|b| b.is_ascii_digit())
-        || !patch_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
+    let parse_part = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
     Some((
-        major_str.parse().ok()?,
-        minor_str.parse().ok()?,
-        patch_str.parse().ok()?,
+        parse_part(major_str)?,
+        parse_part(minor_str)?,
+        parse_part(patch_str)?,
     ))
 }
 

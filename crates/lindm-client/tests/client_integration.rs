@@ -16,7 +16,7 @@ fn test_server_config(dir: &TempDir, port: u16) -> ServerConfig {
         config_dir: dir.path().to_path_buf(),
         autostart_path: Some(dir.path().join("autostart-test")),
         exec_path: Some("lindm-daemon".to_string()),
-        initial_settings: None,
+        ..ServerConfig::default()
     }
 }
 
@@ -68,7 +68,6 @@ fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
         total_speed_bps: 0,
         eta_seconds: None,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -213,12 +212,12 @@ async fn client_redacts_token_in_debug_reads_extension_token_and_validates_ids(
 }
 
 #[test]
-fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result<()> {
+fn client_formatters_and_view_serialization_work() -> anyhow::Result<()> {
     use lindm_client::{
         format_eta_verbose, format_exact_bytes, format_progress_window_title, format_speed_precise,
-        format_timestamp_utc, DownloadItem, DownloadView, SegmentProgress, SegmentState,
+        format_timestamp_utc, DownloadItem, DownloadView,
     };
-    use lindm_core::{PersistedStatus, SegmentSnapshot};
+    use lindm_core::PersistedStatus;
     use std::path::PathBuf;
 
     assert_eq!(format_exact_bytes(132_819), "132,819 bytes (129.71 KB)");
@@ -231,27 +230,6 @@ fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result
         format_timestamp_utc(1_700_000_000),
         "2023-11-14 22:13:20 UTC"
     );
-
-    let snap = SegmentSnapshot {
-        segment_id: 2,
-        start_byte: 1000,
-        written_byte: 1500,
-        end_byte: 2000,
-        completed: false,
-    };
-    let seg_prog = SegmentProgress::from_snapshot(&snap, PersistedStatus::Downloading);
-    assert_eq!(seg_prog.index, 2);
-    assert_eq!(seg_prog.start_byte, 1000);
-    assert_eq!(seg_prog.end_byte, 2000);
-    assert_eq!(seg_prog.downloaded_bytes, 500);
-    assert_eq!(seg_prog.state, SegmentState::Active);
-
-    let json = serde_json::to_string(&seg_prog)?;
-    assert!(json.contains("\"index\":2"));
-    assert!(json.contains("\"downloaded_bytes\":500"));
-    assert!(json.contains("\"state\":\"active\""));
-    let decoded: SegmentProgress = serde_json::from_str(&json)?;
-    assert_eq!(decoded, seg_prog);
 
     let view = DownloadView::from_item(DownloadItem {
         id: "dl-t".to_string(),
@@ -270,7 +248,6 @@ fn client_formatters_and_segment_progress_serialization_work() -> anyhow::Result
         speed_bps: 0,
         active_workers: 1,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     });
@@ -336,7 +313,6 @@ fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow:
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     };

@@ -8,9 +8,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::HeaderMap;
 use subtle::ConstantTimeEq;
 
-pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
-
-pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
+pub use lindm_core::{AUTH_TOKEN_FILENAME, EXTENSION_TOKEN_FILENAME};
 
 #[cfg(unix)]
 pub fn xdg_config_home() -> anyhow::Result<PathBuf> {

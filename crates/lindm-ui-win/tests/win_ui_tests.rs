@@ -183,7 +183,7 @@ async fn win_binaries_check_mode_connects_to_running_daemon() -> anyhow::Result<
         config_dir: dir.path().to_path_buf(),
         autostart_path: Some(dir.path().join("autostart-test")),
         exec_path: Some("lindm-daemon".to_string()),
-        initial_settings: None,
+        ..ServerConfig::default()
     })
     .await?;
 
@@ -260,7 +260,7 @@ async fn ensure_daemon_running_connects_and_retries_transient_failures() -> anyh
         config_dir: dir.path().to_path_buf(),
         autostart_path: Some(dir.path().join("autostart-test")),
         exec_path: Some("lindm-daemon".to_string()),
-        initial_settings: None,
+        ..ServerConfig::default()
     })
     .await?;
 
@@ -430,7 +430,6 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
         speed_bps: 0,
         active_workers: 0,
         segments: vec![],
-        segment_progress: vec![],
         last_error: None,
         file_missing: false,
     };
