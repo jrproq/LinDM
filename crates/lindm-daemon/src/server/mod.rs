@@ -111,6 +111,7 @@ pub struct RunningDaemon {
     pub token_path: PathBuf,
     pub extension_token: String,
     pub extension_token_path: PathBuf,
+    events_tx: broadcast::Sender<Arc<str>>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -129,11 +130,16 @@ impl RunningDaemon {
     where
         F: std::future::Future<Output = anyhow::Result<()>>,
     {
+        let events_tx = self.events_tx;
         let shutdown_tx = self.shutdown_tx;
         let mut join_handle = self.join_handle;
         tokio::select! {
             sig = signal => {
                 sig?;
+                if events_tx.receiver_count() > 0 {
+                    let _ = events_tx.send(Arc::<str>::from("{\"type\":\"shutdown\"}"));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 let _ = shutdown_tx.send(true);
                 join_handle.await.context("server task join error")?
             }
@@ -145,9 +151,9 @@ impl RunningDaemon {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ShutdownWsEvent {
+pub(super) struct ControlWsEvent {
     #[serde(rename = "type")]
-    kind: String,
+    pub(super) kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,7 +161,7 @@ struct ShutdownWsEvent {
 enum WsEvent {
     Progress(ProgressFrame),
     PairingRequested(PairingRequestedEvent),
-    Shutdown(ShutdownWsEvent),
+    Control(ControlWsEvent),
 }
 
 struct ActiveDownload {
@@ -196,7 +202,8 @@ struct DaemonInner {
     active: HashMap<String, ActiveDownload>,
     starting: HashSet<String>,
     cancelled_starting: HashSet<String>,
-    paused_starting: HashSet<String>,
+    // Value tracks whether a `paused` WS frame was already emitted for this `starting` download.
+    paused_starting: HashMap<String, bool>,
     queue: VecDeque<String>,
 
     extra_headers: HashMap<String, BTreeMap<String, String>>,
@@ -214,10 +221,28 @@ enum RegisterOutcome {
 struct StartGuard {
     inner: Arc<Mutex<DaemonInner>>,
     id: String,
+    armed: bool,
+}
+
+impl StartGuard {
+    fn new(inner: Arc<Mutex<DaemonInner>>, id: String) -> Self {
+        Self {
+            inner,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for StartGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut guard = self
             .inner
             .lock()
@@ -233,6 +258,7 @@ struct AppState {
     token: Arc<String>,
     extension_token: Arc<String>,
     settings_path: PathBuf,
+    settings_write_lock: Arc<tokio::sync::Mutex<()>>,
     autostart_path: Option<PathBuf>,
     exec_path: String,
     pairing_ttl: Duration,
@@ -348,8 +374,13 @@ async fn load_item_response(
     live: Option<DownloadProgress>,
 ) -> Result<Response, ApiError> {
     let id_owned = id.to_string();
-    let rec = run_store(&state.store, move |store| store.load_download(&id_owned)).await?;
-    Ok((status, Json(build_download_item(state, rec, live))).into_response())
+    let (rec, file_missing) = run_store(&state.store, move |store| {
+        let rec = store.load_download(&id_owned)?;
+        let missing = rec.status == lindm_core::PersistedStatus::Completed && !rec.dest_path.is_file();
+        Ok((rec, missing))
+    })
+    .await?;
+    Ok((status, Json(build_download_item(state, rec, live, file_missing))).into_response())
 }
 
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon> {
@@ -394,10 +425,12 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
 
     let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let events_tx_daemon = events_tx.clone();
     let state = AppState {
         token: Arc::new(token.clone()),
         extension_token: Arc::new(extension_token.clone()),
         settings_path,
+        settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         autostart_path: config.autostart_path,
         exec_path: config
             .exec_path
@@ -412,7 +445,7 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
             active: HashMap::new(),
             starting: HashSet::new(),
             cancelled_starting: HashSet::new(),
-            paused_starting: HashSet::new(),
+            paused_starting: HashMap::new(),
             queue: VecDeque::from(queued_ids),
             extra_headers: HashMap::new(),
             pairings: HashMap::new(),
@@ -488,6 +521,7 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
         token_path,
         extension_token,
         extension_token_path,
+        events_tx: events_tx_daemon,
         shutdown_tx,
         join_handle,
     })
@@ -586,7 +620,7 @@ async fn health() -> Json<HealthResponse> {
 async fn shutdown_server(State(state): State<AppState>) -> Response {
     publish_ws_event(
         &state,
-        &WsEvent::Shutdown(ShutdownWsEvent {
+        &WsEvent::Control(ControlWsEvent {
             kind: "shutdown".to_string(),
         }),
     );

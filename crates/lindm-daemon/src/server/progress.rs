@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use lindm_core::{
     sum_segment_bytes, PairingRequestedEvent, PersistedDownload, PersistedStatus, ProgressFrame,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use super::pairing::prune_expired_pairings;
 use super::{api_error, ActiveDownload, AppState, PairingRequest, PairingState, WsEvent};
@@ -37,6 +37,7 @@ pub(super) async fn events_ws(
         Err(rejection) => return rejection.into_response(),
     };
     let rx = state.events_tx.subscribe();
+    let shutdown_rx = state.shutdown_tx.subscribe();
     let pending_pairings = {
         let now = Instant::now();
         let mut guard = state.lock_inner();
@@ -64,7 +65,7 @@ pub(super) async fn events_ws(
     };
     ws.max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_ws(socket, rx, pending_pairings))
+        .on_upgrade(move |socket| serve_ws(socket, rx, shutdown_rx, pending_pairings))
 }
 
 async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
@@ -74,9 +75,14 @@ async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
     )
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+}
+
 async fn serve_ws(
     mut socket: WebSocket,
     mut rx: broadcast::Receiver<Arc<str>>,
+    mut shutdown_rx: watch::Receiver<bool>,
     pending_pairings: Vec<String>,
 ) {
     for payload in pending_pairings {
@@ -86,6 +92,15 @@ async fn serve_ws(
     }
     loop {
         tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                while let Ok(payload) = rx.try_recv() {
+                    if !send_ws_message(&mut socket, Message::Text(payload.to_string())).await {
+                        break;
+                    }
+                }
+                let _ = send_ws_message(&mut socket, Message::Close(None)).await;
+                break;
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(payload) => {
@@ -126,11 +141,15 @@ pub(super) fn publish_ws_event(state: &AppState, event: &WsEvent) {
     }
 }
 
-pub(super) fn emit_record_frame(state: &AppState, record: &PersistedDownload, status: &str) {
+pub(super) fn emit_record_frame(
+    state: &AppState,
+    record: &PersistedDownload,
+    status: &str,
+    file_missing: bool,
+) {
     if state.events_tx.receiver_count() == 0 {
         return;
     }
-    let file_missing = status == "completed" && !record.dest_path.is_file();
     publish_ws_event(
         state,
         &WsEvent::Progress(ProgressFrame {
@@ -156,7 +175,7 @@ pub(super) fn emit_status_frame(
     record: &PersistedDownload,
     status: PersistedStatus,
 ) {
-    emit_record_frame(state, record, status.as_str());
+    emit_record_frame(state, record, status.as_str(), false);
 }
 
 fn update_ewma_speed(prev: Option<f64>, delta_bytes: u64, dt_secs: f64) -> (Option<f64>, u64) {
@@ -234,6 +253,9 @@ pub(super) fn emit_progress_tick(state: &AppState) {
             let elapsed = now.duration_since(entry.last_sample).as_secs_f64();
             if has_subscribers {
                 let progress = entry.handle.progress();
+                if progress.status != PersistedStatus::Downloading {
+                    continue;
+                }
                 entry.sample_throughput(progress.downloaded_bytes, now, elapsed);
                 let speed_bps = entry.last_speed_bps;
                 let eta_seconds =

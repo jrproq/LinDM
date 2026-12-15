@@ -30,7 +30,8 @@ use tokio::sync::mpsc;
 use crate::cli::{StartupAction, UiCliOptions};
 use crate::icon::{generate_rgba_icon, ICON_SIZE};
 use crate::instance::{
-    bind_instance_with_commands, send_ui_command, InstanceCommand, InstanceGuard, UI_INSTANCE_FILE,
+    send_ui_command, send_ui_command_with_retry, try_bind_instance_with_commands, InstanceCommand,
+    InstanceGuard, UI_INSTANCE_FILE,
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
@@ -72,6 +73,7 @@ fn spawn_daemon_event_bridge<M, F>(
     rt: &Arc<tokio::runtime::Runtime>,
     endpoint: DaemonEndpoint,
     initial_client: Option<DaemonClient>,
+    auto_spawn: bool,
     tx: mpsc::UnboundedSender<M>,
     ctx: egui::Context,
     map: F,
@@ -81,7 +83,8 @@ fn spawn_daemon_event_bridge<M, F>(
 {
     let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
     rt.spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, daemon_tx).await;
+        DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, auto_spawn, daemon_tx)
+            .await;
     });
     rt.spawn(async move {
         while let Some(ev) = daemon_rx.recv().await {
@@ -125,8 +128,8 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     let ipc_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let ipc_ctx_cb = Arc::clone(&ipc_ctx);
     let ipc_tx = tx.clone();
-    let instance_guard =
-        bind_instance_with_commands(&endpoint.config_dir, UI_INSTANCE_FILE, move |cmd| {
+    let Some(instance_guard) =
+        try_bind_instance_with_commands(&endpoint.config_dir, UI_INSTANCE_FILE, move |cmd| {
             if let Some(focus_ctx) = ipc_ctx_cb.get() {
                 focus_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -147,7 +150,11 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
             if let Some(focus_ctx) = ipc_ctx_cb.get() {
                 focus_ctx.request_repaint();
             }
-        })?;
+        })?
+    else {
+        let _ = send_ui_command_with_retry(&endpoint.config_dir, instance_cmd);
+        return Ok(());
+    };
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -255,6 +262,7 @@ struct MainWindowApp {
     settings_draft: SettingsDraft,
     settings_tab: SettingsTab,
     settings_error: Option<String>,
+    settings_dirty: bool,
     settings_loading: bool,
     settings_saving: bool,
     token_copy_feedback: Option<String>,
@@ -307,6 +315,7 @@ impl MainWindowApp {
             &rt,
             endpoint.clone(),
             None,
+            true,
             tx.clone(),
             ctx,
             UiMessage::Daemon,
@@ -340,6 +349,7 @@ impl MainWindowApp {
             settings_draft,
             settings_tab: SettingsTab::General,
             settings_error: None,
+            settings_dirty: false,
             settings_loading: show_settings,
             settings_saving: false,
             token_copy_feedback: None,
@@ -403,6 +413,7 @@ impl MainWindowApp {
         self.show_settings = true;
         self.settings_tab = tab;
         self.settings_draft = SettingsDraft::from_settings(&self.settings);
+        self.settings_dirty = false;
         self.settings_error = None;
         self.token_copy_feedback = None;
         self.refresh_settings(ctx);
@@ -451,7 +462,9 @@ impl MainWindowApp {
                     self.settings_loading = false;
                     match res {
                         Ok(fresh) => {
-                            self.settings_draft = SettingsDraft::from_settings(&fresh);
+                            if !self.settings_dirty {
+                                self.settings_draft = SettingsDraft::from_settings(&fresh);
+                            }
                             self.settings = fresh;
                             self.settings_error = None;
                         }
@@ -469,6 +482,7 @@ impl MainWindowApp {
                                 self.spawn_tray_async();
                             }
                             self.settings_draft = SettingsDraft::from_settings(&saved);
+                            self.settings_dirty = false;
                             self.settings = saved;
                             self.settings_error = None;
                             self.show_settings = false;
@@ -523,6 +537,7 @@ impl MainWindowApp {
                     self.picking_folder = false;
                     if let Some(dir) = picked {
                         let text = dir.to_string_lossy().into_owned();
+                        self.settings_dirty = true;
                         match target {
                             FolderPickTarget::DownloadDir => {
                                 self.settings_draft.download_dir = text;
@@ -767,6 +782,7 @@ impl MainWindowApp {
             }
             if self.show_settings {
                 self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_dirty = false;
                 self.settings_error = None;
                 self.show_settings = false;
                 return;
@@ -780,6 +796,7 @@ impl MainWindowApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             if self.show_settings {
                 self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_dirty = false;
                 self.settings_error = None;
                 self.show_settings = false;
             } else {

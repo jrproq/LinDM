@@ -2700,3 +2700,251 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
     let _ = mock_stop_tx.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn update_check_routes_through_configured_http_proxy() -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_addr = proxy_listener.local_addr()?;
+
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = proxy_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if req_text.contains("http://proxy-update.invalid/releases/latest") {
+                    proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/jrproq/LinDM/releases/tag/v9.9.9","prerelease":false,"draft":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        }
+    });
+
+    let temp = TempDir::new()?;
+    let mut cfg = test_server_config(&temp, 0);
+    let mut init_settings = cfg.initial_settings.clone().unwrap_or_default();
+    init_settings.proxy = lindm_core::ProxySettings {
+        mode: lindm_core::ProxyMode::Http,
+        host: "127.0.0.1".to_string(),
+        port: proxy_addr.port(),
+        auth: None,
+    };
+    cfg.initial_settings = Some(init_settings);
+    cfg.update_api_url = Some("http://proxy-update.invalid/releases/latest".to_string());
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let resp = api.get("/api/v1/updates/check?force=true").send().await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: lindm_core::UpdateCheckResponse = resp.json().await?;
+    assert_eq!(body.latest_version.as_deref(), Some("9.9.9"));
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+    daemon.shutdown().await?;
+    let _ = proxy_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_emits_single_terminal_frame_and_resume_completed_is_noop() -> anyhow::Result<()> {
+    let payload = make_payload(64 * 1024);
+    let file_server = start_mock_file_server(payload).await?;
+
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let api = TestApi::new(&daemon);
+
+    let mut ws = api.connect_ws().await?;
+
+    let create_resp = api
+        .post("/api/v1/downloads")
+        .json(&serde_json::json!({
+            "url": format!("http://{}/file.bin", file_server.addr),
+        }))
+        .send()
+        .await?;
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: DownloadItem = create_resp.json().await?;
+
+    let mut completed_count = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = if completed_count > 0 {
+            Duration::from_millis(400)
+        } else {
+            deadline - now
+        };
+        match tokio::time::timeout(wait, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
+                    if frame.download_id == created.id && frame.status == "completed" {
+                        completed_count += 1;
+                    }
+                }
+            }
+            Err(_) if completed_count > 0 => break,
+            _ => break,
+        }
+    }
+    assert_eq!(
+        completed_count, 1,
+        "expected exactly one completed WS frame for finished download"
+    );
+
+    let resume_resp = api
+        .post(&format!("/api/v1/downloads/{}/resume", created.id))
+        .send()
+        .await?;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let resumed_item: DownloadItem = resume_resp.json().await?;
+    assert_eq!(resumed_item.status, PersistedStatus::Completed);
+
+    let mut extra_completed = 0usize;
+    while let Ok(Some(Ok(WsMessage::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(350), ws.next()).await
+    {
+        if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
+            if frame.download_id == created.id && frame.status == "completed" {
+                extra_completed += 1;
+            }
+        }
+    }
+    assert_eq!(
+        extra_completed, 0,
+        "resuming an already-completed download must not broadcast a duplicate completed frame"
+    );
+
+    let shutdown_task = tokio::spawn(async move { daemon.wait_until(async { Ok(()) }).await });
+    let mut saw_shutdown = false;
+    while let Ok(Some(Ok(msg))) =
+        tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+    {
+        match msg {
+            WsMessage::Text(text) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("shutdown") {
+                        saw_shutdown = true;
+                        break;
+                    }
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_shutdown,
+        "expected daemon shutdown signal to broadcast shutdown WS event"
+    );
+    shutdown_task.await??;
+    let _ = file_server.stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps_consistent_state(
+) -> anyhow::Result<()> {
+    let payload = make_payload(256 * 1024);
+    let file_server = start_mock_file_server(payload).await?;
+
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let api = TestApi::new(&daemon);
+
+    // Seed a paused download with a valid .part file so resume enters `starting` and hits mock_head.
+    let part_path = temp.path().join("tmp").join("dl-race-pause.part");
+    std::fs::create_dir_all(temp.path().join("tmp"))?;
+    std::fs::write(&part_path, vec![0u8; 256 * 1024])?;
+    let dest_path = temp.path().join("downloads").join("file.bin");
+    let store = CheckpointStore::open(&temp.path().join("config").join("state.sqlite"))?;
+    let mut rec = seed_download(
+        "dl-race-pause",
+        format!("http://{}/file.bin", file_server.addr),
+        "file.bin",
+        dest_path,
+        part_path,
+        PersistedStatus::Paused,
+    );
+    rec.total_size = Some(256 * 1024);
+    rec.accept_ranges = true;
+    rec.segments = vec![SegmentSnapshot {
+        segment_id: 0,
+        start_byte: 0,
+        written_byte: 0,
+        end_byte: 256 * 1024,
+        completed: false,
+    }];
+    store.save_download(&rec)?;
+
+    file_server.head_delay.store(true, Ordering::SeqCst);
+    let mut ws = api.connect_ws().await?;
+
+    let api_r1 = TestApi::new(&daemon);
+    let api_p = TestApi::new(&daemon);
+    let api_r2 = TestApi::new(&daemon);
+
+    let resume1 = tokio::spawn(async move {
+        api_r1
+            .post("/api/v1/downloads/dl-race-pause/resume")
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let pause_fut = tokio::spawn(async move {
+        api_p
+            .post("/api/v1/downloads/dl-race-pause/pause")
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let resume2 = tokio::spawn(async move {
+        api_r2
+            .post("/api/v1/downloads/dl-race-pause/resume")
+            .send()
+            .await
+    });
+
+    let r1_res = resume1.await??;
+    let p_res = pause_fut.await??;
+    let r2_res = resume2.await??;
+    assert_eq!(r1_res.status(), StatusCode::OK);
+    assert_eq!(p_res.status(), StatusCode::OK);
+    assert_eq!(
+        r2_res.status(),
+        StatusCode::CONFLICT,
+        "concurrent resume while starting/cleaning up must be rejected with 409 Conflict"
+    );
+
+    let mut paused_frames = 0usize;
+    while let Ok(Some(Ok(WsMessage::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+    {
+        if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
+            if frame.download_id == "dl-race-pause" && frame.status == "paused" {
+                paused_frames += 1;
+            }
+        }
+    }
+    assert_eq!(
+        paused_frames, 1,
+        "pausing a starting download must emit paused WS frame exactly once"
+    );
+
+    daemon.shutdown().await?;
+    let _ = file_server.stop.send(());
+    Ok(())
+}

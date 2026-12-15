@@ -19,7 +19,7 @@ use winit::window::WindowId;
 use crate::cli::{StartupAction, TrayCliOptions};
 use crate::icon::{generate_rgba_icon, ICON_SIZE};
 use crate::instance::{
-    bind_instance_with_commands, is_instance_running, send_ui_command, InstanceCommand,
+    is_instance_running, send_ui_command, try_bind_instance_with_commands, InstanceCommand,
     InstanceGuard, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
 use crate::shell::{ensure_daemon_running, spawn_ui, UiLaunchMode};
@@ -49,8 +49,11 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
     if is_instance_running(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE) {
         return Ok(());
     }
-    let _instance_guard: InstanceGuard =
-        bind_instance_with_commands(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE, |_| {})?;
+    let Some(_instance_guard): Option<InstanceGuard> =
+        try_bind_instance_with_commands(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE, |_| {})?
+    else {
+        return Ok(());
+    };
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -83,7 +86,8 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
     let loop_endpoint = opts.endpoint.clone();
     let loop_client = initial_client.clone();
     rt.spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, loop_client, daemon_tx).await;
+        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, loop_client, true, daemon_tx)
+            .await;
     });
 
     let daemon_proxy = proxy.clone();

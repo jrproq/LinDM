@@ -59,6 +59,7 @@ impl MainWindowApp {
                 ui.separator();
                 ui.add_space(10.0);
 
+                let prev_draft = self.settings_draft.clone();
                 let footer_h = 52.0;
                 let scroll_h = (ui.available_height() - footer_h).max(160.0);
                 egui::ScrollArea::vertical()
@@ -87,6 +88,9 @@ impl MainWindowApp {
                             );
                         }
                     });
+                if self.settings_draft != prev_draft {
+                    self.settings_dirty = true;
+                }
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -134,6 +138,7 @@ impl MainWindowApp {
         }
         if trigger_cancel {
             self.settings_draft = SettingsDraft::from_settings(&self.settings);
+            self.settings_dirty = false;
             self.settings_error = None;
             self.show_settings = false;
         }

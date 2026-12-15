@@ -66,10 +66,7 @@ pub(super) async fn create_download(
         let cap = usize::from(guard.settings.general.max_concurrent_downloads);
         let start_guard = (guard.active.len() + guard.starting.len() < cap).then(|| {
             guard.starting.insert(download_id.clone());
-            StartGuard {
-                inner: state.inner.clone(),
-                id: download_id.clone(),
-            }
+            StartGuard::new(state.inner.clone(), download_id.clone())
         });
         (guard.engine.clone(), start_guard)
     };
@@ -107,7 +104,7 @@ pub(super) async fn create_download(
         promote_queued(&state);
         return Ok((
             StatusCode::CREATED,
-            Json(build_download_item(&state, record, None)),
+            Json(build_download_item(&state, record, None, false)),
         )
             .into_response());
     };
@@ -150,18 +147,29 @@ pub(super) async fn create_download(
 pub(super) async fn list_downloads(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DownloadItem>>, ApiError> {
-    let records = run_store(&state.store, |store| store.list_downloads()).await?;
+    let records = run_store(&state.store, |store| {
+        let rows = store.list_downloads()?;
+        Ok(rows
+            .into_iter()
+            .map(|rec| {
+                let file_missing =
+                    rec.status == PersistedStatus::Completed && !rec.dest_path.is_file();
+                (rec, file_missing)
+            })
+            .collect::<Vec<_>>())
+    })
+    .await?;
 
     let items: Vec<DownloadItem> = {
         let guard = state.lock_inner();
         records
             .into_iter()
-            .map(|rec| {
+            .map(|(rec, file_missing)| {
                 let (live, speed_bps) = match guard.active.get(&rec.id) {
                     Some(a) => (Some(a.handle.progress()), a.last_speed_bps),
                     None => (None, 0),
                 };
-                merge_download_item(rec, live, speed_bps)
+                merge_download_item(rec, live, speed_bps, file_missing)
             })
             .collect()
     };
@@ -183,7 +191,7 @@ pub(super) async fn pause_download(
         guard.queue.retain(|q| q != &id);
         let starting = guard.starting.contains(&id);
         if starting {
-            guard.paused_starting.insert(id.clone());
+            guard.paused_starting.entry(id.clone()).or_insert(false);
         }
         (active, guard.queue.len() < before, starting)
     };
@@ -195,7 +203,7 @@ pub(super) async fn pause_download(
     }
 
     let id_for_load = id.clone();
-    let (record, to_paused) = run_store(&state.store, move |store| {
+    let (record, to_paused, file_missing) = run_store(&state.store, move |store| {
         let mut record = store.load_download(&id_for_load)?;
         let to_paused = !was_active
             && record.status != PersistedStatus::Completed
@@ -204,14 +212,22 @@ pub(super) async fn pause_download(
             store.save_segments_and_status(&id_for_load, PersistedStatus::Paused, &[])?;
             record.status = PersistedStatus::Paused;
         }
-        Ok((record, to_paused))
+        let file_missing =
+            record.status == PersistedStatus::Completed && !record.dest_path.is_file();
+        Ok((record, to_paused, file_missing))
     })
     .await?;
 
     if to_paused {
         emit_status_frame(&state, &record, PersistedStatus::Paused);
+        if was_starting {
+            let mut guard = state.lock_inner();
+            if let Some(emitted) = guard.paused_starting.get_mut(&id) {
+                *emitted = true;
+            }
+        }
     }
-    let item = build_download_item(&state, record, None);
+    let item = build_download_item(&state, record, None, file_missing);
     Ok((StatusCode::OK, Json(item)))
 }
 
@@ -219,6 +235,37 @@ pub(super) async fn resume_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
+    let (pre_live, pre_queued) = {
+        let guard = state.lock_inner();
+        if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
+            (Some(live), false)
+        } else if guard.starting.contains(&id) {
+            return Err(ApiError::conflict("download is already resuming"));
+        } else if guard.queue.iter().any(|q| q == &id) {
+            (None, true)
+        } else {
+            (None, false)
+        }
+    };
+    if pre_live.is_some() || pre_queued {
+        return load_item_response(&state, &id, StatusCode::OK, pre_live).await;
+    }
+
+    let id_check = id.clone();
+    let (existing_rec, existing_missing) = run_store(&state.store, move |store| {
+        let rec = store.load_download(&id_check)?;
+        let missing = rec.status == PersistedStatus::Completed && !rec.dest_path.is_file();
+        Ok((rec, missing))
+    })
+    .await?;
+    if existing_rec.status == PersistedStatus::Completed {
+        return Ok((
+            StatusCode::OK,
+            Json(build_download_item(&state, existing_rec, None, existing_missing)),
+        )
+            .into_response());
+    }
+
     let (already_live, already_queued, start_bundle) = {
         let mut guard = state.lock_inner();
         if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
@@ -238,10 +285,7 @@ pub(super) async fn resume_download(
                 Some((
                     guard.engine.clone(),
                     spec,
-                    StartGuard {
-                        inner: state.inner.clone(),
-                        id: id.clone(),
-                    },
+                    StartGuard::new(state.inner.clone(), id.clone()),
                 )),
             )
         } else {
@@ -255,13 +299,14 @@ pub(super) async fn resume_download(
 
     let Some((engine, override_spec, start_guard)) = start_bundle else {
         let id_q = id.clone();
-        let record = run_store(&state.store, move |store| {
+        let (record, file_missing) = run_store(&state.store, move |store| {
             let mut rec = store.load_download(&id_q)?;
             if rec.status != PersistedStatus::Completed {
                 store.save_segments_and_status(&id_q, PersistedStatus::Queued, &[])?;
                 rec.status = PersistedStatus::Queued;
             }
-            Ok(rec)
+            let missing = rec.status == PersistedStatus::Completed && !rec.dest_path.is_file();
+            Ok((rec, missing))
         })
         .await?;
         if record.status != PersistedStatus::Completed {
@@ -279,7 +324,7 @@ pub(super) async fn resume_download(
         }
         return Ok((
             StatusCode::OK,
-            Json(build_download_item(&state, record, None)),
+            Json(build_download_item(&state, record, None, file_missing)),
         )
             .into_response());
     };
@@ -359,7 +404,7 @@ pub(super) async fn cancel_download(
 
     promote_queued(&state);
     let deleted_from_disk = if let Some((record, deleted)) = cancelled {
-        emit_record_frame(&state, &record, "cancelled");
+        emit_record_frame(&state, &record, "cancelled", false);
         deleted
     } else {
         false
@@ -380,7 +425,7 @@ pub(super) async fn delete_download_file(
     AxumPath(id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
     let id_for_delete = id.clone();
-    let record = run_store(&state.store, move |store| {
+    let (record, file_missing) = run_store(&state.store, move |store| {
         let rec = store.load_download(&id_for_delete)?;
         if rec.status != PersistedStatus::Completed {
             return Err(CoreError::InvalidState(
@@ -388,12 +433,13 @@ pub(super) async fn delete_download_file(
             ));
         }
         let _ = remove_completed_regular_file(&rec.dest_path)?;
-        Ok(rec)
+        let missing = !rec.dest_path.is_file();
+        Ok((rec, missing))
     })
     .await?;
 
-    emit_record_frame(&state, &record, "completed");
-    let item = build_download_item(&state, record, None);
+    emit_record_frame(&state, &record, "completed", file_missing);
+    let item = build_download_item(&state, record, None, file_missing);
     Ok((StatusCode::OK, Json(item)))
 }
 
@@ -420,7 +466,7 @@ pub(super) async fn update_download_url(
         store.update_download_url(&id_owned, &trimmed)
     })
     .await?;
-    let item = build_download_item(&state, record, None);
+    let item = build_download_item(&state, record, None, false);
     Ok((StatusCode::OK, Json(item)))
 }
 
@@ -437,8 +483,7 @@ async fn finish_started_download(
     join_handle: tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
     start_guard: StartGuard,
 ) -> Result<Response, ApiError> {
-    let outcome = register_active_or_abort(state, handle.clone(), join_handle).await;
-    drop(start_guard);
+    let outcome = register_active_or_abort(state, handle.clone(), join_handle, start_guard).await;
     match outcome {
         RegisterOutcome::Active => {
             load_item_response(state, id, status, Some(handle.progress())).await
@@ -466,8 +511,8 @@ async fn start_persisted_download(
         .await
     {
         Ok(Some((handle, join_handle))) => {
-            let outcome = register_active_or_abort(state, handle.clone(), join_handle).await;
-            drop(start_guard);
+            let outcome =
+                register_active_or_abort(state, handle.clone(), join_handle, start_guard).await;
             if outcome != RegisterOutcome::Active {
                 promote_queued(state);
             }
@@ -479,12 +524,31 @@ async fn start_persisted_download(
             Ok(None)
         }
         Err(err) => {
-            let cancelled = {
+            let (cancelled, paused_emitted) = {
                 let mut guard = state.lock_inner();
                 guard.extra_headers.remove(id);
-                guard.cancelled_starting.remove(id)
+                (
+                    guard.cancelled_starting.remove(id),
+                    guard.paused_starting.remove(id),
+                )
             };
-            if !cancelled {
+            if let Some(already_emitted) = paused_emitted {
+                if !cancelled && !already_emitted {
+                    let (store, id_pause) = (state.store.clone(), id.to_string());
+                    let paused_rec = tokio::task::spawn_blocking(move || {
+                        let mut rec = store.load_download(&id_pause)?;
+                        if rec.status != PersistedStatus::Completed {
+                            store.save_segments_and_status(&id_pause, PersistedStatus::Paused, &[])?;
+                            rec.status = PersistedStatus::Paused;
+                        }
+                        Ok::<PersistedDownload, CoreError>(rec)
+                    })
+                    .await;
+                    if let Ok(Ok(rec)) = paused_rec {
+                        emit_status_frame(state, &rec, rec.status);
+                    }
+                }
+            } else if !cancelled {
                 let (store, id_fail, err_msg) =
                     (state.store.clone(), id.to_string(), err.to_string());
                 let failed = tokio::task::spawn_blocking(move || {
@@ -522,10 +586,7 @@ pub(super) fn promote_queued(state: &AppState) {
                 next_id.clone(),
                 guard.engine.clone(),
                 spec,
-                StartGuard {
-                    inner: state.inner.clone(),
-                    id: next_id,
-                },
+                StartGuard::new(state.inner.clone(), next_id),
             ));
         }
         batch
@@ -544,21 +605,26 @@ async fn register_active_or_abort(
     state: &AppState,
     handle: DownloadHandle,
     join_handle: tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+    mut start_guard: StartGuard,
 ) -> RegisterOutcome {
     let id = handle.download_id().to_string();
     let initial = handle.progress();
     let now = Instant::now();
     let (done_tx, done_rx) = watch::channel(false);
 
+    // Keep `id` in `starting` (and `start_guard` armed) across async cleanup so concurrent
+    // resume calls cannot launch a second worker on the same `.part` file.
     let outcome = {
         let mut guard = state.lock_inner();
-        guard.starting.remove(&id);
-        if guard.cancelled_starting.remove(&id) {
-            guard.paused_starting.remove(&id);
+        if guard.cancelled_starting.contains(&id) {
             RegisterOutcome::Cancelled
-        } else if guard.paused_starting.remove(&id) {
+        } else if guard.paused_starting.contains_key(&id) {
             RegisterOutcome::Paused
         } else {
+            guard.starting.remove(&id);
+            guard.cancelled_starting.remove(&id);
+            guard.paused_starting.remove(&id);
+            start_guard.disarm();
             guard.active.insert(
                 id.clone(),
                 ActiveDownload {
@@ -580,19 +646,34 @@ async fn register_active_or_abort(
         handle.pause();
         let _ = join_handle.await;
         let store = state.store.clone();
+        let id_del = id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(rec) = store.load_download(&id) {
+            if let Ok(rec) = store.load_download(&id_del) {
                 let _ = remove_file_if_exists(&rec.part_path);
             }
-            let _ = store.delete_download(&id);
+            let _ = store.delete_download(&id_del);
         })
         .await;
+        drop(start_guard);
         return RegisterOutcome::Cancelled;
     }
 
     if outcome == RegisterOutcome::Paused {
         handle.pause();
         let _ = join_handle.await;
+        if state.lock_inner().cancelled_starting.contains(&id) {
+            let store = state.store.clone();
+            let id_del = id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(rec) = store.load_download(&id_del) {
+                    let _ = remove_file_if_exists(&rec.part_path);
+                }
+                let _ = store.delete_download(&id_del);
+            })
+            .await;
+            drop(start_guard);
+            return RegisterOutcome::Cancelled;
+        }
         let store = state.store.clone();
         let id_for_pause = id.clone();
         let paused_record = tokio::task::spawn_blocking(move || {
@@ -604,9 +685,18 @@ async fn register_active_or_abort(
             Ok::<PersistedDownload, CoreError>(rec)
         })
         .await;
+        let already_emitted = state
+            .lock_inner()
+            .paused_starting
+            .get(&id)
+            .copied()
+            .unwrap_or(false);
         if let Ok(Ok(rec)) = paused_record {
-            emit_status_frame(state, &rec, rec.status);
+            if rec.status == PersistedStatus::Completed || !already_emitted {
+                emit_status_frame(state, &rec, rec.status);
+            }
         }
+        drop(start_guard);
         return RegisterOutcome::Paused;
     }
 
@@ -620,7 +710,21 @@ async fn register_active_or_abort(
             Ok(Ok(DownloadOutcome::Completed(_))) => (PersistedStatus::Completed, None),
             Ok(Ok(DownloadOutcome::Paused(_))) => (PersistedStatus::Paused, None),
             Ok(Err(err)) => (PersistedStatus::Failed, Some(err.to_string())),
-            Err(err) => (PersistedStatus::Failed, Some(err.to_string())),
+            Err(err) => {
+                let err_msg = format!("download worker task failed: {err}");
+                let store = watcher_state.store.clone();
+                let id_fail = id.clone();
+                let msg_db = err_msg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(rec) = store.load_download(&id_fail) {
+                        if rec.status == PersistedStatus::Downloading {
+                            let _ = store.save_failed_download(&id_fail, &rec.segments, &msg_db);
+                        }
+                    }
+                })
+                .await;
+                (PersistedStatus::Failed, Some(err_msg))
+            }
         };
 
         let removed = {
@@ -676,6 +780,10 @@ pub(super) async fn pause_all_active(state: &AppState) {
         let mut guard = state.lock_inner();
 
         guard.queue.clear();
+        let starting_ids: Vec<String> = guard.starting.iter().cloned().collect();
+        for id in starting_ids {
+            guard.paused_starting.entry(id).or_insert(false);
+        }
         guard
             .active
             .values()
@@ -690,6 +798,9 @@ pub(super) async fn pause_all_active(state: &AppState) {
         for mut done_rx in receivers {
             let _ = done_rx.wait_for(|done| *done).await;
         }
+        while !state.lock_inner().starting.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     })
     .await;
 }
@@ -698,19 +809,21 @@ pub(super) fn build_download_item(
     state: &AppState,
     record: PersistedDownload,
     live: Option<DownloadProgress>,
+    file_missing: bool,
 ) -> DownloadItem {
     let speed_bps = state
         .lock_inner()
         .active
         .get(&record.id)
         .map_or(0, |a| a.last_speed_bps);
-    merge_download_item(record, live, speed_bps)
+    merge_download_item(record, live, speed_bps, file_missing)
 }
 
 fn merge_download_item(
     record: PersistedDownload,
     live: Option<DownloadProgress>,
     speed_bps: u64,
+    file_missing: bool,
 ) -> DownloadItem {
     let (status, downloaded_bytes, total_bytes, speed_bps, active_workers, segments, last_error) =
         match live {
@@ -760,7 +873,7 @@ fn merge_download_item(
         } else {
             Some(record.part_path)
         };
-    let file_missing = status == PersistedStatus::Completed && !record.dest_path.is_file();
+    let file_missing = status == PersistedStatus::Completed && file_missing;
     DownloadItem {
         id: record.id,
         url: record.url,

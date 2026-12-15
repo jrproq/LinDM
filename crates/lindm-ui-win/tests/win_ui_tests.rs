@@ -674,3 +674,45 @@ fn progress_window_layout_fits_segments_bar_and_pinned_footer_without_clipping()
         assert!(physical_required < physical_footer_top);
     }
 }
+
+#[test]
+fn concurrent_bind_instance_with_commands_allows_exactly_one_winner() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let config_dir = dir.path().to_path_buf();
+    let threads = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for _ in 0..threads {
+        let cfg = config_dir.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            bind_instance_with_commands(&cfg, UI_INSTANCE_FILE, |_| {})
+        }));
+    }
+
+    let mut guards = Vec::new();
+    for handle in handles {
+        let res = handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
+        if let Ok(guard) = res {
+            guards.push(guard);
+        }
+    }
+
+    assert_eq!(
+        guards.len(),
+        1,
+        "expected exactly one winner from concurrent bind_instance_with_commands calls"
+    );
+    assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
+
+    // Dropping the single winning guard must release the lock so a subsequent bind succeeds.
+    drop(guards);
+    assert!(!is_instance_running(dir.path(), UI_INSTANCE_FILE));
+    let _next = bind_instance_with_commands(dir.path(), UI_INSTANCE_FILE, |_| {})?;
+    assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
+    Ok(())
+}

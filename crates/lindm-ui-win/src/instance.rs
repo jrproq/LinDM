@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,9 @@ pub const TRAY_INSTANCE_FILE: &str = "tray.instance";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const RETRY_NOTIFY_ATTEMPTS: usize = 20;
+const RETRY_NOTIFY_DELAY: Duration = Duration::from_millis(25);
 const MAX_REQUEST_LINE_BYTES: u64 = 256;
 const MAX_REPLY_LINE_BYTES: u64 = 64;
 
@@ -49,16 +52,15 @@ impl InstanceCommand {
 pub struct InstanceGuard {
     path: PathBuf,
     expected_content: String,
-    port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    // Kept last so Drop removes `self.path` before releasing the OS file lock.
+    _lock_file: File,
 }
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
+        self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -110,11 +112,43 @@ pub fn send_ui_command(config_dir: &Path, cmd: InstanceCommand) -> bool {
     send_instance_command(config_dir, UI_INSTANCE_FILE, cmd)
 }
 
-pub fn bind_instance_with_commands<F>(
+pub fn send_ui_command_with_retry(config_dir: &Path, cmd: InstanceCommand) -> bool {
+    for attempt in 0..RETRY_NOTIFY_ATTEMPTS {
+        if send_ui_command(config_dir, cmd) {
+            return true;
+        }
+        if attempt + 1 < RETRY_NOTIFY_ATTEMPTS {
+            thread::sleep(RETRY_NOTIFY_DELAY);
+        }
+    }
+    false
+}
+
+fn try_acquire_instance_lock(config_dir: &Path, filename: &str) -> anyhow::Result<Option<File>> {
+    let lock_path = config_dir.join(format!("{filename}.lock"));
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .with_context(|| format!("failed to open instance lock file {}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err)
+            .with_context(|| format!("failed to lock instance file {}", lock_path.display())),
+    }
+}
+
+pub fn try_bind_instance_with_commands<F>(
     config_dir: &Path,
     filename: &str,
     on_command: F,
-) -> anyhow::Result<InstanceGuard>
+) -> anyhow::Result<Option<InstanceGuard>>
 where
     F: Fn(InstanceCommand) + Send + 'static,
 {
@@ -125,8 +159,15 @@ where
         )
     })?;
 
+    let Some(lock_file) = try_acquire_instance_lock(config_dir, filename)? else {
+        return Ok(None);
+    };
+
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .context("failed to bind local instance listener")?;
+    listener
+        .set_nonblocking(true)
+        .context("failed to configure non-blocking instance listener")?;
     let port = listener
         .local_addr()
         .context("failed to determine instance listener address")?
@@ -140,13 +181,25 @@ where
     let stop_flag = stop.clone();
     let expected_nonce = nonce;
     let thread = thread::spawn(move || {
-        for stream in listener.incoming() {
-            if stop_flag.load(Ordering::SeqCst) {
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut conn = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                    continue;
+                }
+                Err(_) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                    continue;
+                }
+            };
+            if stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(mut conn) = stream else {
-                continue;
-            };
+            let _ = conn.set_nonblocking(false);
             let _ = conn.set_read_timeout(Some(IO_TIMEOUT));
             let _ = conn.set_write_timeout(Some(IO_TIMEOUT));
             let mut line = String::new();
@@ -178,13 +231,25 @@ where
         }
     });
 
-    Ok(InstanceGuard {
+    Ok(Some(InstanceGuard {
         path,
         expected_content,
-        port,
         stop,
         thread: Some(thread),
-    })
+        _lock_file: lock_file,
+    }))
+}
+
+pub fn bind_instance_with_commands<F>(
+    config_dir: &Path,
+    filename: &str,
+    on_command: F,
+) -> anyhow::Result<InstanceGuard>
+where
+    F: Fn(InstanceCommand) + Send + 'static,
+{
+    try_bind_instance_with_commands(config_dir, filename, on_command)?
+        .ok_or_else(|| anyhow::anyhow!("another instance already holds {filename}"))
 }
 
 fn random_hex_16() -> anyhow::Result<String> {

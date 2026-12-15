@@ -4,6 +4,9 @@ pub(super) fn run_completed_dialog(
     endpoint: DaemonEndpoint,
     download_id: String,
 ) -> anyhow::Result<()> {
+    if !should_standalone_progress_run(&endpoint.config_dir) {
+        return Ok(());
+    }
     let rt = build_runtime(1)?;
 
     let config_dir = endpoint.config_dir.clone();
@@ -22,7 +25,7 @@ pub(super) fn run_completed_dialog(
     let Some((client, item, settings)) = loaded else {
         return Ok(());
     };
-    if !settings.general.show_completion_dialog {
+    if !settings.general.show_completion_dialog || !should_standalone_progress_run(&config_dir) {
         return Ok(());
     }
 
@@ -116,6 +119,7 @@ pub(super) fn run_progress_dialog(
                 &rt,
                 endpoint.clone(),
                 Some(client.clone()),
+                false,
                 ev_tx,
                 cc.egui_ctx.clone(),
                 |ev| ev,
@@ -132,6 +136,8 @@ pub(super) fn run_progress_dialog(
                 palette,
                 last_title: initial_title,
                 raise_pulse: Some(RaisePulse::start()),
+                cancelling: false,
+                cancel_done: Arc::new(AtomicBool::new(false)),
             }))
         }),
     )
@@ -501,10 +507,16 @@ struct StandaloneProgressApp {
     palette: ThemePalette,
     last_title: String,
     raise_pulse: Option<RaisePulse>,
+    cancelling: bool,
+    cancel_done: Arc<AtomicBool>,
 }
 
 impl eframe::App for StandaloneProgressApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.cancel_done.load(std::sync::atomic::Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if let Some(pulse) = &mut self.raise_pulse {
             let action = pulse.step();
             apply_raise_action(ctx, action);
@@ -529,7 +541,10 @@ impl eframe::App for StandaloneProgressApp {
                 }
                 DaemonEvent::Progress(frame) if frame.download_id == self.download_id => {
                     let (_, completed) = self.model.apply_progress(&frame);
-                    if frame.status == "cancelled" || completed.is_some() {
+                    if frame.status == "cancelled"
+                        || frame.status == "completed"
+                        || completed.is_some()
+                    {
                         should_close = true;
                     }
                 }
@@ -558,30 +573,34 @@ impl eframe::App for StandaloneProgressApp {
         if let Some(url) = actions.copied_url {
             ctx.copy_text(url);
         }
-        if actions.pause {
+        if actions.pause && !self.cancelling {
             let client = self.client.clone();
             let id = self.download_id.clone();
             self.rt.spawn(async move {
                 let _ = client.pause_download(&id).await;
             });
         }
-        if actions.resume {
+        if actions.resume && !self.cancelling {
             let client = self.client.clone();
             let id = self.download_id.clone();
             self.rt.spawn(async move {
                 let _ = client.resume_download(&id).await;
             });
         }
-        if actions.cancel {
+        if actions.cancel && !self.cancelling {
+            self.cancelling = true;
             let client = self.client.clone();
             let id = self.download_id.clone();
+            let done = Arc::clone(&self.cancel_done);
+            let ctx_done = ctx.clone();
             self.rt.spawn(async move {
                 let _ = client.cancel_download_with_options(&id, false).await;
+                done.store(true, std::sync::atomic::Ordering::Release);
+                ctx_done.request_repaint();
             });
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if actions.close {
+        if actions.close && !self.cancelling {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

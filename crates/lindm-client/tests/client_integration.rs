@@ -128,7 +128,7 @@ async fn client_settings_close_to_tray_disable_dialog_and_shutdown_event() -> an
     let ws_client = client.clone();
     let ws_endpoint = endpoint.clone();
     let loop_task = tokio::spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(ws_endpoint, Some(ws_client), tx).await;
+        DaemonClient::run_events_loop_from_endpoint(ws_endpoint, Some(ws_client), true, tx).await;
     });
 
     let connected = tokio::time::timeout(Duration::from_secs(5), async {
@@ -813,5 +813,182 @@ fn legacy_settings_json_without_preserve_server_mtime_defaults_to_false() -> any
 
     let parsed: Settings = serde_json::from_value(val)?;
     assert!(!parsed.general.preserve_server_mtime);
+    Ok(())
+}
+
+#[test]
+fn fast_unknown_download_completing_before_sync_still_fires_completion() {
+    use lindm_client::DownloadItem;
+    use lindm_core::PersistedStatus;
+    use std::path::PathBuf;
+
+    let mut model = DownloadTableModel::default();
+    assert!(model.sync_downloads(Vec::new()).is_empty());
+
+    let (needs_refresh, completed) = model.apply_progress(&ProgressFrame {
+        download_id: "fast-dl-1".to_string(),
+        status: "downloading".to_string(),
+        downloaded_bytes: 512,
+        total_bytes: Some(1024),
+        total_speed_bps: 1024,
+        eta_seconds: Some(1),
+        segments: Vec::new(),
+        last_error: None,
+        file_missing: false,
+    });
+    assert!(needs_refresh);
+    assert!(completed.is_none());
+
+    let done_item = DownloadItem {
+        id: "fast-dl-1".to_string(),
+        url: "https://example.com/fast.zip".to_string(),
+        filename: "fast.zip".to_string(),
+        dest_path: PathBuf::from("/tmp/fast.zip"),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 10,
+        updated_at: 11,
+        status: PersistedStatus::Completed,
+        downloaded_bytes: 1024,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: Vec::new(),
+        last_error: None,
+        file_missing: false,
+    };
+
+    let completed_list = model.sync_downloads(vec![done_item.clone()]);
+    assert_eq!(
+        completed_list.len(),
+        1,
+        "fast download finishing before list_downloads resolves must still emit completion"
+    );
+    assert_eq!(completed_list[0].id, "fast-dl-1");
+
+    // Subsequent syncs must not re-fire completion for the already-completed item.
+    assert!(model.sync_downloads(vec![done_item]).is_empty());
+}
+
+#[tokio::test]
+async fn ws_settings_changed_refetches_and_emits_settings_loaded() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let daemon = start_server(test_server_config(&dir, 0)).await?;
+    let endpoint = DaemonEndpoint {
+        port: daemon.addr.port(),
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+
+    let client = DaemonClient::try_connect_existing(endpoint.clone())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("expected running daemon"))?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ws_client = client.clone();
+    let ws_endpoint = endpoint.clone();
+    let loop_task = tokio::spawn(async move {
+        DaemonClient::run_events_loop_from_endpoint(ws_endpoint, Some(ws_client), true, tx).await;
+    });
+
+    // Wait for initial SettingsLoaded snapshot.
+    let initial = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let DaemonEvent::SettingsLoaded(settings) = ev {
+                return Some(settings);
+            }
+        }
+        None
+    })
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("expected initial SettingsLoaded event"))?;
+    assert!(initial.general.show_progress_window);
+    assert!(initial.general.show_completion_dialog);
+
+    // Update settings via HTTP PUT and expect WS settings_changed to emit fresh SettingsLoaded.
+    let mut next = initial;
+    next.general.show_progress_window = false;
+    next.general.show_completion_dialog = false;
+    client.update_settings(&next).await?;
+
+    let refreshed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = rx.recv().await {
+            if let DaemonEvent::SettingsLoaded(settings) = ev {
+                return Some(settings);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let refreshed = refreshed
+        .ok_or_else(|| anyhow::anyhow!("expected SettingsLoaded after PUT /api/v1/settings"))?;
+    assert!(!refreshed.general.show_progress_window);
+    assert!(!refreshed.general.show_completion_dialog);
+
+    client.shutdown_daemon().await?;
+    tokio::time::timeout(Duration::from_secs(5), loop_task).await??;
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait()).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn events_loop_without_auto_spawn_emits_shutdown_when_daemon_stops() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let daemon = start_server(test_server_config(&dir, 0)).await?;
+    let endpoint = DaemonEndpoint {
+        port: daemon.addr.port(),
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: Some(dir.path().join("nonexistent-lindm-daemon")),
+    };
+
+    let client = DaemonClient::try_connect_existing(endpoint.clone())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("expected running daemon"))?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let loop_endpoint = endpoint.clone();
+    let loop_task = tokio::spawn(async move {
+        DaemonClient::run_events_loop_from_endpoint(loop_endpoint, Some(client), false, tx).await;
+    });
+
+    let connected = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, DaemonEvent::Connected) {
+                return true;
+            }
+        }
+        false
+    })
+    .await?;
+    assert!(connected);
+
+    // Stop daemon abruptly (without WS shutdown frame); auto_spawn = false must emit
+    // Shutdown and exit instead of attempting to respawn the daemon.
+    daemon.shutdown().await?;
+
+    let got_shutdown = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, DaemonEvent::Shutdown) {
+                return true;
+            }
+        }
+        false
+    })
+    .await?;
+    assert!(
+        got_shutdown,
+        "expected Shutdown event when daemon stops and auto_spawn is false"
+    );
+    tokio::time::timeout(Duration::from_secs(5), loop_task).await??;
+    assert!(
+        DaemonClient::try_connect_existing(endpoint)
+            .await?
+            .is_none(),
+        "daemon must not be respawned when auto_spawn is false"
+    );
     Ok(())
 }

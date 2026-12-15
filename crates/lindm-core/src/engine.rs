@@ -464,19 +464,27 @@ impl CheckpointStore {
         download_id: &str,
         filename: &str,
         dest_path: &Path,
+        total_bytes: u64,
         segments: &[SegmentSnapshot],
     ) -> Result<(), CoreError> {
         let now = unix_timestamp_secs();
+        let total_size = i64::try_from(total_bytes).unwrap_or(i64::MAX);
         let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
 
         tx.execute(
             "
             UPDATE downloads
-            SET filename = ?1, dest_path = ?2, status = 'completed', cookies = NULL, last_error = NULL, updated_at = ?3
-            WHERE id = ?4
+            SET filename = ?1, dest_path = ?2, total_size = COALESCE(total_size, ?3), status = 'completed', cookies = NULL, last_error = NULL, updated_at = ?4
+            WHERE id = ?5
             ",
-            params![filename, dest_path.to_string_lossy().as_ref(), now, download_id],
+            params![
+                filename,
+                dest_path.to_string_lossy().as_ref(),
+                total_size,
+                now,
+                download_id
+            ],
         )?;
 
         upsert_segments_tx(&tx, download_id, segments)?;
@@ -1190,6 +1198,12 @@ impl DownloadEngine {
         }
         validate_resume_probe(&record, &fresh_probe)?;
         record.final_url = fresh_probe.final_url;
+        if record.etag.is_none() {
+            record.etag = fresh_probe.etag;
+        }
+        if record.last_modified.is_none() {
+            record.last_modified = fresh_probe.last_modified;
+        }
 
         if !record.accept_ranges {
             let part_path = record.part_path.clone();
@@ -1370,9 +1384,20 @@ impl DownloadEngine {
             .await
         {
             Ok(outcome) => Ok(outcome),
-            Err(err) => Err(self
-                .persist_failure(record, segs_backup, progress_tx, err)
-                .await),
+            Err(err) => {
+                // Reset completed segment cursors on checksum failure so a subsequent
+                // resume re-downloads instead of re-hashing the corrupted .part forever.
+                let mut fail_segs = segs_backup;
+                if matches!(err, CoreError::ChecksumMismatch { .. }) {
+                    for seg in &mut fail_segs {
+                        seg.written_byte = seg.start_byte;
+                        seg.completed = false;
+                    }
+                }
+                Err(self
+                    .persist_failure(record, fail_segs, progress_tx, err)
+                    .await)
+            }
         }
     }
 
@@ -1405,14 +1430,17 @@ impl DownloadEngine {
             self.settings.general.preserve_server_mtime,
         )
         .await?;
-        let (store, id, segs, path_db) = (
+        let (store, id, total_bytes, segs, path_db) = (
             self.store.clone(),
             record.id.clone(),
+            done.total_bytes,
             done.segments.clone(),
             final_path.clone(),
         );
-        run_blocking(move || store.save_completed_download(&id, &final_name, &path_db, &segs))
-            .await?;
+        run_blocking(move || {
+            store.save_completed_download(&id, &final_name, &path_db, total_bytes, &segs)
+        })
+        .await?;
         progress_tx.send_replace(make_progress(
             &record.id,
             done.total_bytes,
@@ -1453,10 +1481,19 @@ impl DownloadEngine {
         }
 
         let part_path = record.part_path.clone();
-        let file = run_blocking(move || {
-            open_part_file_existing(&part_path, true, true).map_err(CoreError::from)
+        let file = match run_blocking(move || {
+            retry_transient_fs(|| open_part_file_existing(&part_path, true, true))
+                .map_err(CoreError::from)
         })
-        .await?;
+        .await
+        {
+            Ok(file) => file,
+            Err(err) => {
+                return Err(self
+                    .persist_failure(&record, record.segments.clone(), &progress_tx, err)
+                    .await);
+            }
+        };
         let shared_file = Arc::new(file);
 
         let result = if let Some(total_size) = record.total_size.filter(|_| record.accept_ranges) {
@@ -2916,6 +2953,18 @@ fn is_retryable_http_error(err: &reqwest::Error) -> bool {
     false
 }
 
+async fn wait_segment_retry_backoff(
+    retries: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let shift = retries.saturating_sub(1).min(3) as u32;
+    let delay = Duration::from_millis(250u64.saturating_mul(1u64 << shift));
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = wait_for_cancel(cancel_rx) => true,
+    }
+}
+
 async fn download_segment_loop(
     ctx: &mut WorkerContext,
     segment_id: u32,
@@ -2937,6 +2986,7 @@ async fn download_segment_loop(
             return Ok(SegmentOutcome::Finished);
         }
 
+        let start_written = written;
         let range_header = format!("bytes={written}-{}", end - 1);
         let mut req = apply_request_settings(
             ctx.shared
@@ -2961,6 +3011,9 @@ async fn download_segment_loop(
                         if retries > MAX_SEGMENT_RETRIES {
                             return Err(CoreError::from(err));
                         }
+                        if wait_segment_retry_backoff(retries, &mut ctx.cancel_rx).await {
+                            return Ok(SegmentOutcome::Paused);
+                        }
                         continue;
                     }
                     Ok(Err(err)) => return Err(CoreError::from(err)),
@@ -2970,6 +3023,9 @@ async fn download_segment_loop(
                             return Err(CoreError::InvalidState(format!(
                                 "segment {segment_id} timed out connecting after {MAX_SEGMENT_RETRIES} retries",
                             )));
+                        }
+                        if wait_segment_retry_backoff(retries, &mut ctx.cancel_rx).await {
+                            return Ok(SegmentOutcome::Paused);
                         }
                         continue;
                     }
@@ -3176,6 +3232,9 @@ async fn download_segment_loop(
             if now_written >= now_end {
                 return Ok(SegmentOutcome::Finished);
             }
+            if now_written > start_written {
+                retries = 0;
+            }
         }
 
         match stop {
@@ -3185,6 +3244,9 @@ async fn download_segment_loop(
                 if retries > MAX_SEGMENT_RETRIES {
                     return Err(CoreError::from(err));
                 }
+                if wait_segment_retry_backoff(retries, &mut ctx.cancel_rx).await {
+                    return Ok(SegmentOutcome::Paused);
+                }
             }
             ChunkLoopStop::StallTimeout => {
                 retries += 1;
@@ -3193,6 +3255,9 @@ async fn download_segment_loop(
                         "segment {segment_id} stalled after {MAX_SEGMENT_RETRIES} retries",
                     )));
                 }
+                if wait_segment_retry_backoff(retries, &mut ctx.cancel_rx).await {
+                    return Ok(SegmentOutcome::Paused);
+                }
             }
             ChunkLoopStop::Eof => {
                 retries += 1;
@@ -3200,6 +3265,9 @@ async fn download_segment_loop(
                     return Err(CoreError::InvalidState(format!(
                         "segment {segment_id} terminated prematurely after {MAX_SEGMENT_RETRIES} retries",
                     )));
+                }
+                if wait_segment_retry_backoff(retries, &mut ctx.cancel_rx).await {
+                    return Ok(SegmentOutcome::Paused);
                 }
             }
             ChunkLoopStop::Completed => return Ok(SegmentOutcome::Finished),
@@ -4807,6 +4875,82 @@ mod tests {
             store.update_download_url("dl-legacy", "https://again.example.com/a.bin"),
             Err(CoreError::InvalidState(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_download_missing_part_file_persists_failed_status() -> Result<(), CoreError> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("state.sqlite");
+        let store = CheckpointStore::open(&db_path)?;
+        let mut settings = Settings::default();
+        settings.general.download_dir = dir.path().join("downloads");
+        settings.general.temp_dir = dir.path().join("tmp");
+        let engine = DownloadEngine::with_store(settings, store.clone())?;
+
+        let missing_part = dir.path().join("tmp").join("dl-missing-part.part");
+        let record = PersistedDownload {
+            id: "dl-missing-part".to_string(),
+            url: "http://127.0.0.1:9/file.bin".to_string(),
+            final_url: "http://127.0.0.1:9/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            dest_path: dir.path().join("downloads").join("file.bin"),
+            part_path: missing_part,
+            total_size: Some(1024),
+            accept_ranges: true,
+            etag: None,
+            last_modified: None,
+            category: None,
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            expected_checksum: None,
+            last_error: None,
+            status: PersistedStatus::Downloading,
+            segments: vec![SegmentSnapshot {
+                segment_id: 0,
+                start_byte: 0,
+                written_byte: 0,
+                end_byte: 1024,
+                completed: false,
+            }],
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.save_download(&record)?;
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (progress_tx, progress_rx) = watch::channel(make_progress(
+            &record.id,
+            0,
+            record.total_size,
+            record.segments.clone(),
+            PersistedStatus::Downloading,
+            false,
+        ));
+        let throttle = BandwidthThrottle::new(0);
+        let res = engine
+            .execute_download(
+                record.clone(),
+                ProbeOptions::default(),
+                throttle,
+                cancel_rx,
+                progress_tx,
+            )
+            .await;
+
+        assert!(res.is_err(), "expected missing .part open to fail");
+        let persisted = store.load_download(&record.id)?;
+        assert_eq!(
+            persisted.status,
+            PersistedStatus::Failed,
+            "missing .part failure must persist Failed status instead of leaving zombie Downloading"
+        );
+        assert!(
+            persisted.last_error.as_deref().is_some_and(|e| !e.is_empty()),
+            "expected non-empty last_error persisted in SQLite"
+        );
+        assert_eq!(progress_rx.borrow().status, PersistedStatus::Failed);
         Ok(())
     }
 }

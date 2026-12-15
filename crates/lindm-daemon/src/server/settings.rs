@@ -7,8 +7,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use lindm_core::{
-    is_newer_version, parse_semver, validate_download_url, DownloadEngine, Settings,
-    UpdateCheckResponse,
+    is_newer_version, parse_semver, validate_download_url, DownloadEngine, ProxyMode,
+    ProxySettings, Settings, UpdateCheckResponse,
 };
 use serde::Deserialize;
 
@@ -16,7 +16,8 @@ use crate::auth::write_private_file;
 use crate::autostart::{default_autostart_path, set_autostart_at, set_autostart_for_session};
 
 use super::downloads::promote_queued;
-use super::{ApiError, AppState};
+use super::progress::publish_ws_event;
+use super::{ApiError, AppState, ControlWsEvent, WsEvent};
 
 const UPDATE_CHECK_COOLDOWN_SECS: i64 = 86_400;
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,6 +64,28 @@ fn extract_release_tag_from_location(location: &str) -> Option<&str> {
     }
 }
 
+fn build_update_http_client(
+    proxy: &ProxySettings,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(UPDATE_CHECK_TIMEOUT)
+        .redirect(redirect);
+    if proxy.mode != ProxyMode::None {
+        if let Some(proxy_url) = proxy.proxy_url() {
+            let mut req_proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("failed to configure update check proxy: {err}"))?;
+            if let Some(auth) = &proxy.auth {
+                req_proxy = req_proxy.basic_auth(&auth.username, &auth.password);
+            }
+            builder = builder.proxy(req_proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
+
 async fn persist_update_metadata(
     state: &AppState,
     checked_at: i64,
@@ -70,6 +93,7 @@ async fn persist_update_metadata(
     latest_version: Option<String>,
     release_url: Option<String>,
 ) {
+    let _write_lock = state.settings_write_lock.lock().await;
     let serialized = {
         let mut guard = state.lock_inner();
         guard.settings.general.last_update_check_ts = Some(checked_at);
@@ -82,25 +106,36 @@ async fn persist_update_metadata(
         if release_url.is_some() {
             guard.settings.general.last_known_release_url = release_url;
         }
-        serde_json::to_vec_pretty(&guard.settings).ok()
+        serde_json::to_vec_pretty(&guard.settings)
     };
 
-    if let Some(bytes) = serialized {
-        let settings_path = state.settings_path.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || write_private_file(&settings_path, &bytes)).await;
+    match serialized {
+        Ok(bytes) => {
+            let settings_path = state.settings_path.clone();
+            match tokio::task::spawn_blocking(move || write_private_file(&settings_path, &bytes))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("lindm-daemon: failed to persist update metadata: {err}");
+                }
+                Err(err) => {
+                    eprintln!("lindm-daemon: update metadata persistence task failed: {err}");
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("lindm-daemon: failed to serialize update metadata: {err}");
+        }
     }
 }
 
 async fn fallback_check_release_redirect(
     fallback_url: &str,
     user_agent: &str,
+    proxy: &ProxySettings,
 ) -> Result<(Option<String>, String), String> {
-    let client = reqwest::Client::builder()
-        .timeout(UPDATE_CHECK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+    let client = build_update_http_client(proxy, reqwest::redirect::Policy::none())?;
 
     let resp = client
         .head(fallback_url)
@@ -160,7 +195,7 @@ pub(super) async fn check_updates(
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let now_ts = current_unix_ts();
 
-    let (last_ts, last_etag, last_version, last_url) = {
+    let (last_ts, last_etag, last_version, last_url, proxy_settings) = {
         let guard = state.lock_inner();
         let g = &guard.settings.general;
         (
@@ -168,6 +203,7 @@ pub(super) async fn check_updates(
             g.last_update_etag.clone(),
             g.last_known_latest_version.clone(),
             g.last_known_release_url.clone(),
+            guard.settings.proxy.clone(),
         )
     };
 
@@ -186,10 +222,8 @@ pub(super) async fn check_updates(
     }
 
     let user_agent = format!("LinDM/{current_version}");
-    let client = reqwest::Client::builder()
-        .timeout(UPDATE_CHECK_TIMEOUT)
-        .build()
-        .map_err(|err| ApiError::internal(format!("failed to build HTTP client: {err}")))?;
+    let client = build_update_http_client(&proxy_settings, reqwest::redirect::Policy::default())
+        .map_err(ApiError::internal)?;
 
     let mut req = client
         .get(state.update_api_url.as_str())
@@ -218,10 +252,13 @@ pub(super) async fn check_updates(
     if resp.status() == reqwest::StatusCode::FORBIDDEN
         || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
     {
-        let (latest_version, release_url) =
-            fallback_check_release_redirect(state.update_fallback_url.as_str(), &user_agent)
-                .await
-                .map_err(ApiError::bad_gateway)?;
+        let (latest_version, release_url) = fallback_check_release_redirect(
+            state.update_fallback_url.as_str(),
+            &user_agent,
+            &proxy_settings,
+        )
+        .await
+        .map_err(ApiError::bad_gateway)?;
         persist_update_metadata(
             &state,
             now_ts,
@@ -293,6 +330,7 @@ pub(super) async fn update_settings(
     let serialized = serde_json::to_vec_pretty(&new_settings)
         .map_err(|err| ApiError::internal(format!("failed to serialize settings: {err}")))?;
 
+    let _write_lock = state.settings_write_lock.lock().await;
     let settings_path = state.settings_path.clone();
     let autostart_path = state.autostart_path.clone();
     let exec_path = state.exec_path.clone();
@@ -328,7 +366,14 @@ pub(super) async fn update_settings(
         guard.engine = new_engine;
         guard.settings = new_settings.clone();
     }
+    drop(_write_lock);
 
+    publish_ws_event(
+        &state,
+        &WsEvent::Control(ControlWsEvent {
+            kind: "settings_changed".to_string(),
+        }),
+    );
     promote_queued(&state);
 
     Ok((StatusCode::OK, Json(new_settings)))

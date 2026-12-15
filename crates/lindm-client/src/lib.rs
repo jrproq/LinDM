@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -690,6 +690,7 @@ impl DaemonClient {
     pub async fn run_events_loop_from_endpoint(
         endpoint: DaemonEndpoint,
         mut client: Option<DaemonClient>,
+        auto_spawn: bool,
         tx: mpsc::UnboundedSender<DaemonEvent>,
     ) {
         loop {
@@ -699,7 +700,7 @@ impl DaemonClient {
 
             let active = match client.take() {
                 Some(existing) => existing,
-                None => match DaemonClient::connect_or_spawn(endpoint.clone()).await {
+                None if auto_spawn => match DaemonClient::connect_or_spawn(endpoint.clone()).await {
                     Ok(reconnected) => {
                         if tx
                             .send(DaemonEvent::ClientUpdated(reconnected.clone()))
@@ -708,6 +709,28 @@ impl DaemonClient {
                             return;
                         }
                         reconnected
+                    }
+                    Err(err) => {
+                        if tx.send(DaemonEvent::Disconnected(err.to_string())).is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(WS_RECONNECT_DELAY).await;
+                        continue;
+                    }
+                },
+                None => match DaemonClient::try_connect_existing(endpoint.clone()).await {
+                    Ok(Some(reconnected)) => {
+                        if tx
+                            .send(DaemonEvent::ClientUpdated(reconnected.clone()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        reconnected
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(DaemonEvent::Shutdown);
+                        return;
                     }
                     Err(err) => {
                         if tx.send(DaemonEvent::Disconnected(err.to_string())).is_err() {
@@ -750,12 +773,19 @@ impl DaemonClient {
             .await
             .context("failed to connect to daemon event stream")?;
 
-        let _ = tx.send(DaemonEvent::Connected);
-        if let Ok(downloads) = self.list_downloads().await {
-            let _ = tx.send(DaemonEvent::DownloadsLoaded(downloads));
-        }
-        if let Ok(settings) = self.get_settings().await {
-            let _ = tx.send(DaemonEvent::SettingsLoaded(settings));
+        let downloads = self
+            .list_downloads()
+            .await
+            .context("failed to fetch initial downloads snapshot")?;
+        let settings = self
+            .get_settings()
+            .await
+            .context("failed to fetch initial settings snapshot")?;
+        if tx.send(DaemonEvent::Connected).is_err()
+            || tx.send(DaemonEvent::DownloadsLoaded(downloads)).is_err()
+            || tx.send(DaemonEvent::SettingsLoaded(settings)).is_err()
+        {
+            return Ok(false);
         }
 
         while let Some(msg) = ws_stream.next().await {
@@ -790,6 +820,13 @@ impl DaemonClient {
                                     if let Ok(downloads) = self.list_downloads().await {
                                         if tx.send(DaemonEvent::DownloadsLoaded(downloads)).is_err()
                                         {
+                                            break;
+                                        }
+                                    }
+                                }
+                                "settings_changed" => {
+                                    if let Ok(settings) = self.get_settings().await {
+                                        if tx.send(DaemonEvent::SettingsLoaded(settings)).is_err() {
                                             break;
                                         }
                                     }
@@ -864,6 +901,7 @@ impl DownloadView {
 pub struct DownloadTableModel {
     order: Vec<String>,
     items: BTreeMap<String, DownloadView>,
+    pending_refresh_ids: BTreeSet<String>,
     initialized: bool,
 }
 
@@ -872,13 +910,16 @@ impl DownloadTableModel {
         let mut newly_completed = Vec::new();
         let mut next_order = Vec::with_capacity(incoming.len());
         let mut next_items = BTreeMap::new();
+        let pending_ids = std::mem::take(&mut self.pending_refresh_ids);
 
         for item in incoming {
             let prev = self.items.get(&item.id);
             let prev_status = prev.map(|v| v.item.status);
+            let was_pending_unseen = prev_status.is_none() && pending_ids.contains(&item.id);
             if self.initialized
                 && item.status == PersistedStatus::Completed
-                && prev_status.is_some_and(|s| s != PersistedStatus::Completed)
+                && (prev_status.is_some_and(|s| s != PersistedStatus::Completed)
+                    || was_pending_unseen)
             {
                 newly_completed.push(item.clone());
             }
@@ -919,6 +960,7 @@ impl DownloadTableModel {
 
     pub fn upsert_item(&mut self, item: DownloadItem) -> Option<DownloadItem> {
         let mut newly_completed = None;
+        let was_pending = self.pending_refresh_ids.remove(&item.id);
         if let Some(existing) = self.items.get_mut(&item.id) {
             if self.initialized
                 && item.status == PersistedStatus::Completed
@@ -933,6 +975,9 @@ impl DownloadTableModel {
             }
             existing.item = item;
         } else {
+            if self.initialized && was_pending && item.status == PersistedStatus::Completed {
+                newly_completed = Some(item.clone());
+            }
             let id = item.id.clone();
             self.order.insert(0, id.clone());
             self.items.insert(id, DownloadView::from_item(item));
@@ -965,11 +1010,13 @@ impl DownloadTableModel {
 
     pub fn apply_progress(&mut self, frame: &ProgressFrame) -> (bool, Option<DownloadItem>) {
         if frame.status == "cancelled" {
+            self.pending_refresh_ids.remove(&frame.download_id);
             self.remove(&frame.download_id);
             return (false, None);
         }
 
         let Some(view) = self.items.get_mut(&frame.download_id) else {
+            self.pending_refresh_ids.insert(frame.download_id.clone());
             return (true, None);
         };
 
