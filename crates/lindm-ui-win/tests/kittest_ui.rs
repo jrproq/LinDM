@@ -181,7 +181,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                             picking_folder: false,
                             error: Some("Download folder must be an absolute path."),
                             token_copy_feedback: None,
-                            daemon_version: Some("0.4.6"),
+                            daemon_version: Some("0.4.7"),
                             connected: true,
                             update_checking: false,
                             can_check_updates: true,
