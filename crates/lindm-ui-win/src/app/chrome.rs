@@ -109,11 +109,13 @@ impl MainWindowApp {
 
         if open_add {
             self.show_settings = false;
+            self.settings_dirty = false;
             self.open_add_url_modal(None);
         }
         if toggle_settings {
             if self.show_settings {
                 self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                self.settings_dirty = false;
                 self.settings_error = None;
                 self.show_settings = false;
             } else {

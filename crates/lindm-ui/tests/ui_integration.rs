@@ -381,7 +381,7 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let loop_task = tokio::spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(endpoint, Some(client1), tx).await;
+        DaemonClient::run_events_loop_from_endpoint(endpoint, Some(client1), true, tx).await;
     });
 
     let connected = tokio::time::timeout(Duration::from_secs(5), async {

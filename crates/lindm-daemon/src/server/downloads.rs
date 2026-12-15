@@ -261,7 +261,12 @@ pub(super) async fn resume_download(
     if existing_rec.status == PersistedStatus::Completed {
         return Ok((
             StatusCode::OK,
-            Json(build_download_item(&state, existing_rec, None, existing_missing)),
+            Json(build_download_item(
+                &state,
+                existing_rec,
+                None,
+                existing_missing,
+            )),
         )
             .into_response());
     }
@@ -538,7 +543,11 @@ async fn start_persisted_download(
                     let paused_rec = tokio::task::spawn_blocking(move || {
                         let mut rec = store.load_download(&id_pause)?;
                         if rec.status != PersistedStatus::Completed {
-                            store.save_segments_and_status(&id_pause, PersistedStatus::Paused, &[])?;
+                            store.save_segments_and_status(
+                                &id_pause,
+                                PersistedStatus::Paused,
+                                &[],
+                            )?;
                             rec.status = PersistedStatus::Paused;
                         }
                         Ok::<PersistedDownload, CoreError>(rec)

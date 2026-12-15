@@ -2953,10 +2953,7 @@ fn is_retryable_http_error(err: &reqwest::Error) -> bool {
     false
 }
 
-async fn wait_segment_retry_backoff(
-    retries: usize,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> bool {
+async fn wait_segment_retry_backoff(retries: usize, cancel_rx: &mut watch::Receiver<bool>) -> bool {
     let shift = retries.saturating_sub(1).min(3) as u32;
     let delay = Duration::from_millis(250u64.saturating_mul(1u64 << shift));
     tokio::select! {
@@ -4947,7 +4944,10 @@ mod tests {
             "missing .part failure must persist Failed status instead of leaving zombie Downloading"
         );
         assert!(
-            persisted.last_error.as_deref().is_some_and(|e| !e.is_empty()),
+            persisted
+                .last_error
+                .as_deref()
+                .is_some_and(|e| !e.is_empty()),
             "expected non-empty last_error persisted in SQLite"
         );
         assert_eq!(progress_rx.borrow().status, PersistedStatus::Failed);

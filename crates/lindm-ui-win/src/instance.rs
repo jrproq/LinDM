@@ -124,6 +124,8 @@ pub fn send_ui_command_with_retry(config_dir: &Path, cmd: InstanceCommand) -> bo
     false
 }
 
+// std::fs::File::try_lock requires Rust 1.89+; workspace MSRV bump is deferred to Batch 4 (P2-8).
+#[allow(clippy::incompatible_msrv)]
 fn try_acquire_instance_lock(config_dir: &Path, filename: &str) -> anyhow::Result<Option<File>> {
     let lock_path = config_dir.join(format!("{filename}.lock"));
     let mut options = OpenOptions::new();

@@ -1,5 +1,7 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
@@ -16,18 +18,28 @@ pub enum TrayCommand {
 pub struct LindmTray {
     tx: mpsc::UnboundedSender<TrayCommand>,
     active_downloads: usize,
+    tray_online: Arc<AtomicBool>,
+    watcher_ever_offline: AtomicBool,
 }
 
 impl LindmTray {
-    pub fn new(tx: mpsc::UnboundedSender<TrayCommand>) -> Self {
+    pub fn new(tx: mpsc::UnboundedSender<TrayCommand>, tray_online: Arc<AtomicBool>) -> Self {
         Self {
             tx,
             active_downloads: 0,
+            tray_online,
+            watcher_ever_offline: AtomicBool::new(false),
         }
     }
 
     pub fn set_active_downloads(&mut self, count: usize) {
         self.active_downloads = count;
+    }
+
+    pub fn mark_initial_online_if_not_offline(&self) {
+        if !self.watcher_ever_offline.load(Ordering::Acquire) {
+            self.tray_online.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -54,6 +66,16 @@ impl ksni::Tray for LindmTray {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         let _ = self.tx.send(TrayCommand::ToggleWindow);
+    }
+
+    fn watcher_online(&self) {
+        self.tray_online.store(true, Ordering::Release);
+    }
+
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        self.watcher_ever_offline.store(true, Ordering::Release);
+        self.tray_online.store(false, Ordering::Release);
+        true
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -100,9 +122,25 @@ impl ksni::Tray for LindmTray {
     }
 }
 
-pub async fn spawn_tray(tx: mpsc::UnboundedSender<TrayCommand>) -> Option<ksni::Handle<LindmTray>> {
-    match LindmTray::new(tx).assume_sni_available(true).spawn().await {
-        Ok(handle) => Some(handle),
+pub async fn spawn_tray(
+    tx: mpsc::UnboundedSender<TrayCommand>,
+    tray_online: Arc<AtomicBool>,
+) -> Option<ksni::Handle<LindmTray>> {
+    match LindmTray::new(tx, tray_online)
+        .assume_sni_available(true)
+        .spawn()
+        .await
+    {
+        Ok(handle) => {
+            // ksni only invokes `watcher_online` after a prior `watcher_offline`, so promote
+            // `tray_online` on the service task if initial registration succeeded without error.
+            handle
+                .update(|tray: &mut LindmTray| {
+                    tray.mark_initial_online_if_not_offline();
+                })
+                .await;
+            Some(handle)
+        }
         Err(err) => {
             eprintln!("lindm-ui: system tray unavailable ({err}); continuing without tray icon");
             None
@@ -157,4 +195,43 @@ pub async fn open_http_url(raw_url: &str) {
         .stderr(Stdio::null())
         .status()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksni::Tray;
+
+    #[test]
+    fn tray_online_defaults_false_and_tracks_watcher_callbacks() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let online = Arc::new(AtomicBool::new(false));
+        let tray = LindmTray::new(tx, Arc::clone(&online));
+
+        assert!(!online.load(Ordering::Acquire));
+
+        // Simulate missing StatusNotifierWatcher during spawn (stock GNOME / Sway / i3).
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        assert!(!online.load(Ordering::Acquire));
+        tray.mark_initial_online_if_not_offline();
+        assert!(
+            !online.load(Ordering::Acquire),
+            "tray_online must remain false after watcher_offline"
+        );
+
+        // Watcher comes online later.
+        tray.watcher_online();
+        assert!(online.load(Ordering::Acquire));
+
+        // Watcher disappears again.
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        assert!(!online.load(Ordering::Acquire));
+
+        // Simulate desktop with active StatusNotifierWatcher at initial spawn.
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let online2 = Arc::new(AtomicBool::new(false));
+        let tray2 = LindmTray::new(tx2, Arc::clone(&online2));
+        tray2.mark_initial_online_if_not_offline();
+        assert!(online2.load(Ordering::Acquire));
+    }
 }

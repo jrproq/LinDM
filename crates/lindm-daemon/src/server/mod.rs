@@ -376,11 +376,16 @@ async fn load_item_response(
     let id_owned = id.to_string();
     let (rec, file_missing) = run_store(&state.store, move |store| {
         let rec = store.load_download(&id_owned)?;
-        let missing = rec.status == lindm_core::PersistedStatus::Completed && !rec.dest_path.is_file();
+        let missing =
+            rec.status == lindm_core::PersistedStatus::Completed && !rec.dest_path.is_file();
         Ok((rec, missing))
     })
     .await?;
-    Ok((status, Json(build_download_item(state, rec, live, file_missing))).into_response())
+    Ok((
+        status,
+        Json(build_download_item(state, rec, live, file_missing)),
+    )
+        .into_response())
 }
 
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon> {

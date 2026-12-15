@@ -83,8 +83,13 @@ fn spawn_daemon_event_bridge<M, F>(
 {
     let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
     rt.spawn(async move {
-        DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, auto_spawn, daemon_tx)
-            .await;
+        DaemonClient::run_events_loop_from_endpoint(
+            endpoint,
+            initial_client,
+            auto_spawn,
+            daemon_tx,
+        )
+        .await;
     });
     rt.spawn(async move {
         while let Some(ev) = daemon_rx.recv().await {
@@ -572,6 +577,7 @@ impl MainWindowApp {
                 UiMessage::OpenAddUrl => {
                     self.main_raise_pulse = Some(RaisePulse::start());
                     self.show_settings = false;
+                    self.settings_dirty = false;
                     self.open_add_url_modal(None);
                 }
                 UiMessage::OpenSettings => {
@@ -658,7 +664,7 @@ impl MainWindowApp {
                 }
                 let should_check =
                     !self.startup_update_checked && settings.general.check_updates_on_startup;
-                if !self.show_settings {
+                if !self.show_settings || !self.settings_dirty {
                     self.settings_draft = SettingsDraft::from_settings(&settings);
                 }
                 self.settings = settings;

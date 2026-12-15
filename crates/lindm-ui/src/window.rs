@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,11 +59,13 @@ fn bring_window_to_front(win: &impl IsA<Window>) {
     win.set_visible(true);
     win.unminimize();
     win.present();
-    let win_idle = win.clone();
+    let win_idle = win.downgrade();
     glib::idle_add_local_once(move || {
-        if win_idle.is_visible() {
-            win_idle.unminimize();
-            win_idle.present();
+        if let Some(w) = win_idle.upgrade() {
+            if w.is_visible() {
+                w.unminimize();
+                w.present();
+            }
         }
     });
 }
@@ -105,11 +108,13 @@ fn open_path_async(rt: &Arc<tokio::runtime::Runtime>, path: PathBuf) {
 pub(crate) fn attach_escape_close(dialog: &Window) {
     let sc = ShortcutController::new();
     sc.set_scope(ShortcutScope::Local);
-    let dlg = dialog.clone();
+    let dlg = dialog.downgrade();
     sc.add_shortcut(Shortcut::new(
         ShortcutTrigger::parse_string("Escape"),
         Some(CallbackAction::new(move |_, _| {
-            dlg.close();
+            if let Some(d) = dlg.upgrade() {
+                d.close();
+            }
             glib::Propagation::Stop
         })),
     ));
@@ -322,8 +327,10 @@ struct UiController {
     rt: Arc<tokio::runtime::Runtime>,
     client: RefCell<Option<DaemonClient>>,
     tray_handle: RefCell<Option<ksni::Handle<LindmTray>>>,
+    tray_online: Arc<AtomicBool>,
     tray_active_tx: RefCell<Option<watch::Sender<usize>>>,
     refresh_in_flight: Cell<bool>,
+    refresh_pending: Cell<bool>,
     model: RefCell<DownloadTableModel>,
     settings: RefCell<Settings>,
     selected_ids: RefCell<Vec<String>>,
@@ -598,8 +605,10 @@ impl UiController {
             rt,
             client: RefCell::new(None),
             tray_handle: RefCell::new(None),
+            tray_online: Arc::new(AtomicBool::new(false)),
             tray_active_tx: RefCell::new(Some(tray_active_tx)),
             refresh_in_flight: Cell::new(false),
+            refresh_pending: Cell::new(false),
             model: RefCell::new(DownloadTableModel::default()),
             settings: RefCell::new(Settings::default()),
             selected_ids: RefCell::new(Vec::new()),
@@ -655,11 +664,11 @@ impl UiController {
         {
             let ctrl = self.clone();
             self.window.connect_close_request(move |win| {
-                if ctrl.tray_handle.borrow().is_some() {
+                if ctrl.tray_online.load(Ordering::Acquire) {
                     win.set_visible(false);
                     glib::Propagation::Stop
                 } else {
-                    let _ = ctrl.hold_guard.borrow_mut().take();
+                    ctrl.quit_ui();
                     glib::Propagation::Proceed
                 }
             });
@@ -696,6 +705,15 @@ impl UiController {
             let ctrl = self.clone();
             self.search_entry
                 .connect_search_changed(move |_| ctrl.apply_search_filter());
+        }
+        {
+            let ctrl = self.clone();
+            self.search_entry.connect_stop_search(move |_| {
+                ctrl.search_entry.set_text("");
+                ctrl.search_btn.set_active(false);
+                ctrl.search_revealer.set_reveal_child(false);
+                ctrl.list_box.grab_focus();
+            });
         }
 
         {
@@ -1155,8 +1173,9 @@ impl UiController {
         let rt_init = self.rt.clone();
 
         glib::MainContext::default().spawn_local(async move {
+            let tray_online = Arc::clone(&ctrl_init.tray_online);
             let tray_handle = rt_init
-                .spawn(async move { spawn_tray(tray_tx).await })
+                .spawn(async move { spawn_tray(tray_tx, tray_online).await })
                 .await
                 .ok()
                 .flatten();
@@ -1221,8 +1240,13 @@ impl UiController {
             };
 
             ctrl_init.rt.spawn(async move {
-                DaemonClient::run_events_loop_from_endpoint(endpoint, initial_client, event_tx)
-                    .await;
+                DaemonClient::run_events_loop_from_endpoint(
+                    endpoint,
+                    initial_client,
+                    true,
+                    event_tx,
+                )
+                .await;
             });
         });
 
@@ -1483,20 +1507,35 @@ impl UiController {
 
     fn refresh_downloads_async(self: &Rc<Self>) {
         if self.refresh_in_flight.get() {
+            self.refresh_pending.set(true);
             return;
         }
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
         self.refresh_in_flight.set(true);
+        self.refresh_pending.set(false);
         let ctrl = self.clone();
         spawn_rt_local(
             &self.rt,
             async move { client.list_downloads().await },
             move |res| {
                 ctrl.refresh_in_flight.set(false);
-                if let Ok(Ok(items)) = res {
-                    ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(items));
+                match res {
+                    Ok(Ok(items)) => {
+                        ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(items));
+                    }
+                    Ok(Err(err)) => {
+                        ctrl.status_label
+                            .set_text(&format!("Failed to refresh downloads: {err}"));
+                    }
+                    Err(err) => {
+                        ctrl.status_label
+                            .set_text(&format!("Refresh task failed: {err}"));
+                    }
+                }
+                if ctrl.refresh_pending.replace(false) {
+                    ctrl.refresh_downloads_async();
                 }
             },
         );
@@ -1743,27 +1782,45 @@ impl UiController {
 
         dialog.set_child(Some(&root));
 
-        let dlg_cancel = dialog.clone();
-        cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+        let dlg_cancel = dialog.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_cancel.upgrade() {
+                d.close();
+            }
+        });
 
         let ctrl = self.clone();
-        let dlg_submit = dialog.clone();
-        let url_submit = url_entry.clone();
-        let start_submit = start_btn.clone();
+        let dlg_submit = dialog.downgrade();
+        let url_submit = url_entry.downgrade();
+        let filename_submit = filename_entry.downgrade();
+        let referer_submit = referer_entry.downgrade();
+        let checksum_submit = checksum_entry.downgrade();
+        let err_submit = err_label.downgrade();
+        let start_submit = start_btn.downgrade();
         let submit_action = Rc::new(move || {
-            let raw_url = url_submit.text().trim().to_string();
+            let (Some(url_w), Some(file_w), Some(ref_w), Some(chk_w), Some(err_w), Some(btn_w)) = (
+                url_submit.upgrade(),
+                filename_submit.upgrade(),
+                referer_submit.upgrade(),
+                checksum_submit.upgrade(),
+                err_submit.upgrade(),
+                start_submit.upgrade(),
+            ) else {
+                return;
+            };
+            let raw_url = url_w.text().trim().to_string();
             if let Err(err) = validate_download_url(&raw_url) {
-                err_label.set_text(&err.to_string());
+                err_w.set_text(&err.to_string());
                 return;
             }
             let Some(client) = ctrl.client.borrow().clone() else {
-                err_label.set_text("Not connected to LinDM yet.");
+                err_w.set_text("Not connected to LinDM yet.");
                 return;
             };
 
-            let filename = non_empty_trimmed(&filename_entry.text());
-            let referer = non_empty_trimmed(&referer_entry.text());
-            let checksum = non_empty_trimmed(&checksum_entry.text());
+            let filename = non_empty_trimmed(&file_w.text());
+            let referer = non_empty_trimmed(&ref_w.text());
+            let checksum = non_empty_trimmed(&chk_w.text());
             let req = CreateDownloadRequest {
                 url: raw_url,
                 filename,
@@ -1772,12 +1829,12 @@ impl UiController {
                 ..Default::default()
             };
 
-            start_submit.set_sensitive(false);
-            err_label.set_text("Starting download…");
+            btn_w.set_sensitive(false);
+            err_w.set_text("Starting download…");
 
             let ctrl_done = ctrl.clone();
             let dlg_done = dlg_submit.clone();
-            let err_done = err_label.clone();
+            let err_done = err_submit.clone();
             let btn_done = start_submit.clone();
 
             spawn_rt_local(
@@ -1801,15 +1858,25 @@ impl UiController {
                             ctrl_done.open_or_focus_progress_window(&id);
                         }
                         ctrl_done.status_label.set_text("Download started");
-                        dlg_done.close();
+                        if let Some(d) = dlg_done.upgrade() {
+                            d.close();
+                        }
                     }
                     Ok(Err(err)) => {
-                        err_done.set_text(&err.to_string());
-                        btn_done.set_sensitive(true);
+                        if let Some(lbl) = err_done.upgrade() {
+                            lbl.set_text(&err.to_string());
+                        }
+                        if let Some(btn) = btn_done.upgrade() {
+                            btn.set_sensitive(true);
+                        }
                     }
                     Err(err) => {
-                        err_done.set_text(&format!("Request failed: {err}"));
-                        btn_done.set_sensitive(true);
+                        if let Some(lbl) = err_done.upgrade() {
+                            lbl.set_text(&format!("Request failed: {err}"));
+                        }
+                        if let Some(btn) = btn_done.upgrade() {
+                            btn.set_sensitive(true);
+                        }
                     }
                 },
             );
@@ -1947,15 +2014,19 @@ impl UiController {
 
         let wire_mode = |rb: &CheckButton, mode: RemoveMode| {
             let mode_cell = selected_mode.clone();
-            let warn = warn_lbl.clone();
-            let confirm = confirm_btn.clone();
+            let warn = warn_lbl.downgrade();
+            let confirm = confirm_btn.downgrade();
             rb.connect_toggled(move |btn| {
                 if btn.is_active() {
                     mode_cell.set(mode);
                     let txt = mode.warning_text();
-                    warn.set_text(txt);
-                    warn.set_visible(!txt.is_empty());
-                    confirm.set_label(mode.confirm_label());
+                    if let Some(w) = warn.upgrade() {
+                        w.set_text(txt);
+                        w.set_visible(!txt.is_empty());
+                    }
+                    if let Some(c) = confirm.upgrade() {
+                        c.set_label(mode.confirm_label());
+                    }
                 }
             });
         };
@@ -1963,13 +2034,19 @@ impl UiController {
         wire_mode(&rb_delete_file_only, RemoveMode::DeleteFileKeepHistory);
         wire_mode(&rb_remove_and_delete, RemoveMode::RemoveAndDeleteFile);
 
-        let dlg_cancel = dialog.clone();
-        cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+        let dlg_cancel = dialog.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_cancel.upgrade() {
+                d.close();
+            }
+        });
         let (ctrl, dlg_confirm, mode_confirm) =
-            (self.clone(), dialog.clone(), selected_mode.clone());
+            (self.clone(), dialog.downgrade(), selected_mode.clone());
         confirm_btn.connect_clicked(move |_| {
             let mode = mode_confirm.get();
-            dlg_confirm.close();
+            if let Some(d) = dlg_confirm.upgrade() {
+                d.close();
+            }
             match mode {
                 RemoveMode::RemoveFromList => {
                     let targets: Vec<(String, bool)> =
@@ -2270,15 +2347,19 @@ impl UiController {
 
     fn on_download_completed(self: &Rc<Self>, item: &DownloadItem) {
         self.close_progress_window(&item.id);
-        let filename = item.filename.clone();
-        let dest_path = item.dest_path.clone();
-        self.rt.spawn(async move {
-            send_completion_notification(&filename, &dest_path).await;
-        });
+        let show_dialog = self.settings.borrow().general.show_completion_dialog;
+        let main_active = self.window.is_visible() && self.window.is_active();
+        if !show_dialog || !main_active {
+            let filename = item.filename.clone();
+            let dest_path = item.dest_path.clone();
+            self.rt.spawn(async move {
+                send_completion_notification(&filename, &dest_path).await;
+            });
+        }
         self.status_label
             .set_text(&format!("Completed: {}", item.filename));
 
-        if self.settings.borrow().general.show_completion_dialog {
+        if show_dialog {
             let ctrl = self.clone();
             show_completion_dialog(
                 self.window.upcast_ref::<Window>(),
@@ -2443,10 +2524,12 @@ impl UiController {
         apply_view_to_progress_window(&state, &view);
 
         {
-            let url_lbl = url_label.clone();
+            let url_lbl = url_label.downgrade();
             let ctrl = self.clone();
             copy_url_btn.connect_clicked(move |_| {
-                ctrl.copy_url_with_status(&url_lbl.text());
+                if let Some(lbl) = url_lbl.upgrade() {
+                    ctrl.copy_url_with_status(&lbl.text());
+                }
             });
         }
 
@@ -2463,9 +2546,11 @@ impl UiController {
         {
             let ctrl = self.clone();
             let dl_id = id.to_string();
-            let win_cancel = win.clone();
+            let win_cancel = win.downgrade();
             cancel_btn.connect_clicked(move |_| {
-                win_cancel.close();
+                if let Some(w) = win_cancel.upgrade() {
+                    w.close();
+                }
                 ctrl.execute_delete_selected(vec![(dl_id.clone(), false)]);
             });
         }
@@ -2734,42 +2819,53 @@ impl UiController {
             footer.append(&save_btn);
 
             let orig_url = item.url.clone();
-            let err_lbl_chg = url_err_lbl.clone();
-            let save_btn_chg = save_btn.clone();
+            let err_lbl_chg = url_err_lbl.downgrade();
+            let save_btn_chg = save_btn.downgrade();
             url_entry.connect_changed(move |entry| {
+                let (Some(err_lbl), Some(btn)) = (err_lbl_chg.upgrade(), save_btn_chg.upgrade())
+                else {
+                    return;
+                };
                 let text = entry.text().trim().to_string();
                 if text == orig_url {
-                    err_lbl_chg.set_visible(false);
-                    save_btn_chg.set_sensitive(false);
+                    err_lbl.set_visible(false);
+                    btn.set_sensitive(false);
                 } else if let Err(err) = validate_download_url(&text) {
-                    err_lbl_chg.set_text(&err.to_string());
-                    err_lbl_chg.set_visible(true);
-                    save_btn_chg.set_sensitive(false);
+                    err_lbl.set_text(&err.to_string());
+                    err_lbl.set_visible(true);
+                    btn.set_sensitive(false);
                 } else {
-                    err_lbl_chg.set_visible(false);
-                    save_btn_chg.set_sensitive(true);
+                    err_lbl.set_visible(false);
+                    btn.set_sensitive(true);
                 }
             });
 
             let ctrl_save = self.clone();
             let dl_id = item.id.clone();
-            let entry_save = url_entry.clone();
-            let err_save = url_err_lbl.clone();
-            let dlg_save = dialog.clone();
-            let save_btn_click = save_btn.clone();
+            let entry_save = url_entry.downgrade();
+            let err_save = url_err_lbl.downgrade();
+            let dlg_save = dialog.downgrade();
+            let save_btn_click = save_btn.downgrade();
             save_btn.connect_clicked(move |_| {
-                let new_url = entry_save.text().trim().to_string();
+                let (Some(entry_w), Some(err_w), Some(btn_w)) = (
+                    entry_save.upgrade(),
+                    err_save.upgrade(),
+                    save_btn_click.upgrade(),
+                ) else {
+                    return;
+                };
+                let new_url = entry_w.text().trim().to_string();
                 if let Err(err) = validate_download_url(&new_url) {
-                    err_save.set_text(&err.to_string());
-                    err_save.set_visible(true);
+                    err_w.set_text(&err.to_string());
+                    err_w.set_visible(true);
                     return;
                 }
                 let Some(client) = ctrl_save.client.borrow().clone() else {
-                    err_save.set_text("Not connected to LinDM.");
-                    err_save.set_visible(true);
+                    err_w.set_text("Not connected to LinDM.");
+                    err_w.set_visible(true);
                     return;
                 };
-                save_btn_click.set_sensitive(false);
+                btn_w.set_sensitive(false);
                 let ctrl_done = ctrl_save.clone();
                 let dl_id_req = dl_id.clone();
                 let err_done = err_save.clone();
@@ -2785,17 +2881,27 @@ impl UiController {
                             ctrl_done.rebuild_or_update_table();
                             ctrl_done.update_progress_window(&updated_id);
                             ctrl_done.status_label.set_text("Download URL updated");
-                            dlg_done.close();
+                            if let Some(d) = dlg_done.upgrade() {
+                                d.close();
+                            }
                         }
                         Ok(Err(err)) => {
-                            err_done.set_text(&err.to_string());
-                            err_done.set_visible(true);
-                            btn_done.set_sensitive(true);
+                            if let Some(lbl) = err_done.upgrade() {
+                                lbl.set_text(&err.to_string());
+                                lbl.set_visible(true);
+                            }
+                            if let Some(btn) = btn_done.upgrade() {
+                                btn.set_sensitive(true);
+                            }
                         }
                         Err(err) => {
-                            err_done.set_text(&format!("Update task failed: {err}"));
-                            err_done.set_visible(true);
-                            btn_done.set_sensitive(true);
+                            if let Some(lbl) = err_done.upgrade() {
+                                lbl.set_text(&format!("Update task failed: {err}"));
+                                lbl.set_visible(true);
+                            }
+                            if let Some(btn) = btn_done.upgrade() {
+                                btn.set_sensitive(true);
+                            }
                         }
                     },
                 );
@@ -2803,8 +2909,12 @@ impl UiController {
         }
 
         let ok_btn = Button::with_label("OK");
-        let dlg_ok = dialog.clone();
-        ok_btn.connect_clicked(move |_| dlg_ok.close());
+        let dlg_ok = dialog.downgrade();
+        ok_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_ok.upgrade() {
+                d.close();
+            }
+        });
         footer.append(&ok_btn);
         root.append(&footer);
 
@@ -3136,13 +3246,16 @@ fn show_completion_dialog<F>(
 ) where
     F: Fn() + 'static,
 {
-    let dialog = Window::builder()
+    let mut builder = Window::builder()
         .title("Download Complete")
-        .transient_for(parent)
         .modal(false)
         .default_width(420)
-        .resizable(false)
-        .build();
+        .resizable(false);
+    if parent.is_visible() {
+        builder = builder.transient_for(parent);
+    }
+    let dialog = builder.build();
+    let window_group = isolate_window_in_group(&dialog);
 
     let root = GtkBox::new(Orientation::Vertical, 10);
     set_margins(&root, 14);
@@ -3180,31 +3293,41 @@ fn show_completion_dialog<F>(
     dialog.set_child(Some(&root));
 
     let handled_close = Cell::new(false);
-    let cb_close = never_show_cb.clone();
+    let cb_close = never_show_cb.downgrade();
+    let group_holder = RefCell::new(Some(window_group));
     dialog.connect_close_request(move |_| {
-        if !handled_close.replace(true) && cb_close.is_active() {
+        let _ = group_holder.borrow_mut().take();
+        if !handled_close.replace(true) && cb_close.upgrade().is_some_and(|cb| cb.is_active()) {
             on_never_show();
         }
         glib::Propagation::Proceed
     });
 
     let file_path = item.dest_path.clone();
-    let dlg_open_file = dialog.clone();
+    let dlg_open_file = dialog.downgrade();
     let rt_file = rt.clone();
     open_file_btn.connect_clicked(move |_| {
         open_path_async(&rt_file, file_path.clone());
-        dlg_open_file.close();
+        if let Some(d) = dlg_open_file.upgrade() {
+            d.close();
+        }
     });
 
     let folder_path = parent_folder(&item.dest_path).to_path_buf();
-    let dlg_open_folder = dialog.clone();
+    let dlg_open_folder = dialog.downgrade();
     open_folder_btn.connect_clicked(move |_| {
         open_path_async(&rt, folder_path.clone());
-        dlg_open_folder.close();
+        if let Some(d) = dlg_open_folder.upgrade() {
+            d.close();
+        }
     });
 
-    let dlg_close = dialog.clone();
-    close_btn.connect_clicked(move |_| dlg_close.close());
+    let dlg_close = dialog.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(d) = dlg_close.upgrade() {
+            d.close();
+        }
+    });
 
     attach_escape_close(&dialog);
     dialog.present();

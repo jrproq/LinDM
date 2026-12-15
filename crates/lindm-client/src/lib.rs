@@ -700,24 +700,26 @@ impl DaemonClient {
 
             let active = match client.take() {
                 Some(existing) => existing,
-                None if auto_spawn => match DaemonClient::connect_or_spawn(endpoint.clone()).await {
-                    Ok(reconnected) => {
-                        if tx
-                            .send(DaemonEvent::ClientUpdated(reconnected.clone()))
-                            .is_err()
-                        {
-                            return;
+                None if auto_spawn => {
+                    match DaemonClient::connect_or_spawn(endpoint.clone()).await {
+                        Ok(reconnected) => {
+                            if tx
+                                .send(DaemonEvent::ClientUpdated(reconnected.clone()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            reconnected
                         }
-                        reconnected
-                    }
-                    Err(err) => {
-                        if tx.send(DaemonEvent::Disconnected(err.to_string())).is_err() {
-                            return;
+                        Err(err) => {
+                            if tx.send(DaemonEvent::Disconnected(err.to_string())).is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(WS_RECONNECT_DELAY).await;
+                            continue;
                         }
-                        tokio::time::sleep(WS_RECONNECT_DELAY).await;
-                        continue;
                     }
-                },
+                }
                 None => match DaemonClient::try_connect_existing(endpoint.clone()).await {
                     Ok(Some(reconnected)) => {
                         if tx

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,19 +48,25 @@ where
     let notebook = Notebook::new();
     notebook.set_vexpand(true);
 
+    let dirty = Rc::new(Cell::new(false));
+    let applying = Rc::new(Cell::new(false));
+
     let general_ui = build_general_tab(&dialog, &initial.general, client.endpoint().clone());
+    general_ui.connect_dirty(&dirty, &applying);
     notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
 
     let proxy_ui = build_proxy_tab(&initial.proxy);
+    proxy_ui.connect_dirty(&dirty, &applying);
     notebook.append_page(&proxy_ui.container, Some(&Label::new(Some("Proxy/Socks"))));
 
-    let passwords_ui = build_passwords_tab(&initial.passwords);
+    let passwords_ui = build_passwords_tab(&initial.passwords, &dirty, &applying);
     notebook.append_page(
         &passwords_ui.container,
         Some(&Label::new(Some("Passwords"))),
     );
 
     let about_ui = build_about_tab(&initial.general, client.clone(), rt.clone());
+    about_ui.connect_dirty(&dirty, &applying);
     notebook.append_page(&about_ui.container, Some(&Label::new(Some("About"))));
     notebook.set_current_page(Some(initial_tab.page_index()));
 
@@ -84,8 +90,12 @@ where
 
     dialog.set_child(Some(&root));
 
-    let cancel_dialog = dialog.clone();
-    cancel_btn.connect_clicked(move |_| cancel_dialog.close());
+    let cancel_dialog = dialog.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(d) = cancel_dialog.upgrade() {
+            d.close();
+        }
+    });
 
     let base_settings = Rc::new(RefCell::new(initial));
 
@@ -96,7 +106,9 @@ where
         let proxy_apply = proxy_ui.clone();
         let passwords_apply = passwords_ui.clone();
         let about_apply = about_ui.clone();
-        let status_get = status_label.clone();
+        let status_get = status_label.downgrade();
+        let dirty_get = dirty.clone();
+        let applying_get = applying.clone();
 
         spawn_rt_local(
             &rt,
@@ -104,48 +116,65 @@ where
             move |res| match res {
                 Ok(Ok(fresh)) => {
                     *base_get.borrow_mut() = fresh.clone();
-                    general_apply.apply(&fresh.general);
-                    proxy_apply.apply(&fresh.proxy);
-                    passwords_apply.apply(&fresh.passwords);
-                    about_apply.apply(&fresh.general);
-                    status_get.set_text("");
+                    if !dirty_get.get() {
+                        applying_get.set(true);
+                        general_apply.apply(&fresh.general);
+                        proxy_apply.apply(&fresh.proxy);
+                        passwords_apply.apply(&fresh.passwords);
+                        about_apply.apply(&fresh.general);
+                        applying_get.set(false);
+                    }
+                    if let Some(lbl) = status_get.upgrade() {
+                        lbl.set_text("");
+                    }
                 }
                 Ok(Err(err)) => {
-                    status_get.set_text(&format!("Could not refresh settings: {err}"));
+                    if let Some(lbl) = status_get.upgrade() {
+                        lbl.set_text(&format!("Could not refresh settings: {err}"));
+                    }
                 }
                 Err(err) => {
-                    status_get.set_text(&format!("Settings task failed: {err}"));
+                    if let Some(lbl) = status_get.upgrade() {
+                        lbl.set_text(&format!("Settings task failed: {err}"));
+                    }
                 }
             },
         );
     }
 
     let on_saved = Rc::new(on_saved);
-    let save_dialog = dialog.clone();
-    let save_status = status_label.clone();
-    let save_btn_clone = save_btn.clone();
-    let about_collect = about_ui.clone();
+    let save_dialog = dialog.downgrade();
+    let save_status = status_label.downgrade();
+    let save_btn_weak = save_btn.downgrade();
+    let about_collect = about_ui.check_updates_on_startup.downgrade();
     let base_save = base_settings.clone();
     save_btn.connect_clicked(move |_| {
         let mut candidate = base_save.borrow().clone();
         general_ui.apply_to(&mut candidate.general);
-        candidate.general.check_updates_on_startup =
-            about_collect.check_updates_on_startup.is_active();
+        if let Some(cb) = about_collect.upgrade() {
+            candidate.general.check_updates_on_startup = cb.is_active();
+        }
         candidate.proxy = proxy_ui.collect();
         candidate.passwords = passwords_ui.collect();
 
         if let Err(err) = candidate.validate() {
-            save_status.set_text(&format!("Invalid settings: {err}"));
+            if let Some(lbl) = save_status.upgrade() {
+                lbl.set_text(&format!("Invalid settings: {err}"));
+            }
             return;
         }
 
-        save_btn_clone.set_sensitive(false);
-        save_status.set_text("Saving…");
+        if let Some(btn) = save_btn_weak.upgrade() {
+            btn.set_sensitive(false);
+        }
+        if let Some(lbl) = save_status.upgrade() {
+            lbl.set_text("Saving…");
+        }
 
         let client_put = client.clone();
         let dialog_put = save_dialog.clone();
         let status_put = save_status.clone();
-        let btn_put = save_btn_clone.clone();
+        let btn_put = save_btn_weak.clone();
         let on_saved_put = on_saved.clone();
 
         spawn_rt_local(
@@ -154,15 +183,25 @@ where
             move |res| match res {
                 Ok(Ok(saved)) => {
                     on_saved_put(saved);
-                    dialog_put.close();
+                    if let Some(d) = dialog_put.upgrade() {
+                        d.close();
+                    }
                 }
                 Ok(Err(err)) => {
-                    status_put.set_text(&format!("Save failed: {err}"));
-                    btn_put.set_sensitive(true);
+                    if let Some(lbl) = status_put.upgrade() {
+                        lbl.set_text(&format!("Save failed: {err}"));
+                    }
+                    if let Some(btn) = btn_put.upgrade() {
+                        btn.set_sensitive(true);
+                    }
                 }
                 Err(err) => {
-                    status_put.set_text(&format!("Save task failed: {err}"));
-                    btn_put.set_sensitive(true);
+                    if let Some(lbl) = status_put.upgrade() {
+                        lbl.set_text(&format!("Save task failed: {err}"));
+                    }
+                    if let Some(btn) = btn_put.upgrade() {
+                        btn.set_sensitive(true);
+                    }
                 }
             },
         );
@@ -215,6 +254,45 @@ impl GeneralTab {
         self.show_completion_dialog
             .set_active(g.show_completion_dialog);
         self.autostart.set_active(g.autostart);
+    }
+
+    fn connect_dirty(&self, dirty: &Rc<Cell<bool>>, applying: &Rc<Cell<bool>>) {
+        let mark_fn = || {
+            let d = dirty.clone();
+            let a = applying.clone();
+            move || {
+                if !a.get() {
+                    d.set(true);
+                }
+            }
+        };
+        for spin in [
+            &self.max_connections,
+            &self.max_concurrent_downloads,
+            &self.bandwidth_limit,
+        ] {
+            let mark = mark_fn();
+            spin.connect_value_changed(move |_| mark());
+        }
+        {
+            let mark = mark_fn();
+            self.spawn_mode.connect_selected_notify(move |_| mark());
+        }
+        for entry in [&self.default_ua, &self.download_dir, &self.temp_dir] {
+            let mark = mark_fn();
+            entry.connect_changed(move |_| mark());
+        }
+        for cb in [
+            &self.force_default_ua,
+            &self.create_category_folders,
+            &self.preserve_server_mtime,
+            &self.show_progress_window,
+            &self.show_completion_dialog,
+            &self.autostart,
+        ] {
+            let mark = mark_fn();
+            cb.connect_toggled(move |_| mark());
+        }
     }
 
     fn apply_to(&self, g: &mut GeneralSettings) {
@@ -319,17 +397,22 @@ fn build_general_tab(
     token_row.append(&copy_token_btn);
     token_row.append(&copy_feedback);
 
-    let feedback_clone = copy_feedback.clone();
-    copy_token_btn.connect_clicked(move |_| match endpoint.read_extension_token() {
-        Ok(ext_token) => {
-            if copy_to_clipboard(&ext_token) {
-                feedback_clone.set_text("Copied to clipboard");
-            } else {
-                feedback_clone.set_text("Clipboard unavailable");
+    let feedback_weak = copy_feedback.downgrade();
+    copy_token_btn.connect_clicked(move |_| {
+        let Some(lbl) = feedback_weak.upgrade() else {
+            return;
+        };
+        match endpoint.read_extension_token() {
+            Ok(ext_token) => {
+                if copy_to_clipboard(&ext_token) {
+                    lbl.set_text("Copied to clipboard");
+                } else {
+                    lbl.set_text("Clipboard unavailable");
+                }
             }
-        }
-        Err(_) => {
-            feedback_clone.set_text("Extension token unavailable");
+            Err(_) => {
+                lbl.set_text("Extension token unavailable");
+            }
         }
     });
 
@@ -421,6 +504,42 @@ impl ProxyTab {
         self.password.set_sensitive(auth_enabled);
     }
 
+    fn connect_dirty(&self, dirty: &Rc<Cell<bool>>, applying: &Rc<Cell<bool>>) {
+        let mark_fn = || {
+            let d = dirty.clone();
+            let a = applying.clone();
+            move || {
+                if !a.get() {
+                    d.set(true);
+                }
+            }
+        };
+        {
+            let mark = mark_fn();
+            self.mode.connect_selected_notify(move |_| mark());
+        }
+        {
+            let mark = mark_fn();
+            self.host.connect_changed(move |_| mark());
+        }
+        {
+            let mark = mark_fn();
+            self.port.connect_value_changed(move |_| mark());
+        }
+        {
+            let mark = mark_fn();
+            self.use_auth.connect_toggled(move |_| mark());
+        }
+        {
+            let mark = mark_fn();
+            self.username.connect_changed(move |_| mark());
+        }
+        {
+            let mark = mark_fn();
+            self.password.connect_changed(move |_| mark());
+        }
+    }
+
     fn collect(&self) -> ProxySettings {
         let mode = match self.mode.selected() {
             1 => ProxyMode::Http,
@@ -480,18 +599,44 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
     let tab = ProxyTab {
         container,
         mode: mode.clone(),
-        host,
-        port,
+        host: host.clone(),
+        port: port.clone(),
         use_auth: use_auth.clone(),
-        username,
-        password,
+        username: username.clone(),
+        password: password.clone(),
     };
     tab.apply(initial);
 
-    let tab_mode = tab.clone();
-    mode.connect_selected_notify(move |_| tab_mode.sync_sensitivity());
-    let tab_auth = tab.clone();
-    use_auth.connect_toggled(move |_| tab_auth.sync_sensitivity());
+    let wire_sync = || {
+        let mode_w = mode.downgrade();
+        let host_w = host.downgrade();
+        let port_w = port.downgrade();
+        let auth_w = use_auth.downgrade();
+        let user_w = username.downgrade();
+        let pass_w = password.downgrade();
+        move || {
+            if let (Some(m), Some(h), Some(p), Some(a), Some(u), Some(pw)) = (
+                mode_w.upgrade(),
+                host_w.upgrade(),
+                port_w.upgrade(),
+                auth_w.upgrade(),
+                user_w.upgrade(),
+                pass_w.upgrade(),
+            ) {
+                let enabled = m.selected() != 0;
+                h.set_sensitive(enabled);
+                p.set_sensitive(enabled);
+                a.set_sensitive(enabled);
+                let auth_enabled = enabled && a.is_active();
+                u.set_sensitive(auth_enabled);
+                pw.set_sensitive(auth_enabled);
+            }
+        }
+    };
+    let sync_mode = wire_sync();
+    mode.connect_selected_notify(move |_| sync_mode());
+    let sync_auth = wire_sync();
+    use_auth.connect_toggled(move |_| sync_auth());
 
     tab
 }
@@ -501,73 +646,92 @@ struct PasswordsTab {
     container: GtkBox,
     store: Rc<RefCell<PasswordStore>>,
     list: ListBox,
+    dirty: Rc<Cell<bool>>,
+    applying: Rc<Cell<bool>>,
 }
 
 impl PasswordsTab {
     fn apply(&self, passwords: &PasswordStore) {
         *self.store.borrow_mut() = passwords.clone();
-        self.rebuild_list();
+        rebuild_passwords_list(&self.store, &self.list, &self.dirty, &self.applying);
     }
 
     fn collect(&self) -> PasswordStore {
         self.store.borrow().clone()
     }
+}
 
-    fn rebuild_list(&self) {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
+fn rebuild_passwords_list(
+    store: &Rc<RefCell<PasswordStore>>,
+    list: &ListBox,
+    dirty: &Rc<Cell<bool>>,
+    applying: &Rc<Cell<bool>>,
+) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
 
-        let entries = self.store.borrow().entries.clone();
-        if entries.is_empty() {
-            let empty = Label::new(Some("No saved site logins."));
-            empty.add_css_class("dim-label");
-            empty.set_margin_top(16);
-            empty.set_margin_bottom(16);
-            self.list.append(&empty);
-            return;
-        }
+    let entries = store.borrow().entries.clone();
+    if entries.is_empty() {
+        let empty = Label::new(Some("No saved site logins."));
+        empty.add_css_class("dim-label");
+        empty.set_margin_top(16);
+        empty.set_margin_bottom(16);
+        list.append(&empty);
+        return;
+    }
 
-        for entry in entries {
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            row.set_margin_top(4);
-            row.set_margin_bottom(4);
-            row.set_margin_start(8);
-            row.set_margin_end(8);
+    for entry in entries {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.set_margin_top(4);
+        row.set_margin_bottom(4);
+        row.set_margin_start(8);
+        row.set_margin_end(8);
 
-            let domain_lbl = Label::new(Some(&entry.domain));
-            domain_lbl.set_halign(Align::Start);
-            domain_lbl.set_hexpand(true);
-            domain_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let domain_lbl = Label::new(Some(&entry.domain));
+        domain_lbl.set_halign(Align::Start);
+        domain_lbl.set_hexpand(true);
+        domain_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-            let user_lbl = Label::new(Some(&entry.username));
-            user_lbl.set_halign(Align::Start);
-            user_lbl.add_css_class("dim-label");
+        let user_lbl = Label::new(Some(&entry.username));
+        user_lbl.set_halign(Align::Start);
+        user_lbl.add_css_class("dim-label");
 
-            let mask_lbl = Label::new(Some("••••••"));
-            mask_lbl.add_css_class("dim-label");
+        let mask_lbl = Label::new(Some("••••••"));
+        mask_lbl.add_css_class("dim-label");
 
-            let remove_btn = Button::with_label("Remove");
-            remove_btn.add_css_class("flat");
-            remove_btn.add_css_class("destructive-action");
+        let remove_btn = Button::with_label("Remove");
+        remove_btn.add_css_class("flat");
+        remove_btn.add_css_class("destructive-action");
 
-            let tab_clone = self.clone();
-            let domain = entry.domain.clone();
-            remove_btn.connect_clicked(move |_| {
-                tab_clone.store.borrow_mut().remove(&domain);
-                tab_clone.rebuild_list();
-            });
+        let store_rm = store.clone();
+        let list_rm = list.downgrade();
+        let dirty_rm = dirty.clone();
+        let applying_rm = applying.clone();
+        let domain = entry.domain.clone();
+        remove_btn.connect_clicked(move |_| {
+            store_rm.borrow_mut().remove(&domain);
+            if !applying_rm.get() {
+                dirty_rm.set(true);
+            }
+            if let Some(lb) = list_rm.upgrade() {
+                rebuild_passwords_list(&store_rm, &lb, &dirty_rm, &applying_rm);
+            }
+        });
 
-            row.append(&domain_lbl);
-            row.append(&user_lbl);
-            row.append(&mask_lbl);
-            row.append(&remove_btn);
-            self.list.append(&row);
-        }
+        row.append(&domain_lbl);
+        row.append(&user_lbl);
+        row.append(&mask_lbl);
+        row.append(&remove_btn);
+        list.append(&row);
     }
 }
 
-fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
+fn build_passwords_tab(
+    initial: &PasswordStore,
+    dirty: &Rc<Cell<bool>>,
+    applying: &Rc<Cell<bool>>,
+) -> PasswordsTab {
     let container = GtkBox::new(Orientation::Vertical, 10);
     set_margins(&container, 12);
 
@@ -607,29 +771,47 @@ fn build_passwords_tab(initial: &PasswordStore) -> PasswordsTab {
     form.append(&add_btn);
     container.append(&form);
 
-    let tab = PasswordsTab {
-        container,
-        store: Rc::new(RefCell::new(initial.clone())),
-        list,
-    };
-    tab.rebuild_list();
+    let store = Rc::new(RefCell::new(initial.clone()));
+    rebuild_passwords_list(&store, &list, dirty, applying);
 
-    let tab_add = tab.clone();
+    let store_add = store.clone();
+    let list_add = list.downgrade();
+    let domain_w = domain_entry.downgrade();
+    let user_w = user_entry.downgrade();
+    let pass_w = pass_entry.downgrade();
+    let dirty_add = dirty.clone();
+    let applying_add = applying.clone();
     add_btn.connect_clicked(move |_| {
-        let domain = domain_entry.text().trim().to_string();
+        let (Some(d_e), Some(u_e), Some(p_e)) =
+            (domain_w.upgrade(), user_w.upgrade(), pass_w.upgrade())
+        else {
+            return;
+        };
+        let domain = d_e.text().trim().to_string();
         if domain.is_empty() {
             return;
         }
-        let user = user_entry.text().to_string();
-        let pass = pass_entry.text().to_string();
-        tab_add.store.borrow_mut().upsert(domain, user, pass);
-        domain_entry.set_text("");
-        user_entry.set_text("");
-        pass_entry.set_text("");
-        tab_add.rebuild_list();
+        let user = u_e.text().to_string();
+        let pass = p_e.text().to_string();
+        store_add.borrow_mut().upsert(domain, user, pass);
+        if !applying_add.get() {
+            dirty_add.set(true);
+        }
+        d_e.set_text("");
+        u_e.set_text("");
+        p_e.set_text("");
+        if let Some(lb) = list_add.upgrade() {
+            rebuild_passwords_list(&store_add, &lb, &dirty_add, &applying_add);
+        }
     });
 
-    tab
+    PasswordsTab {
+        container,
+        store,
+        list,
+        dirty: dirty.clone(),
+        applying: applying.clone(),
+    }
 }
 
 #[derive(Clone)]
@@ -642,6 +824,16 @@ impl AboutTab {
     fn apply(&self, g: &GeneralSettings) {
         self.check_updates_on_startup
             .set_active(g.check_updates_on_startup);
+    }
+
+    fn connect_dirty(&self, dirty: &Rc<Cell<bool>>, applying: &Rc<Cell<bool>>) {
+        let d = dirty.clone();
+        let a = applying.clone();
+        self.check_updates_on_startup.connect_toggled(move |_| {
+            if !a.get() {
+                d.set(true);
+            }
+        });
     }
 }
 
@@ -692,13 +884,17 @@ fn build_about_tab(
 
     {
         let client_health = client.clone();
-        let daemon_ver_lbl = daemon_ver.clone();
+        let daemon_ver_lbl = daemon_ver.downgrade();
         spawn_rt_local(
             &rt,
             async move { client_health.health().await },
-            move |res| match res {
-                Ok(Ok(health)) => daemon_ver_lbl.set_text(&format!("v{}", health.version)),
-                _ => daemon_ver_lbl.set_text("Unavailable"),
+            move |res| {
+                if let Some(lbl) = daemon_ver_lbl.upgrade() {
+                    match res {
+                        Ok(Ok(health)) => lbl.set_text(&format!("v{}", health.version)),
+                        _ => lbl.set_text("Unavailable"),
+                    }
+                }
             },
         );
     }
@@ -725,38 +921,46 @@ fn build_about_tab(
     content.append(&update_row);
 
     {
-        let btn_clone = check_now_btn.clone();
-        let result_clone = update_result_lbl.clone();
+        let btn_weak = check_now_btn.downgrade();
+        let result_weak = update_result_lbl.downgrade();
         check_now_btn.connect_clicked(move |_| {
-            btn_clone.set_sensitive(false);
-            result_clone.set_text("Checking for updates...");
+            if let Some(btn) = btn_weak.upgrade() {
+                btn.set_sensitive(false);
+            }
+            if let Some(lbl) = result_weak.upgrade() {
+                lbl.set_text("Checking for updates...");
+            }
             let client_chk = client.clone();
-            let btn_done = btn_clone.clone();
-            let result_done = result_clone.clone();
+            let btn_done = btn_weak.clone();
+            let result_done = result_weak.clone();
             spawn_rt_local(
                 &rt,
                 async move { client_chk.check_updates(true).await },
                 move |res| {
-                    match res {
-                        Ok(Ok(info)) => {
-                            if info.update_available {
-                                if let Some(latest) = info.latest_version {
-                                    result_done.set_text(&format!("LinDM v{latest} is available"));
+                    if let Some(lbl) = result_done.upgrade() {
+                        match res {
+                            Ok(Ok(info)) => {
+                                if info.update_available {
+                                    if let Some(latest) = info.latest_version {
+                                        lbl.set_text(&format!("LinDM v{latest} is available"));
+                                    } else {
+                                        lbl.set_text("Update available");
+                                    }
                                 } else {
-                                    result_done.set_text("Update available");
+                                    lbl.set_text("Up to date");
                                 }
-                            } else {
-                                result_done.set_text("Up to date");
+                            }
+                            Ok(Err(err)) => {
+                                lbl.set_text(&format!("Update check failed: {err}"));
+                            }
+                            Err(err) => {
+                                lbl.set_text(&format!("Update check task failed: {err}"));
                             }
                         }
-                        Ok(Err(err)) => {
-                            result_done.set_text(&format!("Update check failed: {err}"));
-                        }
-                        Err(err) => {
-                            result_done.set_text(&format!("Update check task failed: {err}"));
-                        }
                     }
-                    btn_done.set_sensitive(true);
+                    if let Some(btn) = btn_done.upgrade() {
+                        btn.set_sensitive(true);
+                    }
                 },
             );
         });
@@ -808,23 +1012,29 @@ fn make_dir_picker_row(parent: &Window, entry: &Entry, title: &'static str) -> G
     row.append(entry);
 
     let browse = Button::with_label("Browse…");
-    let parent_clone = parent.clone();
-    let entry_clone = entry.clone();
+    let parent_weak = parent.downgrade();
+    let entry_weak = entry.downgrade();
     browse.connect_clicked(move |_| {
+        let (Some(parent_win), Some(entry_w)) = (parent_weak.upgrade(), entry_weak.upgrade())
+        else {
+            return;
+        };
         let dialog = FileDialog::builder().title(title).modal(true).build();
-        let current = entry_clone.text().trim().to_string();
+        let current = entry_w.text().trim().to_string();
         if !current.is_empty() {
             let folder = gtk4::gio::File::for_path(&current);
             dialog.set_initial_folder(Some(&folder));
         }
-        let entry_result = entry_clone.clone();
+        let entry_result = entry_weak.clone();
         dialog.select_folder(
-            Some(&parent_clone),
+            Some(&parent_win),
             gtk4::gio::Cancellable::NONE,
             move |res| {
                 if let Ok(file) = res {
                     if let Some(path) = file.path() {
-                        entry_result.set_text(&path.to_string_lossy());
+                        if let Some(e) = entry_result.upgrade() {
+                            e.set_text(&path.to_string_lossy());
+                        }
                     }
                 }
             },

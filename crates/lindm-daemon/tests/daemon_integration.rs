@@ -2830,9 +2830,7 @@ async fn ws_emits_single_terminal_frame_and_resume_completed_is_noop() -> anyhow
 
     let shutdown_task = tokio::spawn(async move { daemon.wait_until(async { Ok(()) }).await });
     let mut saw_shutdown = false;
-    while let Ok(Some(Ok(msg))) =
-        tokio::time::timeout(Duration::from_secs(2), ws.next()).await
-    {
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
         match msg {
             WsMessage::Text(text) => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -2870,7 +2868,7 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
     std::fs::create_dir_all(temp.path().join("tmp"))?;
     std::fs::write(&part_path, vec![0u8; 256 * 1024])?;
     let dest_path = temp.path().join("downloads").join("file.bin");
-    let store = CheckpointStore::open(&temp.path().join("config").join("state.sqlite"))?;
+    let store = CheckpointStore::open(temp.path().join("config").join("state.sqlite"))?;
     let mut rec = seed_download(
         "dl-race-pause",
         format!("http://{}/file.bin", file_server.addr),
