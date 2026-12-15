@@ -37,12 +37,6 @@ Run the install script to download the latest `.deb` from [GitHub Releases](http
 curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash
 ```
 
-To also set up auto-pairing for Chrome, Brave, Chromium, or Vivaldi, pass your unpacked extension ID:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | LINDM_CHROME_EXTENSION_ID=<32-char-id> bash
-```
-
 If you prefer a manual install, `.deb` packages, standalone extension archives, and `SHA256SUMS.txt` are on the [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) page.
 
 #### Windows
@@ -52,12 +46,10 @@ Download `LinDM-Setup-<version>-x64.exe` (per-user installer) or `LinDM-portable
 - Installer: installs LinDM for your user account without an admin prompt, sets up Firefox auto-pairing, and optionally starts LinDM when you sign in.
 - Portable ZIP: extract all files into one folder and run `lindm-daemon.exe` and `lindm-tray.exe` (or open `lindm-ui-win.exe` directly).
 
-To enable auto-pairing for Chrome or Edge, or for Firefox with the portable ZIP, run the bundled script from the LinDM folder:
+To enable Firefox auto-pairing with the portable ZIP, run the bundled script from the LinDM folder:
 
 ```powershell
-.\register-native-host.ps1 -ChromeExtensionId <32-char-id>
-# Or for Edge:
-.\register-native-host.ps1 -EdgeExtensionId <32-char-id>
+.\register-native-host.ps1
 ```
 
 ### 2. Load the browser extension

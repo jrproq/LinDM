@@ -6,4 +6,7 @@ extension/dist-test/
 
 .antigravity/
 .agents/
+.agent/
 skills-lock.json
+
+.impeccable
