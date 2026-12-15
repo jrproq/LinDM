@@ -13,6 +13,7 @@ pub enum StartupAction {
 pub struct UiCliOptions {
     pub endpoint: DaemonEndpoint,
     pub completed_id: Option<String>,
+    pub progress_id: Option<String>,
     pub startup_action: Option<StartupAction>,
     pub check_only: bool,
 }
@@ -47,6 +48,7 @@ where
     let mut port = env_port()?;
     let mut config_dir = env_config_dir();
     let mut completed_id = None;
+    let mut progress_id = None;
     let mut startup_action = None;
     let mut check_only = false;
 
@@ -75,6 +77,16 @@ where
                 }
                 completed_id = Some(trimmed.to_string());
             }
+            "--progress" => {
+                let value = iter
+                    .next()
+                    .context("expected download id after --progress")?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    bail!("--progress download id must not be empty");
+                }
+                progress_id = Some(trimmed.to_string());
+            }
             "--add-url" => {
                 startup_action = Some(StartupAction::AddUrl);
             }
@@ -100,6 +112,7 @@ where
             daemon_bin: None,
         },
         completed_id,
+        progress_id,
         startup_action,
         check_only,
     })

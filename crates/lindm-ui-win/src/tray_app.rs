@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -18,8 +19,11 @@ use crate::instance::{
     bind_instance, focus_existing_ui, is_instance_running, send_ui_command, InstanceCommand,
     InstanceGuard, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
-use crate::shell::{ensure_daemon_running, spawn_ui, spawn_ui_with_action};
-use crate::state::{should_tray_spawn_completion, AtomicFlagGuard};
+use crate::shell::{ensure_daemon_running, spawn_ui, spawn_ui_progress, spawn_ui_with_action};
+use crate::state::{
+    detect_newly_started_ids, should_tray_spawn_completion, should_tray_spawn_progress,
+    AtomicFlagGuard,
+};
 
 enum TrayUserEvent {
     Tray(TrayIconEvent),
@@ -163,6 +167,13 @@ impl TrayApp {
         let ui_open = is_instance_running(&self.endpoint.config_dir, UI_INSTANCE_FILE);
         if should_tray_spawn_completion(self.settings.general.show_completion_dialog, ui_open) {
             let _ = spawn_ui(&self.endpoint, Some(download_id));
+        }
+    }
+
+    fn maybe_spawn_progress(&self, download_id: &str) {
+        let ui_open = is_instance_running(&self.endpoint.config_dir, UI_INSTANCE_FILE);
+        if should_tray_spawn_progress(self.settings.general.show_progress_window, ui_open) {
+            let _ = spawn_ui_progress(&self.endpoint, download_id);
         }
     }
 
@@ -356,8 +367,16 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
                     self.settings = settings;
                 }
                 DaemonEvent::DownloadsLoaded(items) => {
+                    let was_initialized = self.model.is_initialized();
+                    let prev_ids: HashSet<String> =
+                        self.model.iter().map(|v| v.item.id.clone()).collect();
+                    let newly_started =
+                        detect_newly_started_ids(was_initialized, &prev_ids, &items);
                     let completed = self.model.sync_downloads(items);
                     self.update_tooltip();
+                    for id in newly_started {
+                        self.maybe_spawn_progress(&id);
+                    }
                     for item in completed {
                         self.maybe_spawn_completion(&item.id);
                     }

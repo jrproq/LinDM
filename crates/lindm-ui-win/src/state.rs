@@ -31,6 +31,142 @@ pub fn should_tray_spawn_completion(show_completion_dialog: bool, main_ui_open: 
     show_completion_dialog && !main_ui_open
 }
 
+pub fn should_tray_spawn_progress(show_progress_window: bool, main_ui_open: bool) -> bool {
+    show_progress_window && !main_ui_open
+}
+
+pub fn detect_newly_started_ids(
+    was_initialized: bool,
+    prev_ids: &HashSet<String>,
+    incoming: &[DownloadItem],
+) -> Vec<String> {
+    if !was_initialized {
+        return Vec::new();
+    }
+    incoming
+        .iter()
+        .filter(|item| {
+            !prev_ids.contains(&item.id)
+                && matches!(
+                    item.status,
+                    PersistedStatus::Downloading | PersistedStatus::Queued
+                )
+        })
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+pub const TABLE_PAD_X: f32 = 12.0;
+pub const TABLE_COL_GAP: f32 = 8.0;
+pub const TABLE_NAME_MIN_W: f32 = 180.0;
+pub const TABLE_SIZE_W: f32 = 132.0;
+pub const TABLE_PROGRESS_W: f32 = 176.0;
+pub const TABLE_SPEED_W: f32 = 92.0;
+pub const TABLE_ETA_W: f32 = 68.0;
+pub const TABLE_CONNS_W: f32 = 50.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnSpan {
+    pub x: f32,
+    pub width: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableColumnLayout {
+    pub filename: ColumnSpan,
+    pub size: ColumnSpan,
+    pub progress: ColumnSpan,
+    pub speed: ColumnSpan,
+    pub eta: ColumnSpan,
+    pub conns: ColumnSpan,
+}
+
+impl TableColumnLayout {
+    pub fn compute(inner_width: f32) -> Self {
+        let fixed_w = TABLE_SIZE_W
+            + TABLE_PROGRESS_W
+            + TABLE_SPEED_W
+            + TABLE_ETA_W
+            + TABLE_CONNS_W
+            + TABLE_COL_GAP * 5.0;
+        let name_w = (inner_width - fixed_w).max(TABLE_NAME_MIN_W);
+
+        let filename = ColumnSpan {
+            x: 0.0,
+            width: name_w,
+        };
+        let size = ColumnSpan {
+            x: filename.x + filename.width + TABLE_COL_GAP,
+            width: TABLE_SIZE_W,
+        };
+        let progress = ColumnSpan {
+            x: size.x + size.width + TABLE_COL_GAP,
+            width: TABLE_PROGRESS_W,
+        };
+        let speed = ColumnSpan {
+            x: progress.x + progress.width + TABLE_COL_GAP,
+            width: TABLE_SPEED_W,
+        };
+        let eta = ColumnSpan {
+            x: speed.x + speed.width + TABLE_COL_GAP,
+            width: TABLE_ETA_W,
+        };
+        let conns = ColumnSpan {
+            x: eta.x + eta.width + TABLE_COL_GAP,
+            width: TABLE_CONNS_W,
+        };
+
+        Self {
+            filename,
+            size,
+            progress,
+            speed,
+            eta,
+            conns,
+        }
+    }
+
+    pub fn total_width(self) -> f32 {
+        self.conns.x + self.conns.width
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseAction {
+    RaiseTopmost,
+    RestoreNormal,
+    Done,
+}
+
+// Pulses AlwaysOnTop briefly so Windows raises the window over a foreground browser
+// without leaving it permanently pinned on top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaisePulse {
+    remaining_topmost_frames: u8,
+    needs_restore: bool,
+}
+
+impl RaisePulse {
+    pub const fn start() -> Self {
+        Self {
+            remaining_topmost_frames: 2,
+            needs_restore: true,
+        }
+    }
+
+    pub fn step(&mut self) -> RaiseAction {
+        if self.remaining_topmost_frames > 0 {
+            self.remaining_topmost_frames -= 1;
+            RaiseAction::RaiseTopmost
+        } else if self.needs_restore {
+            self.needs_restore = false;
+            RaiseAction::RestoreNormal
+        } else {
+            RaiseAction::Done
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FilterTab {
     #[default]

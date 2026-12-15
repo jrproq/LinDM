@@ -14,10 +14,13 @@ use lindm_ui_win::instance::{
 };
 use lindm_ui_win::shell::{ensure_daemon_running, is_safe_open_path, retry_connect_daemon};
 use lindm_ui_win::state::{
-    completion_dialog_subtitle, count_label, decide_close_action, format_batch_status,
-    format_conns, format_eta_clean, format_pairing_label_clean, format_speed_clean, matches_search,
-    should_delete_file_for, should_tray_spawn_completion, snapshot_completed_ids, AtomicFlagGuard,
-    CloseAction, FilterTab, SelectionState, SelectionSummary, SettingsDraft,
+    completion_dialog_subtitle, count_label, decide_close_action, detect_newly_started_ids,
+    format_batch_status, format_conns, format_eta_clean, format_pairing_label_clean,
+    format_speed_clean, matches_search, should_delete_file_for, should_tray_spawn_completion,
+    should_tray_spawn_progress, snapshot_completed_ids, AtomicFlagGuard, CloseAction, FilterTab,
+    RaiseAction, RaisePulse, SelectionState, SelectionSummary, SettingsDraft, TableColumnLayout,
+    TABLE_COL_GAP, TABLE_CONNS_W, TABLE_ETA_W, TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_PROGRESS_W,
+    TABLE_SIZE_W, TABLE_SPEED_W,
 };
 use lindm_ui_win::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 use tempfile::TempDir;
@@ -35,8 +38,13 @@ fn cli_parsers_handle_completed_and_check_flags() -> anyhow::Result<()> {
     assert_eq!(ui.endpoint.port, 49123);
     assert_eq!(ui.endpoint.config_dir, PathBuf::from("custom-cfg"));
     assert_eq!(ui.completed_id.as_deref(), Some("dl-123"));
+    assert_eq!(ui.progress_id, None);
     assert_eq!(ui.startup_action, None);
     assert!(!ui.check_only);
+
+    let progress_ui = parse_ui_args(["--progress".to_string(), "dl-456".to_string()])?;
+    assert_eq!(progress_ui.progress_id.as_deref(), Some("dl-456"));
+    assert!(parse_ui_args(["--progress".to_string(), "   ".to_string()]).is_err());
 
     let add_ui = parse_ui_args(["--add-url".to_string()])?;
     assert_eq!(add_ui.startup_action, Some(StartupAction::AddUrl));
@@ -562,4 +570,103 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
     prop.url = "https://mirror.example.com/file.iso".to_string();
     assert!(prop.validate_url().is_ok());
     Ok(())
+}
+
+#[test]
+fn table_column_layout_fills_width_and_keeps_metric_columns_compact() {
+    for window_w in [768.0_f32, 980.0, 1440.0, 1920.0, 2560.0] {
+        let inner_w = window_w - TABLE_PAD_X * 2.0;
+        let layout = TableColumnLayout::compute(inner_w);
+
+        assert_eq!(layout.filename.x, 0.0);
+        assert!(layout.filename.width >= TABLE_NAME_MIN_W);
+        assert_eq!(layout.size.width, TABLE_SIZE_W);
+        assert_eq!(layout.progress.width, TABLE_PROGRESS_W);
+        assert_eq!(layout.speed.width, TABLE_SPEED_W);
+        assert_eq!(layout.eta.width, TABLE_ETA_W);
+        assert_eq!(layout.conns.width, TABLE_CONNS_W);
+
+        assert_eq!(
+            layout.size.x,
+            layout.filename.x + layout.filename.width + TABLE_COL_GAP
+        );
+        assert_eq!(
+            layout.progress.x,
+            layout.size.x + layout.size.width + TABLE_COL_GAP
+        );
+        assert_eq!(
+            layout.speed.x,
+            layout.progress.x + layout.progress.width + TABLE_COL_GAP
+        );
+        assert_eq!(
+            layout.eta.x,
+            layout.speed.x + layout.speed.width + TABLE_COL_GAP
+        );
+        assert_eq!(
+            layout.conns.x,
+            layout.eta.x + layout.eta.width + TABLE_COL_GAP
+        );
+        assert!((layout.total_width() - inner_w).abs() < 0.01);
+    }
+
+    let wide = TableColumnLayout::compute(1896.0);
+    let default = TableColumnLayout::compute(956.0);
+    assert!(wide.filename.width > default.filename.width + 900.0);
+    assert_eq!(wide.conns.width, default.conns.width);
+
+    let narrow = TableColumnLayout::compute(500.0);
+    assert_eq!(narrow.filename.width, TABLE_NAME_MIN_W);
+    assert_eq!(narrow.conns.width, TABLE_CONNS_W);
+}
+
+#[test]
+fn raise_pulse_and_newly_started_detection_avoid_sticky_topmost_and_startup_popups() {
+    let mut pulse = RaisePulse::start();
+    assert_eq!(pulse.step(), RaiseAction::RaiseTopmost);
+    assert_eq!(pulse.step(), RaiseAction::RaiseTopmost);
+    assert_eq!(pulse.step(), RaiseAction::RestoreNormal);
+    assert_eq!(pulse.step(), RaiseAction::Done);
+    assert_eq!(pulse.step(), RaiseAction::Done);
+
+    assert!(should_tray_spawn_progress(true, false));
+    assert!(!should_tray_spawn_progress(true, true));
+    assert!(!should_tray_spawn_progress(false, false));
+    assert!(!should_tray_spawn_progress(false, true));
+
+    let make_item = |id: &str, status: PersistedStatus| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://example.com/{id}.bin"),
+        filename: format!("{id}.bin"),
+        dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 0,
+        updated_at: 0,
+        status,
+        downloaded_bytes: 0,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+        segment_progress: vec![],
+        last_error: None,
+        file_missing: false,
+    };
+
+    let incoming = vec![
+        make_item("existing-dl", PersistedStatus::Downloading),
+        make_item("new-dl", PersistedStatus::Downloading),
+        make_item("new-queued", PersistedStatus::Queued),
+        make_item("new-paused", PersistedStatus::Paused),
+        make_item("new-done", PersistedStatus::Completed),
+    ];
+    let prev: std::collections::HashSet<String> = ["existing-dl".to_string()].into_iter().collect();
+
+    assert!(detect_newly_started_ids(false, &prev, &incoming).is_empty());
+    assert_eq!(
+        detect_newly_started_ids(true, &prev, &incoming),
+        vec!["new-dl".to_string(), "new-queued".to_string()]
+    );
 }

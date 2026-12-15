@@ -92,6 +92,43 @@ pub fn isolate_window_in_group(win: &Window) -> WindowGroup {
     group
 }
 
+pub fn detect_newly_started_ids(
+    was_initialized: bool,
+    prev_ids: &HashSet<String>,
+    incoming: &[DownloadItem],
+) -> Vec<String> {
+    if !was_initialized {
+        return Vec::new();
+    }
+    incoming
+        .iter()
+        .filter(|item| {
+            !prev_ids.contains(&item.id)
+                && matches!(
+                    item.status,
+                    PersistedStatus::Downloading | PersistedStatus::Queued
+                )
+        })
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+// Unhides, unminimizes, and re-presents once mapped so X11/Wayland WMs raise
+// newly spawned or background windows over a foreground browser.
+fn bring_window_to_front(win: &impl IsA<Window>) {
+    let win: &Window = win.upcast_ref();
+    win.set_visible(true);
+    win.unminimize();
+    win.present();
+    let win_idle = win.clone();
+    glib::idle_add_local_once(move || {
+        if win_idle.is_visible() {
+            win_idle.unminimize();
+            win_idle.present();
+        }
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoveMode {
     RemoveFromList,
@@ -240,7 +277,7 @@ pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32>
 
     app.connect_activate(move |gtk_app| {
         if let Some(existing) = state_activate.borrow().as_ref() {
-            existing.window.present();
+            bring_window_to_front(&existing.window);
             return;
         }
 
@@ -1213,15 +1250,15 @@ impl UiController {
                 if self.window.is_visible() {
                     self.window.set_visible(false);
                 } else {
-                    self.window.present();
+                    bring_window_to_front(&self.window);
                 }
             }
             TrayCommand::ShowAddUrl => {
-                self.window.present();
+                bring_window_to_front(&self.window);
                 self.open_add_url_dialog(None);
             }
             TrayCommand::ShowSettings => {
-                self.window.present();
+                bring_window_to_front(&self.window);
                 self.open_settings();
             }
             TrayCommand::QuitUi => self.quit_ui(),
@@ -1251,21 +1288,7 @@ impl UiController {
                         model.iter().map(|v| v.item.id.clone()).collect(),
                     )
                 };
-                let newly_started: Vec<String> = if was_initialized {
-                    items
-                        .iter()
-                        .filter(|item| {
-                            !prev_ids.contains(&item.id)
-                                && matches!(
-                                    item.status,
-                                    PersistedStatus::Downloading | PersistedStatus::Queued
-                                )
-                        })
-                        .map(|item| item.id.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let newly_started = detect_newly_started_ids(was_initialized, &prev_ids, &items);
                 let newly_completed = self.model.borrow_mut().sync_downloads(items);
                 self.rebuild_or_update_table();
                 self.sync_all_progress_windows();
@@ -1322,6 +1345,7 @@ impl UiController {
         let now = Instant::now();
         let immediate = self.pairing_queue.borrow_mut().enqueue(req, now);
         if let Some(active_req) = immediate {
+            bring_window_to_front(&self.window);
             self.present_pairing_banner(active_req, PAIRING_BANNER_TTL);
         }
     }
@@ -2336,7 +2360,7 @@ impl UiController {
             if let Some(view) = self.model.borrow().get(id) {
                 apply_view_to_progress_window(&existing, view);
             }
-            existing.window.present();
+            bring_window_to_front(&existing.window);
             return;
         }
         let Some(view) = self.model.borrow().get(id).cloned() else {
@@ -2344,6 +2368,7 @@ impl UiController {
         };
 
         let win = Window::builder()
+            .application(&self.app)
             .title(format_progress_window_title(&view))
             .default_width(510)
             .resizable(false)
@@ -2547,7 +2572,7 @@ impl UiController {
         self.progress_windows
             .borrow_mut()
             .insert(id.to_string(), state);
-        win.present();
+        bring_window_to_front(&win);
     }
 
     fn update_progress_window(&self, id: &str) {

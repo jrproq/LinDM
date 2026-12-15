@@ -633,3 +633,45 @@ async fn never_show_completion_dialog_updates_local_and_daemon_settings() -> any
     daemon.shutdown().await?;
     Ok(())
 }
+
+#[test]
+fn detect_newly_started_ids_ignores_startup_and_existing_downloads() {
+    use std::collections::HashSet;
+
+    let make_item = |id: &str, status: PersistedStatus| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://example.com/{id}.bin"),
+        filename: format!("{id}.bin"),
+        dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 0,
+        updated_at: 0,
+        status,
+        downloaded_bytes: 0,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+        segment_progress: vec![],
+        last_error: None,
+        file_missing: false,
+    };
+
+    let items = vec![
+        make_item("old-active", PersistedStatus::Downloading),
+        make_item("fresh-active", PersistedStatus::Downloading),
+        make_item("fresh-queued", PersistedStatus::Queued),
+        make_item("fresh-paused", PersistedStatus::Paused),
+        make_item("fresh-completed", PersistedStatus::Completed),
+    ];
+    let prev: HashSet<String> = ["old-active".to_string()].into_iter().collect();
+
+    assert!(lindm_ui::window::detect_newly_started_ids(false, &prev, &items).is_empty());
+    assert_eq!(
+        lindm_ui::window::detect_newly_started_ids(true, &prev, &items),
+        vec!["fresh-active".to_string(), "fresh-queued".to_string()]
+    );
+}

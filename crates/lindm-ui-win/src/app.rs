@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -27,10 +27,11 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    completion_dialog_subtitle, count_label, decide_close_action, format_batch_status,
-    format_conns, format_eta_clean, format_pairing_label_clean, format_speed_clean, matches_search,
-    should_delete_file_for, snapshot_completed_ids, AtomicFlagGuard, CloseAction, FilterTab,
-    PropertiesDraft, SelectionState, SelectionSummary, SettingsDraft, SettingsTab,
+    completion_dialog_subtitle, count_label, decide_close_action, detect_newly_started_ids,
+    format_batch_status, format_conns, format_eta_clean, format_pairing_label_clean,
+    format_speed_clean, matches_search, should_delete_file_for, snapshot_completed_ids,
+    AtomicFlagGuard, CloseAction, ColumnSpan, FilterTab, PropertiesDraft, RaiseAction, RaisePulse,
+    SelectionState, SelectionSummary, SettingsDraft, SettingsTab, TableColumnLayout, TABLE_PAD_X,
 };
 use crate::theme::egui_theme::{
     apply_theme, banner_frame, chrome_frame, primary_button, resolve_system_dark, secondary_button,
@@ -40,17 +41,14 @@ use crate::theme::{ResolvedTheme, ThemePalette, ThemePreference};
 
 const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
 const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
-
-const COL_SIZE_W: f32 = 132.0;
-const COL_PROGRESS_W: f32 = 176.0;
-const COL_SPEED_W: f32 = 96.0;
-const COL_ETA_W: f32 = 70.0;
-const COL_CONNS_W: f32 = 54.0;
-const COL_GAP: f32 = 10.0;
+const RAISE_PULSE_INTERVAL: Duration = Duration::from_millis(16);
 
 pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     if let Some(completed_id) = opts.completed_id {
         return run_completed_dialog(opts.endpoint, completed_id);
+    }
+    if let Some(progress_id) = opts.progress_id {
+        return run_progress_dialog(opts.endpoint, progress_id);
     }
 
     let instance_cmd = match opts.startup_action {
@@ -80,7 +78,7 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 600.0])
-            .with_min_inner_size([740.0, 440.0])
+            .with_min_inner_size([768.0, 440.0])
             .with_icon(icon),
         ..Default::default()
     };
@@ -160,6 +158,105 @@ fn run_completed_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow
     .map_err(|err| anyhow::anyhow!("eframe completion dialog error: {err}"))
 }
 
+fn run_progress_dialog(endpoint: DaemonEndpoint, download_id: String) -> anyhow::Result<()> {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .context("failed to initialize async runtime")?,
+    );
+
+    let loaded = rt.block_on(async {
+        let Some(client) = DaemonClient::try_connect_existing(endpoint.clone()).await? else {
+            return Ok(None);
+        };
+        let settings = client.get_settings().await.unwrap_or_default();
+        if !settings.general.show_progress_window {
+            return Ok(None);
+        }
+        let downloads = client.list_downloads().await?;
+        let Some(item) = downloads.into_iter().find(|d| d.id == download_id) else {
+            return Ok(None);
+        };
+        if item.status == PersistedStatus::Completed {
+            return Ok(None);
+        }
+        anyhow::Ok(Some((client, item)))
+    })?;
+
+    let Some((client, item)) = loaded else {
+        return Ok(());
+    };
+
+    let view = DownloadView::from_item(item);
+    let initial_title = format_progress_window_title(&view);
+    let icon = Arc::new(egui::IconData {
+        rgba: generate_rgba_icon(),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+    });
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(initial_title.clone())
+            .with_inner_size([510.0, 320.0])
+            .with_resizable(false)
+            .with_visible(true)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
+            .with_icon(icon),
+        ..Default::default()
+    };
+
+    let app_title = initial_title.clone();
+    eframe::run_native(
+        &app_title,
+        native_options,
+        Box::new(move |cc| {
+            let (_resolved, palette) = apply_theme(&cc.egui_ctx, ThemePreference::System);
+            let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let loop_endpoint = endpoint.clone();
+            let loop_client = client.clone();
+            rt.spawn(async move {
+                DaemonClient::run_events_loop_from_endpoint(
+                    loop_endpoint,
+                    Some(loop_client),
+                    daemon_tx,
+                )
+                .await;
+            });
+            let repaint_ctx = cc.egui_ctx.clone();
+            rt.spawn(async move {
+                while let Some(ev) = daemon_rx.recv().await {
+                    if ev_tx.send(ev).is_err() {
+                        break;
+                    }
+                    while let Ok(next_ev) = daemon_rx.try_recv() {
+                        if ev_tx.send(next_ev).is_err() {
+                            return;
+                        }
+                    }
+                    repaint_ctx.request_repaint();
+                }
+            });
+
+            let mut model = DownloadTableModel::default();
+            model.upsert_item(view.item);
+            Ok(Box::new(StandaloneProgressApp {
+                rt,
+                client,
+                download_id,
+                ev_rx,
+                model,
+                palette,
+                last_title: initial_title,
+                raise_pulse: Some(RaisePulse::start()),
+            }))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("eframe progress dialog error: {err}"))
+}
+
 #[derive(Clone, Copy)]
 enum FolderPickTarget {
     DownloadDir,
@@ -184,6 +281,7 @@ enum UiMessage {
         approve: bool,
         result: Result<(), String>,
     },
+    FocusWindow,
     OpenAddUrl,
     OpenSettings,
     ShutdownComplete,
@@ -251,6 +349,8 @@ struct MainWindowApp {
     remove_modal: Option<RemoveModal>,
     properties_modal: Option<PropertiesDraft>,
     progress_window_ids: Vec<String>,
+    progress_raise_pulses: HashMap<String, RaisePulse>,
+    main_raise_pulse: Option<RaisePulse>,
     pairing_queue: PairingQueue,
     pairing_in_flight: bool,
     completion_popups: VecDeque<CompletionPopup>,
@@ -288,13 +388,16 @@ impl MainWindowApp {
                 focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 match cmd {
+                    InstanceCommand::Focus => {
+                        let _ = ipc_tx.send(UiMessage::FocusWindow);
+                    }
                     InstanceCommand::OpenAddUrl => {
                         let _ = ipc_tx.send(UiMessage::OpenAddUrl);
                     }
                     InstanceCommand::OpenSettings => {
                         let _ = ipc_tx.send(UiMessage::OpenSettings);
                     }
-                    InstanceCommand::Focus | InstanceCommand::Ping => {}
+                    InstanceCommand::Ping => {}
                 }
                 focus_ctx.request_repaint();
             })
@@ -368,6 +471,8 @@ impl MainWindowApp {
             remove_modal: None,
             properties_modal: None,
             progress_window_ids: Vec::new(),
+            progress_raise_pulses: HashMap::new(),
+            main_raise_pulse: None,
             pairing_queue: PairingQueue::default(),
             pairing_in_flight: false,
             completion_popups: VecDeque::new(),
@@ -644,11 +749,16 @@ impl MainWindowApp {
                         }
                     }
                 }
+                UiMessage::FocusWindow => {
+                    self.main_raise_pulse = Some(RaisePulse::start());
+                }
                 UiMessage::OpenAddUrl => {
+                    self.main_raise_pulse = Some(RaisePulse::start());
                     self.show_settings = false;
                     self.open_add_url_modal(None);
                 }
                 UiMessage::OpenSettings => {
+                    self.main_raise_pulse = Some(RaisePulse::start());
                     self.open_settings_view(ctx);
                 }
                 UiMessage::ShutdownComplete => {
@@ -680,21 +790,7 @@ impl MainWindowApp {
                 let was_initialized = self.model.is_initialized();
                 let prev_ids: HashSet<String> =
                     self.model.iter().map(|v| v.item.id.clone()).collect();
-                let newly_started: Vec<String> = if was_initialized {
-                    items
-                        .iter()
-                        .filter(|item| {
-                            !prev_ids.contains(&item.id)
-                                && matches!(
-                                    item.status,
-                                    PersistedStatus::Downloading | PersistedStatus::Queued
-                                )
-                        })
-                        .map(|item| item.id.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let newly_started = detect_newly_started_ids(was_initialized, &prev_ids, &items);
                 let completed = self.model.sync_downloads(items);
                 let existing: HashSet<String> =
                     self.model.iter().map(|v| v.item.id.clone()).collect();
@@ -704,6 +800,8 @@ impl MainWindowApp {
                         .get(id)
                         .is_some_and(|v| v.item.status != PersistedStatus::Completed)
                 });
+                self.progress_raise_pulses
+                    .retain(|id, _| self.progress_window_ids.iter().any(|open| open == id));
                 if self.settings.general.show_progress_window {
                     for id in newly_started {
                         self.open_progress_window(&id);
@@ -718,6 +816,7 @@ impl MainWindowApp {
                 if frame.status == "cancelled" {
                     self.progress_window_ids
                         .retain(|id| id != &frame.download_id);
+                    self.progress_raise_pulses.remove(&frame.download_id);
                     let existing: HashSet<String> =
                         self.model.iter().map(|v| v.item.id.clone()).collect();
                     self.selection.retain_existing(&existing);
@@ -782,6 +881,19 @@ impl MainWindowApp {
         {
             self.progress_window_ids.push(id.to_string());
         }
+        self.progress_raise_pulses
+            .insert(id.to_string(), RaisePulse::start());
+    }
+
+    fn step_main_raise_pulse(&mut self, ctx: &egui::Context) {
+        let Some(pulse) = &mut self.main_raise_pulse else {
+            return;
+        };
+        let action = pulse.step();
+        apply_raise_action(ctx, action);
+        if matches!(action, RaiseAction::RestoreNormal | RaiseAction::Done) {
+            self.main_raise_pulse = None;
+        }
     }
 
     fn open_properties_modal(&mut self, id: &str) {
@@ -820,6 +932,7 @@ impl MainWindowApp {
 
     fn enqueue_completion_popup(&mut self, item: DownloadItem) {
         self.progress_window_ids.retain(|id| id != &item.id);
+        self.progress_raise_pulses.remove(&item.id);
         self.status_text = format!("Completed: {}", item.filename);
         if self.settings.general.show_completion_dialog {
             self.completion_popups.push_back(CompletionPopup {
@@ -1768,31 +1881,76 @@ impl MainWindowApp {
                     return;
                 }
 
-                let avail_w = ui.available_width();
-                let fixed_w = COL_SIZE_W
-                    + COL_PROGRESS_W
-                    + COL_SPEED_W
-                    + COL_ETA_W
-                    + COL_CONNS_W
-                    + COL_GAP * 5.0
-                    + 24.0;
-                let name_w = (avail_w - fixed_w).max(160.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let scroll_reserve = if ui.style().spacing.scroll.floating {
+                    0.0
+                } else {
+                    ui.style().spacing.scroll.bar_width + ui.style().spacing.scroll.bar_outer_margin
+                };
+                let table_w = ui.available_width();
+                let (header_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(table_w, 30.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(header_rect, 0.0, palette.chrome.to_color32());
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(header_rect.left(), header_rect.bottom()),
+                        egui::pos2(header_rect.right(), header_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                );
 
-                egui::Frame::NONE
-                    .fill(palette.chrome.to_color32())
-                    .inner_margin(egui::Margin::symmetric(12, 7))
-                    .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = COL_GAP;
-                            header_cell(ui, "Filename", name_w, egui::Align::Min, &palette);
-                            header_cell(ui, "Size", COL_SIZE_W, egui::Align::Max, &palette);
-                            header_cell(ui, "Progress", COL_PROGRESS_W, egui::Align::Min, &palette);
-                            header_cell(ui, "Speed", COL_SPEED_W, egui::Align::Max, &palette);
-                            header_cell(ui, "ETA", COL_ETA_W, egui::Align::Max, &palette);
-                            header_cell(ui, "Conns", COL_CONNS_W, egui::Align::Max, &palette);
-                        });
-                    });
+                let header_inner = egui::Rect::from_min_max(
+                    egui::pos2(header_rect.left() + TABLE_PAD_X, header_rect.top()),
+                    egui::pos2(
+                        (header_rect.right() - TABLE_PAD_X - scroll_reserve)
+                            .max(header_rect.left() + TABLE_PAD_X),
+                        header_rect.bottom(),
+                    ),
+                );
+                let header_cols = TableColumnLayout::compute(header_inner.width());
+                header_cell(
+                    ui,
+                    column_rect(header_inner, header_cols.filename),
+                    "Filename",
+                    egui::Align::Min,
+                    &palette,
+                );
+                header_cell(
+                    ui,
+                    column_rect(header_inner, header_cols.size),
+                    "Size",
+                    egui::Align::Max,
+                    &palette,
+                );
+                header_cell(
+                    ui,
+                    column_rect(header_inner, header_cols.progress),
+                    "Progress",
+                    egui::Align::Min,
+                    &palette,
+                );
+                header_cell(
+                    ui,
+                    column_rect(header_inner, header_cols.speed),
+                    "Speed",
+                    egui::Align::Max,
+                    &palette,
+                );
+                header_cell(
+                    ui,
+                    column_rect(header_inner, header_cols.eta),
+                    "ETA",
+                    egui::Align::Max,
+                    &palette,
+                );
+                header_cell(
+                    ui,
+                    column_rect(header_inner, header_cols.conns),
+                    "Conns",
+                    egui::Align::Max,
+                    &palette,
+                );
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1831,40 +1989,48 @@ impl MainWindowApp {
                                 egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
                             );
 
-                            let inner_rect = row_rect.shrink2(egui::vec2(12.0, 5.0));
-                            let mut child_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(inner_rect)
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            let inner_rect = egui::Rect::from_min_max(
+                                egui::pos2(row_rect.left() + TABLE_PAD_X, row_rect.top() + 5.0),
+                                egui::pos2(
+                                    (row_rect.right() - TABLE_PAD_X)
+                                        .max(row_rect.left() + TABLE_PAD_X),
+                                    row_rect.bottom() - 5.0,
+                                ),
                             );
-                            child_ui.spacing_mut().item_spacing.x = COL_GAP;
+                            let cols = TableColumnLayout::compute(inner_rect.width());
 
-                            child_ui.allocate_ui_with_layout(
-                                egui::vec2(name_w, inner_rect.height()),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.add(
+                            let name_rect = column_rect(inner_rect, cols.filename);
+                            let name_layout = if has_error {
+                                egui::Layout::top_down(egui::Align::Min)
+                            } else {
+                                egui::Layout::left_to_right(egui::Align::Center)
+                            };
+                            let mut name_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(name_rect)
+                                    .layout(name_layout),
+                            );
+                            name_ui.set_clip_rect(name_rect.intersect(ui.clip_rect()));
+                            name_ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&view.item.filename).strong(),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                            if has_error {
+                                if let Some(err) = &view.item.last_error {
+                                    name_ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(&view.item.filename).strong(),
+                                            egui::RichText::new(err)
+                                                .small()
+                                                .color(palette.error.to_color32()),
                                         )
                                         .truncate()
                                         .selectable(false),
                                     );
-                                    if has_error {
-                                        if let Some(err) = &view.item.last_error {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(err)
-                                                        .small()
-                                                        .color(palette.error.to_color32()),
-                                                )
-                                                .truncate()
-                                                .selectable(false),
-                                            );
-                                        }
-                                    }
-                                },
-                            );
+                                }
+                            }
 
                             let size_text = match view.item.total_bytes {
                                 Some(total) => format!(
@@ -1875,14 +2041,19 @@ impl MainWindowApp {
                                 None => format_bytes(view.item.downloaded_bytes),
                             };
                             mono_cell(
-                                &mut child_ui,
+                                ui,
+                                column_rect(inner_rect, cols.size),
                                 &size_text,
-                                COL_SIZE_W,
                                 egui::Align::Max,
                                 palette.text.to_color32(),
                             );
 
-                            render_progress_cell(&mut child_ui, view, COL_PROGRESS_W, &palette);
+                            render_progress_cell(
+                                ui,
+                                column_rect(inner_rect, cols.progress),
+                                view,
+                                &palette,
+                            );
 
                             let speed_text = format_speed_clean(view.speed_bps);
                             let speed_color = if view.speed_bps > 0 {
@@ -1891,9 +2062,9 @@ impl MainWindowApp {
                                 palette.text_muted.to_color32()
                             };
                             mono_cell(
-                                &mut child_ui,
+                                ui,
+                                column_rect(inner_rect, cols.speed),
                                 &speed_text,
-                                COL_SPEED_W,
                                 egui::Align::Max,
                                 speed_color,
                             );
@@ -1905,18 +2076,18 @@ impl MainWindowApp {
                                 palette.text_muted.to_color32()
                             };
                             mono_cell(
-                                &mut child_ui,
+                                ui,
+                                column_rect(inner_rect, cols.eta),
                                 &eta_text,
-                                COL_ETA_W,
                                 egui::Align::Max,
                                 eta_color,
                             );
 
                             let conns_text = format_conns(view);
                             mono_cell(
-                                &mut child_ui,
+                                ui,
+                                column_rect(inner_rect, cols.conns),
                                 &conns_text,
-                                COL_CONNS_W,
                                 egui::Align::Max,
                                 palette.text_muted.to_color32(),
                             );
@@ -3086,6 +3257,7 @@ impl eframe::App for MainWindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_theme(ctx);
         self.drain_messages(ctx);
+        self.step_main_raise_pulse(ctx);
         self.prune_expired_pairing(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
@@ -3143,265 +3315,56 @@ impl MainWindowApp {
                 to_close.push(id);
                 continue;
             }
+            let raise_action = self
+                .progress_raise_pulses
+                .get_mut(&id)
+                .map(RaisePulse::step);
+            let window_level = if raise_action == Some(RaiseAction::RaiseTopmost) {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
             let title = format_progress_window_title(&view);
             let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", &id));
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size([510.0, 320.0])
-                .with_resizable(false);
+                .with_resizable(false)
+                .with_visible(true)
+                .with_window_level(window_level);
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
-                if vp_ctx.input(|i| i.viewport().close_requested())
-                    || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    to_close.push(id.clone());
-                    return;
+                if let Some(action) = raise_action {
+                    apply_raise_action(vp_ctx, action);
+                    if action == RaiseAction::RaiseTopmost {
+                        ctx.request_repaint_after(RAISE_PULSE_INTERVAL);
+                    }
                 }
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(palette.surface.to_color32())
-                            .inner_margin(egui::Margin::same(14)),
-                    )
-                    .show(vp_ctx, |ui| {
-                        egui::Grid::new(("progress_kv_grid", &id))
-                            .num_columns(2)
-                            .spacing([12.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new("Download URL:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [280.0, 20.0],
-                                        egui::Label::new(&view.item.url).truncate(),
-                                    )
-                                    .on_hover_text(&view.item.url);
-                                    if ui.add(secondary_button("Copy")).clicked() {
-                                        copied_url = Some(view.item.url.clone());
-                                    }
-                                });
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("Status:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                let status_text = if view.verifying {
-                                    "Verifying...".to_string()
-                                } else {
-                                    match view.item.status {
-                                        PersistedStatus::Downloading => {
-                                            "Downloading...".to_string()
-                                        }
-                                        PersistedStatus::Queued => "Queued".to_string(),
-                                        PersistedStatus::Paused => "Paused".to_string(),
-                                        PersistedStatus::Completed => "Completed".to_string(),
-                                        PersistedStatus::Failed => match &view.item.last_error {
-                                            Some(err) => format!("Error: {err}"),
-                                            None => "Error".to_string(),
-                                        },
-                                    }
-                                };
-                                ui.label(status_text);
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("File Size:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                let size_text = match view.item.total_bytes {
-                                    Some(total) => format_bytes_precise(total),
-                                    None => "Unknown".to_string(),
-                                };
-                                ui.label(egui::RichText::new(size_text).monospace());
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("Downloaded:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                let dl_text = match view.progress_fraction() {
-                                    Some(frac) => format!(
-                                        "{} ({:.2}%)",
-                                        format_bytes_precise(view.item.downloaded_bytes),
-                                        (frac * 100.0).clamp(0.0, 100.0)
-                                    ),
-                                    None => format_bytes_precise(view.item.downloaded_bytes),
-                                };
-                                ui.label(egui::RichText::new(dl_text).monospace());
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("Speed:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                let speed_text = if view.item.status == PersistedStatus::Downloading
-                                {
-                                    format_speed_precise(view.speed_bps)
-                                } else {
-                                    "-".to_string()
-                                };
-                                ui.label(egui::RichText::new(speed_text).monospace());
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("Remaining Time:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                let eta_text = if view.item.status == PersistedStatus::Downloading {
-                                    format_eta_verbose(view.eta_seconds)
-                                } else {
-                                    "-".to_string()
-                                };
-                                ui.label(egui::RichText::new(eta_text).monospace());
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("Resumable:")
-                                        .color(palette.text_muted.to_color32()),
-                                );
-                                ui.label(if view.item.resumable { "Yes" } else { "No" });
-                                ui.end_row();
-                            });
-
-                        ui.add_space(10.0);
-                        let bar_w = ui.available_width();
-                        let (bar_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            bar_rect,
-                            egui::CornerRadius::same(4),
-                            palette.progress_track.to_color32(),
-                        );
-                        if let Some(frac) = view.progress_fraction() {
-                            let fill_w =
-                                (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
-                            if fill_w > 0.0 {
-                                let fill_rect = egui::Rect::from_min_size(
-                                    bar_rect.min,
-                                    egui::vec2(fill_w, bar_rect.height()),
-                                );
-                                ui.painter().rect_filled(
-                                    fill_rect,
-                                    egui::CornerRadius::same(4),
-                                    palette.accent.to_color32(),
-                                );
-                            }
-                        } else {
-                            let t = (vp_ctx.input(|i| i.time) * 0.6).fract() as f32;
-                            let seg_w = bar_rect.width() * 0.25;
-                            let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
-                            let pulse_rect = egui::Rect::from_min_size(
-                                egui::pos2(x, bar_rect.top()),
-                                egui::vec2(seg_w, bar_rect.height()),
-                            );
-                            ui.painter().rect_filled(
-                                pulse_rect,
-                                egui::CornerRadius::same(4),
-                                palette.accent.to_color32(),
-                            );
-                            vp_ctx.request_repaint();
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
-                                .small()
-                                .color(palette.text_muted.to_color32()),
-                        );
-                        let (strip_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(bar_w, 14.0), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            strip_rect,
-                            egui::CornerRadius::same(3),
-                            palette.progress_track.to_color32(),
-                        );
-                        let segs = &view.item.segments;
-                        if !segs.is_empty() {
-                            let total_span =
-                                view.item.total_bytes.filter(|&t| t > 0).or_else(|| {
-                                    segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0)
-                                });
-                            let seg_count = segs.len() as f32;
-                            for (i, seg) in segs.iter().enumerate() {
-                                let (x0, span_w) = match total_span {
-                                    Some(total) if seg.end_byte > seg.start_byte => {
-                                        let sx = strip_rect.left()
-                                            + (seg.start_byte as f32 / total as f32)
-                                                * strip_rect.width();
-                                        let sw = ((seg.end_byte - seg.start_byte) as f32
-                                            / total as f32)
-                                            * strip_rect.width();
-                                        (sx, sw)
-                                    }
-                                    _ => (
-                                        strip_rect.left()
-                                            + (i as f32 / seg_count) * strip_rect.width(),
-                                        strip_rect.width() / seg_count,
-                                    ),
-                                };
-                                let fill_w = (span_w * segment_fraction(seg) as f32).max(0.0);
-                                let fill_color = if seg.completed {
-                                    palette.success.to_color32()
-                                } else {
-                                    palette.accent.to_color32()
-                                };
-                                if fill_w > 0.0 {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            egui::pos2(x0, strip_rect.top()),
-                                            egui::vec2(fill_w, strip_rect.height()),
-                                        ),
-                                        egui::CornerRadius::same(0),
-                                        fill_color,
-                                    );
-                                }
-                                if i > 0 {
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::pos2(x0, strip_rect.top()),
-                                            egui::pos2(x0, strip_rect.bottom()),
-                                        ],
-                                        egui::Stroke::new(
-                                            1.0_f32,
-                                            palette.border_subtle.to_color32(),
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        ui.painter().rect_stroke(
-                            strip_rect,
-                            egui::CornerRadius::same(3),
-                            egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            let is_active = matches!(
-                                view.item.status,
-                                PersistedStatus::Downloading | PersistedStatus::Queued
-                            );
-                            let toggle_label = if is_active { "Pause" } else { "Resume" };
-                            if ui.add(secondary_button(toggle_label)).clicked() {
-                                if is_active {
-                                    to_pause.push(id.clone());
-                                } else {
-                                    to_resume.push(id.clone());
-                                }
-                            }
-                            if ui.add(secondary_button("Cancel")).clicked() {
-                                to_cancel.push(id.clone());
-                                to_close.push(id.clone());
-                            }
-                        });
-                    });
+                let actions = render_progress_contents(vp_ctx, &view, &palette, &id);
+                if actions.close {
+                    to_close.push(id.clone());
+                }
+                if actions.pause {
+                    to_pause.push(id.clone());
+                }
+                if actions.resume {
+                    to_resume.push(id.clone());
+                }
+                if actions.cancel {
+                    to_cancel.push(id.clone());
+                    to_close.push(id.clone());
+                }
+                if let Some(url) = actions.copied_url {
+                    copied_url = Some(url);
+                }
             });
+
+            if matches!(
+                raise_action,
+                Some(RaiseAction::RestoreNormal | RaiseAction::Done)
+            ) {
+                self.progress_raise_pulses.remove(&id);
+            }
         }
 
         if let Some(url) = copied_url {
@@ -3410,6 +3373,9 @@ impl MainWindowApp {
         }
         if !to_close.is_empty() {
             self.progress_window_ids.retain(|id| !to_close.contains(id));
+            for id in &to_close {
+                self.progress_raise_pulses.remove(id);
+            }
         }
         if !to_pause.is_empty() {
             self.run_batch_pause(ctx, to_pause);
@@ -3419,6 +3385,370 @@ impl MainWindowApp {
         }
         if !to_cancel.is_empty() {
             self.run_batch_remove(ctx, to_cancel, false, HashSet::new());
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProgressActions {
+    close: bool,
+    pause: bool,
+    resume: bool,
+    cancel: bool,
+    copied_url: Option<String>,
+}
+
+fn apply_raise_action(ctx: &egui::Context, action: RaiseAction) {
+    match action {
+        RaiseAction::RaiseTopmost => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint_after(RAISE_PULSE_INTERVAL);
+        }
+        RaiseAction::RestoreNormal => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        RaiseAction::Done => {}
+    }
+}
+
+fn render_progress_contents(
+    vp_ctx: &egui::Context,
+    view: &DownloadView,
+    palette: &ThemePalette,
+    id: &str,
+) -> ProgressActions {
+    let mut actions = ProgressActions::default();
+    if vp_ctx.input(|i| i.viewport().close_requested())
+        || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        actions.close = true;
+        return actions;
+    }
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .inner_margin(egui::Margin::same(14)),
+        )
+        .show(vp_ctx, |ui| {
+            egui::Grid::new(("progress_kv_grid", id))
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Download URL:").color(palette.text_muted.to_color32()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add_sized([280.0, 20.0], egui::Label::new(&view.item.url).truncate())
+                            .on_hover_text(&view.item.url);
+                        if ui.add(secondary_button("Copy")).clicked() {
+                            actions.copied_url = Some(view.item.url.clone());
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Status:").color(palette.text_muted.to_color32()));
+                    let status_text = if view.verifying {
+                        "Verifying...".to_string()
+                    } else {
+                        match view.item.status {
+                            PersistedStatus::Downloading => "Downloading...".to_string(),
+                            PersistedStatus::Queued => "Queued".to_string(),
+                            PersistedStatus::Paused => "Paused".to_string(),
+                            PersistedStatus::Completed => "Completed".to_string(),
+                            PersistedStatus::Failed => match &view.item.last_error {
+                                Some(err) => format!("Error: {err}"),
+                                None => "Error".to_string(),
+                            },
+                        }
+                    };
+                    ui.label(status_text);
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("File Size:").color(palette.text_muted.to_color32()),
+                    );
+                    let size_text = match view.item.total_bytes {
+                        Some(total) => format_bytes_precise(total),
+                        None => "Unknown".to_string(),
+                    };
+                    ui.label(egui::RichText::new(size_text).monospace());
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Downloaded:").color(palette.text_muted.to_color32()),
+                    );
+                    let dl_text = match view.progress_fraction() {
+                        Some(frac) => format!(
+                            "{} ({:.2}%)",
+                            format_bytes_precise(view.item.downloaded_bytes),
+                            (frac * 100.0).clamp(0.0, 100.0)
+                        ),
+                        None => format_bytes_precise(view.item.downloaded_bytes),
+                    };
+                    ui.label(egui::RichText::new(dl_text).monospace());
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Speed:").color(palette.text_muted.to_color32()));
+                    let speed_text = if view.item.status == PersistedStatus::Downloading {
+                        format_speed_precise(view.speed_bps)
+                    } else {
+                        "-".to_string()
+                    };
+                    ui.label(egui::RichText::new(speed_text).monospace());
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Remaining Time:")
+                            .color(palette.text_muted.to_color32()),
+                    );
+                    let eta_text = if view.item.status == PersistedStatus::Downloading {
+                        format_eta_verbose(view.eta_seconds)
+                    } else {
+                        "-".to_string()
+                    };
+                    ui.label(egui::RichText::new(eta_text).monospace());
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Resumable:").color(palette.text_muted.to_color32()),
+                    );
+                    ui.label(if view.item.resumable { "Yes" } else { "No" });
+                    ui.end_row();
+                });
+
+            ui.add_space(10.0);
+            let bar_w = ui.available_width();
+            let (bar_rect, _) =
+                ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(
+                bar_rect,
+                egui::CornerRadius::same(4),
+                palette.progress_track.to_color32(),
+            );
+            if let Some(frac) = view.progress_fraction() {
+                let fill_w = (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
+                if fill_w > 0.0 {
+                    let fill_rect = egui::Rect::from_min_size(
+                        bar_rect.min,
+                        egui::vec2(fill_w, bar_rect.height()),
+                    );
+                    ui.painter().rect_filled(
+                        fill_rect,
+                        egui::CornerRadius::same(4),
+                        palette.accent.to_color32(),
+                    );
+                }
+            } else {
+                let t = (vp_ctx.input(|i| i.time) * 0.6).fract() as f32;
+                let seg_w = bar_rect.width() * 0.25;
+                let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
+                let pulse_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, bar_rect.top()),
+                    egui::vec2(seg_w, bar_rect.height()),
+                );
+                ui.painter().rect_filled(
+                    pulse_rect,
+                    egui::CornerRadius::same(4),
+                    palette.accent.to_color32(),
+                );
+                vp_ctx.request_repaint();
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
+                    .small()
+                    .color(palette.text_muted.to_color32()),
+            );
+            let (strip_rect, _) =
+                ui.allocate_exact_size(egui::vec2(bar_w, 14.0), egui::Sense::hover());
+            ui.painter().rect_filled(
+                strip_rect,
+                egui::CornerRadius::same(3),
+                palette.progress_track.to_color32(),
+            );
+            let segs = &view.item.segments;
+            if !segs.is_empty() {
+                let total_span = view
+                    .item
+                    .total_bytes
+                    .filter(|&t| t > 0)
+                    .or_else(|| segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0));
+                let seg_count = segs.len() as f32;
+                for (i, seg) in segs.iter().enumerate() {
+                    let (x0, span_w) = match total_span {
+                        Some(total) if seg.end_byte > seg.start_byte => {
+                            let sx = strip_rect.left()
+                                + (seg.start_byte as f32 / total as f32) * strip_rect.width();
+                            let sw = ((seg.end_byte - seg.start_byte) as f32 / total as f32)
+                                * strip_rect.width();
+                            (sx, sw)
+                        }
+                        _ => (
+                            strip_rect.left() + (i as f32 / seg_count) * strip_rect.width(),
+                            strip_rect.width() / seg_count,
+                        ),
+                    };
+                    let fill_w = (span_w * segment_fraction(seg) as f32).max(0.0);
+                    let fill_color = if seg.completed {
+                        palette.success.to_color32()
+                    } else {
+                        palette.accent.to_color32()
+                    };
+                    if fill_w > 0.0 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x0, strip_rect.top()),
+                                egui::vec2(fill_w, strip_rect.height()),
+                            ),
+                            egui::CornerRadius::same(0),
+                            fill_color,
+                        );
+                    }
+                    if i > 0 {
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(x0, strip_rect.top()),
+                                egui::pos2(x0, strip_rect.bottom()),
+                            ],
+                            egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                        );
+                    }
+                }
+            }
+            ui.painter().rect_stroke(
+                strip_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                egui::StrokeKind::Inside,
+            );
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let is_active = matches!(
+                    view.item.status,
+                    PersistedStatus::Downloading | PersistedStatus::Queued
+                );
+                let toggle_label = if is_active { "Pause" } else { "Resume" };
+                if ui.add(secondary_button(toggle_label)).clicked() {
+                    if is_active {
+                        actions.pause = true;
+                    } else {
+                        actions.resume = true;
+                    }
+                }
+                if ui.add(secondary_button("Cancel")).clicked() {
+                    actions.cancel = true;
+                }
+            });
+        });
+
+    actions
+}
+
+struct StandaloneProgressApp {
+    rt: Arc<tokio::runtime::Runtime>,
+    client: DaemonClient,
+    download_id: String,
+    ev_rx: mpsc::UnboundedReceiver<DaemonEvent>,
+    model: DownloadTableModel,
+    palette: ThemePalette,
+    last_title: String,
+    raise_pulse: Option<RaisePulse>,
+}
+
+impl eframe::App for StandaloneProgressApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(pulse) = &mut self.raise_pulse {
+            let action = pulse.step();
+            apply_raise_action(ctx, action);
+            if matches!(action, RaiseAction::RestoreNormal | RaiseAction::Done) {
+                self.raise_pulse = None;
+            }
+        }
+
+        let mut should_close = false;
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            match ev {
+                DaemonEvent::ClientUpdated(client) => self.client = client,
+                DaemonEvent::DownloadsLoaded(items) => {
+                    self.model.sync_downloads(items);
+                    if !self
+                        .model
+                        .get(&self.download_id)
+                        .is_some_and(|v| v.item.status != PersistedStatus::Completed)
+                    {
+                        should_close = true;
+                    }
+                }
+                DaemonEvent::Progress(frame) if frame.download_id == self.download_id => {
+                    let (_, completed) = self.model.apply_progress(&frame);
+                    if frame.status == "cancelled" || completed.is_some() {
+                        should_close = true;
+                    }
+                }
+                DaemonEvent::Shutdown => should_close = true,
+                _ => {}
+            }
+        }
+
+        if should_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        let Some(view) = self.model.get(&self.download_id).cloned() else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        };
+
+        let title = format_progress_window_title(&view);
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        let actions = render_progress_contents(ctx, &view, &self.palette, &self.download_id);
+        if let Some(url) = actions.copied_url {
+            ctx.copy_text(url);
+        }
+        if actions.pause {
+            let client = self.client.clone();
+            let id = self.download_id.clone();
+            self.rt.spawn(async move {
+                let _ = client.pause_download(&id).await;
+            });
+        }
+        if actions.resume {
+            let client = self.client.clone();
+            let id = self.download_id.clone();
+            self.rt.spawn(async move {
+                let _ = client.resume_download(&id).await;
+            });
+        }
+        if actions.cancel {
+            let client = self.client.clone();
+            let id = self.download_id.clone();
+            self.rt.spawn(async move {
+                let _ = client.cancel_download_with_options(&id, false).await;
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if actions.close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
@@ -3502,10 +3832,17 @@ impl eframe::App for StandaloneCompletionApp {
     }
 }
 
+fn column_rect(inner: egui::Rect, span: ColumnSpan) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(inner.left() + span.x, inner.top()),
+        egui::vec2(span.width, inner.height()),
+    )
+}
+
 fn header_cell(
     ui: &mut egui::Ui,
+    rect: egui::Rect,
     text: &str,
-    width: f32,
     align: egui::Align,
     palette: &ThemePalette,
 ) {
@@ -3514,103 +3851,107 @@ fn header_cell(
     } else {
         egui::Layout::left_to_right(egui::Align::Center)
     };
-    ui.allocate_ui_with_layout(egui::vec2(width, 18.0), layout, |ui| {
-        ui.label(
+    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    cell_ui.add(
+        egui::Label::new(
             egui::RichText::new(text)
                 .small()
                 .strong()
                 .color(palette.text_muted.to_color32()),
-        );
-    });
+        )
+        .truncate()
+        .selectable(false),
+    );
 }
 
-fn mono_cell(ui: &mut egui::Ui, text: &str, width: f32, align: egui::Align, color: egui::Color32) {
+fn mono_cell(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    text: &str,
+    align: egui::Align,
+    color: egui::Color32,
+) {
     let layout = if align == egui::Align::Max {
         egui::Layout::right_to_left(egui::Align::Center)
     } else {
         egui::Layout::left_to_right(egui::Align::Center)
     };
-    ui.allocate_ui_with_layout(egui::vec2(width, 20.0), layout, |ui| {
-        ui.add(
-            egui::Label::new(egui::RichText::new(text).monospace().color(color))
-                .truncate()
-                .selectable(false),
-        );
-    });
+    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    cell_ui.add(
+        egui::Label::new(egui::RichText::new(text).monospace().color(color))
+            .truncate()
+            .selectable(false),
+    );
 }
 
 fn render_progress_cell(
     ui: &mut egui::Ui,
+    rect: egui::Rect,
     view: &DownloadView,
-    width: f32,
     palette: &ThemePalette,
 ) {
-    let label_w = 78.0;
-    let bar_w = (width - label_w - 8.0).max(56.0);
+    let gap = 6.0;
+    let label_w = 84.0;
+    let bar_w = (rect.width() - label_w - gap).max(48.0);
     let label_text = format_status_label(view);
     let indeterminate = view.item.status == PersistedStatus::Downloading
         && view.item.total_bytes.is_none()
         && !view.verifying;
 
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 20.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let (bar_rect, _) =
-                ui.allocate_exact_size(egui::vec2(bar_w, 7.0), egui::Sense::hover());
-            let radius = egui::CornerRadius::same(3);
-            ui.painter()
-                .rect_filled(bar_rect, radius, palette.progress_track.to_color32());
-
-            let fill_color = match view.item.status {
-                PersistedStatus::Completed if view.item.file_missing => {
-                    palette.warning_border.to_color32()
-                }
-                PersistedStatus::Completed => palette.success.to_color32(),
-                PersistedStatus::Failed => palette.error.to_color32(),
-                PersistedStatus::Downloading | PersistedStatus::Queued => {
-                    palette.accent.to_color32()
-                }
-                PersistedStatus::Paused => palette.text_muted.to_color32(),
-            };
-
-            if indeterminate {
-                let t = (ui.input(|i| i.time) as f32 * 0.75) % 1.0;
-                let seg_w = bar_rect.width() * 0.34;
-                let travel = bar_rect.width() - seg_w;
-                let offset = if t < 0.5 {
-                    (t * 2.0) * travel
-                } else {
-                    (1.0 - (t - 0.5) * 2.0) * travel
-                };
-                let fill_rect = egui::Rect::from_min_size(
-                    egui::pos2(bar_rect.left() + offset, bar_rect.top()),
-                    egui::vec2(seg_w, bar_rect.height()),
-                );
-                ui.painter().rect_filled(fill_rect, radius, fill_color);
-                ui.ctx().request_repaint_after(Duration::from_millis(33));
-            } else {
-                let frac = view.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-                if frac > 0.0 {
-                    let fill_rect = egui::Rect::from_min_size(
-                        bar_rect.min,
-                        egui::vec2(bar_rect.width() * frac, bar_rect.height()),
-                    );
-                    ui.painter().rect_filled(fill_rect, radius, fill_color);
-                }
-            }
-
-            let label_color = match view.item.status {
-                PersistedStatus::Failed => palette.error.to_color32(),
-                PersistedStatus::Completed if view.item.file_missing => {
-                    palette.warning_border.to_color32()
-                }
-                PersistedStatus::Completed => palette.success.to_color32(),
-                _ => palette.text_muted.to_color32(),
-            };
-            mono_cell(ui, &label_text, label_w, egui::Align::Max, label_color);
-        },
+    let clip = rect.intersect(ui.clip_rect());
+    let bar_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + bar_w * 0.5, rect.center().y),
+        egui::vec2(bar_w, 7.0),
     );
+    let painter = ui.painter().with_clip_rect(clip);
+    let radius = egui::CornerRadius::same(3);
+    painter.rect_filled(bar_rect, radius, palette.progress_track.to_color32());
+
+    let fill_color = match view.item.status {
+        PersistedStatus::Completed if view.item.file_missing => palette.warning_border.to_color32(),
+        PersistedStatus::Completed => palette.success.to_color32(),
+        PersistedStatus::Failed => palette.error.to_color32(),
+        PersistedStatus::Downloading | PersistedStatus::Queued => palette.accent.to_color32(),
+        PersistedStatus::Paused => palette.text_muted.to_color32(),
+    };
+
+    if indeterminate {
+        let t = (ui.input(|i| i.time) as f32 * 0.75) % 1.0;
+        let seg_w = bar_rect.width() * 0.34;
+        let travel = bar_rect.width() - seg_w;
+        let offset = if t < 0.5 {
+            (t * 2.0) * travel
+        } else {
+            (1.0 - (t - 0.5) * 2.0) * travel
+        };
+        let fill_rect = egui::Rect::from_min_size(
+            egui::pos2(bar_rect.left() + offset, bar_rect.top()),
+            egui::vec2(seg_w, bar_rect.height()),
+        );
+        painter.rect_filled(fill_rect, radius, fill_color);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    } else {
+        let frac = view.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        if frac > 0.0 {
+            let fill_rect = egui::Rect::from_min_size(
+                bar_rect.min,
+                egui::vec2(bar_rect.width() * frac, bar_rect.height()),
+            );
+            painter.rect_filled(fill_rect, radius, fill_color);
+        }
+    }
+
+    let label_color = match view.item.status {
+        PersistedStatus::Failed => palette.error.to_color32(),
+        PersistedStatus::Completed if view.item.file_missing => palette.warning_border.to_color32(),
+        PersistedStatus::Completed => palette.success.to_color32(),
+        _ => palette.text_muted.to_color32(),
+    };
+    let label_rect =
+        egui::Rect::from_min_max(egui::pos2(rect.left() + bar_w + gap, rect.top()), rect.max);
+    mono_cell(ui, label_rect, &label_text, egui::Align::Max, label_color);
 }
 
 fn non_empty(raw: &str) -> Option<String> {

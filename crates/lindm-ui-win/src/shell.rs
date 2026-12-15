@@ -77,12 +77,25 @@ pub fn resolve_sibling_binary(name: &str) -> PathBuf {
 }
 
 pub fn spawn_ui(endpoint: &DaemonEndpoint, completed_id: Option<&str>) -> anyhow::Result<()> {
-    spawn_ui_with_action(endpoint, completed_id, None)
+    spawn_ui_args(endpoint, completed_id, None, None)
+}
+
+pub fn spawn_ui_progress(endpoint: &DaemonEndpoint, download_id: &str) -> anyhow::Result<()> {
+    spawn_ui_args(endpoint, None, Some(download_id), None)
 }
 
 pub fn spawn_ui_with_action(
     endpoint: &DaemonEndpoint,
     completed_id: Option<&str>,
+    action: Option<StartupAction>,
+) -> anyhow::Result<()> {
+    spawn_ui_args(endpoint, completed_id, None, action)
+}
+
+fn spawn_ui_args(
+    endpoint: &DaemonEndpoint,
+    completed_id: Option<&str>,
+    progress_id: Option<&str>,
     action: Option<StartupAction>,
 ) -> anyhow::Result<()> {
     let bin = resolve_sibling_binary(ui_binary_name());
@@ -96,6 +109,9 @@ pub fn spawn_ui_with_action(
         .stderr(Stdio::null());
     if let Some(id) = completed_id {
         cmd.arg("--completed").arg(id);
+    }
+    if let Some(id) = progress_id {
+        cmd.arg("--progress").arg(id);
     }
     match action {
         Some(StartupAction::AddUrl) => {
