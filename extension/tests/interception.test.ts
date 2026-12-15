@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
-  BackgroundDependencies,
   clearInterceptTracking,
   handleBlockingHeadersReceived,
   handleDownloadCreated,
@@ -12,135 +11,21 @@ import {
   cleanBrowserDuplicateFilename,
   detectDownloadFromHeaders,
   filenameFromContentDisposition,
-  type FetchLike,
 } from "../src/messaging.js";
-import {
-  DEFAULT_SETTINGS,
-  ExtensionStorageBackend,
-  saveSettings,
-  StorageAreaLike,
-} from "../src/storage.js";
+import { DEFAULT_SETTINGS } from "../src/storage.js";
+import { createTestContext, jsonResponse, type RouteValue } from "./helpers.js";
 
-class MemoryArea implements StorageAreaLike {
-  private readonly store = new Map<string, unknown>();
+const HEALTHY_DAEMON_ROUTES: Record<string, RouteValue> = {
+  "GET /health": jsonResponse({ status: "ok", version: "0.4.5" }),
+  "POST /api/v1/downloads": jsonResponse(
+    { id: "dl-1", url: "https://example.com/file.exe", filename: "file.exe", status: "queued" },
+    201
+  ),
+};
 
-  async get(keys?: string | string[] | Record<string, unknown> | null): Promise<Record<string, unknown>> {
-    if (typeof keys === "string") {
-      return this.store.has(keys) ? { [keys]: this.store.get(keys) } : {};
-    }
-    return Object.fromEntries(this.store.entries());
-  }
-
-  async set(items: Record<string, unknown>): Promise<void> {
-    for (const [key, value] of Object.entries(items)) {
-      this.store.set(key, structuredClone(value));
-    }
-  }
-
-  async remove(keys: string | string[]): Promise<void> {
-    for (const key of Array.isArray(keys) ? keys : [keys]) {
-      this.store.delete(key);
-    }
-  }
-}
-
-interface TestHarness {
-  deps: BackgroundDependencies;
-  submittedPayloads: Array<Record<string, unknown>>;
-  cancelledIds: number[];
-  removedFileIds: number[];
-  erasedIds: number[];
-  closedTabIds: number[];
-}
-
-async function createHarness(options: {
-  fetchHandler: FetchLike;
-  tabsById?: Record<number, { url?: string }>;
-  removeFileThrows?: boolean;
-  nowMs?: () => number;
-  settings?: Partial<typeof DEFAULT_SETTINGS>;
-}): Promise<TestHarness> {
-  const storage: ExtensionStorageBackend = {
-    local: new MemoryArea(),
-    session: new MemoryArea(),
-  };
-  await saveSettings(storage, {
-    ...DEFAULT_SETTINGS,
-    authToken: "test-token",
-    ...options.settings,
-  });
-
-  const submittedPayloads: Array<Record<string, unknown>> = [];
-  const cancelledIds: number[] = [];
-  const removedFileIds: number[] = [];
-  const erasedIds: number[] = [];
-  const closedTabIds: number[] = [];
-
-  const deps: BackgroundDependencies = {
-    storage,
-    fetchFn: async (input, init) => {
-      if (input.endsWith("/api/v1/downloads") && init?.method === "POST" && typeof init.body === "string") {
-        submittedPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
-      }
-      return options.fetchHandler(input, init);
-    },
-    cookies: {
-      async getAll() {
-        return [{ name: "sid", value: "abc123" }];
-      },
-    },
-    downloads: {
-      async pause() {},
-      async resume() {},
-      async cancel(id) {
-        cancelledIds.push(id);
-      },
-      async removeFile(id) {
-        removedFileIds.push(id);
-        if (options.removeFileThrows) {
-          throw new Error("file does not exist");
-        }
-      },
-      async erase(id) {
-        erasedIds.push(id);
-      },
-    },
-    action: {
-      async setBadge() {},
-    },
-    tabs: {
-      async getActiveTabId() {
-        return 1;
-      },
-      async get(tabId) {
-        return options.tabsById?.[tabId] ?? null;
-      },
-      async remove(tabId) {
-        closedTabIds.push(tabId);
-      },
-    },
-    ...(options.nowMs ? { now: () => new Date(options.nowMs!()) } : {}),
-  };
-
-  return { deps, submittedPayloads, cancelledIds, removedFileIds, erasedIds, closedTabIds };
-}
-
-function healthyDaemonFetch(): FetchLike {
-  return async (url) => {
-    if (url.endsWith("/health")) {
-      return new Response(JSON.stringify({ status: "ok", version: "0.4.5" }), { status: 200 });
-    }
-    return new Response(
-      JSON.stringify({
-        id: "dl-1",
-        url: "https://example.com/file.exe",
-        filename: "file.exe",
-        status: "queued",
-      }),
-      { status: 201 }
-    );
-  };
-}
+const DEFAULT_INTERCEPT_COOKIES = {
+  "https://example.com/downloads/setup.exe": [{ name: "sid", value: "abc123" }],
+};
 
 describe("Content-Disposition and header download detection", () => {
   test("parses quoted filename, RFC 5987 filename*, and falls back to URL basename", () => {
@@ -200,7 +85,10 @@ describe("Content-Disposition and header download detection", () => {
 
   test("ignores non-GET requests, non-200 responses, and loopback URLs in blocking listener", async () => {
     clearInterceptTracking();
-    const harness = await createHarness({ fetchHandler: healthyDaemonFetch() });
+    const harness = await createTestContext({
+      settings: { authToken: "test-token" },
+      routes: HEALTHY_DAEMON_ROUTES,
+    });
     const headers = [{ name: "Content-Disposition", value: 'attachment; filename="app.exe"' }];
 
     const postRes = await handleBlockingHeadersReceived(harness.deps, {
@@ -235,8 +123,10 @@ describe("Content-Disposition and header download detection", () => {
   test("returns { cancel: true }, closes stray blank tab, and prevents downloads.onCreated double-submit", async () => {
     clearInterceptTracking();
     let now = 1_700_000_000_000;
-    const harness = await createHarness({
-      fetchHandler: healthyDaemonFetch(),
+    const harness = await createTestContext({
+      settings: { authToken: "test-token" },
+      routes: HEALTHY_DAEMON_ROUTES,
+      cookies: DEFAULT_INTERCEPT_COOKIES,
       tabsById: {
         10: { url: "about:blank" },
         20: { url: "https://example.com/releases" },
@@ -292,7 +182,8 @@ describe("Content-Disposition and header download detection", () => {
 
   test("falls back to {} when daemon is offline or rejects the request", async () => {
     clearInterceptTracking();
-    const offlineHarness = await createHarness({
+    const offlineHarness = await createTestContext({
+      settings: { authToken: "test-token" },
       fetchHandler: async () => {
         throw new Error("ECONNREFUSED");
       },
@@ -307,12 +198,11 @@ describe("Content-Disposition and header download detection", () => {
     assert.deepEqual(offlineRes, {});
     assert.deepEqual(offlineHarness.closedTabIds, []);
 
-    const rejectHarness = await createHarness({
-      fetchHandler: async (url) => {
-        if (url.endsWith("/health")) {
-          return new Response(JSON.stringify({ status: "ok", version: "0.4.5" }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ error: "disk full" }), { status: 500 });
+    const rejectHarness = await createTestContext({
+      settings: { authToken: "test-token" },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.4.5" }),
+        "POST /api/v1/downloads": jsonResponse({ error: "disk full" }, 500),
       },
     });
     const rejectRes = await handleBlockingHeadersReceived(rejectHarness.deps, {
@@ -363,8 +253,9 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
 
   test("forwards clean filename and runs cancel, removeFile, erase in downloads.onCreated", async () => {
     clearInterceptTracking();
-    const harness = await createHarness({
-      fetchHandler: healthyDaemonFetch(),
+    const harness = await createTestContext({
+      settings: { authToken: "test-token" },
+      routes: HEALTHY_DAEMON_ROUTES,
       removeFileThrows: true,
     });
 

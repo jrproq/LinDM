@@ -4,7 +4,6 @@ import { describe, test } from "node:test";
 import {
   BackgroundDependencies,
   CONTEXT_MENU_ID,
-  CookieStoreInfo,
   ExtensionCookie,
   handleContextMenuClick,
   handleDownloadCreated,
@@ -21,7 +20,6 @@ import {
   PopupStateSnapshot,
   resumePendingPairingIfPresent,
 } from "../src/background.js";
-import type { FetchLike } from "../src/messaging.js";
 import { isRestrictedMediaUrl, NATIVE_HOST_NAME, requestNativeToken } from "../src/messaging.js";
 import { isExtensionNewerThanDaemon, parseSemver } from "../src/popup.js";
 import {
@@ -39,204 +37,27 @@ import {
   saveSettings,
   StorageAreaLike,
 } from "../src/storage.js";
-
-class InMemoryStorageArea implements StorageAreaLike {
-  private readonly store = new Map<string, unknown>();
-
-  async get(
-    keys?: string | string[] | Record<string, unknown> | null
-  ): Promise<Record<string, unknown>> {
-    if (keys === undefined || keys === null) {
-      return Object.fromEntries(this.store.entries());
-    }
-    if (typeof keys === "string") {
-      return this.store.has(keys) ? { [keys]: this.store.get(keys) } : {};
-    }
-    if (Array.isArray(keys)) {
-      const out: Record<string, unknown> = {};
-      for (const key of keys) {
-        if (this.store.has(key)) {
-          out[key] = this.store.get(key);
-        }
-      }
-      return out;
-    }
-    const out: Record<string, unknown> = { ...keys };
-    for (const key of Object.keys(keys)) {
-      if (this.store.has(key)) {
-        out[key] = this.store.get(key);
-      }
-    }
-    return out;
-  }
-
-  async set(items: Record<string, unknown>): Promise<void> {
-    for (const [key, value] of Object.entries(items)) {
-      this.store.set(key, structuredClone(value));
-    }
-  }
-
-  async remove(keys: string | string[]): Promise<void> {
-    const list = Array.isArray(keys) ? keys : [keys];
-    for (const key of list) {
-      this.store.delete(key);
-    }
-  }
-}
-
-interface MockRuntime {
-  deps: BackgroundDependencies;
-  pausedIds: number[];
-  resumedIds: number[];
-  cancelledIds: number[];
-  erasedIds: number[];
-  cookieQueries: Array<{ url: string; storeId?: string }>;
-  createdAlarms: Array<{ name: string; delayInMinutes: number }>;
-  clearedAlarms: string[];
-  badges: Array<{ tabId: number; count: number }>;
-  requests: Array<{ url: string; init?: RequestInit }>;
-}
-
-interface MockCookieOptions {
-  byUrl?: Record<string, ExtensionCookie[]>;
-  byStore?: Record<string, Record<string, ExtensionCookie[]>>;
-  stores?: CookieStoreInfo[];
-}
-
-function createMockRuntime(
-  storage: ExtensionStorageBackend,
-  handler: FetchLike,
-  cookiesInput: Record<string, ExtensionCookie[]> | MockCookieOptions = {}
-): MockRuntime {
-  const isOptions =
-    "byUrl" in cookiesInput || "byStore" in cookiesInput || "stores" in cookiesInput;
-  const cookieOpts: MockCookieOptions = isOptions
-    ? (cookiesInput as MockCookieOptions)
-    : { byUrl: cookiesInput as Record<string, ExtensionCookie[]> };
-
-  const pausedIds: number[] = [];
-  const resumedIds: number[] = [];
-  const cancelledIds: number[] = [];
-  const erasedIds: number[] = [];
-  const cookieQueries: Array<{ url: string; storeId?: string }> = [];
-  const createdAlarms: Array<{ name: string; delayInMinutes: number }> = [];
-  const clearedAlarms: string[] = [];
-  const badges: Array<{ tabId: number; count: number }> = [];
-  const requests: Array<{ url: string; init?: RequestInit }> = [];
-
-  const deps: BackgroundDependencies = {
-    storage,
-    fetchFn: async (input, init) => {
-      requests.push(init !== undefined ? { url: input, init } : { url: input });
-      return handler(input, init);
-    },
-    cookies: {
-      async getAll(url, storeId) {
-        cookieQueries.push(storeId !== undefined ? { url, storeId } : { url });
-        if (storeId !== undefined && cookieOpts.byStore?.[storeId]) {
-          return cookieOpts.byStore[storeId]?.[url] ?? [];
-        }
-        return cookieOpts.byUrl?.[url] ?? [];
-      },
-      ...(cookieOpts.stores !== undefined
-        ? {
-            async getAllCookieStores() {
-              return cookieOpts.stores ?? [];
-            },
-          }
-        : {}),
-    },
-    downloads: {
-      async pause(id) {
-        pausedIds.push(id);
-      },
-      async resume(id) {
-        resumedIds.push(id);
-      },
-      async cancel(id) {
-        cancelledIds.push(id);
-      },
-      async erase(id) {
-        erasedIds.push(id);
-      },
-    },
-    action: {
-      async setBadge(tabId, count) {
-        badges.push({ tabId, count });
-      },
-    },
-    tabs: {
-      async getActiveTabId() {
-        return 7;
-      },
-    },
-    alarms: {
-      create(name, delayInMinutes) {
-        createdAlarms.push({ name, delayInMinutes });
-      },
-      clear(name) {
-        clearedAlarms.push(name);
-      },
-    },
-    userAgent: "LinDM-Test-Browser/1.0",
-    now: () => new Date("2026-12-08T00:00:00.000Z"),
-  };
-
-  return {
-    deps,
-    pausedIds,
-    resumedIds,
-    cancelledIds,
-    erasedIds,
-    cookieQueries,
-    createdAlarms,
-    clearedAlarms,
-    badges,
-    requests,
-  };
-}
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
+import { createTestContext, InMemoryStorageArea, jsonResponse } from "./helpers.js";
 
 describe("MV3 download interception", () => {
   test("intercepts matching download when daemon is healthy, cancels browser download, and forwards cookies + headers", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-
     const targetUrl = "https://releases.example.org/files/zorin-os.iso";
-    const rt = createMockRuntime(
-      storage,
-      async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.1.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          return jsonResponse({ id: "dl-42", url: targetUrl, filename: "zorin-os.iso", status: "downloading" }, 201);
-        }
-        return jsonResponse({ error: "not found" }, 404);
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "secret-token-hex", extensions: ["iso", "zip"] },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+        "POST /api/v1/downloads": jsonResponse(
+          { id: "dl-42", url: targetUrl, filename: "zorin-os.iso", status: "downloading" },
+          201
+        ),
       },
-      {
+      cookies: {
         [targetUrl]: [
           { name: "sid", value: "abc123" },
           { name: "region", value: "eu" },
         ],
-      }
-    );
-
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "secret-token-hex",
-      extensions: ["iso", "zip"],
-      minSizeBytes: 1024 * 1024,
+      },
     });
 
     const outcome = await handleDownloadCreated(rt.deps, {
@@ -259,16 +80,19 @@ describe("MV3 download interception", () => {
     const reqHeaders = postReq.init?.headers as Record<string, string>;
     assert.equal(reqHeaders["Authorization"], "Bearer secret-token-hex");
 
-    const parsedBody = JSON.parse(String(postReq.init?.body)) as Record<string, unknown>;
+    const parsedBody = rt.submittedPayloads[0];
+    assert.ok(parsedBody);
     assert.equal(parsedBody["url"], targetUrl);
     assert.equal(parsedBody["filename"], "zorin-os.iso");
     assert.equal(parsedBody["cookies"], "sid=abc123; region=eu");
     assert.equal(parsedBody["referer"], "https://releases.example.org/");
     assert.equal(parsedBody["user_agent"], "LinDM-Test-Browser/1.0");
-    const extraHeaders = parsedBody["headers"] as Record<string, string> | undefined;
-    assert.equal(extraHeaders, undefined);
+    assert.equal(parsedBody["headers"], undefined);
 
-    const swRestart = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
+    const swRestart = await createTestContext({
+      storage: rt.storage,
+      fetchHandler: async () => jsonResponse({ status: "ok", version: "0.1.0" }),
+    });
     const snapshot = (await handleExtensionMessage(swRestart.deps, {
       kind: "get_popup_state",
       tabId: 7,
@@ -279,25 +103,15 @@ describe("MV3 download interception", () => {
   });
 
   test("allows browser download uninterrupted when daemon is offline or times out at 150ms", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-
-    const rt = createMockRuntime(storage, async (_url, init) => {
-      return await new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-      });
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "paired-token", extensions: ["zip", "iso"] },
+      fetchHandler: async (_url, init) =>
+        await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
     });
 
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "paired-token",
-      extensions: ["zip", "iso"],
-      minSizeBytes: 1024 * 1024,
-    });
     const outcome = await handleDownloadCreated(rt.deps, {
       id: 101,
       url: "https://example.org/archive.zip",
@@ -313,12 +127,7 @@ describe("MV3 download interception", () => {
   });
 
   test("skips interception immediately when unpaired (empty authToken)", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
-    await handleInstalled(rt.deps);
+    const rt = await createTestContext({ install: true });
 
     const outcome = await handleDownloadCreated(rt.deps, {
       id: 200,
@@ -334,27 +143,13 @@ describe("MV3 download interception", () => {
 
   test("pauses then resumes browser download without cancelling when daemon returns 401 or 502", async () => {
     for (const rejectStatus of [401, 502]) {
-      const storage: ExtensionStorageBackend = {
-        local: new InMemoryStorageArea(),
-        session: new InMemoryStorageArea(),
-      };
-      const rt = createMockRuntime(storage, async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.1.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          return jsonResponse({ error: `HTTP ${rejectStatus}` }, rejectStatus);
-        }
-        return jsonResponse({ error: "unexpected" }, 500);
-      });
-
-      await handleInstalled(rt.deps);
-      await saveSettings(storage, {
-        enabled: true,
-        daemonPort: DEFAULT_DAEMON_PORT,
-        authToken: "stale-token",
-        extensions: ["iso"],
-        minSizeBytes: 0,
+      const rt = await createTestContext({
+        install: true,
+        settings: { authToken: "stale-token", extensions: ["iso"], minSizeBytes: 0 },
+        routes: {
+          "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+          "POST /api/v1/downloads": jsonResponse({ error: `HTTP ${rejectStatus}` }, rejectStatus),
+        },
       });
 
       const outcome = await handleDownloadCreated(rt.deps, {
@@ -376,24 +171,18 @@ describe("MV3 download interception", () => {
 
   test("scopes cookie lookups by storeId for Firefox containers, Private/Incognito, context menu, and media", async () => {
     const targetUrl = "https://private.example.org/archive.iso";
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
+    const downloadRoutes = {
+      "GET /health": jsonResponse({ status: "ok", version: "0.3.0" }),
+      "POST /api/v1/downloads": jsonResponse(
+        { id: "dl-scoped", url: targetUrl, filename: "archive.iso", status: "downloading" },
+        201
+      ),
     };
-    const postedBodies: Array<Record<string, unknown>> = [];
-    const rt = createMockRuntime(
-      storage,
-      async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.1.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          postedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-          return jsonResponse({ id: "dl-scoped", url: targetUrl, filename: "archive.iso", status: "downloading" }, 201);
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      },
-      {
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "paired-token", extensions: ["iso"], minSizeBytes: 0 },
+      routes: downloadRoutes,
+      cookies: {
         stores: [
           { id: "firefox-container-2", tabIds: [9], incognito: false },
           { id: "0", tabIds: [1], incognito: false },
@@ -407,16 +196,7 @@ describe("MV3 download interception", () => {
           "1": { [targetUrl]: [{ name: "priv", value: "incognito-cookie" }] },
           "firefox-container-2": { [targetUrl]: [{ name: "work", value: "container-cookie" }] },
         },
-      }
-    );
-
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "paired-token",
-      extensions: ["iso"],
-      minSizeBytes: 0,
+      },
     });
 
     await handleDownloadCreated(rt.deps, {
@@ -426,7 +206,7 @@ describe("MV3 download interception", () => {
       cookieStoreId: "firefox-container-2",
     });
     assert.deepEqual(rt.cookieQueries[0], { url: targetUrl, storeId: "firefox-container-2" });
-    assert.equal(postedBodies[0]?.["cookies"], "work=container-cookie");
+    assert.equal(rt.submittedPayloads[0]?.["cookies"], "work=container-cookie");
 
     await handleDownloadCreated(rt.deps, {
       id: 402,
@@ -435,7 +215,7 @@ describe("MV3 download interception", () => {
       incognito: true,
     });
     assert.deepEqual(rt.cookieQueries[1], { url: targetUrl, storeId: "1" });
-    assert.equal(postedBodies[1]?.["cookies"], "priv=incognito-cookie");
+    assert.equal(rt.submittedPayloads[1]?.["cookies"], "priv=incognito-cookie");
 
     await handleContextMenuClick(rt.deps, {
       menuItemId: CONTEXT_MENU_ID,
@@ -443,7 +223,7 @@ describe("MV3 download interception", () => {
       cookieStoreId: "firefox-container-2",
     });
     assert.deepEqual(rt.cookieQueries[2], { url: targetUrl, storeId: "firefox-container-2" });
-    assert.equal(postedBodies[2]?.["cookies"], "work=container-cookie");
+    assert.equal(rt.submittedPayloads[2]?.["cookies"], "work=container-cookie");
 
     await handleExtensionMessage(rt.deps, {
       kind: "download_media",
@@ -451,7 +231,7 @@ describe("MV3 download interception", () => {
       cookieStoreId: "1",
     });
     assert.deepEqual(rt.cookieQueries[3], { url: targetUrl, storeId: "1" });
-    assert.equal(postedBodies[3]?.["cookies"], "priv=incognito-cookie");
+    assert.equal(rt.submittedPayloads[3]?.["cookies"], "priv=incognito-cookie");
 
     await handleDownloadCreated(rt.deps, {
       id: 404,
@@ -460,28 +240,17 @@ describe("MV3 download interception", () => {
       incognito: false,
     });
     assert.deepEqual(rt.cookieQueries[4], { url: targetUrl, storeId: "0" });
-    assert.equal(postedBodies[4]?.["cookies"], "regular=default-cookie");
+    assert.equal(rt.submittedPayloads[4]?.["cookies"], "regular=default-cookie");
 
-    const noPrivBodies: Array<Record<string, unknown>> = [];
-    const noPrivRt = createMockRuntime(
-      storage,
-      async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.1.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          noPrivBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-          return jsonResponse({ id: "dl-nopriv", url: targetUrl, filename: "archive.iso", status: "downloading" }, 201);
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      },
-      {
+    const noPrivRt = await createTestContext({
+      storage: rt.storage,
+      routes: downloadRoutes,
+      cookies: {
         stores: [{ id: "0", tabIds: [1], incognito: false }],
         byUrl: { [targetUrl]: [{ name: "regular", value: "must-not-leak" }] },
         byStore: { "0": { [targetUrl]: [{ name: "regular", value: "must-not-leak" }] } },
-      }
-    );
-
+      },
+    });
     await handleDownloadCreated(noPrivRt.deps, {
       id: 403,
       url: targetUrl,
@@ -489,22 +258,12 @@ describe("MV3 download interception", () => {
       incognito: true,
     });
     assert.equal(noPrivRt.cookieQueries.length, 0);
-    assert.equal(noPrivBodies[0]?.["cookies"], undefined);
+    assert.equal(noPrivRt.submittedPayloads[0]?.["cookies"], undefined);
 
-    const containerOnlyBodies: Array<Record<string, unknown>> = [];
-    const containerOnlyRt = createMockRuntime(
-      storage,
-      async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.3.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          containerOnlyBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-          return jsonResponse({ id: "dl-cont", url: targetUrl, filename: "archive.iso", status: "downloading" }, 201);
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      },
-      {
+    const containerOnlyRt = await createTestContext({
+      storage: rt.storage,
+      routes: downloadRoutes,
+      cookies: {
         stores: [
           { id: "firefox-default", tabIds: [1] },
           { id: "firefox-container-1", tabIds: [2] },
@@ -512,8 +271,8 @@ describe("MV3 download interception", () => {
         byStore: {
           "firefox-container-1": { [targetUrl]: [{ name: "work", value: "must-not-leak" }] },
         },
-      }
-    );
+      },
+    });
     await handleDownloadCreated(containerOnlyRt.deps, {
       id: 405,
       url: targetUrl,
@@ -521,18 +280,12 @@ describe("MV3 download interception", () => {
       incognito: true,
     });
     assert.equal(containerOnlyRt.cookieQueries.length, 0);
-    assert.equal(containerOnlyBodies[0]?.["cookies"], undefined);
+    assert.equal(containerOnlyRt.submittedPayloads[0]?.["cookies"], undefined);
 
-    const unpairedStorage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const unpairedRt = createMockRuntime(
-      unpairedStorage,
-      async () => jsonResponse({ status: "ok", version: "0.3.0" }),
-      { [targetUrl]: [{ name: "sid", value: "must-not-leak" }] }
-    );
-    await handleInstalled(unpairedRt.deps);
+    const unpairedRt = await createTestContext({
+      install: true,
+      cookies: { [targetUrl]: [{ name: "sid", value: "must-not-leak" }] },
+    });
     const unpairedCtx = await handleContextMenuClick(unpairedRt.deps, {
       menuItemId: CONTEXT_MENU_ID,
       linkUrl: targetUrl,
@@ -543,18 +296,9 @@ describe("MV3 download interception", () => {
   });
 
   test("respects enabled flag, minSizeBytes threshold, and extension whitelist", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "paired-token",
-      extensions: ["zip", "iso"],
-      minSizeBytes: 1024 * 1024,
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "paired-token", extensions: ["zip", "iso"] },
     });
 
     const tooSmall = await handleDownloadCreated(rt.deps, {
@@ -584,24 +328,20 @@ describe("MV3 download interception", () => {
 
 describe("Passive media sniffer and popup actions", () => {
   test("detects video, audio, and .m3u8 streams, persists in storage.session, updates badge, and clears on navigation", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async (url, init) => {
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.1.0" });
-      }
-      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-        return jsonResponse({ id: "dl-hls", url: "https://cdn.example.net/master.m3u8", filename: "master.m3u8", status: "downloading" }, 201);
-      }
-      return jsonResponse({ error: "unexpected" }, 500);
+    const rt = await createTestContext({
+      install: true,
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+        "POST /api/v1/downloads": jsonResponse(
+          { id: "dl-hls", url: "https://cdn.example.net/master.m3u8", filename: "master.m3u8", status: "downloading" },
+          201
+        ),
+      },
     });
-    await handleInstalled(rt.deps);
 
     let localGets = 0;
-    const origGet = storage.local.get.bind(storage.local);
-    storage.local.get = async (keys) => {
+    const origGet = rt.storage.local.get.bind(rt.storage.local);
+    rt.storage.local.get = async (keys) => {
       localGets += 1;
       return origGet(keys);
     };
@@ -620,7 +360,7 @@ describe("Passive media sniffer and popup actions", () => {
     });
     assert.equal(loopbackIgnored, null);
     assert.equal(localGets, 1);
-    storage.local.get = origGet;
+    rt.storage.local.get = origGet;
 
     await handleHeadersReceived(rt.deps, {
       tabId: 7,
@@ -643,7 +383,7 @@ describe("Passive media sniffer and popup actions", () => {
       { tabId: 7, count: 2 },
     ]);
 
-    const fresh = createMockRuntime(storage, rt.deps.fetchFn);
+    const fresh = await createTestContext({ storage: rt.storage, fetchHandler: rt.deps.fetchFn });
     const popup = (await handleExtensionMessage(fresh.deps, {
       kind: "get_popup_state",
       tabId: 7,
@@ -670,12 +410,10 @@ describe("Passive media sniffer and popup actions", () => {
   test("normalizes extension lists and handles daemon ping failures cleanly", async () => {
     assert.deepEqual(normalizeExtensions(" .ISO, zip;  MP4 , .iso , bad!ext "), ["iso", "zip", "mp4"]);
 
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async () => {
-      throw new Error("ECONNREFUSED");
+    const rt = await createTestContext({
+      fetchHandler: async () => {
+        throw new Error("ECONNREFUSED");
+      },
     });
     const session = await handlePingDaemon(rt.deps);
     assert.equal(session.daemonReachable, false);
@@ -705,26 +443,16 @@ describe("Passive media sniffer and popup actions", () => {
       assert.equal(isRestrictedMediaUrl(url), false, `expected allowed: ${url}`);
     }
 
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async (url, init) => {
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.4.1" });
-      }
-      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-        return jsonResponse({ id: "dl-ok", url: "https://notyoutube.com/file.mp4", filename: "file.mp4", status: "downloading" }, 201);
-      }
-      return jsonResponse({ error: "unexpected" }, 500);
-    });
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "paired-token",
-      extensions: ["mp4"],
-      minSizeBytes: 0,
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "paired-token", extensions: ["mp4"], minSizeBytes: 0 },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.4.1" }),
+        "POST /api/v1/downloads": jsonResponse(
+          { id: "dl-ok", url: "https://notyoutube.com/file.mp4", filename: "file.mp4", status: "downloading" },
+          201
+        ),
+      },
     });
 
     const sniffed = await handleHeadersReceived(rt.deps, {
@@ -734,7 +462,7 @@ describe("Passive media sniffer and popup actions", () => {
     });
     assert.equal(sniffed, null);
     assert.deepEqual(rt.badges, []);
-    assert.deepEqual(await loadTabMedia(storage, 7), []);
+    assert.deepEqual(await loadTabMedia(rt.storage, 7), []);
 
     const ctxRes = await handleContextMenuClick(rt.deps, {
       menuItemId: CONTEXT_MENU_ID,
@@ -762,29 +490,21 @@ describe("Passive media sniffer and popup actions", () => {
 
 describe("Pairing, context menu, and active downloads", () => {
   test("pairs via request + poll and persists returned token into storage.local", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
     let pollCount = 0;
-    const rt = createMockRuntime(storage, async (url, init) => {
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.1.0" });
-      }
-      if (url.endsWith("/api/v1/pair/request") && init?.method === "POST") {
-        return jsonResponse({ request_id: "req-1", code: "482910" });
-      }
-      if (url.endsWith("/api/v1/pair/status/req-1") && init?.method === "GET") {
-        pollCount += 1;
-        if (pollCount === 1) {
-          return jsonResponse({ status: "pending" });
-        }
-        return jsonResponse({ status: "approved", token: "paired-token-xyz" });
-      }
-      return jsonResponse({ error: "not found" }, 404);
+    const rt = await createTestContext({
+      install: true,
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+        "POST /api/v1/pair/request": jsonResponse({ request_id: "req-1", code: "482910" }),
+        "GET /api/v1/pair/status/req-1": () => {
+          pollCount += 1;
+          return pollCount === 1
+            ? jsonResponse({ status: "pending" })
+            : jsonResponse({ status: "approved", token: "paired-token-xyz" });
+        },
+      },
     });
 
-    await handleInstalled(rt.deps);
     const started = await handleStartPairing(rt.deps);
     assert.deepEqual(started, { ok: true, status: "pending", code: "482910", requestId: "req-1" });
     assert.deepEqual(rt.createdAlarms, [{ name: PAIRING_POLL_ALARM, delayInMinutes: 0.5 }]);
@@ -796,37 +516,35 @@ describe("Pairing, context menu, and active downloads", () => {
     assert.deepEqual(resumed, { ok: true, status: "approved" });
     assert.deepEqual(rt.clearedAlarms, [PAIRING_POLL_ALARM]);
 
-    const saved = await loadSettings(storage);
+    const saved = await loadSettings(rt.storage);
     assert.equal(saved.authToken, "paired-token-xyz");
   });
 
   test("zero-click native bootstrap persists extension token without HTTP pairing", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async () => jsonResponse({ error: "unexpected" }, 500));
     const sent: Array<{ app: string; message: object }> = [];
-    rt.deps.sendNativeMessage = async (app, message) => {
-      sent.push({ app, message });
-      return { ok: true, token: " native-ext-token " };
-    };
+    const rt = await createTestContext({
+      fetchHandler: async () => jsonResponse({ error: "unexpected" }, 500),
+      sendNativeMessage: async (app, message) => {
+        sent.push({ app, message });
+        return { ok: true, token: " native-ext-token " };
+      },
+    });
 
     await handleInstalled(rt.deps);
-    assert.equal((await loadSettings(storage)).authToken, "native-ext-token");
+    assert.equal((await loadSettings(rt.storage)).authToken, "native-ext-token");
     assert.deepEqual(sent, [{ app: NATIVE_HOST_NAME, message: { type: "get_token" } }]);
 
     await handleInstalled(rt.deps);
     assert.equal(sent.length, 1);
 
-    await saveSessionState(storage, {
-      ...(await loadSessionState(storage)),
+    await saveSessionState(rt.storage, {
+      ...(await loadSessionState(rt.storage)),
       lastError: "Daemon rejected token (HTTP 401).",
       pendingPairing: { requestId: "old", code: "000000", expiresAtMs: Date.now() + 60_000 },
     });
     assert.deepEqual(await handleStartPairing(rt.deps), { ok: true, status: "approved" });
     assert.equal(rt.requests.length, 0);
-    const cleanedSession = await loadSessionState(storage);
+    const cleanedSession = await loadSessionState(rt.storage);
     assert.equal(cleanedSession.lastError, null);
     assert.equal(cleanedSession.pendingPairing, null);
   });
@@ -845,26 +563,17 @@ describe("Pairing, context menu, and active downloads", () => {
       async () => undefined,
     ];
     for (const failure of failures) {
-      const storage: ExtensionStorageBackend = {
-        local: new InMemoryStorageArea(),
-        session: new InMemoryStorageArea(),
-      };
-      const rt = createMockRuntime(storage, async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.1.0" });
-        }
-        if (url.endsWith("/api/v1/pair/request") && init?.method === "POST") {
-          return jsonResponse({ request_id: "req-9", code: "123456" });
-        }
-        return jsonResponse({ error: "not found" }, 404);
+      const rt = await createTestContext({
+        routes: {
+          "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+          "POST /api/v1/pair/request": jsonResponse({ request_id: "req-9", code: "123456" }),
+        },
+        sendNativeMessage: failure,
       });
-      if (failure) {
-        rt.deps.sendNativeMessage = failure;
-      }
 
       await handleInstalled(rt.deps);
-      assert.equal((await loadSettings(storage)).authToken, "");
-      assert.equal((await loadSessionState(storage)).lastError, null);
+      assert.equal((await loadSettings(rt.storage)).authToken, "");
+      assert.equal((await loadSessionState(rt.storage)).lastError, null);
       const started = await handleStartPairing(rt.deps);
       assert.deepEqual(started, { ok: true, status: "pending", code: "123456", requestId: "req-9" });
     }
@@ -887,32 +596,18 @@ describe("Pairing, context menu, and active downloads", () => {
   });
 
   test("context menu sends link or media URL with cookies and referer directly to daemon", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
     const pdfUrl = "https://docs.example.org/manual.pdf";
-    const rt = createMockRuntime(
-      storage,
-      async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.1.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          return jsonResponse({ id: "dl-pdf", url: pdfUrl, filename: "manual.pdf", status: "downloading" }, 201);
-        }
-        return jsonResponse({ error: "unexpected" }, 500);
+    const rt = await createTestContext({
+      install: true,
+      settings: { enabled: false, authToken: "paired-token-xyz", extensions: ["zip"] },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+        "POST /api/v1/downloads": jsonResponse(
+          { id: "dl-pdf", url: pdfUrl, filename: "manual.pdf", status: "downloading" },
+          201
+        ),
       },
-      { [pdfUrl]: [{ name: "auth", value: "tok1" }] }
-    );
-
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: false,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "paired-token-xyz",
-      extensions: ["zip"],
-      minSizeBytes: 1024 * 1024,
+      cookies: { [pdfUrl]: [{ name: "auth", value: "tok1" }] },
     });
 
     const res = await handleContextMenuClick(rt.deps, {
@@ -922,9 +617,8 @@ describe("Pairing, context menu, and active downloads", () => {
     });
 
     assert.ok(res && res.ok);
-    const postReq = rt.requests.find((r) => r.url.endsWith("/api/v1/downloads"));
-    assert.ok(postReq);
-    const parsed = JSON.parse(String(postReq.init?.body)) as Record<string, unknown>;
+    const parsed = rt.submittedPayloads[0];
+    assert.ok(parsed);
     assert.equal(parsed["url"], pdfUrl);
     assert.equal(parsed["cookies"], "auth=tok1");
     assert.equal(parsed["referer"], "https://docs.example.org/index.html");
@@ -932,16 +626,12 @@ describe("Pairing, context menu, and active downloads", () => {
   });
 
   test("popup state caps active downloads to 5 and supports inline pause/resume", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async (url, init) => {
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.1.0" });
-      }
-      if (url.endsWith("/api/v1/downloads") && init?.method === "GET") {
-        return jsonResponse([
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "valid-token", extensions: ["iso"], minSizeBytes: 0 },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
+        "GET /api/v1/downloads": jsonResponse([
           { id: "done-1", url: "https://e.org/0", filename: "done.zip", status: "completed", downloaded_bytes: 100, total_bytes: 100, speed_bps: 0 },
           { id: "p-1", url: "https://e.org/1", filename: "p1.iso", status: "paused", downloaded_bytes: 50, total_bytes: 100, speed_bps: 0 },
           { id: "d-1", url: "https://e.org/2", filename: "d1.iso", status: "downloading", downloaded_bytes: 20, total_bytes: 100, speed_bps: 5000 },
@@ -949,21 +639,14 @@ describe("Pairing, context menu, and active downloads", () => {
           { id: "d-3", url: "https://e.org/4", filename: "d3.iso", status: "downloading", downloaded_bytes: 40, total_bytes: 100, speed_bps: 7000 },
           { id: "d-4", url: "https://e.org/5", filename: "d4.iso", status: "downloading", downloaded_bytes: 50, total_bytes: 100, speed_bps: 8000 },
           { id: "d-5", url: "https://e.org/6", filename: "d5.iso", status: "downloading", downloaded_bytes: 60, total_bytes: 100, speed_bps: 9000 },
-        ]);
-      }
-      if (url.endsWith("/api/v1/downloads/d-1/pause") && init?.method === "POST") {
-        return jsonResponse({ id: "d-1", url: "https://e.org/2", filename: "d1.iso", status: "paused" });
-      }
-      return jsonResponse({ error: "not found" }, 404);
-    });
-
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "valid-token",
-      extensions: ["iso"],
-      minSizeBytes: 0,
+        ]),
+        "POST /api/v1/downloads/d-1/pause": jsonResponse({
+          id: "d-1",
+          url: "https://e.org/2",
+          filename: "d1.iso",
+          status: "paused",
+        }),
+      },
     });
 
     const snapshot = (await handleExtensionMessage(rt.deps, {
@@ -983,32 +666,18 @@ describe("Pairing, context menu, and active downloads", () => {
   });
 
   test("popup state includes queued downloads ahead of paused and behind downloading", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const rt = createMockRuntime(storage, async (url, init) => {
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.1.1" });
-      }
-      if (url.endsWith("/api/v1/downloads") && init?.method === "GET") {
-        return jsonResponse([
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "valid-token", extensions: ["iso"], minSizeBytes: 0 },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.1.1" }),
+        "GET /api/v1/downloads": jsonResponse([
           { id: "p-1", url: "https://e.org/p", filename: "p.iso", status: "paused", downloaded_bytes: 10, total_bytes: 100, speed_bps: 0 },
           { id: "q-1", url: "https://e.org/q", filename: "q.iso", status: "queued", downloaded_bytes: 0, total_bytes: null, speed_bps: 0 },
           { id: "d-1", url: "https://e.org/d", filename: "d.iso", status: "downloading", downloaded_bytes: 20, total_bytes: 100, speed_bps: 5000 },
           { id: "done-1", url: "https://e.org/c", filename: "c.iso", status: "completed", downloaded_bytes: 100, total_bytes: 100, speed_bps: 0 },
-        ]);
-      }
-      return jsonResponse({ error: "not found" }, 404);
-    });
-
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "valid-token",
-      extensions: ["iso"],
-      minSizeBytes: 0,
+        ]),
+      },
     });
 
     const snapshot = (await handleExtensionMessage(rt.deps, {
@@ -1026,11 +695,6 @@ describe("Pairing, context menu, and active downloads", () => {
   });
 
   test("omits SameSite=Strict cookies on missing or cross-site referers while preserving lax and no_restriction", async () => {
-    const storage: ExtensionStorageBackend = {
-      local: new InMemoryStorageArea(),
-      session: new InMemoryStorageArea(),
-    };
-    const postedCookies: Array<unknown> = [];
     const targetUrl = "https://cdn.example.org/release.iso";
     const ukUrl = "https://bank.co.uk/statement.iso";
     const cookies: ExtensionCookie[] = [
@@ -1038,48 +702,35 @@ describe("Pairing, context menu, and active downloads", () => {
       { name: "lax_tok", value: "l1", sameSite: "lax" },
       { name: "none_tok", value: "n1", sameSite: "no_restriction" },
     ];
-    const rt = createMockRuntime(
-      storage,
-      async (url, init) => {
-        if (url.endsWith("/health")) {
-          return jsonResponse({ status: "ok", version: "0.3.0" });
-        }
-        if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
-          postedCookies.push(parsed["cookies"]);
-          return jsonResponse({ id: "dl-ss", url: targetUrl, filename: "release.iso", status: "downloading" }, 201);
-        }
-        return jsonResponse({ error: "not found" }, 404);
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "ext-token", extensions: ["iso"], minSizeBytes: 0 },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.3.0" }),
+        "POST /api/v1/downloads": jsonResponse(
+          { id: "dl-ss", url: targetUrl, filename: "release.iso", status: "downloading" },
+          201
+        ),
       },
-      { [targetUrl]: cookies, [ukUrl]: cookies }
-    );
-
-    await handleInstalled(rt.deps);
-    await saveSettings(storage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "ext-token",
-      extensions: ["iso"],
-      minSizeBytes: 0,
+      cookies: { [targetUrl]: cookies, [ukUrl]: cookies },
     });
 
     await handleDownloadCreated(rt.deps, { id: 501, url: targetUrl, fileSize: 2 * 1024 * 1024 });
-
     await handleDownloadCreated(rt.deps, { id: 502, url: targetUrl, referrer: "https://evil.net/page", fileSize: 2 * 1024 * 1024 });
-
     await handleDownloadCreated(rt.deps, { id: 503, url: targetUrl, referrer: "http://cdn.example.org/page", fileSize: 2 * 1024 * 1024 });
-
     await handleDownloadCreated(rt.deps, { id: 504, url: ukUrl, referrer: "https://evil.co.uk/page", fileSize: 2 * 1024 * 1024 });
-
     await handleDownloadCreated(rt.deps, { id: 505, url: targetUrl, referrer: "https://www.example.org/dl", fileSize: 2 * 1024 * 1024 });
 
-    assert.deepEqual(postedCookies, [
-      "lax_tok=l1; none_tok=n1",
-      "lax_tok=l1; none_tok=n1",
-      "lax_tok=l1; none_tok=n1",
-      "lax_tok=l1; none_tok=n1",
-      "strict_tok=s1; lax_tok=l1; none_tok=n1",
-    ]);
+    assert.deepEqual(
+      rt.submittedPayloads.map((p) => p["cookies"]),
+      [
+        "lax_tok=l1; none_tok=n1",
+        "lax_tok=l1; none_tok=n1",
+        "lax_tok=l1; none_tok=n1",
+        "lax_tok=l1; none_tok=n1",
+        "strict_tok=s1; lax_tok=l1; none_tok=n1",
+      ]
+    );
   });
 });
 
@@ -1142,21 +793,16 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
         },
       },
     };
-    await saveSettings(readOkWriteFailStorage, {
-      enabled: true,
-      daemonPort: DEFAULT_DAEMON_PORT,
-      authToken: "paired-token",
-      extensions: ["iso"],
-      minSizeBytes: 0,
-    });
-    const rt = createMockRuntime(readOkWriteFailStorage, async (url, init) => {
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.3.0" });
-      }
-      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-        return jsonResponse({ id: "dl-99", url: "https://example.org/a.iso", filename: "a.iso", status: "downloading" }, 201);
-      }
-      return jsonResponse({ error: "not found" }, 404);
+    const rt = await createTestContext({
+      storage: readOkWriteFailStorage,
+      settings: { authToken: "paired-token", extensions: ["iso"], minSizeBytes: 0 },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.3.0" }),
+        "POST /api/v1/downloads": jsonResponse(
+          { id: "dl-99", url: "https://example.org/a.iso", filename: "a.iso", status: "downloading" },
+          201
+        ),
+      },
     });
 
     const dlOutcome = await handleDownloadCreated(rt.deps, {
@@ -1189,7 +835,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       },
       session: new InMemoryStorageArea(),
     };
-    const rt = createMockRuntime(failingStorage, async () => jsonResponse({ status: "ok", version: "0.3.0" }));
+    const rt = await createTestContext({ storage: failingStorage });
 
     assert.equal(handleRuntimeMessage(rt.deps, null, () => {}), false);
 
@@ -1203,10 +849,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     });
     assert.deepEqual(response, { ok: false, error: "QuotaExceededError" });
 
-    const nonErrorRt = createMockRuntime(
-      { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() },
-      async () => jsonResponse({ status: "ok", version: "0.3.0" })
-    );
+    const nonErrorRt = await createTestContext();
     nonErrorRt.deps.tabs = {
       async getActiveTabId() {
         throw "raw-failure";
@@ -1271,9 +914,21 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
   });
 
   test("handlePollPairing serializes concurrent polls and keeps pendingPairing on transient 403/network errors", async () => {
-    const storage = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
-    await saveSettings(storage, { ...DEFAULT_SETTINGS, authToken: "" });
-    await saveSessionState(storage, {
+    let pollFetchCount = 0;
+    let releaseFirstFetch!: () => void;
+    const firstFetchGate = new Promise<void>((resolve) => {
+      releaseFirstFetch = resolve;
+    });
+
+    const rt = await createTestContext({
+      settings: { authToken: "" },
+      fetchHandler: async () => {
+        pollFetchCount += 1;
+        await firstFetchGate;
+        return jsonResponse({ status: "approved", token: "fresh-ext-token" });
+      },
+    });
+    await saveSessionState(rt.storage, {
       ...DEFAULT_SESSION_STATE,
       daemonReachable: true,
       pendingPairing: {
@@ -1281,18 +936,6 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
         code: "123456",
         expiresAtMs: Date.now() + 60_000,
       },
-    });
-
-    let pollFetchCount = 0;
-    let releaseFirstFetch!: () => void;
-    const firstFetchGate = new Promise<void>((resolve) => {
-      releaseFirstFetch = resolve;
-    });
-
-    const rt = createMockRuntime(storage, async () => {
-      pollFetchCount += 1;
-      await firstFetchGate;
-      return jsonResponse({ status: "approved", token: "fresh-ext-token" });
     });
 
     const p1 = handlePollPairing(rt.deps);
@@ -1306,9 +949,11 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     const r3 = await handlePollPairing(rt.deps);
     assert.deepEqual(r3, { ok: true, status: "approved" });
 
-    const storage403 = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
-    await saveSettings(storage403, { ...DEFAULT_SETTINGS, authToken: "" });
-    await saveSessionState(storage403, {
+    const rt403 = await createTestContext({
+      settings: { authToken: "" },
+      fetchHandler: async () => jsonResponse({ error: "forbidden" }, 403),
+    });
+    await saveSessionState(rt403.storage, {
       ...DEFAULT_SESSION_STATE,
       daemonReachable: true,
       pendingPairing: {
@@ -1317,26 +962,15 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
         expiresAtMs: Date.now() + 60_000,
       },
     });
-    const rt403 = createMockRuntime(storage403, async () =>
-      jsonResponse({ error: "forbidden" }, 403)
-    );
     const res403 = await handlePollPairing(rt403.deps);
     assert.equal(res403.ok, false);
-    const sessionAfter403 = await loadSessionState(storage403);
+    const sessionAfter403 = await loadSessionState(rt403.storage);
     assert.equal(sessionAfter403.pendingPairing?.requestId, "req-403");
   });
 
   test("handleDownloadCreated skips restricted YouTube URLs even when extension matches", async () => {
-    const storage = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
-    await saveSettings(storage, {
-      ...DEFAULT_SETTINGS,
-      enabled: true,
-      authToken: "valid-token",
-    });
-    let fetched = 0;
-    const rt = createMockRuntime(storage, async () => {
-      fetched += 1;
-      return jsonResponse({ status: "ok", version: "0.3.0" });
+    const rt = await createTestContext({
+      settings: { enabled: true, authToken: "valid-token" },
     });
 
     const res = await handleDownloadCreated(rt.deps, {
@@ -1346,39 +980,36 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       fileSize: 5_000_000,
     });
     assert.deepEqual(res, { intercepted: false, reason: "unsupported_url" });
-    assert.equal(fetched, 0);
+    assert.equal(rt.requests.length, 0);
   });
 
   test("401 responses trigger native token refresh retry and clear stale token when refresh fails", async () => {
-    const storage = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
-    await saveSettings(storage, { ...DEFAULT_SETTINGS, authToken: "stale-token" });
-
     let postAttempts = 0;
-    const rt = createMockRuntime(storage, async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.3.0" });
-      }
-      if (url.endsWith("/api/v1/downloads") && init?.method === "POST") {
-        postAttempts += 1;
-        const auth = (init.headers as Record<string, string>)["Authorization"];
-        if (auth === "Bearer stale-token") {
-          return jsonResponse({ error: "unauthorized" }, 401);
-        }
-        if (auth === "Bearer rotated-token") {
-          return jsonResponse({
-            id: "dl-rotated",
-            filename: "file.zip",
-            status: "downloading",
-            downloaded_bytes: 0,
-            total_bytes: 100,
-            speed_bps: 0,
-          });
-        }
-      }
-      return jsonResponse({ error: "unexpected" }, 500);
+    const rt = await createTestContext({
+      settings: { authToken: "stale-token" },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.3.0" }),
+        "POST /api/v1/downloads": (_url, init) => {
+          postAttempts += 1;
+          const auth = (init?.headers as Record<string, string>)["Authorization"];
+          if (auth === "Bearer stale-token") {
+            return jsonResponse({ error: "unauthorized" }, 401);
+          }
+          if (auth === "Bearer rotated-token") {
+            return jsonResponse({
+              id: "dl-rotated",
+              filename: "file.zip",
+              status: "downloading",
+              downloaded_bytes: 0,
+              total_bytes: 100,
+              speed_bps: 0,
+            });
+          }
+          return jsonResponse({ error: "unexpected" }, 500);
+        },
+      },
+      sendNativeMessage: async () => ({ ok: true, token: "rotated-token" }),
     });
-    rt.deps.sendNativeMessage = async () => ({ ok: true, token: "rotated-token" });
 
     const downloadRes = await handleExtensionMessage(rt.deps, {
       kind: "download_media",
@@ -1386,24 +1017,22 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     });
     assert.deepEqual(downloadRes, { ok: true, downloadId: "dl-rotated" });
     assert.equal(postAttempts, 2);
-    const updatedSettings = await loadSettings(storage);
+    const updatedSettings = await loadSettings(rt.storage);
     assert.equal(updatedSettings.authToken, "rotated-token");
 
-    const storageFail = { local: new InMemoryStorageArea(), session: new InMemoryStorageArea() };
-    await saveSettings(storageFail, { ...DEFAULT_SETTINGS, authToken: "dead-token" });
-    const rtFail = createMockRuntime(storageFail, async (input) => {
-      const url = String(input);
-      if (url.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.3.0" });
-      }
-      return jsonResponse({ error: "unauthorized" }, 401);
+    const rtFail = await createTestContext({
+      settings: { authToken: "dead-token" },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.3.0" }),
+        "GET /api/v1/downloads": jsonResponse({ error: "unauthorized" }, 401),
+      },
     });
     const snap = (await handleExtensionMessage(rtFail.deps, {
       kind: "get_popup_state",
     })) as PopupStateSnapshot;
     assert.equal(snap.authValid, false);
     assert.equal(snap.settings.authToken, "");
-    const clearedSettings = await loadSettings(storageFail);
+    const clearedSettings = await loadSettings(rtFail.storage);
     assert.equal(clearedSettings.authToken, "");
   });
 

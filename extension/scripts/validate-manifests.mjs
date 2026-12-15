@@ -58,13 +58,17 @@ async function validateCommonManifest(target, distDir, manifest) {
   }
 }
 
-async function validateChrome() {
-  const distDir = path.join(rootDir, "dist", "chrome");
+async function loadAndValidateManifest(target) {
+  const distDir = path.join(rootDir, "dist", target);
   const manifestPath = path.join(distDir, "manifest.json");
-  await assertNonEmptyFile(manifestPath, "[chrome] manifest.json");
+  await assertNonEmptyFile(manifestPath, `[${target}] manifest.json`);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  await validateCommonManifest(target, distDir, manifest);
+  return { distDir, manifest };
+}
 
-  await validateCommonManifest("chrome", distDir, manifest);
+async function validateChrome() {
+  const { distDir, manifest } = await loadAndValidateManifest("chrome");
   assert.ok(
     !manifest.permissions.includes("nativeMessaging"),
     '[chrome] must not declare "nativeMessaging" permission'
@@ -87,12 +91,7 @@ async function validateChrome() {
 }
 
 async function validateFirefox() {
-  const distDir = path.join(rootDir, "dist", "firefox");
-  const manifestPath = path.join(distDir, "manifest.json");
-  await assertNonEmptyFile(manifestPath, "[firefox] manifest.json");
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-
-  await validateCommonManifest("firefox", distDir, manifest);
+  const { distDir, manifest } = await loadAndValidateManifest("firefox");
   assert.ok(
     manifest.permissions.includes("nativeMessaging"),
     '[firefox] missing permission "nativeMessaging"'

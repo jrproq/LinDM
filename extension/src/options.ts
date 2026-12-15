@@ -1,4 +1,9 @@
-import { getExtensionApi, pingDaemonHealth } from "./messaging.js";
+import {
+  pingDaemonHealth,
+  queryRequiredIds,
+  sendExtensionMessage,
+  unwrapMessageResponse,
+} from "./messaging.js";
 import {
   DEFAULT_EXTENSIONS,
   DEFAULT_SETTINGS,
@@ -23,75 +28,66 @@ function formatThresholdPreview(kb: number): string {
   return `${Math.floor(kb)} KB`;
 }
 
-function settingsOrThrow(res: unknown): PersistedSettings {
-  const failed = res as { ok?: unknown; error?: unknown } | undefined;
-  if (!res || failed?.ok === false) {
-    throw new Error(typeof failed?.error === "string" ? failed.error : "Extension did not respond.");
-  }
-  return res as PersistedSettings;
-}
-
-async function fetchStoredSettings(): Promise<PersistedSettings> {
-  const api = getExtensionApi();
-  if (!api?.runtime?.sendMessage) {
-    throw new Error("Extension is unavailable.");
-  }
-  return settingsOrThrow(await api.runtime.sendMessage({ kind: "get_settings" }));
-}
-
-async function persistSettings(settings: PersistedSettings): Promise<PersistedSettings> {
-  const api = getExtensionApi();
-  if (!api?.runtime?.sendMessage) {
-    throw new Error("Extension is unavailable.");
-  }
-  return settingsOrThrow(
-    await api.runtime.sendMessage({
-      kind: "save_settings",
-      settings,
-    })
-  );
-}
-
 export async function initOptions(): Promise<void> {
-  const loadingEl = document.getElementById("options-loading");
-  const errorEl = document.getElementById("options-error");
-  const formEl = document.getElementById("options-form") as HTMLFormElement | null;
-  const portInput = document.getElementById("daemon-port") as HTMLInputElement | null;
-  const portPreview = document.getElementById("endpoint-preview");
-  const portError = document.getElementById("daemon-port-error");
-  const testBtn = document.getElementById("test-daemon-btn") as HTMLButtonElement | null;
-  const testStatus = document.getElementById("daemon-test-status");
-  const tokenInput = document.getElementById("auth-token") as HTMLInputElement | null;
-  const toggleTokenBtn = document.getElementById("toggle-token-btn") as HTMLButtonElement | null;
-  const extensionsInput = document.getElementById("extensions") as HTMLTextAreaElement | null;
-  const resetExtBtn = document.getElementById("reset-extensions-btn") as HTMLButtonElement | null;
-  const minSizeInput = document.getElementById("min-size-kb") as HTMLInputElement | null;
-  const minSizePreview = document.getElementById("min-size-preview");
-  const minSizeError = document.getElementById("min-size-error");
-  const saveBtn = document.getElementById("save-btn") as HTMLButtonElement | null;
-  const saveStatus = document.getElementById("save-status");
-
-  if (
-    !loadingEl ||
-    !errorEl ||
-    !formEl ||
-    !portInput ||
-    !portPreview ||
-    !portError ||
-    !testBtn ||
-    !testStatus ||
-    !tokenInput ||
-    !toggleTokenBtn ||
-    !extensionsInput ||
-    !resetExtBtn ||
-    !minSizeInput ||
-    !minSizePreview ||
-    !minSizeError ||
-    !saveBtn ||
-    !saveStatus
-  ) {
+  const dom = queryRequiredIds<{
+    loadingEl: HTMLElement;
+    errorEl: HTMLElement;
+    formEl: HTMLFormElement;
+    portInput: HTMLInputElement;
+    portPreview: HTMLElement;
+    portError: HTMLElement;
+    testBtn: HTMLButtonElement;
+    testStatus: HTMLElement;
+    tokenInput: HTMLInputElement;
+    toggleTokenBtn: HTMLButtonElement;
+    extensionsInput: HTMLTextAreaElement;
+    resetExtBtn: HTMLButtonElement;
+    minSizeInput: HTMLInputElement;
+    minSizePreview: HTMLElement;
+    minSizeError: HTMLElement;
+    saveBtn: HTMLButtonElement;
+    saveStatus: HTMLElement;
+  }>({
+    loadingEl: "options-loading",
+    errorEl: "options-error",
+    formEl: "options-form",
+    portInput: "daemon-port",
+    portPreview: "endpoint-preview",
+    portError: "daemon-port-error",
+    testBtn: "test-daemon-btn",
+    testStatus: "daemon-test-status",
+    tokenInput: "auth-token",
+    toggleTokenBtn: "toggle-token-btn",
+    extensionsInput: "extensions",
+    resetExtBtn: "reset-extensions-btn",
+    minSizeInput: "min-size-kb",
+    minSizePreview: "min-size-preview",
+    minSizeError: "min-size-error",
+    saveBtn: "save-btn",
+    saveStatus: "save-status",
+  });
+  if (!dom) {
     return;
   }
+  const {
+    loadingEl,
+    errorEl,
+    formEl,
+    portInput,
+    portPreview,
+    portError,
+    testBtn,
+    testStatus,
+    tokenInput,
+    toggleTokenBtn,
+    extensionsInput,
+    resetExtBtn,
+    minSizeInput,
+    minSizePreview,
+    minSizeError,
+    saveBtn,
+    saveStatus,
+  } = dom;
 
   let currentEnabled = DEFAULT_SETTINGS.enabled;
 
@@ -105,7 +101,10 @@ export async function initOptions(): Promise<void> {
   };
 
   try {
-    const loaded = await fetchStoredSettings();
+    const loaded = unwrapMessageResponse<PersistedSettings>(
+      await sendExtensionMessage({ kind: "get_settings" }),
+      "Extension did not respond."
+    );
     currentEnabled = loaded.enabled;
     portInput.value = String(loaded.daemonPort);
     tokenInput.value = loaded.authToken;
@@ -211,7 +210,10 @@ export async function initOptions(): Promise<void> {
     saveStatus.textContent = "Saving...";
 
     try {
-      const saved = await persistSettings(next);
+      const saved = unwrapMessageResponse<PersistedSettings>(
+        await sendExtensionMessage({ kind: "save_settings", settings: next }),
+        "Extension did not respond."
+      );
       extensionsInput.value = saved.extensions.join(", ");
       minSizeInput.value = String(Math.floor(saved.minSizeBytes / 1024));
       updatePreviews();

@@ -48,29 +48,29 @@ import {
 export interface DownloadCreatedItem {
   id: number;
   url: string;
-  finalUrl?: string;
-  filename?: string;
-  referrer?: string;
-  fileSize?: number;
-  totalBytes?: number;
-  incognito?: boolean;
-  cookieStoreId?: string;
+  finalUrl?: string | undefined;
+  filename?: string | undefined;
+  referrer?: string | undefined;
+  fileSize?: number | undefined;
+  totalBytes?: number | undefined;
+  incognito?: boolean | undefined;
+  cookieStoreId?: string | undefined;
 }
 
 export interface HeadersReceivedDetails {
   url: string;
   tabId: number;
-  responseHeaders?: HttpHeader[];
+  responseHeaders?: HttpHeader[] | undefined;
 }
 
 export interface BlockingHeadersReceivedDetails extends HeadersReceivedDetails {
   method: string;
   statusCode: number;
-  type?: string;
-  originUrl?: string;
-  documentUrl?: string;
-  cookieStoreId?: string;
-  incognito?: boolean;
+  type?: string | undefined;
+  originUrl?: string | undefined;
+  documentUrl?: string | undefined;
+  cookieStoreId?: string | undefined;
+  incognito?: boolean | undefined;
 }
 
 export interface BlockingResponse {
@@ -80,11 +80,11 @@ export interface BlockingResponse {
 export interface CookieStoreInfo {
   id: string;
   tabIds: number[];
-  incognito?: boolean;
+  incognito?: boolean | undefined;
 }
 
 export interface ExtensionCookie extends BrowserCookie {
-  sameSite?: string;
+  sameSite?: string | undefined;
 }
 
 export interface BackgroundDependencies {
@@ -113,9 +113,9 @@ export interface BackgroundDependencies {
     create(name: string, delayInMinutes: number): Promise<void> | void;
     clear(name: string): Promise<void> | void;
   };
-  userAgent?: string;
-  now?: () => Date;
-  sendNativeMessage?: SendNativeMessageLike;
+  userAgent?: string | undefined;
+  now?: (() => Date) | undefined;
+  sendNativeMessage?: SendNativeMessageLike | undefined;
 }
 
 export interface PopupStateSnapshot {
@@ -129,13 +129,13 @@ export interface PopupStateSnapshot {
 
 export interface ContextMenuClickInfo {
   menuItemId: string | number;
-  linkUrl?: string;
-  srcUrl?: string;
-  pageUrl?: string;
-  frameUrl?: string;
-  tabId?: number;
-  cookieStoreId?: string;
-  incognito?: boolean;
+  linkUrl?: string | undefined;
+  srcUrl?: string | undefined;
+  pageUrl?: string | undefined;
+  frameUrl?: string | undefined;
+  tabId?: number | undefined;
+  cookieStoreId?: string | undefined;
+  incognito?: boolean | undefined;
 }
 
 export type PairingPollOutcome =
@@ -214,6 +214,59 @@ export function clearTabNavigated(tabId: number): void {
   navigatedTabs.delete(tabId);
 }
 
+function nowDate(deps: BackgroundDependencies): Date {
+  return deps.now ? deps.now() : new Date();
+}
+
+function nowMs(deps: BackgroundDependencies): number {
+  return nowDate(deps).getTime();
+}
+
+function isEligibleDownloadUrl(url: string): boolean {
+  return isSupportedDownloadUrl(url) && !isRestrictedMediaUrl(url);
+}
+
+function readCookieStoreId(source: unknown): string | undefined {
+  const id = (source as { cookieStoreId?: unknown } | undefined)?.cookieStoreId;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+
+function normalizeHeaders(
+  headers: chrome.webRequest.HttpHeader[] | undefined
+): HttpHeader[] | undefined {
+  return headers?.map((h) => ({ name: h.name, value: h.value }));
+}
+
+async function persistAuthToken(
+  deps: BackgroundDependencies,
+  settings: PersistedSettings,
+  session: SessionState,
+  token: string
+): Promise<void> {
+  await saveSettings(deps.storage, { ...settings, authToken: token });
+  if (session.lastError !== null || session.pendingPairing !== null) {
+    await saveSessionState(deps.storage, {
+      ...session,
+      lastError: null,
+      pendingPairing: null,
+    });
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
+  }
+}
+
+async function clearPendingPairing(
+  deps: BackgroundDependencies,
+  session: SessionState,
+  clearAlarm = true
+): Promise<SessionState> {
+  const next: SessionState = { ...session, pendingPairing: null };
+  await saveSessionState(deps.storage, next);
+  if (clearAlarm) {
+    await deps.alarms?.clear(PAIRING_POLL_ALARM);
+  }
+  return next;
+}
+
 export async function handleInstalled(deps: BackgroundDependencies): Promise<void> {
   const existing = await loadSettings(deps.storage);
   await saveSettings(deps.storage, { ...DEFAULT_SETTINGS, ...existing });
@@ -234,15 +287,7 @@ export async function tryNativeTokenBootstrap(deps: BackgroundDependencies): Pro
     loadSettings(deps.storage),
     loadSessionState(deps.storage),
   ]);
-  await saveSettings(deps.storage, { ...settings, authToken: token });
-  if (session.lastError !== null || session.pendingPairing !== null) {
-    await saveSessionState(deps.storage, {
-      ...session,
-      lastError: null,
-      pendingPairing: null,
-    });
-    await deps.alarms?.clear(PAIRING_POLL_ALARM);
-  }
+  await persistAuthToken(deps, settings, session, token);
   return true;
 }
 
@@ -262,15 +307,7 @@ async function refreshTokenAfterUnauthorized(
   if (deps.sendNativeMessage) {
     const fresh = await requestNativeToken(deps.sendNativeMessage);
     if (fresh && fresh !== rejectedToken) {
-      await saveSettings(deps.storage, { ...settings, authToken: fresh });
-      if (session.lastError !== null || session.pendingPairing !== null) {
-        await saveSessionState(deps.storage, {
-          ...session,
-          lastError: null,
-          pendingPairing: null,
-        });
-        await deps.alarms?.clear(PAIRING_POLL_ALARM);
-      }
+      await persistAuthToken(deps, settings, session, fresh);
       return fresh;
     }
   }
@@ -280,10 +317,26 @@ async function refreshTokenAfterUnauthorized(
   return null;
 }
 
+async function withAuthRetry<T extends { ok: boolean; status?: number }>(
+  deps: BackgroundDependencies,
+  token: string,
+  run: (authToken: string) => Promise<T>
+): Promise<{ res: T; token: string }> {
+  const first = await run(token);
+  if (!first.ok && first.status === 401) {
+    const refreshed = await refreshTokenAfterUnauthorized(deps, token);
+    if (refreshed) {
+      return { res: await run(refreshed), token: refreshed };
+    }
+    return { res: first, token: "" };
+  }
+  return { res: first, token };
+}
+
 export async function handlePingDaemon(deps: BackgroundDependencies): Promise<SessionState> {
   const settings = await loadSettings(deps.storage);
   const session = await loadSessionState(deps.storage);
-  const timestamp = (deps.now ? deps.now() : new Date()).toISOString();
+  const timestamp = nowDate(deps).toISOString();
   const health = await pingDaemonHealth(deps.fetchFn, settings.daemonPort, HEALTH_TIMEOUT_MS);
 
   const next: SessionState = {
@@ -299,7 +352,11 @@ export async function handlePingDaemon(deps: BackgroundDependencies): Promise<Se
 
 async function resolveCookieStore(
   deps: BackgroundDependencies,
-  hint: { cookieStoreId?: string; tabId?: number; incognito?: boolean }
+  hint: {
+    cookieStoreId?: string | undefined;
+    tabId?: number | undefined;
+    incognito?: boolean | undefined;
+  }
 ): Promise<{ skip: boolean; storeId?: string }> {
   if (hint.cookieStoreId && hint.cookieStoreId.length > 0) {
     return { skip: false, storeId: hint.cookieStoreId };
@@ -383,25 +440,23 @@ function filterCookiesForRequest(cookies: readonly ExtensionCookie[], referer: s
   return isSameSite(referer, targetUrl) ? [...cookies] : cookies.filter((c) => c.sameSite?.toLowerCase() !== "strict");
 }
 
+interface SubmitInput {
+  url: string;
+  filename?: string | undefined;
+  referer?: string | undefined;
+  cookieStoreId?: string | undefined;
+  tabId?: number | undefined;
+  incognito?: boolean | undefined;
+}
+
 async function submitToDaemon(
   deps: BackgroundDependencies,
   settings: PersistedSettings,
-  input: {
-    url: string;
-    filename?: string;
-    referer?: string;
-    cookieStoreId?: string;
-    tabId?: number;
-    incognito?: boolean;
-  }
+  input: SubmitInput
 ): Promise<DaemonPostResult> {
   let cookieHeader: string | undefined;
   try {
-    const store = await resolveCookieStore(deps, {
-      ...(input.cookieStoreId !== undefined ? { cookieStoreId: input.cookieStoreId } : {}),
-      ...(input.tabId !== undefined ? { tabId: input.tabId } : {}),
-      ...(input.incognito !== undefined ? { incognito: input.incognito } : {}),
-    });
+    const store = await resolveCookieStore(deps, input);
     if (!store.skip) {
       const cookies = await deps.cookies.getAll(input.url, store.storeId);
       const filtered = filterCookiesForRequest(cookies, input.referer, input.url);
@@ -414,33 +469,22 @@ async function submitToDaemon(
   const baseFilename = basenameFromPath(input.filename);
   const payload: CreateDownloadRequest = {
     url: input.url,
-    ...(baseFilename ? { filename: baseFilename } : {}),
-    ...(cookieHeader ? { cookies: cookieHeader } : {}),
-    ...(input.referer ? { referer: input.referer } : {}),
-    ...(deps.userAgent ? { user_agent: deps.userAgent } : {}),
+    filename: baseFilename || undefined,
+    cookies: cookieHeader || undefined,
+    referer: input.referer || undefined,
+    user_agent: deps.userAgent || undefined,
   };
 
-  let result = await postDaemonDownload(
-    deps.fetchFn,
-    settings.daemonPort,
-    settings.authToken,
-    payload
+  const { res: result } = await withAuthRetry(deps, settings.authToken, (token) =>
+    postDaemonDownload(deps.fetchFn, settings.daemonPort, token, payload)
   );
 
-  if (!result.ok && result.status === 401) {
-    const refreshed = await refreshTokenAfterUnauthorized(deps, settings.authToken);
-    if (refreshed) {
-      result = await postDaemonDownload(deps.fetchFn, settings.daemonPort, refreshed, payload);
-    }
-  }
-
   if (result.ok) {
-    const createdAtIso = (deps.now ? deps.now() : new Date()).toISOString();
     await recordHandoff(deps.storage, {
       downloadId: result.item.id,
       url: input.url,
       filename: result.item.filename || baseFilename || filenameFromUrl(input.url),
-      createdAtIso,
+      createdAtIso: nowDate(deps).toISOString(),
     });
   } else {
     const session = await loadSessionState(deps.storage);
@@ -454,6 +498,22 @@ async function submitToDaemon(
   return result;
 }
 
+async function pingAndSubmit(
+  deps: BackgroundDependencies,
+  settings: PersistedSettings,
+  input: SubmitInput,
+  beforeSubmit?: () => Promise<void>
+): Promise<{ reachable: false; session: SessionState } | { reachable: true; result: DaemonPostResult }> {
+  const session = await handlePingDaemon(deps);
+  if (!session.daemonReachable) {
+    return { reachable: false, session };
+  }
+  if (beforeSubmit) {
+    await beforeSubmit();
+  }
+  return { reachable: true, result: await submitToDaemon(deps, settings, input) };
+}
+
 export async function handleContextMenuClick(
   deps: BackgroundDependencies,
   info: ContextMenuClickInfo
@@ -462,7 +522,7 @@ export async function handleContextMenuClick(
     return null;
   }
   const targetUrl = info.linkUrl ?? info.srcUrl;
-  if (!targetUrl || !isSupportedDownloadUrl(targetUrl) || isRestrictedMediaUrl(targetUrl)) {
+  if (!targetUrl || !isEligibleDownloadUrl(targetUrl)) {
     return null;
   }
 
@@ -475,23 +535,22 @@ export async function handleContextMenuClick(
     });
     return { ok: false, status: 401, error: "Not connected to LinDM." };
   }
-  const session = await handlePingDaemon(deps);
-  if (!session.daemonReachable) {
+
+  const outcome = await pingAndSubmit(deps, settings, {
+    url: targetUrl,
+    referer: info.pageUrl ?? info.frameUrl,
+    cookieStoreId: info.cookieStoreId,
+    tabId: info.tabId,
+    incognito: info.incognito,
+  });
+  if (!outcome.reachable) {
     await saveSessionState(deps.storage, {
-      ...session,
+      ...outcome.session,
       lastError: `LinDM is not running on port ${settings.daemonPort}.`,
     });
     return { ok: false, status: 0, error: "LinDM is not running." };
   }
-
-  const referer = info.pageUrl ?? info.frameUrl;
-  return submitToDaemon(deps, settings, {
-    url: targetUrl,
-    ...(referer ? { referer } : {}),
-    ...(info.cookieStoreId ? { cookieStoreId: info.cookieStoreId } : {}),
-    ...(info.tabId !== undefined ? { tabId: info.tabId } : {}),
-    ...(info.incognito !== undefined ? { incognito: info.incognito } : {}),
-  });
+  return outcome.result;
 }
 
 function defaultClientName(): string {
@@ -515,14 +574,13 @@ export async function handleStartPairing(deps: BackgroundDependencies): Promise<
     return { ok: false, error: res.error };
   }
 
-  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
   await saveSessionState(deps.storage, {
     ...session,
     lastError: null,
     pendingPairing: {
       requestId: res.request_id,
       code: res.code,
-      expiresAtMs: nowMs + PAIRING_TTL_MS,
+      expiresAtMs: nowMs(deps) + PAIRING_TTL_MS,
     },
   });
   await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
@@ -538,24 +596,18 @@ async function runPollPairing(deps: BackgroundDependencies): Promise<PairingPoll
   const pending = session.pendingPairing;
   if (!pending) {
     await deps.alarms?.clear(PAIRING_POLL_ALARM);
-    if (settings.authToken.trim().length > 0) {
-      return { ok: true, status: "approved" };
-    }
-    return { ok: true, status: "expired" };
+    return { ok: true, status: settings.authToken.trim().length > 0 ? "approved" : "expired" };
   }
 
-  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
-  if (nowMs >= pending.expiresAtMs) {
-    await saveSessionState(deps.storage, { ...session, pendingPairing: null });
-    await deps.alarms?.clear(PAIRING_POLL_ALARM);
+  if (nowMs(deps) >= pending.expiresAtMs) {
+    await clearPendingPairing(deps, session);
     return { ok: true, status: "expired" };
   }
 
   const res = await pollDaemonPairingStatus(deps.fetchFn, settings.daemonPort, pending.requestId);
   if (!res.ok) {
     if (res.status === 404) {
-      await saveSessionState(deps.storage, { ...session, pendingPairing: null });
-      await deps.alarms?.clear(PAIRING_POLL_ALARM);
+      await clearPendingPairing(deps, session);
     } else {
       await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
     }
@@ -563,19 +615,12 @@ async function runPollPairing(deps: BackgroundDependencies): Promise<PairingPoll
   }
 
   if (res.status === "approved") {
-    await saveSettings(deps.storage, { ...settings, authToken: res.token });
-    await saveSessionState(deps.storage, {
-      ...session,
-      lastError: null,
-      pendingPairing: null,
-    });
-    await deps.alarms?.clear(PAIRING_POLL_ALARM);
+    await persistAuthToken(deps, settings, session, res.token);
     return { ok: true, status: "approved" };
   }
 
   if (res.status === "denied" || res.status === "expired") {
-    await saveSessionState(deps.storage, { ...session, pendingPairing: null });
-    await deps.alarms?.clear(PAIRING_POLL_ALARM);
+    await clearPendingPairing(deps, session);
     return { ok: true, status: res.status };
   }
 
@@ -635,19 +680,11 @@ async function buildPopupSnapshot(
   let authValid = effectiveSettings.authToken.length > 0;
 
   if (session.daemonReachable && effectiveSettings.authToken.length > 0) {
-    let listRes = await fetchDaemonDownloads(
-      deps.fetchFn,
-      effectiveSettings.daemonPort,
-      effectiveSettings.authToken
+    const { res: listRes, token } = await withAuthRetry(deps, effectiveSettings.authToken, (t) =>
+      fetchDaemonDownloads(deps.fetchFn, effectiveSettings.daemonPort, t)
     );
-    if (!listRes.ok && listRes.status === 401) {
-      const refreshed = await refreshTokenAfterUnauthorized(deps, effectiveSettings.authToken);
-      if (refreshed) {
-        effectiveSettings = { ...effectiveSettings, authToken: refreshed };
-        listRes = await fetchDaemonDownloads(deps.fetchFn, effectiveSettings.daemonPort, refreshed);
-      } else {
-        effectiveSettings = { ...effectiveSettings, authToken: "" };
-      }
+    if (token !== effectiveSettings.authToken) {
+      effectiveSettings = { ...effectiveSettings, authToken: token };
     }
     if (listRes.ok) {
       downloads = selectActiveDownloads(listRes.items);
@@ -657,12 +694,10 @@ async function buildPopupSnapshot(
     }
   }
 
-  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
-  let effectiveSession = session;
-  if (session.pendingPairing && nowMs >= session.pendingPairing.expiresAtMs) {
-    effectiveSession = { ...session, pendingPairing: null };
-    await saveSessionState(deps.storage, effectiveSession);
-  }
+  const effectiveSession =
+    session.pendingPairing && nowMs(deps) >= session.pendingPairing.expiresAtMs
+      ? await clearPendingPairing(deps, session, false)
+      : session;
 
   return {
     settings: effectiveSettings,
@@ -678,24 +713,13 @@ async function cancelAndCleanupDownload(
   downloads: BackgroundDependencies["downloads"],
   downloadId: number
 ): Promise<void> {
-  try {
-    await downloads.cancel(downloadId);
-  } catch {
-
-  }
-  if (downloads.removeFile) {
-    try {
-      await downloads.removeFile(downloadId);
-    } catch {
-
+  for (const step of [downloads.cancel, downloads.removeFile, downloads.erase]) {
+    if (!step) {
+      continue;
     }
-  }
-  if (downloads.erase) {
     try {
-      await downloads.erase(downloadId);
-    } catch {
-
-    }
+      await step.call(downloads, downloadId);
+    } catch {}
   }
 }
 
@@ -712,12 +736,12 @@ export async function handleDownloadCreated(
   }
 
   const targetUrl = item.finalUrl && isSupportedDownloadUrl(item.finalUrl) ? item.finalUrl : item.url;
-  if (!isSupportedDownloadUrl(targetUrl) || isRestrictedMediaUrl(targetUrl)) {
+  if (!isEligibleDownloadUrl(targetUrl)) {
     return { intercepted: false, reason: "unsupported_url" };
   }
 
-  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
-  if (isUrlRecentlyIntercepted(targetUrl, nowMs) || isUrlRecentlyIntercepted(item.url, nowMs)) {
+  const now = nowMs(deps);
+  if (isUrlRecentlyIntercepted(targetUrl, now) || isUrlRecentlyIntercepted(item.url, now)) {
     await cancelAndCleanupDownload(deps.downloads, item.id);
     return { intercepted: false, reason: "recently_intercepted" };
   }
@@ -737,36 +761,35 @@ export async function handleDownloadCreated(
     return { intercepted: false, reason: "extension_filtered" };
   }
 
-  const session = await handlePingDaemon(deps);
-  if (!session.daemonReachable) {
+  const outcome = await pingAndSubmit(
+    deps,
+    settings,
+    {
+      url: targetUrl,
+      filename: cleanFilename,
+      referer: item.referrer,
+      cookieStoreId: item.cookieStoreId,
+      incognito: item.incognito,
+    },
+    async () => {
+      try {
+        await deps.downloads.pause(item.id);
+      } catch {}
+    }
+  );
+  if (!outcome.reachable) {
     return { intercepted: false, reason: "daemon_offline" };
   }
 
-  try {
-    await deps.downloads.pause(item.id);
-  } catch {
-
-  }
-
-  const result = await submitToDaemon(deps, settings, {
-    url: targetUrl,
-    ...(cleanFilename ? { filename: cleanFilename } : {}),
-    ...(item.referrer ? { referer: item.referrer } : {}),
-    ...(item.cookieStoreId ? { cookieStoreId: item.cookieStoreId } : {}),
-    ...(item.incognito !== undefined ? { incognito: item.incognito } : {}),
-  });
-
-  if (result.ok) {
+  if (outcome.result.ok) {
     await cancelAndCleanupDownload(deps.downloads, item.id);
   } else {
     try {
       await deps.downloads.resume(item.id);
-    } catch {
-
-    }
+    } catch {}
   }
 
-  return { intercepted: true, result };
+  return { intercepted: true, result: outcome.result };
 }
 
 export async function handleBlockingHeadersReceived(
@@ -776,11 +799,7 @@ export async function handleBlockingHeadersReceived(
   if (details.method.toUpperCase() !== "GET" || details.statusCode !== 200) {
     return {};
   }
-  if (
-    !isSupportedDownloadUrl(details.url) ||
-    isLoopbackUrl(details.url) ||
-    isRestrictedMediaUrl(details.url)
-  ) {
+  if (!isEligibleDownloadUrl(details.url) || isLoopbackUrl(details.url)) {
     return {};
   }
 
@@ -794,34 +813,23 @@ export async function handleBlockingHeadersReceived(
     details.responseHeaders,
     settings.extensions
   );
-  if (!detected) {
+  if (!detected || (detected.sizeBytes !== null && detected.sizeBytes < settings.minSizeBytes)) {
     return {};
   }
 
-  if (detected.sizeBytes !== null && detected.sizeBytes < settings.minSizeBytes) {
-    return {};
-  }
-
-  const session = await handlePingDaemon(deps);
-  if (!session.daemonReachable) {
-    return {};
-  }
-
-  const referer = details.originUrl ?? details.documentUrl;
-  const result = await submitToDaemon(deps, settings, {
+  const outcome = await pingAndSubmit(deps, settings, {
     url: details.url,
     filename: detected.filename,
-    ...(referer ? { referer } : {}),
-    ...(details.cookieStoreId ? { cookieStoreId: details.cookieStoreId } : {}),
-    ...(details.tabId >= 0 ? { tabId: details.tabId } : {}),
-    ...(details.incognito !== undefined ? { incognito: details.incognito } : {}),
+    referer: details.originUrl ?? details.documentUrl,
+    cookieStoreId: details.cookieStoreId,
+    tabId: details.tabId >= 0 ? details.tabId : undefined,
+    incognito: details.incognito,
   });
-  if (!result.ok) {
+  if (!outcome.reachable || !outcome.result.ok) {
     return {};
   }
 
-  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
-  markUrlRecentlyIntercepted(details.url, nowMs);
+  markUrlRecentlyIntercepted(details.url, nowMs(deps));
 
   if (
     details.tabId >= 0 &&
@@ -835,9 +843,7 @@ export async function handleBlockingHeadersReceived(
       if (tab && (!tab.url || tab.url === "about:blank" || tab.url === details.url)) {
         await deps.tabs.remove(details.tabId);
       }
-    } catch {
-
-    }
+    } catch {}
   }
 
   return { cancel: true };
@@ -863,7 +869,7 @@ export async function handleHeadersReceived(
 
   const mediaItem: DetectedMediaItem = {
     ...detected,
-    detectedAtIso: (deps.now ? deps.now() : new Date()).toISOString(),
+    detectedAtIso: nowDate(deps).toISOString(),
   };
   const updated = await addTabMedia(deps.storage, details.tabId, mediaItem);
   await deps.action.setBadge(details.tabId, updated.length);
@@ -904,66 +910,43 @@ export async function handleExtensionMessage(
     }
     case "control_download": {
       const settings = await loadSettings(deps.storage);
-      let res = await controlDaemonDownload(
-        deps.fetchFn,
-        settings.daemonPort,
-        settings.authToken,
-        message.id,
-        message.action
+      const { res } = await withAuthRetry(deps, settings.authToken, (token) =>
+        controlDaemonDownload(deps.fetchFn, settings.daemonPort, token, message.id, message.action)
       );
-      if (!res.ok && res.status === 401) {
-        const refreshed = await refreshTokenAfterUnauthorized(deps, settings.authToken);
-        if (refreshed) {
-          res = await controlDaemonDownload(
-            deps.fetchFn,
-            settings.daemonPort,
-            refreshed,
-            message.id,
-            message.action
-          );
-        }
-      }
-      if (!res.ok) {
-        return { ok: false, error: res.error };
-      }
-      return { ok: true, item: res.item };
+      return res.ok ? { ok: true, item: res.item } : { ok: false, error: res.error };
     }
     case "download_media": {
-      if (!isSupportedDownloadUrl(message.url) || isRestrictedMediaUrl(message.url)) {
+      if (!isEligibleDownloadUrl(message.url)) {
         return { ok: false, error: "Unsupported media URL." };
       }
       const settings = await loadSettings(deps.storage);
-      const session = await handlePingDaemon(deps);
-      if (!session.daemonReachable) {
-        return {
-          ok: false,
-          error: `LinDM is not running on port ${settings.daemonPort}.`,
-        };
-      }
       const resolvedTabId =
         message.tabId !== undefined
           ? message.tabId
           : deps.tabs
             ? (await deps.tabs.getActiveTabId()) ?? undefined
             : undefined;
-      const result = await submitToDaemon(deps, settings, {
+      const outcome = await pingAndSubmit(deps, settings, {
         url: message.url,
-        ...(message.filename ? { filename: message.filename } : {}),
-        ...(message.referer ? { referer: message.referer } : {}),
-        ...(message.cookieStoreId ? { cookieStoreId: message.cookieStoreId } : {}),
-        ...(resolvedTabId !== undefined ? { tabId: resolvedTabId } : {}),
-        ...(message.incognito !== undefined ? { incognito: message.incognito } : {}),
+        filename: message.filename,
+        referer: message.referer,
+        cookieStoreId: message.cookieStoreId,
+        tabId: resolvedTabId,
+        incognito: message.incognito,
       });
-      if (!result.ok) {
+      if (!outcome.reachable) {
+        return { ok: false, error: `LinDM is not running on port ${settings.daemonPort}.` };
+      }
+      if (!outcome.result.ok) {
         return {
           ok: false,
           error:
-            result.status === 401
+            outcome.result.status === 401
               ? "Not connected: click Connect to LinDM in the popup."
-              : result.error,
+              : outcome.result.error,
         };
       }
-      return { ok: true, downloadId: result.item.id };
+      return { ok: true, downloadId: outcome.result.item.id };
     }
     case "get_settings": {
       return loadSettings(deps.storage);
@@ -998,7 +981,7 @@ function getRuntimeDependencies(): BackgroundDependencies {
         return raw.map((c) => ({
           name: c.name,
           value: c.value,
-          ...(typeof c.sameSite === "string" ? { sameSite: c.sameSite } : {}),
+          sameSite: typeof c.sameSite === "string" ? c.sameSite : undefined,
         }));
       },
       async getAllCookieStores(): Promise<CookieStoreInfo[]> {
@@ -1011,7 +994,7 @@ function getRuntimeDependencies(): BackgroundDependencies {
           return {
             id: store.id,
             tabIds: Array.isArray(store.tabIds) ? store.tabIds : [],
-            ...(typeof maybeIncognito === "boolean" ? { incognito: maybeIncognito } : {}),
+            incognito: typeof maybeIncognito === "boolean" ? maybeIncognito : undefined,
           };
         });
       },
@@ -1084,15 +1067,12 @@ function getRuntimeDependencies(): BackgroundDependencies {
         await Promise.resolve(api.alarms.clear(name)).catch(() => undefined);
       },
     },
-    ...(typeof navigator !== "undefined" && navigator.userAgent
-      ? { userAgent: navigator.userAgent }
-      : {}),
-    ...(typeof api.runtime?.sendNativeMessage === "function"
-      ? {
-          sendNativeMessage: (application: string, message: object) =>
-            api.runtime.sendNativeMessage(application, message),
-        }
-      : {}),
+    userAgent: typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : undefined,
+    sendNativeMessage:
+      typeof api.runtime?.sendNativeMessage === "function"
+        ? (application: string, message: object) =>
+            api.runtime.sendNativeMessage(application, message)
+        : undefined,
   };
   return cachedRuntimeDeps;
 }
@@ -1110,13 +1090,10 @@ function registerContextMenu(api: typeof chrome): void {
           contexts: ["link", "video", "audio", "image"],
         },
         () => {
-
           void api.runtime?.lastError;
         }
       );
-    } catch {
-
-    }
+    } catch {}
   };
 
   if (api.contextMenus.removeAll) {
@@ -1236,36 +1213,35 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
   resumeBackgroundPairingPoll();
 
   runtimeApi.contextMenus?.onClicked.addListener((info, tab) => {
-    const cookieStoreId = (tab as { cookieStoreId?: unknown } | undefined)?.cookieStoreId;
     const clickInfo: ContextMenuClickInfo = {
       menuItemId: info.menuItemId,
-      ...(typeof info.linkUrl === "string" ? { linkUrl: info.linkUrl } : {}),
-      ...(typeof info.srcUrl === "string" ? { srcUrl: info.srcUrl } : {}),
-      ...(typeof info.pageUrl === "string"
-        ? { pageUrl: info.pageUrl }
-        : typeof tab?.url === "string"
-          ? { pageUrl: tab.url }
-          : {}),
-      ...(typeof info.frameUrl === "string" ? { frameUrl: info.frameUrl } : {}),
-      ...(typeof tab?.id === "number" ? { tabId: tab.id } : {}),
-      ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
-      ...(typeof tab?.incognito === "boolean" ? { incognito: tab.incognito } : {}),
+      linkUrl: typeof info.linkUrl === "string" ? info.linkUrl : undefined,
+      srcUrl: typeof info.srcUrl === "string" ? info.srcUrl : undefined,
+      pageUrl:
+        typeof info.pageUrl === "string"
+          ? info.pageUrl
+          : typeof tab?.url === "string"
+            ? tab.url
+            : undefined,
+      frameUrl: typeof info.frameUrl === "string" ? info.frameUrl : undefined,
+      tabId: typeof tab?.id === "number" ? tab.id : undefined,
+      cookieStoreId: readCookieStoreId(tab),
+      incognito: typeof tab?.incognito === "boolean" ? tab.incognito : undefined,
     };
     void handleContextMenuClick(getRuntimeDependencies(), clickInfo).catch(() => {});
   });
 
   runtimeApi.downloads?.onCreated.addListener((downloadItem) => {
-    const cookieStoreId = (downloadItem as { cookieStoreId?: unknown }).cookieStoreId;
     const item: DownloadCreatedItem = {
       id: downloadItem.id,
       url: downloadItem.url,
-      ...(downloadItem.finalUrl !== undefined ? { finalUrl: downloadItem.finalUrl } : {}),
-      ...(downloadItem.filename !== undefined ? { filename: downloadItem.filename } : {}),
-      ...(downloadItem.referrer !== undefined ? { referrer: downloadItem.referrer } : {}),
-      ...(downloadItem.fileSize !== undefined ? { fileSize: downloadItem.fileSize } : {}),
-      ...(downloadItem.totalBytes !== undefined ? { totalBytes: downloadItem.totalBytes } : {}),
-      ...(typeof downloadItem.incognito === "boolean" ? { incognito: downloadItem.incognito } : {}),
-      ...(typeof cookieStoreId === "string" && cookieStoreId.length > 0 ? { cookieStoreId } : {}),
+      finalUrl: downloadItem.finalUrl,
+      filename: downloadItem.filename,
+      referrer: downloadItem.referrer,
+      fileSize: downloadItem.fileSize,
+      totalBytes: downloadItem.totalBytes,
+      incognito: typeof downloadItem.incognito === "boolean" ? downloadItem.incognito : undefined,
+      cookieStoreId: readCookieStoreId(downloadItem),
     };
     void handleDownloadCreated(getRuntimeDependencies(), item).catch(() => {});
   });
@@ -1275,19 +1251,11 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
       if (details.tabId < 0) {
         return;
       }
-      const payload: HeadersReceivedDetails = {
+      void handleHeadersReceived(getRuntimeDependencies(), {
         url: details.url,
         tabId: details.tabId,
-        ...(details.responseHeaders !== undefined
-          ? {
-              responseHeaders: details.responseHeaders.map((h) => ({
-                name: h.name,
-                ...(h.value !== undefined ? { value: h.value } : {}),
-              })),
-            }
-          : {}),
-      };
-      void handleHeadersReceived(getRuntimeDependencies(), payload).catch(() => {});
+        responseHeaders: normalizeHeaders(details.responseHeaders),
+      }).catch(() => {});
     },
     { urls: ["http://*/*", "https://*/*"] },
     ["responseHeaders"]
@@ -1315,20 +1283,11 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
         method: details.method,
         statusCode: details.statusCode,
         type: details.type,
-        ...(typeof fxDetails.originUrl === "string" ? { originUrl: fxDetails.originUrl } : {}),
-        ...(typeof fxDetails.documentUrl === "string" ? { documentUrl: fxDetails.documentUrl } : {}),
-        ...(typeof fxDetails.cookieStoreId === "string" && fxDetails.cookieStoreId.length > 0
-          ? { cookieStoreId: fxDetails.cookieStoreId }
-          : {}),
-        ...(typeof fxDetails.incognito === "boolean" ? { incognito: fxDetails.incognito } : {}),
-        ...(details.responseHeaders !== undefined
-          ? {
-              responseHeaders: details.responseHeaders.map((h) => ({
-                name: h.name,
-                ...(h.value !== undefined ? { value: h.value } : {}),
-              })),
-            }
-          : {}),
+        originUrl: typeof fxDetails.originUrl === "string" ? fxDetails.originUrl : undefined,
+        documentUrl: typeof fxDetails.documentUrl === "string" ? fxDetails.documentUrl : undefined,
+        cookieStoreId: readCookieStoreId(fxDetails),
+        incognito: typeof fxDetails.incognito === "boolean" ? fxDetails.incognito : undefined,
+        responseHeaders: normalizeHeaders(details.responseHeaders),
       };
       return handleBlockingHeadersReceived(getRuntimeDependencies(), payload).catch(() => ({}));
     };
@@ -1356,9 +1315,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
             { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] },
             ["blocking", "responseHeaders"]
           );
-        } catch {
-
-        }
+        } catch {}
       } else if (!granted && attached) {
         event.removeListener(typedBlockingListener);
       }

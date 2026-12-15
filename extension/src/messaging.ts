@@ -12,7 +12,7 @@ export function getExtensionApi(): typeof chrome | undefined {
 
 export interface HttpHeader {
   name: string;
-  value?: string;
+  value?: string | undefined;
 }
 
 export interface BrowserCookie {
@@ -27,10 +27,10 @@ export interface HealthResponse {
 
 export interface CreateDownloadRequest {
   url: string;
-  filename?: string;
-  cookies?: string;
-  referer?: string;
-  user_agent?: string;
+  filename?: string | undefined;
+  cookies?: string | undefined;
+  referer?: string | undefined;
+  user_agent?: string | undefined;
 }
 
 export interface DownloadItemResponse {
@@ -61,22 +61,85 @@ export type PairStatusResult =
   | { ok: false; status: number; error: string };
 
 export type ExtensionMessage =
-  | { kind: "get_popup_state"; tabId?: number }
+  | { kind: "get_popup_state"; tabId?: number | undefined }
   | { kind: "set_enabled"; enabled: boolean }
   | {
       kind: "download_media";
       url: string;
-      filename?: string;
-      referer?: string;
-      tabId?: number;
-      cookieStoreId?: string;
-      incognito?: boolean;
+      filename?: string | undefined;
+      referer?: string | undefined;
+      tabId?: number | undefined;
+      cookieStoreId?: string | undefined;
+      incognito?: boolean | undefined;
     }
   | { kind: "start_pairing" }
   | { kind: "poll_pairing" }
   | { kind: "control_download"; id: string; action: "pause" | "resume" }
   | { kind: "get_settings" }
   | { kind: "save_settings"; settings: PersistedSettings };
+
+export async function sendExtensionMessage<T>(message: ExtensionMessage): Promise<T> {
+  const api = getExtensionApi();
+  if (!api?.runtime?.sendMessage) {
+    throw new Error("Extension is unavailable.");
+  }
+  return (await api.runtime.sendMessage(message)) as T;
+}
+
+export function unwrapMessageResponse<T>(res: unknown, fallbackError: string): T {
+  const failed = res as { ok?: unknown; error?: unknown } | undefined;
+  if (!res || failed?.ok === false) {
+    throw new Error(typeof failed?.error === "string" ? failed.error : fallbackError);
+  }
+  return res as T;
+}
+
+export function queryRequiredIds<T extends Record<string, HTMLElement>>(
+  idMap: { [K in keyof T]: string }
+): T | null {
+  const result: Record<string, HTMLElement> = {};
+  for (const [key, id] of Object.entries(idMap)) {
+    const node = document.getElementById(id);
+    if (!node) {
+      return null;
+    }
+    result[key] = node;
+  }
+  return result as T;
+}
+
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props?: {
+    className?: string | undefined;
+    text?: string | undefined;
+    title?: string | undefined;
+    type?: string | undefined;
+    disabled?: boolean | undefined;
+  },
+  ...children: Array<Node | string>
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (props?.className) {
+    node.className = props.className;
+  }
+  if (props?.text !== undefined) {
+    node.textContent = props.text;
+  }
+  if (props?.title) {
+    node.title = props.title;
+  }
+  if (props?.type && "type" in node) {
+    (node as HTMLButtonElement).type = props.type as HTMLButtonElement["type"];
+  }
+  if (props?.disabled !== undefined && "disabled" in node) {
+    (node as HTMLButtonElement).disabled = props.disabled;
+  }
+  if (children.length > 0) {
+    node.append(...children);
+  }
+  return node;
+}
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -180,64 +243,44 @@ export function basenameFromPath(rawPath: string | undefined): string | undefine
   return last && last.length > 0 ? last : undefined;
 }
 
+function urlBasename(rawUrl: string): string | undefined {
+  try {
+    const segment = new URL(rawUrl).pathname.split("/").filter(Boolean).pop();
+    const decoded = segment ? decodeURIComponent(segment).trim() : "";
+    return decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function cleanBrowserDuplicateFilename(
   browserFilename: string | undefined,
   rawUrl: string
 ): string | undefined {
   const base = basenameFromPath(browserFilename);
-  if (!base) {
-    return undefined;
+  if (!base || urlBasename(rawUrl) === base) {
+    return base;
   }
-  try {
-    const segment = new URL(rawUrl).pathname.split("/").filter(Boolean).pop();
-    if (segment && decodeURIComponent(segment).trim() === base) {
-      return base;
-    }
-  } catch {
-
-  }
-  const tarMatch = /^(.+?)\s*\(\d+\)(\.tar\.[a-z0-9]{1,8})$/i.exec(base);
-  if (tarMatch?.[1] && tarMatch[2]) {
-    return `${tarMatch[1].trimEnd()}${tarMatch[2]}`;
-  }
-  const extMatch = /^(.+?)\s*\(\d+\)(\.[a-z0-9]{1,16})$/i.exec(base);
-  if (extMatch?.[1] && extMatch[2]) {
-    return `${extMatch[1].trimEnd()}${extMatch[2]}`;
-  }
-  return base;
+  const match = /^(.+?)\s*\(\d+\)(\.(?:tar\.[a-z0-9]{1,8}|[a-z0-9]{1,16}))$/i.exec(base);
+  return match?.[1] && match[2] ? `${match[1].trimEnd()}${match[2]}` : base;
 }
 
 export function filenameFromUrl(rawUrl: string): string {
+  const name = urlBasename(rawUrl);
+  if (name) {
+    return name;
+  }
   try {
-    const parsed = new URL(rawUrl);
-    const segment = parsed.pathname.split("/").filter(Boolean).pop();
-    if (segment) {
-      const decoded = decodeURIComponent(segment).trim();
-      if (decoded.length > 0) {
-        return decoded;
-      }
-    }
-    return parsed.hostname || "media";
+    return new URL(rawUrl).hostname || "media";
   } catch {
     return "media";
   }
 }
 
 export function extractExtension(filename: string | undefined, rawUrl: string): string | null {
-  const candidates: string[] = [];
-  const baseName = basenameFromPath(filename);
-  if (baseName) {
-    candidates.push(baseName);
-  }
-  try {
-    const parsed = new URL(rawUrl);
-    const segment = parsed.pathname.split("/").filter(Boolean).pop();
-    if (segment) {
-      candidates.push(decodeURIComponent(segment));
-    }
-  } catch {
-
-  }
+  const candidates = [basenameFromPath(filename), urlBasename(rawUrl)].filter(
+    (name): name is string => Boolean(name)
+  );
 
   for (const name of candidates) {
     const dotIndex = name.lastIndexOf(".");
@@ -260,33 +303,31 @@ export function matchesExtensionWhitelist(
     return false;
   }
   const ext = extractExtension(filename, rawUrl);
-  if (!ext) {
-    return false;
-  }
-  return extensions.includes(ext);
+  return ext !== null && extensions.includes(ext);
 }
 
 export function formatCookieHeader(cookies: readonly BrowserCookie[]): string | undefined {
-  const parts: string[] = [];
-  for (const cookie of cookies) {
-    if (cookie.name) {
-      parts.push(`${cookie.name}=${cookie.value}`);
-    }
-  }
-  return parts.length > 0 ? parts.join("; ") : undefined;
+  const joined = cookies
+    .filter((cookie) => Boolean(cookie.name))
+    .map((cookie) => `${cookie.name}=${cookie.value}`)
+    .join("; ");
+  return joined.length > 0 ? joined : undefined;
 }
 
 function getHeaderValue(headers: readonly HttpHeader[] | undefined, targetName: string): string | undefined {
-  if (!headers) {
-    return undefined;
-  }
   const needle = targetName.toLowerCase();
-  for (const header of headers) {
-    if (header.name.toLowerCase() === needle && typeof header.value === "string") {
-      return header.value;
-    }
-  }
-  return undefined;
+  return headers?.find((h) => h.name.toLowerCase() === needle && typeof h.value === "string")?.value;
+}
+
+function parseMimeType(headers: readonly HttpHeader[] | undefined): string {
+  const rawContentType = getHeaderValue(headers, "content-type") ?? "";
+  return rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
+function parseContentLength(headers: readonly HttpHeader[] | undefined): number | null {
+  const raw = getHeaderValue(headers, "content-length");
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 const NON_DOWNLOAD_CONTENT_TYPES = new Set([
@@ -335,8 +376,7 @@ export function detectDownloadFromHeaders(
 ): DetectedHeaderDownload | null {
   const disposition = getHeaderValue(responseHeaders, "content-disposition");
   const dispositionFilename = filenameFromContentDisposition(disposition);
-  const rawContentType = getHeaderValue(responseHeaders, "content-type") ?? "";
-  const mimeType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const mimeType = parseMimeType(responseHeaders);
 
   const isAttachment = isAttachmentDisposition(disposition);
   const matchesFilteredFile =
@@ -347,13 +387,9 @@ export function detectDownloadFromHeaders(
     return null;
   }
 
-  const contentLengthRaw = getHeaderValue(responseHeaders, "content-length");
-  const parsedLength = contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : Number.NaN;
-  const sizeBytes = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : null;
-
   return {
     filename: dispositionFilename ?? filenameFromUrl(rawUrl),
-    sizeBytes,
+    sizeBytes: parseContentLength(responseHeaders),
   };
 }
 
@@ -372,8 +408,7 @@ export function detectMediaFromResponse(
     return null;
   }
 
-  const rawContentType = getHeaderValue(responseHeaders, "content-type") ?? "";
-  const mimeType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const mimeType = parseMimeType(responseHeaders);
   const isM3u8Url = pathname.endsWith(".m3u8");
   const isHlsMime = HLS_MIME_TYPES.has(mimeType);
 
@@ -390,21 +425,16 @@ export function detectMediaFromResponse(
     return null;
   }
 
-  const contentLengthRaw = getHeaderValue(responseHeaders, "content-length");
-  const parsedLength = contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : Number.NaN;
-  const sizeBytes = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : null;
-
   const dispositionName = filenameFromContentDisposition(
     getHeaderValue(responseHeaders, "content-disposition")
   );
-  const filename = dispositionName ?? filenameFromUrl(rawUrl);
 
   return {
     url: rawUrl,
     mimeType: mimeType || (isM3u8Url ? "application/vnd.apple.mpegurl" : "application/octet-stream"),
     kind,
-    filename,
-    sizeBytes,
+    filename: dispositionName ?? filenameFromUrl(rawUrl),
+    sizeBytes: parseContentLength(responseHeaders),
   };
 }
 
@@ -451,45 +481,6 @@ export async function pingDaemonHealth(
   }
 }
 
-export async function postDaemonDownload(
-  fetchFn: FetchLike,
-  port: number,
-  authToken: string,
-  payload: CreateDownloadRequest,
-  timeoutMs: number = ENQUEUE_TIMEOUT_MS
-): Promise<DaemonPostResult> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  const trimmedToken = authToken.trim();
-  if (trimmedToken.length > 0) {
-    headers["Authorization"] = `Bearer ${trimmedToken}`;
-  }
-
-  try {
-    const response = await fetchWithTimeout(
-      fetchFn,
-      `${daemonBaseUrl(port)}/api/v1/downloads`,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-      },
-      timeoutMs
-    );
-
-    if (!response.ok) {
-      return { ok: false, status: response.status, error: await readErrorMessage(response) };
-    }
-
-    const item = (await response.json()) as DownloadItemResponse;
-    return { ok: true, item };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Network error";
-    return { ok: false, status: 0, error: message };
-  }
-}
-
 async function readErrorMessage(response: Response): Promise<string> {
   let message = `HTTP ${response.status}`;
   try {
@@ -497,10 +488,74 @@ async function readErrorMessage(response: Response): Promise<string> {
     if (typeof errBody.error === "string" && errBody.error.trim().length > 0) {
       message = errBody.error.trim();
     }
-  } catch {
-
-  }
+  } catch {}
   return message;
+}
+
+type DaemonJsonResult<T> =
+  | { ok: true; status: number; data: T }
+  | { ok: false; status: number; error: string };
+
+async function daemonJsonRequest<T>(
+  fetchFn: FetchLike,
+  port: number,
+  path: string,
+  options: {
+    method: "GET" | "POST";
+    authToken?: string | undefined;
+    body?: unknown;
+    cors?: boolean | undefined;
+    timeoutMs?: number | undefined;
+  }
+): Promise<DaemonJsonResult<T>> {
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const trimmedToken = options.authToken?.trim() ?? "";
+  if (trimmedToken.length > 0) {
+    headers["Authorization"] = `Bearer ${trimmedToken}`;
+  }
+  const init: RequestInit = { method: options.method };
+  if (options.cors) {
+    init.mode = "cors";
+  }
+  if (Object.keys(headers).length > 0 || options.authToken !== undefined) {
+    init.headers = headers;
+  }
+  if (options.body !== undefined) {
+    init.body = JSON.stringify(options.body);
+  }
+  try {
+    const response = await fetchWithTimeout(
+      fetchFn,
+      `${daemonBaseUrl(port)}${path}`,
+      init,
+      options.timeoutMs ?? ENQUEUE_TIMEOUT_MS
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: await readErrorMessage(response) };
+    }
+    return { ok: true, status: response.status, data: (await response.json()) as T };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
+  }
+}
+
+export async function postDaemonDownload(
+  fetchFn: FetchLike,
+  port: number,
+  authToken: string,
+  payload: CreateDownloadRequest,
+  timeoutMs: number = ENQUEUE_TIMEOUT_MS
+): Promise<DaemonPostResult> {
+  const res = await daemonJsonRequest<DownloadItemResponse>(fetchFn, port, "/api/v1/downloads", {
+    method: "POST",
+    authToken,
+    body: payload,
+    timeoutMs,
+  });
+  return res.ok ? { ok: true, item: res.data } : res;
 }
 
 export async function fetchDaemonDownloads(
@@ -509,26 +564,12 @@ export async function fetchDaemonDownloads(
   authToken: string,
   timeoutMs: number = ENQUEUE_TIMEOUT_MS
 ): Promise<DaemonListResult> {
-  const headers: Record<string, string> = {};
-  const trimmedToken = authToken.trim();
-  if (trimmedToken.length > 0) {
-    headers["Authorization"] = `Bearer ${trimmedToken}`;
-  }
-  try {
-    const response = await fetchWithTimeout(
-      fetchFn,
-      `${daemonBaseUrl(port)}/api/v1/downloads`,
-      { method: "GET", headers },
-      timeoutMs
-    );
-    if (!response.ok) {
-      return { ok: false, status: response.status, error: await readErrorMessage(response) };
-    }
-    const items = (await response.json()) as DownloadItemResponse[];
-    return { ok: true, items: Array.isArray(items) ? items : [] };
-  } catch (err) {
-    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
-  }
+  const res = await daemonJsonRequest<DownloadItemResponse[]>(fetchFn, port, "/api/v1/downloads", {
+    method: "GET",
+    authToken,
+    timeoutMs,
+  });
+  return res.ok ? { ok: true, items: Array.isArray(res.data) ? res.data : [] } : res;
 }
 
 export async function controlDaemonDownload(
@@ -539,26 +580,13 @@ export async function controlDaemonDownload(
   action: "pause" | "resume",
   timeoutMs: number = ENQUEUE_TIMEOUT_MS
 ): Promise<DaemonPostResult> {
-  const headers: Record<string, string> = {};
-  const trimmedToken = authToken.trim();
-  if (trimmedToken.length > 0) {
-    headers["Authorization"] = `Bearer ${trimmedToken}`;
-  }
-  try {
-    const response = await fetchWithTimeout(
-      fetchFn,
-      `${daemonBaseUrl(port)}/api/v1/downloads/${encodeURIComponent(id)}/${action}`,
-      { method: "POST", headers },
-      timeoutMs
-    );
-    if (!response.ok) {
-      return { ok: false, status: response.status, error: await readErrorMessage(response) };
-    }
-    const item = (await response.json()) as DownloadItemResponse;
-    return { ok: true, item };
-  } catch (err) {
-    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
-  }
+  const res = await daemonJsonRequest<DownloadItemResponse>(
+    fetchFn,
+    port,
+    `/api/v1/downloads/${encodeURIComponent(id)}/${action}`,
+    { method: "POST", authToken, timeoutMs }
+  );
+  return res.ok ? { ok: true, item: res.data } : res;
 }
 
 export async function requestDaemonPairing(
@@ -567,29 +595,24 @@ export async function requestDaemonPairing(
   clientName?: string,
   timeoutMs: number = ENQUEUE_TIMEOUT_MS
 ): Promise<PairRequestResult> {
-  try {
-    const response = await fetchWithTimeout(
-      fetchFn,
-      `${daemonBaseUrl(port)}/api/v1/pair/request`,
-      {
-        method: "POST",
-        mode: "cors",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(clientName ? { client_name: clientName } : {}),
-      },
-      timeoutMs
-    );
-    if (!response.ok) {
-      return { ok: false, status: response.status, error: await readErrorMessage(response) };
+  const res = await daemonJsonRequest<{ request_id?: string; code?: string }>(
+    fetchFn,
+    port,
+    "/api/v1/pair/request",
+    {
+      method: "POST",
+      cors: true,
+      body: clientName ? { client_name: clientName } : {},
+      timeoutMs,
     }
-    const body = (await response.json()) as { request_id?: string; code?: string };
-    if (typeof body.request_id !== "string" || typeof body.code !== "string") {
-      return { ok: false, status: response.status, error: "Invalid pairing response." };
-    }
-    return { ok: true, request_id: body.request_id, code: body.code };
-  } catch (err) {
-    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
+  );
+  if (!res.ok) {
+    return res;
   }
+  if (typeof res.data.request_id !== "string" || typeof res.data.code !== "string") {
+    return { ok: false, status: res.status, error: "Invalid pairing response." };
+  }
+  return { ok: true, request_id: res.data.request_id, code: res.data.code };
 }
 
 export async function pollDaemonPairingStatus(
@@ -598,25 +621,21 @@ export async function pollDaemonPairingStatus(
   requestId: string,
   timeoutMs: number = ENQUEUE_TIMEOUT_MS
 ): Promise<PairStatusResult> {
-  try {
-    const response = await fetchWithTimeout(
-      fetchFn,
-      `${daemonBaseUrl(port)}/api/v1/pair/status/${encodeURIComponent(requestId)}`,
-      { method: "GET", mode: "cors" },
-      timeoutMs
-    );
-    if (!response.ok) {
-      return { ok: false, status: response.status, error: await readErrorMessage(response) };
-    }
-    const body = (await response.json()) as { status?: string; token?: string };
-    if (body.status === "approved" && typeof body.token === "string" && body.token.length > 0) {
-      return { ok: true, status: "approved", token: body.token };
-    }
-    if (body.status === "pending" || body.status === "denied" || body.status === "expired") {
-      return { ok: true, status: body.status };
-    }
-    return { ok: false, status: response.status, error: "Invalid pairing status response." };
-  } catch (err) {
-    return { ok: false, status: 0, error: err instanceof Error ? err.message : "Network error" };
+  const res = await daemonJsonRequest<{ status?: string; token?: string }>(
+    fetchFn,
+    port,
+    `/api/v1/pair/status/${encodeURIComponent(requestId)}`,
+    { method: "GET", cors: true, timeoutMs }
+  );
+  if (!res.ok) {
+    return res;
   }
+  const body = res.data;
+  if (body.status === "approved" && typeof body.token === "string" && body.token.length > 0) {
+    return { ok: true, status: "approved", token: body.token };
+  }
+  if (body.status === "pending" || body.status === "denied" || body.status === "expired") {
+    return { ok: true, status: body.status };
+  }
+  return { ok: false, status: res.status, error: "Invalid pairing status response." };
 }
