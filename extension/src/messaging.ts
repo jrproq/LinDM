@@ -147,6 +147,22 @@ export function isSupportedDownloadUrl(rawUrl: string): boolean {
   }
 }
 
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "127.0.0.1" ||
+      host.startsWith("127.") ||
+      host === "::1" ||
+      host === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isLoopbackDaemonUrl(rawUrl: string, port: number): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -165,6 +181,33 @@ export function basenameFromPath(rawPath: string | undefined): string | undefine
   const normalized = rawPath.replace(/\\/g, "/");
   const last = normalized.split("/").pop()?.trim();
   return last && last.length > 0 ? last : undefined;
+}
+
+export function cleanBrowserDuplicateFilename(
+  browserFilename: string | undefined,
+  rawUrl: string
+): string | undefined {
+  const base = basenameFromPath(browserFilename);
+  if (!base) {
+    return undefined;
+  }
+  try {
+    const segment = new URL(rawUrl).pathname.split("/").filter(Boolean).pop();
+    if (segment && decodeURIComponent(segment).trim() === base) {
+      return base;
+    }
+  } catch {
+
+  }
+  const tarMatch = /^(.+?)\s*\(\d+\)(\.tar\.[a-z0-9]{1,8})$/i.exec(base);
+  if (tarMatch?.[1] && tarMatch[2]) {
+    return `${tarMatch[1].trimEnd()}${tarMatch[2]}`;
+  }
+  const extMatch = /^(.+?)\s*\(\d+\)(\.[a-z0-9]{1,16})$/i.exec(base);
+  if (extMatch?.[1] && extMatch[2]) {
+    return `${extMatch[1].trimEnd()}${extMatch[2]}`;
+  }
+  return base;
 }
 
 export function filenameFromUrl(rawUrl: string): string {
@@ -249,21 +292,72 @@ function getHeaderValue(headers: readonly HttpHeader[] | undefined, targetName: 
   return undefined;
 }
 
-function filenameFromContentDisposition(rawHeader: string | undefined): string | undefined {
+const NON_DOWNLOAD_CONTENT_TYPES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "text/plain",
+  "application/json",
+  "text/css",
+  "application/javascript",
+]);
+
+export function filenameFromContentDisposition(rawHeader: string | undefined): string | undefined {
   if (!rawHeader) {
     return undefined;
   }
-  const utf8Match = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(rawHeader);
+  const utf8Match = /filename\*\s*=\s*utf-8'[^']*'([^;]+)/i.exec(rawHeader);
   if (utf8Match?.[1]) {
+    const rawValue = utf8Match[1].trim().replace(/^"|"$/g, "");
     try {
-      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ""));
-      return basenameFromPath(decoded);
+      return basenameFromPath(decodeURIComponent(rawValue));
     } catch {
-      return basenameFromPath(utf8Match[1].trim().replace(/^"|"$/g, ""));
+      return basenameFromPath(rawValue);
     }
   }
-  const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(rawHeader);
-  return plainMatch?.[1] ? basenameFromPath(plainMatch[1].trim()) : undefined;
+  const quotedMatch = /filename\s*=\s*"((?:\\.|[^"\\])+)"/i.exec(rawHeader);
+  if (quotedMatch?.[1]) {
+    return basenameFromPath(quotedMatch[1].replace(/\\(.)/g, "$1").trim());
+  }
+  const plainMatch = /filename\s*=\s*([^;]+)/i.exec(rawHeader);
+  return plainMatch?.[1] ? basenameFromPath(plainMatch[1].trim().replace(/^"|"$/g, "")) : undefined;
+}
+
+export function isAttachmentDisposition(rawHeader: string | undefined): boolean {
+  return typeof rawHeader === "string" && /^\s*attachment(?:\s*;|$)/i.test(rawHeader);
+}
+
+export interface DetectedHeaderDownload {
+  filename: string;
+  sizeBytes: number | null;
+}
+
+export function detectDownloadFromHeaders(
+  rawUrl: string,
+  responseHeaders: readonly HttpHeader[] | undefined,
+  extensions: readonly string[]
+): DetectedHeaderDownload | null {
+  const disposition = getHeaderValue(responseHeaders, "content-disposition");
+  const dispositionFilename = filenameFromContentDisposition(disposition);
+  const rawContentType = getHeaderValue(responseHeaders, "content-type") ?? "";
+  const mimeType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+
+  const isAttachment = isAttachmentDisposition(disposition);
+  const matchesFilteredFile =
+    !NON_DOWNLOAD_CONTENT_TYPES.has(mimeType) &&
+    matchesExtensionWhitelist(extensions, dispositionFilename, rawUrl);
+
+  if (!isAttachment && !matchesFilteredFile) {
+    return null;
+  }
+
+  const contentLengthRaw = getHeaderValue(responseHeaders, "content-length");
+  const parsedLength = contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : Number.NaN;
+  const sizeBytes = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+
+  return {
+    filename: dispositionFilename ?? filenameFromUrl(rawUrl),
+    sizeBytes,
+  };
 }
 
 export function detectMediaFromResponse(

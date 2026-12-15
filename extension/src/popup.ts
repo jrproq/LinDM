@@ -313,6 +313,9 @@ export async function initPopup(): Promise<void> {
   const statusEl = document.getElementById("daemon-status");
   const endpointEl = document.getElementById("daemon-endpoint");
   const toggleEl = document.getElementById("toggle-enabled") as HTMLInputElement | null;
+  const instantCaptureBtn = document.getElementById(
+    "instant-capture-btn"
+  ) as HTMLButtonElement | null;
   const refreshBtn = document.getElementById("refresh-btn") as HTMLButtonElement | null;
   const optionsBtn = document.getElementById("open-options-btn") as HTMLButtonElement | null;
   const errorBannerEl = document.getElementById("error-banner");
@@ -643,6 +646,37 @@ export async function initPopup(): Promise<void> {
       window.open("options.html", "_blank", "noopener");
     }
   });
+
+  if (
+    instantCaptureBtn &&
+    typeof __LINDM_TARGET__ !== "undefined" &&
+    __LINDM_TARGET__ === "firefox"
+  ) {
+    const api = getExtensionApi();
+    const allUrlsOrigin = { origins: ["<all_urls>"] };
+    if (api?.permissions?.contains && api.permissions.request) {
+      void api.permissions
+        .contains(allUrlsOrigin)
+        .then((granted) => {
+          instantCaptureBtn.classList.toggle("hidden", granted);
+        })
+        .catch(() => {});
+
+      instantCaptureBtn.addEventListener("click", async () => {
+        instantCaptureBtn.disabled = true;
+        try {
+          const granted = await api.permissions.request(allUrlsOrigin);
+          if (granted) {
+            instantCaptureBtn.classList.add("hidden");
+          }
+        } catch {
+
+        } finally {
+          instantCaptureBtn.disabled = false;
+        }
+      });
+    }
+  }
 
   await loadState(true);
 }

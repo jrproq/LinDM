@@ -1,9 +1,11 @@
 import {
   basenameFromPath,
   BrowserCookie,
+  cleanBrowserDuplicateFilename,
   controlDaemonDownload,
   CreateDownloadRequest,
   DaemonPostResult,
+  detectDownloadFromHeaders,
   detectMediaFromResponse,
   DownloadItemResponse,
   ExtensionMessage,
@@ -15,6 +17,7 @@ import {
   HEALTH_TIMEOUT_MS,
   HttpHeader,
   isLoopbackDaemonUrl,
+  isLoopbackUrl,
   isRestrictedMediaUrl,
   isSupportedDownloadUrl,
   matchesExtensionWhitelist,
@@ -60,6 +63,20 @@ export interface HeadersReceivedDetails {
   responseHeaders?: HttpHeader[];
 }
 
+export interface BlockingHeadersReceivedDetails extends HeadersReceivedDetails {
+  method: string;
+  statusCode: number;
+  type?: string;
+  originUrl?: string;
+  documentUrl?: string;
+  cookieStoreId?: string;
+  incognito?: boolean;
+}
+
+export interface BlockingResponse {
+  cancel?: boolean;
+}
+
 export interface CookieStoreInfo {
   id: string;
   tabIds: number[];
@@ -81,6 +98,7 @@ export interface BackgroundDependencies {
     pause(downloadId: number): Promise<void>;
     resume(downloadId: number): Promise<void>;
     cancel(downloadId: number): Promise<void>;
+    removeFile?(downloadId: number): Promise<void>;
     erase?(downloadId: number): Promise<void>;
   };
   action: {
@@ -88,6 +106,8 @@ export interface BackgroundDependencies {
   };
   tabs?: {
     getActiveTabId(): Promise<number | null>;
+    get?(tabId: number): Promise<{ url?: string } | null>;
+    remove?(tabId: number): Promise<void>;
   };
   alarms?: {
     create(name: string, delayInMinutes: number): Promise<void> | void;
@@ -132,7 +152,8 @@ export type InterceptionResult =
         | "unsupported_url"
         | "below_min_size"
         | "extension_filtered"
-        | "daemon_offline";
+        | "daemon_offline"
+        | "recently_intercepted";
     }
   | { intercepted: true; result: DaemonPostResult };
 
@@ -151,9 +172,47 @@ const PAIRING_TTL_MS = 120_000;
 const PAIRING_POLL_INTERVAL_MS = 1_000;
 const PAIRING_ALARM_DELAY_MINUTES = 0.5;
 const MAX_POPUP_DOWNLOADS = 5;
+const RECENT_INTERCEPT_TTL_MS = 5_000;
+const ALL_URLS_PERMISSION = { origins: ["<all_urls>"] };
 
 let activePairingPollTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightPairingPoll: Promise<PairingPollOutcome> | null = null;
+const recentlyInterceptedUrls = new Map<string, number>();
+const navigatedTabs = new Set<number>();
+
+function pruneRecentlyInterceptedUrls(nowMs: number): void {
+  for (const [url, expiresAt] of recentlyInterceptedUrls) {
+    if (expiresAt <= nowMs) {
+      recentlyInterceptedUrls.delete(url);
+    }
+  }
+}
+
+export function markUrlRecentlyIntercepted(url: string, nowMs: number = Date.now()): void {
+  pruneRecentlyInterceptedUrls(nowMs);
+  recentlyInterceptedUrls.set(url, nowMs + RECENT_INTERCEPT_TTL_MS);
+}
+
+export function isUrlRecentlyIntercepted(url: string, nowMs: number = Date.now()): boolean {
+  pruneRecentlyInterceptedUrls(nowMs);
+  const expiresAt = recentlyInterceptedUrls.get(url);
+  return expiresAt !== undefined && expiresAt > nowMs;
+}
+
+export function clearInterceptTracking(): void {
+  recentlyInterceptedUrls.clear();
+  navigatedTabs.clear();
+}
+
+export function markTabNavigated(tabId: number): void {
+  if (tabId >= 0) {
+    navigatedTabs.add(tabId);
+  }
+}
+
+export function clearTabNavigated(tabId: number): void {
+  navigatedTabs.delete(tabId);
+}
 
 export async function handleInstalled(deps: BackgroundDependencies): Promise<void> {
   const existing = await loadSettings(deps.storage);
@@ -615,6 +674,31 @@ async function buildPopupSnapshot(
   };
 }
 
+async function cancelAndCleanupDownload(
+  downloads: BackgroundDependencies["downloads"],
+  downloadId: number
+): Promise<void> {
+  try {
+    await downloads.cancel(downloadId);
+  } catch {
+
+  }
+  if (downloads.removeFile) {
+    try {
+      await downloads.removeFile(downloadId);
+    } catch {
+
+    }
+  }
+  if (downloads.erase) {
+    try {
+      await downloads.erase(downloadId);
+    } catch {
+
+    }
+  }
+}
+
 export async function handleDownloadCreated(
   deps: BackgroundDependencies,
   item: DownloadCreatedItem
@@ -632,6 +716,12 @@ export async function handleDownloadCreated(
     return { intercepted: false, reason: "unsupported_url" };
   }
 
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+  if (isUrlRecentlyIntercepted(targetUrl, nowMs) || isUrlRecentlyIntercepted(item.url, nowMs)) {
+    await cancelAndCleanupDownload(deps.downloads, item.id);
+    return { intercepted: false, reason: "recently_intercepted" };
+  }
+
   const knownSize =
     typeof item.fileSize === "number" && item.fileSize >= 0
       ? item.fileSize
@@ -642,7 +732,8 @@ export async function handleDownloadCreated(
     return { intercepted: false, reason: "below_min_size" };
   }
 
-  if (!matchesExtensionWhitelist(settings.extensions, item.filename, targetUrl)) {
+  const cleanFilename = cleanBrowserDuplicateFilename(item.filename, targetUrl);
+  if (!matchesExtensionWhitelist(settings.extensions, cleanFilename ?? item.filename, targetUrl)) {
     return { intercepted: false, reason: "extension_filtered" };
   }
 
@@ -659,21 +750,14 @@ export async function handleDownloadCreated(
 
   const result = await submitToDaemon(deps, settings, {
     url: targetUrl,
-    ...(item.filename ? { filename: item.filename } : {}),
+    ...(cleanFilename ? { filename: cleanFilename } : {}),
     ...(item.referrer ? { referer: item.referrer } : {}),
     ...(item.cookieStoreId ? { cookieStoreId: item.cookieStoreId } : {}),
     ...(item.incognito !== undefined ? { incognito: item.incognito } : {}),
   });
 
   if (result.ok) {
-    try {
-      await deps.downloads.cancel(item.id);
-      if (deps.downloads.erase) {
-        await deps.downloads.erase(item.id);
-      }
-    } catch {
-
-    }
+    await cancelAndCleanupDownload(deps.downloads, item.id);
   } else {
     try {
       await deps.downloads.resume(item.id);
@@ -683,6 +767,80 @@ export async function handleDownloadCreated(
   }
 
   return { intercepted: true, result };
+}
+
+export async function handleBlockingHeadersReceived(
+  deps: BackgroundDependencies,
+  details: BlockingHeadersReceivedDetails
+): Promise<BlockingResponse> {
+  if (details.method.toUpperCase() !== "GET" || details.statusCode !== 200) {
+    return {};
+  }
+  if (
+    !isSupportedDownloadUrl(details.url) ||
+    isLoopbackUrl(details.url) ||
+    isRestrictedMediaUrl(details.url)
+  ) {
+    return {};
+  }
+
+  const settings = await loadSettings(deps.storage);
+  if (!settings.enabled || settings.authToken.trim().length === 0) {
+    return {};
+  }
+
+  const detected = detectDownloadFromHeaders(
+    details.url,
+    details.responseHeaders,
+    settings.extensions
+  );
+  if (!detected) {
+    return {};
+  }
+
+  if (detected.sizeBytes !== null && detected.sizeBytes < settings.minSizeBytes) {
+    return {};
+  }
+
+  const session = await handlePingDaemon(deps);
+  if (!session.daemonReachable) {
+    return {};
+  }
+
+  const referer = details.originUrl ?? details.documentUrl;
+  const result = await submitToDaemon(deps, settings, {
+    url: details.url,
+    filename: detected.filename,
+    ...(referer ? { referer } : {}),
+    ...(details.cookieStoreId ? { cookieStoreId: details.cookieStoreId } : {}),
+    ...(details.tabId >= 0 ? { tabId: details.tabId } : {}),
+    ...(details.incognito !== undefined ? { incognito: details.incognito } : {}),
+  });
+  if (!result.ok) {
+    return {};
+  }
+
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+  markUrlRecentlyIntercepted(details.url, nowMs);
+
+  if (
+    details.tabId >= 0 &&
+    (details.type === undefined || details.type === "main_frame") &&
+    !navigatedTabs.has(details.tabId) &&
+    deps.tabs?.get &&
+    deps.tabs?.remove
+  ) {
+    try {
+      const tab = await deps.tabs.get(details.tabId);
+      if (tab && (!tab.url || tab.url === "about:blank" || tab.url === details.url)) {
+        await deps.tabs.remove(details.tabId);
+      }
+    } catch {
+
+    }
+  }
+
+  return { cancel: true };
 }
 
 export async function handleHeadersReceived(
@@ -875,6 +1033,11 @@ function getRuntimeDependencies(): BackgroundDependencies {
       async cancel(downloadId: number): Promise<void> {
         await api.downloads.cancel(downloadId);
       },
+      async removeFile(downloadId: number): Promise<void> {
+        if (typeof api.downloads.removeFile === "function") {
+          await api.downloads.removeFile(downloadId);
+        }
+      },
       async erase(downloadId: number): Promise<void> {
         await api.downloads.erase({ id: downloadId });
       },
@@ -899,6 +1062,19 @@ function getRuntimeDependencies(): BackgroundDependencies {
         const activeTabs = await api.tabs.query({ active: true, currentWindow: true });
         const id = activeTabs[0]?.id;
         return typeof id === "number" ? id : null;
+      },
+      async get(tabId: number): Promise<{ url?: string } | null> {
+        if (!api.tabs?.get) {
+          return null;
+        }
+        const tab = await api.tabs.get(tabId);
+        return typeof tab?.url === "string" ? { url: tab.url } : {};
+      },
+      async remove(tabId: number): Promise<void> {
+        if (!api.tabs?.remove) {
+          return;
+        }
+        await api.tabs.remove(tabId);
       },
     },
     alarms: {
@@ -1124,13 +1300,100 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     ["responseHeaders"]
   );
 
+  const isFirefoxBlockingCapable =
+    typeof __LINDM_TARGET__ !== "undefined" &&
+    __LINDM_TARGET__ === "firefox" &&
+    Boolean(runtimeApi.webRequest?.onHeadersReceived) &&
+    Boolean(runtimeApi.permissions?.contains);
+
+  if (isFirefoxBlockingCapable && runtimeApi.webRequest?.onHeadersReceived) {
+    const blockingListener = (
+      details: chrome.webRequest.WebResponseHeadersDetails
+    ): Promise<BlockingResponse> => {
+      const fxDetails = details as chrome.webRequest.WebResponseHeadersDetails & {
+        originUrl?: unknown;
+        documentUrl?: unknown;
+        cookieStoreId?: unknown;
+        incognito?: unknown;
+      };
+      const payload: BlockingHeadersReceivedDetails = {
+        url: details.url,
+        tabId: details.tabId,
+        method: details.method,
+        statusCode: details.statusCode,
+        type: details.type,
+        ...(typeof fxDetails.originUrl === "string" ? { originUrl: fxDetails.originUrl } : {}),
+        ...(typeof fxDetails.documentUrl === "string" ? { documentUrl: fxDetails.documentUrl } : {}),
+        ...(typeof fxDetails.cookieStoreId === "string" && fxDetails.cookieStoreId.length > 0
+          ? { cookieStoreId: fxDetails.cookieStoreId }
+          : {}),
+        ...(typeof fxDetails.incognito === "boolean" ? { incognito: fxDetails.incognito } : {}),
+        ...(details.responseHeaders !== undefined
+          ? {
+              responseHeaders: details.responseHeaders.map((h) => ({
+                name: h.name,
+                ...(h.value !== undefined ? { value: h.value } : {}),
+              })),
+            }
+          : {}),
+      };
+      return handleBlockingHeadersReceived(getRuntimeDependencies(), payload).catch(() => ({}));
+    };
+
+    const typedBlockingListener = blockingListener as unknown as (
+      details: chrome.webRequest.WebResponseHeadersDetails
+    ) => chrome.webRequest.BlockingResponse | undefined;
+
+    const syncBlockingHeaderListener = async (): Promise<void> => {
+      if (!runtimeApi.permissions?.contains || !runtimeApi.webRequest?.onHeadersReceived) {
+        return;
+      }
+      let granted = false;
+      try {
+        granted = await runtimeApi.permissions.contains(ALL_URLS_PERMISSION);
+      } catch {
+        granted = false;
+      }
+      const event = runtimeApi.webRequest.onHeadersReceived;
+      const attached = event.hasListener(typedBlockingListener);
+      if (granted && !attached) {
+        try {
+          event.addListener(
+            typedBlockingListener,
+            { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] },
+            ["blocking", "responseHeaders"]
+          );
+        } catch {
+
+        }
+      } else if (!granted && attached) {
+        event.removeListener(typedBlockingListener);
+      }
+    };
+
+    void syncBlockingHeaderListener();
+    runtimeApi.permissions?.onAdded?.addListener(() => {
+      void syncBlockingHeaderListener();
+    });
+    runtimeApi.permissions?.onRemoved?.addListener(() => {
+      void syncBlockingHeaderListener();
+    });
+  }
+
   runtimeApi.tabs?.onRemoved.addListener((tabId) => {
+    clearTabNavigated(tabId);
     void handleTabCleared(getRuntimeDependencies(), tabId).catch(() => {});
   });
 
-  runtimeApi.tabs?.onUpdated.addListener((tabId, changeInfo) => {
+  runtimeApi.tabs?.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading" && changeInfo.url) {
       void handleTabCleared(getRuntimeDependencies(), tabId).catch(() => {});
+    }
+    if (changeInfo.status === "complete") {
+      const tabUrl = tab?.url ?? changeInfo.url;
+      if (tabUrl && tabUrl !== "about:blank") {
+        markTabNavigated(tabId);
+      }
     }
   });
 

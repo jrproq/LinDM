@@ -8,11 +8,13 @@
     "cookies",
     "storage",
     "webRequest",
+    "webRequestBlocking",
     "contextMenus",
     "alarms",
     "nativeMessaging"
   ],
   "host_permissions": [
+    "<all_urls>",
     "http://*/*",
     "https://*/*"
   ],
