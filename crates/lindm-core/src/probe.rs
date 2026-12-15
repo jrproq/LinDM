@@ -550,7 +550,8 @@ pub async fn probe_url(
 
     if status == StatusCode::PARTIAL_CONTENT {
         let mut result = extract_from_headers(final_url, headers);
-        result.content_length = content_range_total(headers).or(result.content_length);
+        // Never fall back to the 1-byte range response's Content-Length when total is unknown.
+        result.content_length = content_range_total(headers);
         result.accept_ranges = true;
         return Ok(merge_probe_results(result, head_partial));
     }
@@ -586,7 +587,7 @@ fn merge_probe_results(primary: ProbeResult, fallback: Option<ProbeResult>) -> P
     ProbeResult {
         final_url: primary.final_url,
         content_length: primary.content_length.or(fb.content_length),
-        accept_ranges: primary.accept_ranges || fb.accept_ranges,
+        accept_ranges: primary.accept_ranges,
         etag: primary.etag.or(fb.etag),
         last_modified: primary.last_modified.or(fb.last_modified),
         filename: primary.filename.or(fb.filename),

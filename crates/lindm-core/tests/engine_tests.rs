@@ -2410,7 +2410,7 @@ async fn finalized_download_keeps_current_mtime_by_default_and_honors_opt_in(
     let default_settings = make_settings(&temp_default, 2, 0);
     assert!(!default_settings.general.preserve_server_mtime);
     let engine_default =
-        DownloadEngine::new(default_settings, &temp_default.path().join("state.sqlite"))?;
+        DownloadEngine::new(default_settings, temp_default.path().join("state.sqlite"))?;
 
     let before = std::time::SystemTime::now()
         .checked_sub(Duration::from_secs(5))
@@ -2436,7 +2436,7 @@ async fn finalized_download_keeps_current_mtime_by_default_and_honors_opt_in(
     let mut opt_in_settings = make_settings(&temp_opt_in, 2, 0);
     opt_in_settings.general.preserve_server_mtime = true;
     let engine_opt_in =
-        DownloadEngine::new(opt_in_settings, &temp_opt_in.path().join("state.sqlite"))?;
+        DownloadEngine::new(opt_in_settings, temp_opt_in.path().join("state.sqlite"))?;
     let opt_in_done = expect_completed(
         engine_opt_in
             .download(DownloadTaskSpec {
@@ -2447,6 +2447,144 @@ async fn finalized_download_keeps_current_mtime_by_default_and_honors_opt_in(
     );
     let opt_in_mtime = std::fs::metadata(&opt_in_done.final_path)?.modified()?;
     assert_eq!(opt_in_mtime, server_ts);
+
+    let _ = shutdown.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_url_206_unknown_total_does_not_truncate_to_one_byte(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app = Router::new().route(
+        "/unknown-total.bin",
+        axum::routing::get(|| async {
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(axum::http::header::CONTENT_RANGE, "bytes 0-0/*")
+                .header(axum::http::header::CONTENT_LENGTH, "1")
+                .body(Body::from("x"))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 4, 0);
+    let url = format!("http://{addr}/unknown-total.bin");
+    let probe = probe_url(&url, &settings, &ProbeOptions::default()).await?;
+    assert_eq!(
+        probe.content_length, None,
+        "206 with Content-Range: bytes 0-0/* must not fall back to 1-byte Content-Length"
+    );
+    assert!(probe.accept_ranges);
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_and_download_head_accept_ranges_with_get_200_falls_back_to_single_stream(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let payload = generate_deterministic_payload(16 * 1024);
+    let payload_srv = Arc::new(payload.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break; };
+                    let body = Arc::clone(&payload_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else { return; };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("HEAD ") {
+                            let resp = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 4, 0);
+    let url = format!("http://{addr}/no-range-on-get.bin");
+
+    let probe = probe_url(&url, &settings, &ProbeOptions::default()).await?;
+    assert!(
+        !probe.accept_ranges,
+        "GET Range returning 200 OK must override HEAD Accept-Ranges: bytes"
+    );
+    assert_eq!(probe.content_length, Some(payload.len() as u64));
+
+    let engine = DownloadEngine::new(settings, temp.path().join("state.sqlite"))?;
+    let done = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url,
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert_eq!(std::fs::read(&done.final_path)?, payload);
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalized_same_fs_download_has_standard_readable_permissions(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(32 * 1024);
+    let (addr, _metrics, shutdown) = spawn_test_server(payload).await?;
+    let url = format!("http://{addr}/payload.bin");
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 2, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("state.sqlite"))?;
+    let done = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url,
+                ..Default::default()
+            })
+            .await?,
+    );
+
+    let ref_file = temp.path().join("umask-reference.bin");
+    std::fs::write(&ref_file, b"ok")?;
+    let expected_mode = std::fs::metadata(&ref_file)?.permissions().mode() & 0o777;
+    let actual_mode = std::fs::metadata(&done.final_path)?.permissions().mode() & 0o777;
+    assert_eq!(
+        actual_mode, expected_mode,
+        "finalized download should match standard umask-derived file permissions ({expected_mode:#o}), got {actual_mode:#o}"
+    );
 
     let _ = shutdown.send(());
     Ok(())

@@ -49,16 +49,16 @@ impl MainWindowApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let fallback = self.settings.clone();
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
-            let mut updated = client.get_settings().await.unwrap_or(fallback);
-            updated.general.dismissed_update_version = Some(version);
-            let res = client
-                .update_settings(&updated)
-                .await
-                .map_err(|err| err.to_string());
+            let res = async {
+                let mut updated = client.get_settings().await?;
+                updated.general.dismissed_update_version = Some(version);
+                client.update_settings(&updated).await
+            }
+            .await
+            .map_err(|err| err.to_string());
             let _ = tx.send(UiMessage::DismissSaved(res));
             repaint_ctx.request_repaint();
         });
@@ -114,11 +114,10 @@ impl MainWindowApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let fallback = self.settings.clone();
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
-            if let Err(err) = persist_disable_completion_dialog(&client, fallback).await {
+            if let Err(err) = persist_disable_completion_dialog(&client).await {
                 let _ = tx.send(UiMessage::Status(format!(
                     "Failed to save completion dialog preference: {err}"
                 )));

@@ -15,7 +15,7 @@ pub(super) fn run_completed_dialog(
         let Some(item) = downloads.into_iter().find(|d| d.id == download_id) else {
             return Ok(None);
         };
-        let settings = client.get_settings().await.unwrap_or_default();
+        let settings = client.get_settings().await?;
         anyhow::Ok(Some((client, item, settings)))
     })?;
 
@@ -45,7 +45,6 @@ pub(super) fn run_completed_dialog(
                 rt,
                 client,
                 item,
-                settings,
                 palette,
                 never_show: false,
                 persisted_never_show: false,
@@ -630,7 +629,6 @@ struct StandaloneCompletionApp {
     rt: Arc<tokio::runtime::Runtime>,
     client: DaemonClient,
     item: DownloadItem,
-    settings: Settings,
     palette: ThemePalette,
     never_show: bool,
     persisted_never_show: bool,
@@ -640,10 +638,9 @@ impl StandaloneCompletionApp {
     fn persist_never_show_if_checked(&mut self) {
         if self.never_show && !self.persisted_never_show {
             self.persisted_never_show = true;
-            let _ = self.rt.block_on(persist_disable_completion_dialog(
-                &self.client,
-                self.settings.clone(),
-            ));
+            let _ = self
+                .rt
+                .block_on(persist_disable_completion_dialog(&self.client));
         }
     }
 }

@@ -111,7 +111,7 @@ async fn client_settings_close_to_tray_disable_dialog_and_shutdown_event() -> an
     assert_eq!(local.general.max_connections, 10);
     assert!(!apply_never_show_completion_dialog(&mut local, true));
 
-    let updated = persist_disable_completion_dialog(&client, local).await?;
+    let updated = persist_disable_completion_dialog(&client).await?;
     assert!(!updated.general.show_completion_dialog);
     assert!(!updated.general.close_to_tray);
     assert_eq!(updated.general.max_connections, 14);
@@ -724,5 +724,94 @@ fn ndm_table_formatters_sorting_and_ui_theme_persistence_work() -> anyhow::Resul
     assert_eq!(load_ui_theme(dir.path()), UiTheme::Dark);
     save_ui_theme(dir.path(), UiTheme::Light)?;
     assert_eq!(load_ui_theme(dir.path()), UiTheme::Light);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persist_disable_completion_dialog_never_sends_put_when_get_settings_fails(
+) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let put_count = Arc::new(AtomicUsize::new(0));
+    let get_count_srv = Arc::clone(&get_count);
+    let put_count_srv = Arc::clone(&put_count);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break; };
+                    let get_c = Arc::clone(&get_count_srv);
+                    let put_c = Arc::clone(&put_count_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else { return; };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("GET /api/v1/settings") {
+                            get_c.fetch_add(1, Ordering::SeqCst);
+                            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if req.starts_with("PUT /api/v1/settings") {
+                            put_c.fetch_add(1, Ordering::SeqCst);
+                            let body = serde_json::to_string(&Settings::default()).unwrap_or_default();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let dir = TempDir::new()?;
+    let client = DaemonClient::with_token(
+        DaemonEndpoint {
+            port,
+            config_dir: dir.path().to_path_buf(),
+            daemon_bin: None,
+        },
+        "test-token".to_string(),
+    )?;
+
+    let res = persist_disable_completion_dialog(&client).await;
+    let _ = stop_tx.send(());
+
+    assert!(
+        res.is_err(),
+        "expected error when GET /api/v1/settings fails, got {res:?}"
+    );
+    assert_eq!(get_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        put_count.load(Ordering::SeqCst),
+        0,
+        "PUT /api/v1/settings must never be issued after GET /api/v1/settings fails"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_settings_json_without_preserve_server_mtime_defaults_to_false() -> anyhow::Result<()> {
+    let mut val = serde_json::to_value(Settings::default())?;
+    let general = val
+        .get_mut("general")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| anyhow::anyhow!("expected general object in serialized Settings"))?;
+    assert!(general.remove("preserve_server_mtime").is_some());
+
+    let parsed: Settings = serde_json::from_value(val)?;
+    assert!(!parsed.general.preserve_server_mtime);
     Ok(())
 }

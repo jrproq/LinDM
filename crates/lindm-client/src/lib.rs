@@ -398,11 +398,8 @@ pub fn apply_never_show_completion_dialog(settings: &mut Settings, never_show: b
     }
 }
 
-pub async fn persist_disable_completion_dialog(
-    client: &DaemonClient,
-    fallback: Settings,
-) -> anyhow::Result<Settings> {
-    let mut updated = client.get_settings().await.unwrap_or(fallback);
+pub async fn persist_disable_completion_dialog(client: &DaemonClient) -> anyhow::Result<Settings> {
+    let mut updated = client.get_settings().await?;
     updated.general.show_completion_dialog = false;
     client.update_settings(&updated).await
 }

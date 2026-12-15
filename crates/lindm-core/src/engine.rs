@@ -3555,6 +3555,30 @@ fn remove_part_file_with_retry(part_path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn remove_part_file_best_effort(part_path: &Path, candidate_path: &Path) {
+    if let Err(err) = remove_part_file_with_retry(part_path) {
+        eprintln!(
+            "lindm-core: warning: failed to remove temporary part file `{}` after placing `{}`: {err}",
+            part_path.display(),
+            candidate_path.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+fn standard_finalized_file_mode() -> u32 {
+    let umask = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                let raw = line.strip_prefix("Umask:")?.trim();
+                u32::from_str_radix(raw, 8).ok()
+            })
+        })
+        .unwrap_or(0o022);
+    0o666 & !umask
+}
+
 async fn finalize_part_file(
     store: &CheckpointStore,
     record: &PersistedDownload,
@@ -3624,7 +3648,21 @@ async fn finalize_part_file(
                 std::fs::hard_link(&part_path, &candidate_path)
             }) {
                 Ok(()) => {
-                    remove_part_file_with_retry(&part_path)?;
+                    remove_part_file_best_effort(&part_path, &candidate_path);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = standard_finalized_file_mode();
+                        if let Err(err) = std::fs::set_permissions(
+                            &candidate_path,
+                            std::fs::Permissions::from_mode(mode),
+                        ) {
+                            eprintln!(
+                                "lindm-core: warning: failed to set permissions ({mode:#o}) on `{}`: {err}",
+                                candidate_path.display()
+                            );
+                        }
+                    }
                     true
                 }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => false,
@@ -3673,7 +3711,7 @@ async fn finalize_part_file(
                             }
                         }
                     }
-                    remove_part_file_with_retry(&part_path)?;
+                    remove_part_file_best_effort(&part_path, &candidate_path);
                     true
                 }
             };

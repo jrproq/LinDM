@@ -67,9 +67,14 @@ else
     install -Dm0644 packaging/native-messaging/com.lindm.host.firefox.json \
         "$pkg_dir/usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json"
 
-    install -d "$pkg_dir/usr/share/lindm/extensions/chrome" "$pkg_dir/usr/share/lindm/extensions/firefox"
-    install -m0644 extension/dist/chrome/* "$pkg_dir/usr/share/lindm/extensions/chrome/"
-    install -m0644 extension/dist/firefox/* "$pkg_dir/usr/share/lindm/extensions/firefox/"
+    for browser in chrome firefox; do
+        install -d "$pkg_dir/usr/share/lindm/extensions/${browser}/icons"
+        for f in "extension/dist/${browser}"/*; do
+            [ -f "$f" ] && install -m0644 "$f" "$pkg_dir/usr/share/lindm/extensions/${browser}/"
+        done
+        install -m0644 "extension/dist/${browser}/icons/"*.png \
+            "$pkg_dir/usr/share/lindm/extensions/${browser}/icons/"
+    done
 
     depends="libc6, libgtk-4-1"
     if command -v dpkg-shlibdeps >/dev/null 2>&1; then
@@ -128,7 +133,9 @@ for expected in \
     "./usr/lib/lindm/lindm-native-host" \
     "./usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json" \
     "./usr/share/lindm/extensions/chrome/manifest.json" \
-    "./usr/share/lindm/extensions/firefox/manifest.json"; do
+    "./usr/share/lindm/extensions/chrome/icons/icon-16.png" \
+    "./usr/share/lindm/extensions/firefox/manifest.json" \
+    "./usr/share/lindm/extensions/firefox/icons/icon-16.png"; do
     if ! printf '%s\n' "$contents" | grep -Fq "$expected"; then
         echo "error: built package is missing $expected" >&2
         exit 1

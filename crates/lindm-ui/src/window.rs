@@ -2224,12 +2224,11 @@ impl UiController {
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
-        let fallback = self.settings.borrow().clone();
         let ctrl = self.clone();
         spawn_rt_local(
             &self.rt,
             async move {
-                let mut updated = client.get_settings().await.unwrap_or(fallback);
+                let mut updated = client.get_settings().await?;
                 updated.general.dismissed_update_version = Some(version);
                 client.update_settings(&updated).await
             },
@@ -2242,20 +2241,16 @@ impl UiController {
     }
 
     fn disable_completion_dialog(self: &Rc<Self>) {
-        let updated = {
-            let mut cached = self.settings.borrow_mut();
-            if !apply_never_show_completion_dialog(&mut cached, true) {
-                return;
-            }
-            cached.clone()
-        };
+        if !apply_never_show_completion_dialog(&mut self.settings.borrow_mut(), true) {
+            return;
+        }
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
         let ctrl = self.clone();
         spawn_rt_local(
             &self.rt,
-            async move { persist_disable_completion_dialog(&client, updated).await },
+            async move { persist_disable_completion_dialog(&client).await },
             move |res| match res {
                 Ok(Ok(saved)) => {
                     *ctrl.settings.borrow_mut() = saved;
@@ -2519,8 +2514,13 @@ impl UiController {
     }
 
     fn close_progress_window(&self, id: &str) {
-        if let Some(state) = self.progress_windows.borrow_mut().remove(id) {
-            state.window.close();
+        let removed = self.progress_windows.borrow_mut().remove(id);
+        if let Some(state) = removed {
+            if state.window.is_realized() {
+                state.window.close();
+            } else {
+                state.window.destroy();
+            }
         }
     }
 
@@ -3208,4 +3208,95 @@ fn show_completion_dialog<F>(
 
     attach_escape_close(&dialog);
     dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_download_item(id: &str) -> DownloadItem {
+        DownloadItem {
+            id: id.to_string(),
+            url: "https://example.com/archive.tar.gz".to_string(),
+            filename: format!("{id}.tar.gz"),
+            dest_path: PathBuf::from(format!("/tmp/{id}.tar.gz")),
+            category: None,
+            referer: None,
+            resumable: true,
+            temp_path: Some(PathBuf::from(format!("/tmp/{id}.tar.gz.part"))),
+            created_at: 1,
+            updated_at: 1,
+            status: PersistedStatus::Downloading,
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            speed_bps: 128,
+            active_workers: 1,
+            segments: Vec::new(),
+            last_error: None,
+            file_missing: false,
+        }
+    }
+
+    #[test]
+    fn close_progress_window_handles_realized_and_unrealized_windows_without_borrow_panic(
+    ) -> anyhow::Result<()> {
+        if gtk4::init().is_err() {
+            return Ok(());
+        }
+        let app = Application::builder()
+            .flags(ApplicationFlags::NON_UNIQUE)
+            .build();
+        let endpoint = DaemonEndpoint {
+            port: 1,
+            config_dir: PathBuf::from("/tmp/lindm-test-p0-1"),
+            daemon_bin: None,
+        };
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        let ctrl = UiController::new(&app, endpoint, rt);
+        ctrl.model
+            .borrow_mut()
+            .upsert_item(sample_download_item("dl-realized"));
+        ctrl.model
+            .borrow_mut()
+            .upsert_item(sample_download_item("dl-unrealized"));
+
+        // 1) Realized window: close_progress_window must not hold RefMut across close().
+        ctrl.open_or_focus_progress_window("dl-realized");
+        let realized_win = ctrl
+            .progress_windows
+            .borrow()
+            .get("dl-realized")
+            .map(|s| s.window.clone())
+            .ok_or_else(|| anyhow::anyhow!("expected dl-realized progress window"))?;
+        gtk4::prelude::WidgetExt::realize(&realized_win);
+        assert!(realized_win.is_realized());
+        ctrl.close_progress_window("dl-realized");
+        assert!(!ctrl.progress_windows.borrow().contains_key("dl-realized"));
+
+        // 2) Unrealized window: close_progress_window must destroy it so idle_add_local_once
+        //    from bring_window_to_front cannot re-present it.
+        ctrl.open_or_focus_progress_window("dl-unrealized");
+        let unrealized_win = ctrl
+            .progress_windows
+            .borrow()
+            .get("dl-unrealized")
+            .map(|s| s.window.clone())
+            .ok_or_else(|| anyhow::anyhow!("expected dl-unrealized progress window"))?;
+        gtk4::prelude::WidgetExt::unrealize(&unrealized_win);
+        assert!(!unrealized_win.is_realized());
+        ctrl.close_progress_window("dl-unrealized");
+        let ctx = glib::MainContext::default();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        assert!(
+            !unrealized_win.is_visible(),
+            "unrealized progress window must stay closed after idle flush"
+        );
+        Ok(())
+    }
 }
