@@ -18,10 +18,13 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="index.html">
+        <img class="brand-mark logo-light" src="assets/lindm_light.svg" alt="" width="24" height="24">
+        <img class="brand-mark logo-dark" src="assets/lindm_dark.svg" alt="" width="24" height="24">
         <span>LinDM</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
-        <a href="index.html#download">Download</a>
+        <a href="index.html#download">Install</a>
+        <a href="index.html#capabilities">Capabilities</a>
         <a href="https://github.com/jrproq/LinDM">GitHub</a>
         <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
           <svg class="icon-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -114,7 +117,8 @@
   </main>
 
   <footer class="site-footer">
-    <div class="container">
+    <div class="container footer-inner">
+      <p class="footer-note">LinDM, open-source under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="index.html">Home</a></li>
         <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
@@ -126,19 +130,22 @@
 
   <script>
     (function () {
-      var btn = document.getElementById("theme-toggle"), root = document.documentElement;
+      var btn = document.getElementById("theme-toggle");
+      var root = document.documentElement;
       var mq = window.matchMedia("(prefers-color-scheme: dark)");
       var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
       var sync = function () {
-        btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
+        if (btn) btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
       };
-      btn.addEventListener("click", function () {
-        var next = isDark() ? "light" : "dark";
-        root.dataset.theme = next;
-        try { localStorage.setItem("lindm-theme", next); } catch (e) {}
-        sync();
-      });
-      mq.addEventListener("change", sync);
+      if (btn) {
+        btn.addEventListener("click", function () {
+          var next = isDark() ? "light" : "dark";
+          root.dataset.theme = next;
+          try { localStorage.setItem("lindm-theme", next); } catch (e) {}
+          sync();
+        });
+      }
+      if (mq && mq.addEventListener) mq.addEventListener("change", sync);
       sync();
     })();
   </script>

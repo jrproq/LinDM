@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LinDM | Fast, lightweight download manager</title>
-  <meta name="description" content="LinDM is a fast, lightweight native download manager for Linux and Windows with Firefox and Chromium browser integration.">
+  <title>LinDM | Native download manager for Linux and Windows</title>
+  <meta name="description" content="LinDM is an open-source native download manager for Linux and Windows with multi-connection downloads and Firefox and Chromium integration.">
   <link rel="icon" type="image/svg+xml" href="assets/lindm_light.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
@@ -18,10 +18,13 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top">
+        <img class="brand-mark logo-light" src="assets/lindm_light.svg" alt="" width="24" height="24">
+        <img class="brand-mark logo-dark" src="assets/lindm_dark.svg" alt="" width="24" height="24">
         <span>LinDM</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
-        <a href="#download">Download</a>
+        <a href="#download">Install</a>
+        <a href="#capabilities">Capabilities</a>
         <a href="https://github.com/jrproq/LinDM">GitHub</a>
         <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
           <svg class="icon-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -38,73 +41,90 @@
 
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="container hero-inner">
-        <img class="hero-logo logo-light" src="assets/lindm_light.svg" alt="LinDM logo" width="192" height="192" fetchpriority="high">
-        <img class="hero-logo logo-dark" src="assets/lindm_dark.svg" alt="LinDM logo" width="192" height="192" fetchpriority="high">
-        <h1 id="hero-title">Fast, lightweight downloads.</h1>
-        <p class="hero-lead">
-          LinDM is an open-source native download manager for Linux and Windows with a Firefox and Chromium extension.
-          Built to stay quick and light, with no Electron bloat.
-        </p>
-        <div class="hero-actions">
-          <a class="btn btn-primary" id="hero-download-cta" href="#download" data-os="linux">Download for Linux</a>
-          <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM">GitHub</a>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1 id="hero-title">Native download manager for Linux and Windows.</h1>
+          <p class="hero-lead">
+            LinDM pairs a Rust background service with a native desktop window and a Firefox and Chromium browser extension.
+            No Electron runtime, no accounts, and no telemetry.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" id="hero-download-cta" href="#download" data-os="linux">Install on Linux</a>
+            <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM">View source on GitHub</a>
+          </div>
+        </div>
+        <div class="hero-visual">
+          <img class="hero-logo logo-light" src="assets/lindm_light.svg" alt="LinDM penguin download emblem" width="192" height="192" fetchpriority="high">
+          <img class="hero-logo logo-dark" src="assets/lindm_dark.svg" alt="LinDM penguin download emblem" width="192" height="192" fetchpriority="high">
         </div>
       </div>
     </section>
 
     <section id="download" class="install-section" aria-labelledby="install-title">
-      <div class="container install-inner">
-        <h2 id="install-title" class="sr-only">Install LinDM</h2>
-
-        <div class="os-switcher" data-os="linux">
-          <div class="os-tabs" role="tablist" aria-label="Choose platform">
-            <button type="button" class="os-tab is-active" id="tab-linux" role="tab" aria-selected="true" aria-controls="panel-linux" data-os="linux" tabindex="0">Linux</button>
-            <button type="button" class="os-tab" id="tab-windows" role="tab" aria-selected="false" aria-controls="panel-windows" data-os="windows" tabindex="-1">Windows</button>
+      <div class="container">
+        <div class="install-card os-switcher" data-os="linux">
+          <div class="install-header">
+            <h2 id="install-title">Get LinDM</h2>
+            <div class="os-tabs" role="tablist" aria-label="Choose platform">
+              <button type="button" class="os-tab is-active" id="tab-linux" role="tab" aria-selected="true" aria-controls="panel-linux" data-os="linux" tabindex="0">Linux</button>
+              <button type="button" class="os-tab" id="tab-windows" role="tab" aria-selected="false" aria-controls="panel-windows" data-os="windows" tabindex="-1">Windows</button>
+            </div>
           </div>
 
           <div class="os-panel os-panel-linux is-active" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux" aria-hidden="false">
-            <pre class="install-cmd"><code>curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
+            <div class="cmd-row">
+              <pre class="install-cmd"><code id="linux-install-cmd">curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
+              <button type="button" class="btn btn-secondary copy-btn" id="copy-cmd-btn">Copy</button>
+            </div>
+            <span class="sr-only" id="copy-status" role="status" aria-live="polite"></span>
             <p class="install-note">
-              Installs the .deb package for Debian, Ubuntu, Zorin, and Kali, and sets up browser integration.
-              Manual packages are on <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a>.
+              Downloads the latest <code>.deb</code> for Debian, Ubuntu, Zorin, and Kali, verifies its SHA-256 checksum, and sets up Firefox auto-pairing.
+            </p>
+            <p class="quiet-release-link">
+              <a href="https://github.com/jrproq/LinDM/releases/latest">All releases (Linux .deb, portable .zip, SHA256SUMS)</a>
             </p>
           </div>
 
           <div class="os-panel os-panel-windows" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows" aria-hidden="true" hidden>
-            <p class="windows-download">
-              <a class="btn btn-secondary" id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">Get Windows Installer or Portable ZIP</a>
-            </p>
-            <p class="install-note">
-              Choose the per-user Setup .exe (no admin rights required) or the Portable .zip.
-              Runs quietly in the system tray and pairs with Firefox, Chrome, and Edge.
+            <div class="windows-action-row">
+              <a class="btn btn-primary" id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">Download for Windows</a>
+              <span class="release-version" id="windows-release-version"></span>
+            </div>
+            <p class="quiet-release-link">
+              <a href="https://github.com/jrproq/LinDM/releases/latest">All releases (Linux .deb, portable .zip, SHA256SUMS)</a>
             </p>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="features-section" aria-label="Key capabilities">
-      <div class="container">
+    <section id="capabilities" class="capabilities-section" aria-labelledby="capabilities-title">
+      <div class="container capabilities-grid">
+        <div class="capabilities-intro">
+          <h2 id="capabilities-title">Built for desktop use</h2>
+          <p>
+            A single local daemon handles queueing, segmented transfers, and disk checkpoints while the interface stays out of the way.
+          </p>
+        </div>
         <dl class="feature-list">
           <div class="feature-row">
-            <dt>Parallel downloads</dt>
-            <dd>Splits files across multiple connections. Pause anytime and pick up where you left off.</dd>
+            <dt>Multi-connection downloads</dt>
+            <dd>Splits files across up to 32 connections with pause, resume, optional speed limits, and SQLite state recovery after a restart.</dd>
           </div>
           <div class="feature-row">
             <dt>Browser extension</dt>
             <dd>
-              Catches downloads from Firefox, Zen, Chrome, Brave, and Edge, or send any link from the right-click menu.
+              Catches downloads from Firefox, Zen, Chrome, Brave, and Edge, or sends any link from the right-click menu.
               <a href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">Install for Firefox</a>.
             </dd>
           </div>
           <div class="feature-row">
-            <dt>Stays in the tray</dt>
-            <dd>Close the window and downloads keep going in the background without eating RAM.</dd>
+            <dt>Quiet system tray</dt>
+            <dd>Close the window and active transfers keep running in the background. Native GTK4 on Linux and egui on Windows.</dd>
           </div>
           <div class="feature-row">
-            <dt>Local only</dt>
-            <dd>Everything stays on your machine. No accounts or tracking, and the source is MIT licensed.</dd>
+            <dt>Local-only by design</dt>
+            <dd>Listens only on <code>127.0.0.1</code> with scoped token authentication. No accounts, no tracking, MIT licensed.</dd>
           </div>
         </dl>
       </div>
@@ -112,7 +132,8 @@
   </main>
 
   <footer class="site-footer">
-    <div class="container">
+    <div class="container footer-inner">
+      <p class="footer-note">LinDM, open-source under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
         <li><a href="privacy.html">Privacy</a></li>
@@ -124,6 +145,12 @@
 
   <script>
     (function () {
+      var RELEASES_FALLBACK = "https://github.com/jrproq/LinDM/releases/latest";
+      var RELEASE_API_URL = "https://api.github.com/repos/jrproq/LinDM/releases/latest";
+      var DOWNLOAD_PREFIX = "https://github.com/jrproq/LinDM/releases/download/";
+      var WIN_ASSET_RE = /^LinDM-Setup-.*-x64\.exe$/i;
+      var CACHE_KEY = "lindm-latest-win-release";
+
       function detectPlatform(nav) {
         var uad = nav && nav.userAgentData && typeof nav.userAgentData.platform === "string"
           ? nav.userAgentData.platform.trim()
@@ -144,8 +171,72 @@
         return null;
       }
 
+      function isValidDownloadUrl(url) {
+        return typeof url === "string" && url.indexOf(DOWNLOAD_PREFIX) === 0;
+      }
+
+      function readCachedRelease() {
+        try {
+          var raw = sessionStorage.getItem(CACHE_KEY);
+          if (!raw) return null;
+          var parsed = JSON.parse(raw);
+          if (parsed && isValidDownloadUrl(parsed.url)) {
+            return {
+              url: parsed.url,
+              tag: typeof parsed.tag === "string" ? parsed.tag : ""
+            };
+          }
+        } catch (e) {}
+        return null;
+      }
+
+      function writeCachedRelease(info) {
+        try {
+          sessionStorage.setItem(CACHE_KEY, JSON.stringify(info));
+        } catch (e) {}
+      }
+
+      function resolveWindowsRelease(onResolved) {
+        var cached = readCachedRelease();
+        if (cached) {
+          onResolved(cached);
+          return;
+        }
+        if (typeof fetch !== "function") return;
+
+        fetch(RELEASE_API_URL, {
+          headers: { Accept: "application/vnd.github+json" }
+        })
+          .then(function (res) {
+            if (!res.ok) throw new Error("Release lookup failed");
+            return res.json();
+          })
+          .then(function (data) {
+            if (!data || !Array.isArray(data.assets)) return;
+            var asset = null;
+            for (var i = 0; i < data.assets.length; i++) {
+              var candidate = data.assets[i];
+              if (candidate && typeof candidate.name === "string" && WIN_ASSET_RE.test(candidate.name)) {
+                asset = candidate;
+                break;
+              }
+            }
+            if (!asset || !isValidDownloadUrl(asset.browser_download_url)) return;
+            var info = {
+              url: asset.browser_download_url,
+              tag: typeof data.tag_name === "string" ? data.tag_name : ""
+            };
+            writeCachedRelease(info);
+            onResolved(info);
+          })
+          .catch(function () {
+            /* Fail silently to the releases/latest fallback link. */
+          });
+      }
+
       function init() {
-        var btn = document.getElementById("theme-toggle"), root = document.documentElement;
+        var btn = document.getElementById("theme-toggle");
+        var root = document.documentElement;
         var mq = window.matchMedia("(prefers-color-scheme: dark)");
         var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
         var syncTheme = function () {
@@ -169,8 +260,22 @@
           windows: document.getElementById("panel-windows")
         };
         var heroCta = document.getElementById("hero-download-cta");
+        var winCta = document.getElementById("windows-download-cta");
+        var winVersion = document.getElementById("windows-release-version");
         var activeOs = "linux";
         var manualOverride = false;
+        var resolvedWin = null;
+
+        function applyWindowsRelease(info) {
+          resolvedWin = info;
+          if (winCta) winCta.setAttribute("href", info.url);
+          if (winVersion && info.tag) {
+            winVersion.textContent = "Installer " + info.tag + " (64-bit)";
+          }
+          if (heroCta && activeOs === "windows") {
+            heroCta.setAttribute("href", info.url);
+          }
+        }
 
         function setPlatform(os, userTriggered) {
           if (os !== "linux" && os !== "windows") return;
@@ -195,8 +300,14 @@
           });
 
           if (heroCta) {
-            heroCta.textContent = os === "windows" ? "Download for Windows" : "Download for Linux";
             heroCta.dataset.os = os;
+            if (os === "windows") {
+              heroCta.textContent = "Download for Windows";
+              heroCta.setAttribute("href", resolvedWin ? resolvedWin.url : RELEASES_FALLBACK);
+            } else {
+              heroCta.textContent = "Install on Linux";
+              heroCta.setAttribute("href", "#download");
+            }
           }
         }
 
@@ -224,8 +335,34 @@
           });
         });
 
+        var copyBtn = document.getElementById("copy-cmd-btn");
+        var cmdCode = document.getElementById("linux-install-cmd");
+        var copyStatus = document.getElementById("copy-status");
+        var copyTimer = null;
+
+        if (copyBtn && cmdCode) {
+          copyBtn.addEventListener("click", function () {
+            var cmdText = cmdCode.textContent || "";
+            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+              if (copyStatus) copyStatus.textContent = "Copy unavailable. Select the command text to copy manually.";
+              return;
+            }
+            navigator.clipboard.writeText(cmdText).then(function () {
+              copyBtn.textContent = "Copied";
+              if (copyStatus) copyStatus.textContent = "Linux install command copied to clipboard.";
+              if (copyTimer) clearTimeout(copyTimer);
+              copyTimer = setTimeout(function () {
+                copyBtn.textContent = "Copy";
+              }, 2000);
+            }).catch(function () {
+              if (copyStatus) copyStatus.textContent = "Could not copy automatically. Select the command text manually.";
+            });
+          });
+        }
+
         var detected = detectPlatform(navigator);
         setPlatform(detected || "linux", false);
+        resolveWindowsRelease(applyWindowsRelease);
 
         window.addEventListener("pageshow", function () {
           if (manualOverride) {
