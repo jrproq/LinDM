@@ -641,8 +641,7 @@ h1 {
   border-top: 1px solid var(--hairline);
 }
 
-.install-note code,
-.feature-row code {
+.install-note code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.875em;
   color: var(--text);
@@ -829,7 +828,7 @@ h1 {
   }
 
   .feature-row {
-    padding-block: 1.375rem;
+    padding: 1.375rem 0.75rem;
   }
 }
 

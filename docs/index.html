@@ -24,7 +24,6 @@
       </a>
       <nav class="site-nav" aria-label="Primary">
         <a href="#download">Install</a>
-        <a href="#capabilities">Capabilities</a>
         <a href="https://github.com/jrproq/LinDM">GitHub</a>
         <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
           <svg class="icon-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -45,8 +44,7 @@
         <div class="hero-copy">
           <h1 id="hero-title">Native download manager for Linux and Windows.</h1>
           <p class="hero-lead">
-            LinDM pairs a Rust background service with a native desktop window and a Firefox and Chromium browser extension.
-            No Electron runtime, no accounts, and no telemetry.
+            LinDM runs as a small native app on Linux and Windows, with a Firefox and Chromium extension to catch browser downloads. Everything stays on your machine with no Electron runtime or tracking.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" id="hero-download-cta" href="#download" data-os="linux">Install on Linux</a>
@@ -101,30 +99,30 @@
     <section id="capabilities" class="capabilities-section" aria-labelledby="capabilities-title">
       <div class="container capabilities-grid">
         <div class="capabilities-intro">
-          <h2 id="capabilities-title">Built for desktop use</h2>
+          <h2 id="capabilities-title">Made for everyday downloads</h2>
           <p>
-            A single local daemon handles queueing, segmented transfers, and disk checkpoints while the interface stays out of the way.
+            Downloads run in a lightweight background service, so you can close the window and let them finish.
           </p>
         </div>
         <dl class="feature-list">
           <div class="feature-row">
-            <dt>Multi-connection downloads</dt>
-            <dd>Splits files across up to 32 connections with pause, resume, optional speed limits, and SQLite state recovery after a restart.</dd>
+            <dt>Parallel downloads</dt>
+            <dd>Splits each file across multiple connections and lets you pause, set speed limits, or pick up where you left off after a restart.</dd>
           </div>
           <div class="feature-row">
             <dt>Browser extension</dt>
             <dd>
-              Catches downloads from Firefox, Zen, Chrome, Brave, and Edge, or sends any link from the right-click menu.
+              Catches downloads automatically from Firefox, Zen, Chrome, Brave, and Edge, or lets you send any link from the right-click menu.
               <a href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">Install for Firefox</a>.
             </dd>
           </div>
           <div class="feature-row">
             <dt>Quiet system tray</dt>
-            <dd>Close the window and active transfers keep running in the background. Native GTK4 on Linux and egui on Windows.</dd>
+            <dd>Close the window and active transfers keep going in the tray. Built with native desktop interfaces on both Linux and Windows.</dd>
           </div>
           <div class="feature-row">
-            <dt>Local-only by design</dt>
-            <dd>Listens only on <code>127.0.0.1</code> with scoped token authentication. No accounts, no tracking, MIT licensed.</dd>
+            <dt>Stays on your machine</dt>
+            <dd>Only talks to your browser on this computer using a local connection token. No sign-ups, no tracking, and open-source under the MIT License.</dd>
           </div>
         </dl>
       </div>
