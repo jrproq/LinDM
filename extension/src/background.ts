@@ -896,13 +896,6 @@ export async function handleExtensionMessage(
       const session = await loadSessionState(deps.storage);
       return buildPopupSnapshot(deps, updated, session);
     }
-    case "ping_daemon": {
-      const [settings, session] = await Promise.all([
-        loadSettings(deps.storage),
-        handlePingDaemon(deps),
-      ]);
-      return buildPopupSnapshot(deps, settings, session);
-    }
     case "start_pairing": {
       return handleStartPairing(deps);
     }

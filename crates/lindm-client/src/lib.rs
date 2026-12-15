@@ -8,12 +8,12 @@ use anyhow::{bail, Context};
 use futures_util::StreamExt;
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::{
-    validate_download_url, ErrorBody, PairDecisionResponse, PairingRequestedEvent, PersistedStatus,
-    SegmentSnapshot, Settings,
+    validate_download_url, CancelResponse, ErrorBody, HealthResponse, PairDecisionResponse,
+    PairingRequestedEvent, PersistedStatus, SegmentSnapshot, Settings, UpdateDownloadUrlRequest,
 };
 pub use lindm_core::{
-    CancelResponse, CreateDownloadRequest, DownloadItem, HealthResponse, ProgressFrame,
-    SegmentProgress, SegmentState, UpdateCheckResponse, UpdateDownloadUrlRequest,
+    CreateDownloadRequest, DownloadItem, ProgressFrame, SegmentProgress, SegmentState,
+    UpdateCheckResponse,
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -46,14 +46,6 @@ pub struct DaemonEndpoint {
 }
 
 impl DaemonEndpoint {
-    pub fn default_local() -> anyhow::Result<Self> {
-        Ok(Self {
-            port: DEFAULT_DAEMON_PORT,
-            config_dir: default_config_dir()?,
-            daemon_bin: None,
-        })
-    }
-
     pub fn base_url(&self) -> String {
         format!("http://{DAEMON_HOST}:{}", self.port)
     }
@@ -378,10 +370,6 @@ impl DaemonClient {
         parse_json_response(resp).await
     }
 
-    pub async fn cancel_download(&self, id: &str) -> anyhow::Result<CancelResponse> {
-        self.cancel_download_with_options(id, false).await
-    }
-
     pub async fn cancel_download_with_options(
         &self,
         id: &str,
@@ -520,11 +508,6 @@ impl DaemonClient {
             .with_context(|| format!("POST {url} failed"))?;
         let _: serde_json::Value = parse_json_response(resp).await?;
         Ok(())
-    }
-
-    pub async fn run_events_loop(self, tx: mpsc::UnboundedSender<DaemonEvent>) {
-        let endpoint = self.endpoint.clone();
-        Self::run_events_loop_from_endpoint(endpoint, Some(self), tx).await;
     }
 
     pub async fn run_events_loop_from_endpoint(
@@ -991,14 +974,6 @@ pub fn format_timestamp_utc(unix_secs: i64) -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
-}
-
-pub fn format_speed(bps: u64) -> String {
-    if bps == 0 {
-        "—".to_string()
-    } else {
-        format!("{}/s", format_bytes(bps))
-    }
 }
 
 pub fn format_eta(eta_seconds: Option<u64>) -> String {

@@ -1192,8 +1192,6 @@ async fn daemon_startup_resets_stale_downloading_persists_metadata_and_awaits_sh
         let db_mode = std::fs::metadata(&db_path)?.permissions().mode() & 0o777;
         assert_eq!(db_mode, 0o600, "state.sqlite must have 0600 permissions");
     }
-    #[cfg(not(unix))]
-    let _ = &db_path;
 
     let items = api.list_downloads().await?;
     assert_eq!(items.len(), 1);

@@ -267,8 +267,6 @@ describe("MV3 download interception", () => {
     assert.equal(parsedBody["user_agent"], "LinDM-Test-Browser/1.0");
     const extraHeaders = parsedBody["headers"] as Record<string, string> | undefined;
     assert.equal(extraHeaders, undefined);
-    assert.equal(extraHeaders?.["Cookie"], undefined);
-    assert.equal(extraHeaders?.["Referer"], undefined);
 
     const swRestart = createMockRuntime(storage, async () => jsonResponse({ status: "ok", version: "0.1.0" }));
     const snapshot = (await handleExtensionMessage(swRestart.deps, {

@@ -16,9 +16,8 @@ pub use api::{
     UpdateDownloadUrlRequest,
 };
 pub use config::{
-    default_config_dir, try_default_config_dir, DomainCredential, GeneralSettings, PasswordStore,
-    ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_USER_AGENT, MAX_CONNECTIONS, MIN_CONNECTIONS,
+    default_config_dir, try_default_config_dir, GeneralSettings, PasswordStore, ProxyAuth,
+    ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 pub use engine::{
     CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle, DownloadOutcome,
@@ -26,10 +25,10 @@ pub use engine::{
 };
 pub use error::CoreError;
 pub use probe::{
-    build_http_client, is_ignored_custom_header, parse_content_disposition,
-    parse_content_range_total, probe_url, sanitize_filename, ProbeOptions, ProbeResult,
+    build_http_client, is_ignored_custom_header, parse_content_disposition, probe_url,
+    sanitize_filename, ProbeOptions,
 };
-pub use throttle::{BandwidthThrottle, BYTES_PER_KB};
+pub use throttle::BYTES_PER_KB;
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim();

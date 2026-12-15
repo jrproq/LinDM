@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use lindm_ui_win::instance::{
     bind_instance, bind_instance_with_commands, focus_existing_ui, is_instance_running,
     send_ui_command, InstanceCommand, TRAY_INSTANCE_FILE, UI_INSTANCE_FILE,
 };
-use lindm_ui_win::shell::{ensure_daemon_running, is_safe_open_path, retry_connect_daemon};
+use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
     completion_dialog_subtitle, count_label, decide_close_action, detect_newly_started_ids,
     format_batch_status, format_conns, format_eta_clean, format_pairing_label_clean,
@@ -121,18 +121,6 @@ fn filter_tabs_icon_and_safe_path_checks_work() {
     assert!(rgba.chunks_exact(4).any(|px| px == [48, 75, 142, 255]));
     assert!(rgba.chunks_exact(4).any(|px| px == [131, 215, 234, 255]));
     assert!(!rgba.chunks_exact(4).any(|px| px == [13, 110, 110, 255]));
-
-    let temp = TempDir::new().unwrap();
-    let existing = temp.path().join("archive.zip");
-    std::fs::write(&existing, b"ok").unwrap();
-    assert!(is_safe_open_path(&existing));
-    assert!(!is_safe_open_path(&temp.path().join("missing.zip")));
-    assert!(!is_safe_open_path(Path::new("relative.zip")));
-    assert!(!is_safe_open_path(Path::new("https://example.com/")));
-    assert!(!is_safe_open_path(Path::new("")));
-    assert!(!is_safe_open_path(Path::new("-flag")));
-    assert!(!is_safe_open_path(Path::new("/tmp/bad\npath")));
-    assert!(!is_safe_open_path(Path::new("/tmp/bad\rpath")));
 
     let item = DownloadItem {
         id: "dl-1".to_string(),

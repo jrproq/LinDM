@@ -75,19 +75,11 @@ impl BandwidthThrottle {
         }
     }
 
-    pub fn unlimited() -> Self {
-        Self::new(0)
-    }
-
     fn lock_state(&self) -> std::sync::MutexGuard<'_, BucketState> {
         self.inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn limit_kbps(&self) -> u64 {
-        self.inner.limit_kbps.load(Ordering::Acquire)
     }
 
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
@@ -106,27 +98,6 @@ impl BandwidthThrottle {
         self.inner.limit_kbps.store(limit_kbps, Ordering::Release);
         drop(guard);
         self.inner.config_notify.notify_waiters();
-    }
-
-    pub async fn acquire(&self, bytes: usize) {
-        if bytes == 0 || self.inner.limit_kbps.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let notified = self.inner.config_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        let mut wait = self.reserve(bytes);
-        while !wait.is_zero() {
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => break,
-                _ = &mut notified => {
-                    notified.set(self.inner.config_notify.notified());
-                    notified.as_mut().enable();
-                    wait = self.remaining_wait();
-                }
-            }
-        }
     }
 
     pub async fn acquire_or_cancel(&self, bytes: usize, cancel: &watch::Receiver<bool>) -> bool {
@@ -210,27 +181,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn lowering_limit_live_re_evaluates_wait_in_acquire() {
-        let throttle = BandwidthThrottle::new(1000);
-        let t2 = throttle.clone();
-        let start = Instant::now();
-
-        let waiter = tokio::spawn(async move {
-            t2.acquire(100 * 1024).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        throttle.set_limit_kbps(200);
-        waiter.await.unwrap();
-
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(300),
-            "lowering limit live must re-evaluate wait (~440ms), but released in {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn lowering_limit_live_re_evaluates_wait_in_acquire_or_cancel() {
         let throttle = BandwidthThrottle::new(1000);
         let t2 = throttle.clone();
@@ -298,15 +248,14 @@ mod tests {
 
     #[tokio::test]
     async fn unlimited_fast_path_and_live_enable_work() {
-        let throttle = BandwidthThrottle::unlimited();
-        assert_eq!(throttle.limit_kbps(), 0);
+        let throttle = BandwidthThrottle::new(0);
+        assert_eq!(throttle.inner.limit_kbps.load(Ordering::Acquire), 0);
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
-        throttle.acquire(1024 * 1024).await;
         assert!(throttle.acquire_or_cancel(1024 * 1024, &cancel_rx).await);
 
         throttle.set_limit_kbps(200);
-        assert_eq!(throttle.limit_kbps(), 200);
+        assert_eq!(throttle.inner.limit_kbps.load(Ordering::Acquire), 200);
         let start = Instant::now();
         assert!(throttle.acquire_or_cancel(64 * 1024, &cancel_rx).await);
         assert!(start.elapsed() >= Duration::from_millis(200));

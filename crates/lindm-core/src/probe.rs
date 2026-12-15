@@ -28,7 +28,6 @@ pub struct ProbeOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub final_url: String,
-    pub status_code: u16,
     pub content_length: Option<u64>,
     pub accept_ranges: bool,
     pub etag: Option<String>,
@@ -37,10 +36,6 @@ pub struct ProbeResult {
 }
 
 impl ProbeResult {
-    pub fn if_range_validator(&self) -> Option<&str> {
-        self.etag.as_deref().or(self.last_modified.as_deref())
-    }
-
     pub fn suggested_filename(&self) -> String {
         if let Some(name) = self.filename.as_deref().and_then(sanitize_filename) {
             return name;
@@ -428,7 +423,8 @@ async fn send_probe_with_redirects(
     let mut current_url = Url::parse(origin_url)
         .map_err(|_| ProbeHopError::Hard(CoreError::InvalidUrl(origin_url.to_string())))?;
 
-    for hop in 0..=MAX_REDIRECT_HOPS {
+    let mut hop = 0usize;
+    loop {
         let mut req = client.request(method.clone(), current_url.as_str());
         if let Some(range) = range_header {
             req = req.header(RANGE, range);
@@ -465,19 +461,15 @@ async fn send_probe_with_redirects(
                 )));
             }
             current_url = next_url;
+            hop += 1;
             continue;
         }
 
         return Ok(resp);
     }
-
-    Err(ProbeHopError::Hard(CoreError::InvalidState(
-        "too many redirects".to_string(),
-    )))
 }
 
 pub async fn probe_url(
-    _client: &Client,
     raw_url: &str,
     settings: &Settings,
     options: &ProbeOptions,
@@ -509,7 +501,7 @@ pub async fn probe_url(
             continue;
         }
         if status.is_success() {
-            let result = extract_from_headers(resp.url().as_str(), status.as_u16(), resp.headers());
+            let result = extract_from_headers(resp.url().as_str(), resp.headers());
 
             if result.content_length.is_some() || header_explicitly_forbids_ranges(resp.headers()) {
                 return Ok(result);
@@ -552,14 +544,14 @@ pub async fn probe_url(
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_total);
-        let mut result = extract_from_headers(final_url, status.as_u16(), headers);
+        let mut result = extract_from_headers(final_url, headers);
         result.content_length = total_from_range.or(result.content_length);
         result.accept_ranges = true;
         return Ok(merge_probe_results(result, head_partial));
     }
 
     if status.is_success() {
-        let mut result = extract_from_headers(final_url, status.as_u16(), headers);
+        let mut result = extract_from_headers(final_url, headers);
 
         result.accept_ranges = false;
         return Ok(merge_probe_results(result, head_partial));
@@ -571,7 +563,7 @@ pub async fn probe_url(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_total);
         if total == Some(0) {
-            let mut result = extract_from_headers(final_url, status.as_u16(), headers);
+            let mut result = extract_from_headers(final_url, headers);
             result.content_length = Some(0);
             result.accept_ranges = false;
             return Ok(merge_probe_results(result, head_partial));
@@ -594,7 +586,6 @@ fn merge_probe_results(primary: ProbeResult, fallback: Option<ProbeResult>) -> P
     };
     ProbeResult {
         final_url: primary.final_url,
-        status_code: primary.status_code,
         content_length: primary.content_length.or(fb.content_length),
         accept_ranges: primary.accept_ranges || fb.accept_ranges,
         etag: primary.etag.or(fb.etag),
@@ -603,7 +594,7 @@ fn merge_probe_results(primary: ProbeResult, fallback: Option<ProbeResult>) -> P
     }
 }
 
-fn extract_from_headers(final_url: &str, status_code: u16, headers: &HeaderMap) -> ProbeResult {
+fn extract_from_headers(final_url: &str, headers: &HeaderMap) -> ProbeResult {
     let accept_ranges = headers
         .get(ACCEPT_RANGES)
         .and_then(|v| v.to_str().ok())
@@ -615,7 +606,6 @@ fn extract_from_headers(final_url: &str, status_code: u16, headers: &HeaderMap) 
 
     ProbeResult {
         final_url: final_url.to_string(),
-        status_code,
         content_length: parse_content_length(headers),
         accept_ranges,
         etag: header_string(headers, ETAG),
@@ -874,12 +864,9 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
         return None;
     }
 
-    let mut capped = cap_filename_bytes(trimmed);
+    let capped = cap_filename_bytes(trimmed);
     if capped.is_empty() {
         return None;
-    }
-    if is_windows_reserved_name(&capped) {
-        capped = cap_filename_bytes(&format!("_{capped}"));
     }
     let final_name = trim_filename_edges(&capped);
     if final_name.is_empty() {

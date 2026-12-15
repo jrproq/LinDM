@@ -1,11 +1,12 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    apply_never_show_completion_dialog, default_config_dir, format_bytes, format_eta, format_speed,
-    persist_disable_completion_dialog, DaemonClient, DaemonEndpoint, DaemonEvent,
-    DownloadTableModel, PairingQueue, PairingRequest, ProgressFrame,
+    apply_never_show_completion_dialog, default_config_dir, format_bytes, format_eta,
+    is_safe_open_path, persist_disable_completion_dialog, DaemonClient, DaemonEndpoint,
+    DaemonEvent, DownloadTableModel, PairingQueue, PairingRequest, ProgressFrame,
 };
-use lindm_core::Settings;
+use lindm_core::{ProxyMode, Settings};
 use lindm_daemon::{start_server, ServerConfig};
 use tempfile::TempDir;
 
@@ -22,9 +23,27 @@ fn test_server_config(dir: &TempDir, port: u16) -> ServerConfig {
 #[test]
 fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
     assert_eq!(default_config_dir()?, lindm_core::default_config_dir());
+    assert_eq!(format_bytes(512), "512 B");
     assert_eq!(format_bytes(1024), "1.0 KB");
-    assert_eq!(format_speed(0), "—");
+    assert_eq!(format_bytes(2048), "2.0 KB");
+    assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+    assert_eq!(format_eta(None), "—");
+    assert_eq!(format_eta(Some(42)), "42s");
     assert_eq!(format_eta(Some(65)), "01:05");
+    assert_eq!(format_eta(Some(125)), "02:05");
+    assert_eq!(format_eta(Some(3661)), "01:01:01");
+
+    let safe_dir = TempDir::new()?;
+    let existing = safe_dir.path().join("archive.zip");
+    std::fs::write(&existing, b"ok")?;
+    assert!(is_safe_open_path(&existing));
+    assert!(!is_safe_open_path(&safe_dir.path().join("missing.zip")));
+    assert!(!is_safe_open_path(Path::new("relative.zip")));
+    assert!(!is_safe_open_path(Path::new("https://example.com/")));
+    assert!(!is_safe_open_path(Path::new("")));
+    assert!(!is_safe_open_path(Path::new("-flag")));
+    assert!(!is_safe_open_path(Path::new("/tmp/bad\npath")));
+    assert!(!is_safe_open_path(Path::new("/tmp/bad\rpath")));
 
     let mut queue = PairingQueue::default();
     let t0 = Instant::now();
@@ -74,19 +93,43 @@ async fn client_settings_close_to_tray_disable_dialog_and_shutdown_event() -> an
     let mut settings = client.get_settings().await?;
     assert!(settings.general.close_to_tray);
     settings.general.close_to_tray = false;
+    settings.general.max_connections = 14;
+    settings.general.bandwidth_limit_kbps = 4096;
+    settings.general.show_completion_dialog = true;
+    settings.proxy.mode = ProxyMode::Http;
+    settings.proxy.host = "127.0.0.1".to_string();
+    settings.proxy.port = 8080;
     let saved = client.update_settings(&settings).await?;
     assert!(!saved.general.close_to_tray);
 
     let mut local = Settings::default();
+    local.general.max_connections = 10;
+    assert!(local.general.show_completion_dialog);
+    assert!(!apply_never_show_completion_dialog(&mut local, false));
+    assert!(local.general.show_completion_dialog);
     assert!(apply_never_show_completion_dialog(&mut local, true));
+    assert!(!local.general.show_completion_dialog);
+    assert_eq!(local.general.max_connections, 10);
+    assert!(!apply_never_show_completion_dialog(&mut local, true));
+
     let updated = persist_disable_completion_dialog(&client, local).await?;
     assert!(!updated.general.show_completion_dialog);
     assert!(!updated.general.close_to_tray);
+    assert_eq!(updated.general.max_connections, 14);
+    assert_eq!(updated.general.bandwidth_limit_kbps, 4096);
+    assert_eq!(updated.proxy.mode, ProxyMode::Http);
+    assert_eq!(updated.proxy.port, 8080);
+
+    let reloaded = client.get_settings().await?;
+    assert!(!reloaded.general.show_completion_dialog);
+    assert_eq!(reloaded.general.max_connections, 14);
+    assert_eq!(reloaded.proxy.port, 8080);
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let ws_client = client.clone();
+    let ws_endpoint = endpoint.clone();
     let loop_task = tokio::spawn(async move {
-        ws_client.run_events_loop(tx).await;
+        DaemonClient::run_events_loop_from_endpoint(ws_endpoint, Some(ws_client), tx).await;
     });
 
     let connected = tokio::time::timeout(Duration::from_secs(5), async {
@@ -153,7 +196,10 @@ async fn client_redacts_token_in_debug_reads_extension_token_and_validates_ids(
     ] {
         assert!(client.pause_download(bad_id).await.is_err());
         assert!(client.resume_download(bad_id).await.is_err());
-        assert!(client.cancel_download(bad_id).await.is_err());
+        assert!(client
+            .cancel_download_with_options(bad_id, false)
+            .await
+            .is_err());
         assert!(client
             .update_download_url(bad_id, "https://example.com/ok.bin")
             .await

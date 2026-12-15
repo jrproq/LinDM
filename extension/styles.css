@@ -63,11 +63,8 @@ body {
 
 a[href],
 button,
-summary,
-select,
 label[for],
-input[type="checkbox"],
-input[type="radio"] {
+input[type="checkbox"] {
   cursor: pointer;
 }
 

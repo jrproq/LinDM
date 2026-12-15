@@ -206,7 +206,6 @@ pub struct DownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub active_workers: usize,
-    pub segment_count: usize,
     pub segments: Vec<SegmentSnapshot>,
     pub status: PersistedStatus,
     pub verifying: bool,
@@ -879,10 +878,6 @@ impl DownloadEngine {
         })
     }
 
-    pub fn settings(&self) -> &Settings {
-        &self.settings
-    }
-
     pub fn store(&self) -> &CheckpointStore {
         &self.store
     }
@@ -901,7 +896,6 @@ impl DownloadEngine {
             .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4()));
         let fallback_probe = ProbeResult {
             final_url: spec.url.clone(),
-            status_code: 0,
             content_length: None,
             accept_ranges: false,
             etag: None,
@@ -1009,7 +1003,7 @@ impl DownloadEngine {
             cookies: spec.cookies.clone(),
             headers: spec.headers.clone(),
         };
-        let probe = probe_url(&self.client, &spec.url, &self.settings, &options).await?;
+        let probe = probe_url(&spec.url, &self.settings, &options).await?;
         if is_cancelled() {
             return Ok(None);
         }
@@ -1087,7 +1081,7 @@ impl DownloadEngine {
             .and_then(|s| s.bandwidth_limit_kbps)
             .unwrap_or(self.settings.general.bandwidth_limit_kbps);
 
-        let probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
+        let probe = probe_url(&record.url, &self.settings, &options).await?;
         if is_cancelled() {
             let _ = tokio::fs::remove_file(&record.part_path).await;
             return Ok(None);
@@ -1162,22 +1156,6 @@ impl DownloadEngine {
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
     }
 
-    pub async fn resume_download(
-        &self,
-        download_id: &str,
-        override_spec: Option<DownloadTaskSpec>,
-    ) -> Result<
-        (
-            DownloadHandle,
-            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
-        ),
-        CoreError,
-    > {
-        self.resume_download_with_cancel(download_id, override_spec, || false)
-            .await?
-            .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))
-    }
-
     async fn resume_download_with_cancel<F: Fn() -> bool + Send + Sync>(
         &self,
         download_id: &str,
@@ -1240,7 +1218,7 @@ impl DownloadEngine {
             return Ok(Some((handle, join)));
         }
 
-        let fresh_probe = probe_url(&self.client, &record.url, &self.settings, &options).await?;
+        let fresh_probe = probe_url(&record.url, &self.settings, &options).await?;
         if is_cancelled() {
             let _ = tokio::fs::remove_file(&record.part_path).await;
             return Ok(None);
@@ -1320,7 +1298,10 @@ impl DownloadEngine {
     }
 
     pub async fn resume(&self, download_id: &str) -> Result<DownloadOutcome, CoreError> {
-        let (_handle, join_handle) = self.resume_download(download_id, None).await?;
+        let (_handle, join_handle) = self
+            .resume_download_with_cancel(download_id, None, || false)
+            .await?
+            .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))?;
         join_handle
             .await
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
@@ -1531,9 +1512,10 @@ impl DownloadEngine {
                 .map_err(|err| CoreError::WorkerJoin(err.to_string()))??;
         let shared_file = Arc::new(file);
 
-        let result = if record.accept_ranges && record.total_size.is_some() {
+        let result = if let Some(total_size) = record.total_size.filter(|_| record.accept_ranges) {
             self.run_segmented(
                 &record,
+                total_size,
                 shared_file.clone(),
                 &options,
                 throttle,
@@ -1600,25 +1582,20 @@ impl DownloadEngine {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "total_size is pre-validated by execute_download"
+    )]
     async fn run_segmented(
         &self,
         record: &PersistedDownload,
+        total_size: u64,
         file: Arc<File>,
         options: &ProbeOptions,
         throttle: BandwidthThrottle,
         cancel_rx: watch::Receiver<bool>,
         progress_tx: &watch::Sender<DownloadProgress>,
     ) -> Result<RunResult, (CoreError, Vec<SegmentSnapshot>)> {
-        let total_size = match record.total_size {
-            Some(sz) => sz,
-            None => {
-                return Err((
-                    CoreError::InvalidState("segmented download missing total_size".to_string()),
-                    record.segments.clone(),
-                ));
-            }
-        };
-
         let download_id: Arc<str> = Arc::from(record.id.as_str());
         let coordinator = Arc::new(Coordinator::new(
             Arc::clone(&download_id),
@@ -1874,7 +1851,6 @@ impl DownloadEngine {
                 downloaded_bytes: offset,
                 total_bytes: record.total_size,
                 active_workers: 1,
-                segment_count: 1,
                 segments: vec![single_segment_snapshot(offset, record.total_size, false)],
                 status: PersistedStatus::Downloading,
                 verifying: false,
@@ -2074,7 +2050,6 @@ fn make_progress(
         downloaded_bytes,
         total_bytes,
         active_workers: 0,
-        segment_count: segments.len(),
         segments,
         status,
         verifying,
@@ -2552,7 +2527,6 @@ impl Coordinator {
             downloaded_bytes: downloaded,
             total_bytes: self.total_bytes,
             active_workers: guard.active_workers,
-            segment_count: guard.segments.len(),
             segments,
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -2584,13 +2558,7 @@ impl HostKey {
     fn from_url(raw_url: &str) -> Self {
         if let Ok(parsed) = url::Url::parse(raw_url) {
             if let Some(host) = parsed.host_str() {
-                let port = parsed
-                    .port_or_known_default()
-                    .unwrap_or(match parsed.scheme() {
-                        "http" => 80,
-                        "https" => 443,
-                        _ => 0,
-                    });
+                let port = parsed.port_or_known_default().unwrap_or(0);
                 return Self {
                     host: host.to_ascii_lowercase(),
                     port,
@@ -3346,7 +3314,7 @@ async fn download_segment_loop(
         let flushed_complete =
             flush_segment_buf(ctx, assignment.segment_id, write_buf, &mut buf_offset).await?;
 
-        if flushed_complete || matches!(stop, ChunkLoopStop::Completed) {
+        if flushed_complete {
             return Ok(SegmentOutcome::Finished);
         }
 
@@ -3658,7 +3626,6 @@ fn numbered_filename(filename: &str, n: usize) -> String {
 fn is_url_fallback_filename(url: &str, dir: &Path, current_filename: &str) -> bool {
     let fallback = ProbeResult {
         final_url: url.to_string(),
-        status_code: 0,
         content_length: None,
         accept_ranges: false,
         etag: None,
@@ -4171,7 +4138,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(1024 * 1024),
             active_workers: 0,
-            segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4210,7 +4176,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(64 * 1024),
             active_workers: 0,
-            segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4256,7 +4221,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(1536 * 1024),
             active_workers: 0,
-            segment_count: 1,
             segments: small.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4280,7 +4244,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(5 * 1024 * 1024),
             active_workers: 0,
-            segment_count: 1,
             segments: large.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4320,7 +4283,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(4 * 1024 * 1024),
             active_workers: 0,
-            segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4456,7 +4418,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(13 * 1024 * 1024 + 512 * 1024),
             active_workers: 0,
-            segment_count: 3,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4628,7 +4589,6 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(total_size as u64),
             active_workers: 0,
-            segment_count: 1,
             segments: initial.clone(),
             status: PersistedStatus::Downloading,
             verifying: false,
@@ -4656,7 +4616,7 @@ mod tests {
                 file,
                 coordinator: coord.clone(),
                 host_gate: Arc::new(HostGate::new(1)),
-                throttle: BandwidthThrottle::unlimited(),
+                throttle: BandwidthThrottle::new(0),
                 stall_timeout: Duration::from_millis(150),
             }),
             cancel_rx,

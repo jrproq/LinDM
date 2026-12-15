@@ -31,8 +31,6 @@ export interface CreateDownloadRequest {
   cookies?: string;
   referer?: string;
   user_agent?: string;
-  headers?: Record<string, string>;
-  category?: string;
 }
 
 export interface DownloadItemResponse {
@@ -65,7 +63,6 @@ export type PairStatusResult =
 export type ExtensionMessage =
   | { kind: "get_popup_state"; tabId?: number }
   | { kind: "set_enabled"; enabled: boolean }
-  | { kind: "ping_daemon" }
   | {
       kind: "download_media";
       url: string;

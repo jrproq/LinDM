@@ -19,9 +19,8 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use lindm_core::{
-    build_http_client, probe_url, CheckpointStore, CompletedDownload, CoreError, DownloadEngine,
-    DownloadOutcome, DownloadTaskSpec, PersistedStatus, ProbeOptions, Settings, SpawnMode,
-    BYTES_PER_KB,
+    probe_url, CheckpointStore, CompletedDownload, CoreError, DownloadEngine, DownloadOutcome,
+    DownloadTaskSpec, PersistedStatus, ProbeOptions, Settings, SpawnMode, BYTES_PER_KB,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -613,10 +612,9 @@ async fn probe_falls_back_to_get_range_and_one_by_one_spawn_matches_sha256() {
     let mut settings = make_settings(&temp, 8, 0);
     settings.general.spawn_mode = SpawnMode::OneByOne;
 
-    let client = build_http_client(&settings).unwrap();
     let url = format!("http://{addr}/no-head.bin");
 
-    let probe = probe_url(&client, &url, &settings, &ProbeOptions::default())
+    let probe = probe_url(&url, &settings, &ProbeOptions::default())
         .await
         .unwrap();
     assert!(probe.accept_ranges);
@@ -1603,9 +1601,7 @@ async fn probe_url_retries_head_429_and_503_without_falling_back_to_get() {
     let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let settings = Settings::default();
-    let client = build_http_client(&settings).unwrap();
     let probe = probe_url(
-        &client,
         &format!("http://{addr}/probe.bin"),
         &settings,
         &ProbeOptions::default(),
@@ -1919,11 +1915,9 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
     let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let settings = Settings::default();
-    let client = build_http_client(&settings).unwrap();
 
     let started = Instant::now();
     let err_long = probe_url(
-        &client,
         &format!("http://{addr}/too-long.bin"),
         &settings,
         &ProbeOptions::default(),
@@ -1948,7 +1942,6 @@ async fn probe_url_fails_fast_on_excessive_retry_after_and_exhausted_429() {
     assert_eq!(state_long.get_calls.load(Ordering::SeqCst), 0);
 
     let err_exhaust = probe_url(
-        &client,
         &format!("http://{addr}/always-429.bin"),
         &settings,
         &ProbeOptions::default(),
@@ -2197,9 +2190,7 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
     let (addr, stop_tx) = spawn_router(app).await?;
 
     let direct_settings = Settings::default();
-    let direct_client = build_http_client(&direct_settings)?;
     assert!(probe_url(
-        &direct_client,
         &format!("http://{addr}/scheme"),
         &direct_settings,
         &ProbeOptions::default()
@@ -2207,7 +2198,6 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
     .await
     .is_err());
     assert!(probe_url(
-        &direct_client,
         &format!("http://{addr}/loop"),
         &direct_settings,
         &ProbeOptions::default()
@@ -2219,7 +2209,6 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
     proxy_settings.proxy.mode = lindm_core::ProxyMode::Http;
     proxy_settings.proxy.host = "127.0.0.1".to_string();
     proxy_settings.proxy.port = addr.port();
-    let proxy_client = build_http_client(&proxy_settings)?;
 
     for path in [
         "/to-loopback",
@@ -2231,7 +2220,6 @@ async fn redirect_ssrf_guard_blocks_private_targets_bad_schemes_and_excess_hops(
         "/to-ipv6-loopback",
     ] {
         let res = probe_url(
-            &proxy_client,
             &format!("http://public.example{path}"),
             &proxy_settings,
             &ProbeOptions::default(),
@@ -2268,11 +2256,9 @@ async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin(
     );
     let (addr, stop_tx) = spawn_router(app).await?;
     let settings = Settings::default();
-    let client = build_http_client(&settings)?;
     let url = format!("http://{addr}/probe.bin");
 
     probe_url(
-        &client,
         &url,
         &settings,
         &ProbeOptions {
@@ -2283,7 +2269,6 @@ async fn referer_downgrade_drops_header_and_cross_origin_trims_to_origin(
     .await?;
 
     probe_url(
-        &client,
         &url,
         &settings,
         &ProbeOptions {

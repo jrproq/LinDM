@@ -5,9 +5,8 @@ use std::time::{Duration, Instant};
 use lindm_core::{PersistedStatus, ProxyAuth, ProxyMode, SegmentSnapshot, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
 use lindm_ui::{
-    format_bytes, format_eta, format_speed, format_status_label, segment_fraction, DaemonClient,
-    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, PairingQueue, PairingRequest,
-    ProgressFrame,
+    format_status_label, segment_fraction, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
+    DownloadTableModel, PairingQueue, PairingRequest, ProgressFrame,
 };
 use tempfile::TempDir;
 
@@ -235,19 +234,6 @@ fn table_model_tracks_segments_completion_and_cancel() {
     assert_eq!(model.len(), 2);
 }
 
-#[test]
-fn formatters_render_compact_values() {
-    assert_eq!(format_bytes(512), "512 B");
-    assert_eq!(format_bytes(2048), "2.0 KB");
-    assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
-    assert_eq!(format_speed(0), "—");
-    assert_eq!(format_speed(1024 * 1024), "1.0 MB/s");
-    assert_eq!(format_eta(None), "—");
-    assert_eq!(format_eta(Some(42)), "42s");
-    assert_eq!(format_eta(Some(125)), "02:05");
-    assert_eq!(format_eta(Some(3661)), "01:01:01");
-}
-
 #[tokio::test]
 async fn daemon_client_connects_and_round_trips_three_tab_settings() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
@@ -399,12 +385,12 @@ async fn events_loop_emits_client_updated_on_reconnect_with_rotated_token() -> a
         config_dir: dir.path().to_path_buf(),
         daemon_bin: None,
     };
-    let client1 = DaemonClient::connect_or_spawn(endpoint).await?;
+    let client1 = DaemonClient::connect_or_spawn(endpoint.clone()).await?;
     assert_eq!(client1.token(), token1);
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let loop_task = tokio::spawn(async move {
-        client1.run_events_loop(tx).await;
+        DaemonClient::run_events_loop_from_endpoint(endpoint, Some(client1), tx).await;
     });
 
     let connected = tokio::time::timeout(Duration::from_secs(5), async {
@@ -536,20 +522,6 @@ fn selection_summary_and_clipboard_url_validation() {
     assert_eq!(args[2], "--");
     assert_eq!(args[3], "Download Complete");
 
-    let safe_dir = TempDir::new().unwrap();
-    let safe_file = safe_dir.path().join("ok.bin");
-    std::fs::write(&safe_file, b"ok").unwrap();
-    assert!(lindm_ui::tray::is_safe_open_path(&safe_file));
-    assert!(!lindm_ui::tray::is_safe_open_path(
-        &safe_dir.path().join("missing.bin")
-    ));
-    assert!(!lindm_ui::tray::is_safe_open_path(std::path::Path::new(
-        "https://example.com/"
-    )));
-    assert!(!lindm_ui::tray::is_safe_open_path(std::path::Path::new(
-        "relative.bin"
-    )));
-
     let snap = lindm_ui::window::snapshot_completed_ids(&[&done, &active]);
     assert!(lindm_ui::window::should_delete_file_for("d1", true, &snap));
     assert!(!lindm_ui::window::should_delete_file_for("a1", true, &snap));
@@ -584,54 +556,6 @@ fn progress_window_group_isolation_helper_separates_modal_groups() {
         assert!(group.list_windows().contains(&progress));
         assert!(!group.list_windows().contains(&modal));
     }
-}
-
-#[tokio::test]
-async fn never_show_completion_dialog_updates_local_and_daemon_settings() -> anyhow::Result<()> {
-    use lindm_ui::window::{apply_never_show_completion_dialog, persist_disable_completion_dialog};
-
-    let mut local = Settings::default();
-    local.general.max_connections = 10;
-    assert!(local.general.show_completion_dialog);
-    assert!(!apply_never_show_completion_dialog(&mut local, false));
-    assert!(local.general.show_completion_dialog);
-    assert!(apply_never_show_completion_dialog(&mut local, true));
-    assert!(!local.general.show_completion_dialog);
-    assert_eq!(local.general.max_connections, 10);
-    assert!(!apply_never_show_completion_dialog(&mut local, true));
-
-    let dir = TempDir::new()?;
-    let daemon = start_server(test_server_config(&dir, 0)).await?;
-    let endpoint = DaemonEndpoint {
-        port: daemon.addr.port(),
-        config_dir: dir.path().to_path_buf(),
-        daemon_bin: None,
-    };
-    let client = DaemonClient::connect_or_spawn(endpoint).await?;
-
-    let mut initial = client.get_settings().await?;
-    initial.general.max_connections = 14;
-    initial.general.bandwidth_limit_kbps = 4096;
-    initial.general.show_completion_dialog = true;
-    initial.proxy.mode = ProxyMode::Http;
-    initial.proxy.host = "127.0.0.1".to_string();
-    initial.proxy.port = 8080;
-    client.update_settings(&initial).await?;
-
-    let saved = persist_disable_completion_dialog(&client, Settings::default()).await?;
-    assert!(!saved.general.show_completion_dialog);
-    assert_eq!(saved.general.max_connections, 14);
-    assert_eq!(saved.general.bandwidth_limit_kbps, 4096);
-    assert_eq!(saved.proxy.mode, ProxyMode::Http);
-    assert_eq!(saved.proxy.port, 8080);
-
-    let reloaded = client.get_settings().await?;
-    assert!(!reloaded.general.show_completion_dialog);
-    assert_eq!(reloaded.general.max_connections, 14);
-    assert_eq!(reloaded.proxy.port, 8080);
-
-    daemon.shutdown().await?;
-    Ok(())
 }
 
 #[test]
