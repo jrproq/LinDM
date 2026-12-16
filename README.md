@@ -41,7 +41,13 @@ If you prefer a manual install, `.deb` packages, standalone extension archives, 
 
 #### Windows
 
-Download `LinDM-Setup-<version>-x64.exe` (per-user installer) or `LinDM-portable-<version>-x64.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) or the Windows CI artifacts.
+Run the PowerShell installer to download the latest 64-bit installer from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest), verify its SHA-256 checksum, and launch setup:
+
+```powershell
+irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex
+```
+
+You can also download `LinDM-Setup-<version>-x64.exe` (per-user installer) or `LinDM-portable-<version>-x64.zip` manually from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) or the Windows CI artifacts.
 
 - Installer: installs LinDM for your user account without an admin prompt, sets up Firefox auto-pairing, and optionally starts LinDM when you sign in.
 - Portable ZIP: extract all files into one folder and run `lindm-daemon.exe` and `lindm-tray.exe` (or open `lindm-ui-win.exe` directly).
@@ -54,14 +60,14 @@ To enable Firefox auto-pairing with the portable ZIP, run the bundled script fro
 
 ### 2. Load the browser extension
 
-- Chrome, Brave, Chromium, or Edge: open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and select `/usr/share/lindm/extensions/chrome/` on Linux or an unzipped `lindm-chrome.zip`.
-- Firefox: open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json` on Linux or `lindm-firefox.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest).
+- **Firefox**: install [LinDM Companion on Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/). For manual or temporary loading, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json` on Linux or `lindm-firefox.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest).
+- **Chromium-based browsers (Chrome, Brave, Chromium, Edge)**: download `lindm-chrome.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) and unzip it (on Linux, `/usr/share/lindm/extensions/chrome/` is already included), then open `chrome://extensions`, turn on Developer mode, and click **Load unpacked**.
 
 ### 3. Connect the extension
 
-If auto-pairing is registered (handled for Firefox by both installers), the extension connects automatically using `extension.token`.
+If you use Firefox, the installer registers native messaging so the extension connects automatically using `extension.token`.
 
-Otherwise:
+For Chromium-based browsers:
 
 1. Open LinDM from your application menu or system tray (`lindm-ui` on Linux, `lindm-ui-win.exe` on Windows).
 2. Click the LinDM icon in your browser toolbar, then click **Connect to LinDM**.
@@ -79,7 +85,7 @@ To send a specific item, right-click any link, PDF, image, video, or audio eleme
 
 ### Linux
 
-Install `libgtk-4-dev`, `pkg-config`, Rust 1.75+ (via `rustup`), and Node.js 20+, then build the extension and `.deb` package:
+Install `libgtk-4-dev`, `pkg-config`, Rust 1.89+ (via `rustup`), and Node.js 20+, then build the extension and `.deb` package:
 
 ```bash
 npm --prefix extension ci
@@ -97,7 +103,7 @@ npm --prefix extension test
 
 ### Windows (PowerShell)
 
-Install Rust 1.75+ (MSVC toolchain) and Inno Setup 6 (`ISCC.exe`), plus Node.js 20+ if you also want to build the browser extension.
+Install Rust 1.89+ (MSVC toolchain) and Inno Setup 6 (`ISCC.exe`), plus Node.js 20+ if you also want to build the browser extension.
 
 Build the binaries, per-user installer, portable ZIP, and `SHA256SUMS.txt` into `dist\windows`:
 
