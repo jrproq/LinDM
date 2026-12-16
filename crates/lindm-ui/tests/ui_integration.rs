@@ -438,37 +438,139 @@ fn completion_notification_args_separates_untrusted_payload_with_double_dash() {
     assert_eq!(args[3], "Download Complete");
 }
 
-fn init_gtk_for_test() -> anyhow::Result<bool> {
-    let has_display =
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    match gtk4::init() {
-        Ok(()) => Ok(true),
-        Err(err) if has_display => {
-            anyhow::bail!("gtk4::init() failed despite display being available: {err}")
-        }
-        Err(_) => Ok(false),
-    }
+fn run_on_gtk_thread<F>(f: F) -> anyhow::Result<()>
+where
+    F: FnOnce() -> anyhow::Result<()> + Send + 'static,
+{
+    use std::sync::{mpsc, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static GTK_TX: OnceLock<Result<mpsc::Sender<Job>, String>> = OnceLock::new();
+
+    let tx = GTK_TX
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("gtk-test-main".to_string())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })
+                .map(|_| tx)
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("failed to spawn gtk test thread: {err}"))?;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    tx.send(Box::new(move || {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let has_display = std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some();
+            match gtk4::init() {
+                Ok(()) => f(),
+                Err(err) if has_display => {
+                    anyhow::bail!("gtk4::init() failed despite display being available: {err}")
+                }
+                Err(_) => Ok(()),
+            }
+        }));
+        let res = match caught {
+            Ok(inner) => inner,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                Err(anyhow::anyhow!("GTK test panicked: {msg}"))
+            }
+        };
+        let _ = done_tx.send(res);
+    }))
+    .map_err(|_| anyhow::anyhow!("gtk test thread terminated unexpectedly"))?;
+    done_rx
+        .recv()
+        .map_err(|_| anyhow::anyhow!("gtk test thread dropped response"))?
 }
 
 #[test]
 fn progress_window_group_isolation_and_open_close_lifecycle() -> anyhow::Result<()> {
     use gtk4::prelude::WindowGroupExt;
     let _helper: fn(&gtk4::Window) -> gtk4::WindowGroup = lindm_ui::window::isolate_window_in_group;
-    if !init_gtk_for_test()? {
-        return Ok(());
-    }
-    let modal = gtk4::Window::builder().modal(true).build();
-    let progress = gtk4::Window::builder().build();
-    let group = lindm_ui::window::isolate_window_in_group(&progress);
-    assert!(group.list_windows().contains(&progress));
-    assert!(!group.list_windows().contains(&modal));
-
     let dir = TempDir::new()?;
     let endpoint = DaemonEndpoint {
         port: 1,
         config_dir: dir.path().to_path_buf(),
         daemon_bin: None,
     };
-    lindm_ui::window::exercise_progress_window_open_and_close(endpoint)?;
-    Ok(())
+    run_on_gtk_thread(move || {
+        let modal = gtk4::Window::builder().modal(true).build();
+        let progress = gtk4::Window::builder().build();
+        let group = lindm_ui::window::isolate_window_in_group(&progress);
+        assert!(group.list_windows().contains(&progress));
+        assert!(!group.list_windows().contains(&modal));
+
+        lindm_ui::window::exercise_progress_window_open_and_close(endpoint)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result<()> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    run_on_gtk_thread(|| {
+        let css = lindm_ui::window::app_css();
+        assert!(
+            !css.contains("@accent_bg_color"),
+            "COMPACT_CSS must not reference libadwaita-only @accent_bg_color"
+        );
+        for required_class in [
+            ".lindm-status-complete",
+            ".lindm-status-downloading",
+            ".lindm-status-warning",
+            ".lindm-status-error",
+            ".lindm-boxed-list",
+            ".lindm-link",
+        ] {
+            assert!(
+                css.contains(required_class),
+                "COMPACT_CSS missing required class {required_class}"
+            );
+        }
+
+        let warnings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let warnings_cb = warnings.clone();
+        let provider = gtk4::CssProvider::new();
+        provider.connect_parsing_error(move |_, section, err| {
+            warnings_cb
+                .borrow_mut()
+                .push(format!("{}: {err}", section.to_str()));
+        });
+        provider.load_from_data(css);
+
+        let captured = warnings.borrow();
+        assert!(
+            captured.is_empty(),
+            "GTK CSS provider emitted parse errors/warnings:\n{}",
+            captured.join("\n")
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let endpoint = DaemonEndpoint {
+        port: 1,
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+    run_on_gtk_thread(move || {
+        lindm_ui::window::exercise_column_view_and_progress_lifecycle(endpoint)
+    })
 }

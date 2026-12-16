@@ -11,6 +11,8 @@ pub enum TrayCommand {
     ToggleWindow,
     ShowAddUrl,
     ShowSettings,
+    PauseAll,
+    ResumeAll,
     QuitUi,
 }
 
@@ -58,9 +60,9 @@ impl ksni::Tray for LindmTray {
 
     fn title(&self) -> String {
         if self.active_downloads == 0 {
-            "lindm".to_string()
+            "LinDM".to_string()
         } else {
-            format!("lindm ({} active)", self.active_downloads)
+            format!("LinDM ({} active)", self.active_downloads)
         }
     }
 
@@ -82,7 +84,7 @@ impl ksni::Tray for LindmTray {
         use ksni::menu::{MenuItem, StandardItem};
         vec![
             StandardItem {
-                label: "Show / Hide lindm".to_string(),
+                label: "Show / Hide LinDM".to_string(),
                 icon_name: "view-restore".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::ToggleWindow);
@@ -104,6 +106,25 @@ impl ksni::Tray for LindmTray {
                 icon_name: "preferences-system".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::ShowSettings);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Pause All".to_string(),
+                icon_name: "media-playback-pause".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayCommand::PauseAll);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Resume All".to_string(),
+                icon_name: "media-playback-start".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayCommand::ResumeAll);
                 }),
                 ..Default::default()
             }
@@ -165,7 +186,7 @@ pub fn completion_notification_args(filename: &str, dest_path: &Path) -> [String
     let safe_filename = escape_pango_markup(filename);
     let safe_dest = escape_pango_markup(&dest_path.display().to_string());
     [
-        "--app-name=lindm".to_string(),
+        "--app-name=LinDM".to_string(),
         "--icon=folder-download".to_string(),
         "--".to_string(),
         "Download Complete".to_string(),
@@ -251,11 +272,38 @@ mod tests {
     }
 
     #[test]
+    fn tray_title_and_menu_use_lindm_casing_and_pause_resume_all() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let online = Arc::new(AtomicBool::new(false));
+        let mut tray = LindmTray::new(tx, online);
+
+        assert_eq!(tray.title(), "LinDM");
+        tray.set_active_downloads(2);
+        assert_eq!(tray.title(), "LinDM (2 active)");
+
+        let mut labels = Vec::new();
+        for item in tray.menu() {
+            if let ksni::MenuItem::Standard(std_item) = item {
+                labels.push(std_item.label.clone());
+                if std_item.label == "Pause All" || std_item.label == "Resume All" {
+                    (std_item.activate)(&mut tray);
+                }
+            }
+        }
+        assert!(labels.iter().any(|l| l == "Show / Hide LinDM"));
+        assert!(labels.iter().any(|l| l == "Pause All"));
+        assert!(labels.iter().any(|l| l == "Resume All"));
+        assert_eq!(rx.try_recv().ok(), Some(TrayCommand::PauseAll));
+        assert_eq!(rx.try_recv().ok(), Some(TrayCommand::ResumeAll));
+    }
+
+    #[test]
     fn completion_notification_escapes_pango_xml_markup() {
         let args = completion_notification_args(
             "<b>a&b<c>.zip",
             Path::new("/tmp/dir&1/<script>/<b>a&b<c>.zip"),
         );
+        assert_eq!(args[0], "--app-name=LinDM");
         assert_eq!(args[2], "--");
         assert_eq!(args[3], "Download Complete");
         assert_eq!(
