@@ -282,10 +282,25 @@ describe("HTML vs TS DOM ID parity", () => {
       assert.ok(optionsHtmlIds.has(id), `options.html missing DOM ID "${id}" queried by options.ts`);
     }
 
-    // options.html Show/Hide toggle must not declare aria-pressed alongside changing text
+    // options.html Show/Hide toggle uses constant label + aria-pressed without label drift, and no inline style=
     const toggleTag = /<button\b[^>]*\bid="toggle-token-btn"[^>]*>/.exec(optionsHtml)?.[0] ?? "";
     assert.ok(toggleTag.length > 0, "options.html must define #toggle-token-btn");
-    assert.equal(/\baria-pressed\b/.test(toggleTag), false);
+    assert.ok(/\baria-label="Show connection token"/.test(toggleTag), "toggle must declare aria-label");
+    assert.ok(/\baria-pressed="false"/.test(toggleTag), "toggle must declare aria-pressed=false");
+    assert.equal(/\bstyle=/.test(optionsHtml), false, "options.html must not contain inline style attributes");
+    assert.ok(
+      /id="daemon-port"[\s\S]*?name="daemonPort"[\s\S]*?inputmode="numeric"/.test(optionsHtml),
+      "daemon-port must declare name and inputmode=numeric"
+    );
+    assert.ok(
+      /id="min-size-kb"[\s\S]*?name="minSizeKb"[\s\S]*?inputmode="numeric"/.test(optionsHtml),
+      "min-size-kb must declare name and inputmode=numeric"
+    );
+
+    // popup.html capture checkbox matches native checkbox semantics without role="switch"
+    const captureTag = /<input\b[^>]*\bid="toggle-enabled"[^>]*>/.exec(popupHtml)?.[0] ?? "";
+    assert.ok(captureTag.length > 0, "popup.html must define #toggle-enabled");
+    assert.equal(/\brole="switch"/.test(captureTag), false);
   });
 });
 
@@ -314,6 +329,10 @@ describe("Options page stability and accessibility", () => {
       doc.register(id);
     }
     doc.getElementById("auth-token")!.type = "password";
+    const toggleBtn = doc.getElementById("toggle-token-btn")!;
+    toggleBtn.textContent = "Show";
+    toggleBtn.setAttribute("aria-label", "Show connection token");
+    toggleBtn.setAttribute("aria-pressed", "false");
     return doc;
   }
 
@@ -369,19 +388,32 @@ describe("Options page stability and accessibility", () => {
       assert.equal(cleanedSession.lastError, null);
       assert.equal(cleanedSession.pendingPairing, null);
 
-      // Verify aria-invalid on validation errors and Show/Hide button without aria-pressed
+      // Verify aria-invalid + focus on first invalid field, and Show toggle aria-pressed without label drift
       const portInput = doc.getElementById("daemon-port")!;
       portInput.value = "99999";
+      minSizeInput.value = "-5";
       await doc.getElementById("options-form")!.dispatch("submit");
       assert.equal(portInput.getAttribute("aria-invalid"), "true");
+      assert.equal(minSizeInput.getAttribute("aria-invalid"), "true");
+      assert.equal(doc.activeElement, portInput, "submit error must focus first invalid field");
       portInput.value = "47291";
       await portInput.dispatch("input");
       assert.equal(portInput.getAttribute("aria-invalid"), null);
 
+      await doc.getElementById("options-form")!.dispatch("submit");
+      assert.equal(doc.activeElement, minSizeInput, "submit error must focus min-size-kb when port is valid");
+      minSizeInput.value = "512";
+      await minSizeInput.dispatch("input");
+      assert.equal(minSizeInput.getAttribute("aria-invalid"), null);
+
       const toggleBtn = doc.getElementById("toggle-token-btn")!;
       await toggleBtn.dispatch("click");
-      assert.equal(toggleBtn.textContent, "Hide");
-      assert.equal(toggleBtn.hasAttribute("aria-pressed"), false);
+      assert.equal(tokenInput.type, "text");
+      assert.equal(toggleBtn.textContent, "Show");
+      assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
+      await toggleBtn.dispatch("click");
+      assert.equal(tokenInput.type, "password");
+      assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
     });
   });
 });
@@ -408,6 +440,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       "media-loading",
       "media-empty",
       "media-error",
+      "media-connect-note",
       "media-list",
       "media-count",
       "handoff-count",
@@ -474,6 +507,15 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
                   total_bytes: 100,
                   speed_bps: 1024,
                 },
+                {
+                  id: "dl-2",
+                  url: "https://cdn.example/stream.bin",
+                  filename: "stream.bin",
+                  status: "downloading",
+                  downloaded_bytes: 4096,
+                  total_bytes: null,
+                  speed_bps: 512,
+                },
               ],
               authValid: true,
             };
@@ -493,21 +535,27 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       await initPopup();
 
       const dlList = doc.getElementById("downloads-list")!;
-      assert.equal(dlList.children.length, 1);
+      assert.equal(dlList.children.length, 2);
       const firstRow = dlList.children[0]!;
       const pauseBtn = firstRow.findAll((el) => el.tagName === "BUTTON")[0]!;
-      const track = firstRow.findAll((el) => el.className === "dl-progress-track")[0]!;
+      const progress = firstRow.findAll((el) => el.tagName === "PROGRESS")[0]!;
 
       assert.equal(pauseBtn.getAttribute("aria-label"), "Pause archive.zip");
-      assert.equal(track.getAttribute("role"), "progressbar");
-      assert.equal(track.getAttribute("aria-valuemin"), "0");
-      assert.equal(track.getAttribute("aria-valuemax"), "100");
-      assert.equal(track.getAttribute("aria-valuenow"), "25");
+      assert.equal(progress.getAttribute("max"), "100");
+      assert.equal(progress.getAttribute("value"), "25");
+      assert.equal(progress.getAttribute("aria-label"), "Progress for archive.zip");
+
+      // Unknown total size omits value for native indeterminate <progress>
+      const indeterminateProgress = dlList.children[1]!.findAll((el) => el.tagName === "PROGRESS")[0]!;
+      assert.equal(indeterminateProgress.hasAttribute("value"), false);
 
       // Click media download button -> "Sent to LinDM"
+      const mediaConnectNote = doc.getElementById("media-connect-note")!;
+      assert.equal(mediaConnectNote.classList.contains("hidden"), true);
       const mediaList = doc.getElementById("media-list")!;
       const mediaBtn = mediaList.children[0]!.findAll((el) => el.tagName === "BUTTON")[0]!;
       assert.equal(mediaBtn.getAttribute("aria-label"), "Download clip.mp4");
+      assert.equal(mediaBtn.title, "");
       await mediaBtn.dispatch("click");
       assert.equal(mediaBtn.textContent, "Sent to LinDM");
 
@@ -528,7 +576,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(doc.activeElement, pauseBtn, "keyboard focus must survive background refresh");
       assert.equal(pauseBtn.textContent, "Resume");
       assert.equal(pauseBtn.getAttribute("aria-label"), "Resume archive.zip");
-      assert.equal(track.getAttribute("aria-valuenow"), "60");
+      assert.equal(progress.getAttribute("value"), "60");
 
       // "Sent to LinDM" state and transient error banner must survive background refresh!
       assert.equal(mediaBtn.textContent, "Sent to LinDM");
@@ -543,6 +591,57 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(dlList.children.length, 0, "stale downloads list must be cleared on error");
       assert.equal(mediaList.children.length, 0, "stale media list must be cleared on error");
       assert.equal(doc.getElementById("downloads-panel")!.classList.contains("hidden"), true);
+    });
+  });
+
+  test("shows visible inline helper note instead of title tooltip when media cannot be sent", async () => {
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: { query: async () => [{ id: 9, url: "https://video.example/watch" }] },
+      runtime: {
+        getManifest: () => ({ version: "0.4.7" }),
+        sendMessage: async () => ({
+          settings: {
+            enabled: true,
+            daemonPort: 47291,
+            authToken: "",
+            extensions: ["mp4"],
+            minSizeBytes: 1024,
+          },
+          session: {
+            daemonReachable: true,
+            daemonVersion: "0.4.7",
+            lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
+            lastError: null,
+            activeHandoffs: [],
+            pendingPairing: null,
+          },
+          tabId: 9,
+          media: [
+            {
+              url: "https://cdn.example/clip.mp4",
+              mimeType: "video/mp4",
+              kind: "video",
+              filename: "clip.mp4",
+              sizeBytes: 2048,
+              detectedAtIso: "2026-12-16T00:00:00.000Z",
+            },
+          ],
+          downloads: [],
+          authValid: false,
+        }),
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+      const connectNote = doc.getElementById("media-connect-note")!;
+      assert.equal(connectNote.classList.contains("hidden"), false);
+      const mediaBtn = doc.getElementById("media-list")!.children[0]!.findAll((el) => el.tagName === "BUTTON")[0]!;
+      assert.equal(mediaBtn.disabled, true);
+      assert.equal(mediaBtn.title, "");
+      assert.equal(mediaBtn.getAttribute("aria-describedby"), "media-connect-note");
     });
   });
 });

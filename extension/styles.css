@@ -1,49 +1,59 @@
 :root {
   color-scheme: light dark;
-  --bg: #F8FAFC;
+  --bg: #F3F5F8;
   --surface: #FFFFFF;
-  --subtle: #F1F5F9;
-  --text: #0F172A;
-  --muted: #475569;
-  --border: #CBD5E1;
-  --control-border: #64748B;
-  --accent: #1D4ED8;
-  --accent-hover: #1E40AF;
-  --accent-active: #1E3A8A;
+  --subtle: #F9FAFC;
+  --surface-hover: #E7ECF3;
+  --surface-active: #DAE2EE;
+  --text: #161B22;
+  --muted: #525D6E;
+  --border: #E1E6EE;
+  --control-border: #7A8596;
+  --accent: #1A56DB;
+  --accent-hover: #1546B5;
+  --accent-active: #113A96;
   --accent-text: #FFFFFF;
-  --progress-fill: #1D4ED8;
-  --ok-text: #166534;
-  --ok-bg: #DCFCE7;
-  --warn-text: #92400E;
+  --link: #1650C4;
+  --link-hover: #113A96;
+  --progress-track: #E2E8F0;
+  --progress-fill: #1A56DB;
+  --ok-text: #157347;
+  --ok-bg: #E6F4EC;
+  --warn-text: #9A4D00;
   --warn-bg: #FEF3C7;
-  --err-text: #991B1B;
+  --err-text: #B91C1C;
   --err-bg: #FEE2E2;
-  --focus: #1D4ED8;
+  --focus: #1A56DB;
   --radius-sm: 4px;
   --radius-md: 6px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0F172A;
-    --surface: #1E293B;
-    --subtle: #172033;
-    --text: #F8FAFC;
-    --muted: #CBD5E1;
-    --border: #334155;
-    --control-border: #94A3B8;
-    --accent: #2563EB;
-    --accent-hover: #1D4ED8;
-    --accent-active: #1E40AF;
+    --bg: #14171C;
+    --surface: #1B1F27;
+    --subtle: #222731;
+    --surface-hover: #2D3442;
+    --surface-active: #384052;
+    --text: #ECEFF4;
+    --muted: #9AA6B8;
+    --border: #2A303D;
+    --control-border: #6D778A;
+    --accent: #286BE6;
+    --accent-hover: #2F71E8;
+    --accent-active: #1F5AC9;
     --accent-text: #FFFFFF;
-    --progress-fill: #60A5FA;
-    --ok-text: #BBF7D0;
-    --ok-bg: #14532D;
-    --warn-text: #FDE68A;
-    --warn-bg: #78350F;
-    --err-text: #FECACA;
-    --err-bg: #7F1D1D;
-    --focus: #93C5FD;
+    --link: #6EB4FF;
+    --link-hover: #99CBFF;
+    --progress-track: #2C3342;
+    --progress-fill: #6EB4FF;
+    --ok-text: #5AD488;
+    --ok-bg: #123524;
+    --warn-text: #F2BA54;
+    --warn-bg: #3B290A;
+    --err-text: #F6867E;
+    --err-bg: #3F1616;
+    --focus: #6EB4FF;
   }
 }
 
@@ -92,7 +102,7 @@ textarea:disabled {
 }
 
 .popup-body {
-  width: min(100vw, 356px);
+  width: min(100%, 356px);
   min-width: 320px;
 }
 
@@ -145,6 +155,11 @@ textarea:disabled {
   max-width: 640px;
   margin: 0 auto;
   padding: 20px 16px 32px;
+}
+
+.options-header-inner {
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 .panel {
@@ -208,23 +223,15 @@ textarea:disabled {
 }
 
 .update-notice-link {
-  color: var(--accent);
+  color: var(--link);
   font-weight: 600;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-.update-notice-link:hover {
-  color: var(--accent-hover);
-}
-
-@media (prefers-color-scheme: dark) {
-  .update-notice-link {
-    color: var(--focus);
-  }
-
+@media (hover: hover) {
   .update-notice-link:hover {
-    color: var(--text);
+    color: var(--link-hover);
   }
 }
 
@@ -271,6 +278,10 @@ textarea:disabled {
   background: var(--subtle);
   color: var(--muted);
   font-size: 0.875rem;
+}
+
+.media-connect-note {
+  margin-bottom: 8px;
 }
 
 .media-list {
@@ -333,12 +344,15 @@ textarea:disabled {
   color: var(--text);
 }
 
-.btn:hover:not(:disabled) {
-  background: var(--subtle);
+@media (hover: hover) {
+  .btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+  }
 }
 
-.btn:active:not(:disabled) {
-  transform: translateY(1px);
+.btn[aria-pressed="true"] {
+  background: var(--surface-active);
+  border-color: var(--accent);
 }
 
 .btn-primary {
@@ -347,9 +361,11 @@ textarea:disabled {
   color: var(--accent-text);
 }
 
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+@media (hover: hover) {
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
 }
 
 .btn-primary:active:not(:disabled) {
@@ -446,18 +462,11 @@ textarea:disabled {
   min-width: 0;
 }
 
-.dl-progress-track {
+.dl-progress {
+  display: block;
   width: 100%;
-  height: 5px;
-  border-radius: 3px;
-  background: var(--border);
-  overflow: hidden;
-}
-
-.dl-progress-fill {
-  height: 100%;
-  background: var(--progress-fill);
-  border-radius: 3px;
+  height: 6px;
+  accent-color: var(--progress-fill);
 }
 
 .dl-meta {
@@ -536,6 +545,10 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
+.field-help-grow {
+  flex: 1 1 240px;
+}
+
 .field-error {
   margin: 0;
   font-size: 0.875rem;
@@ -568,5 +581,9 @@ textarea:disabled {
 @media (prefers-reduced-motion: no-preference) {
   .btn {
     transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
   }
 }

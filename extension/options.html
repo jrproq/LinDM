@@ -8,7 +8,7 @@
   </head>
   <body class="options-body">
     <header class="site-header">
-      <div class="options-main" style="padding-top: 0; padding-bottom: 0;">
+      <div class="options-main options-header-inner">
         <h1 class="brand-title">LinDM Extension Settings</h1>
         <p class="header-subtitle">Choose how the extension connects to LinDM and which downloads it catches.</p>
       </div>
@@ -25,8 +25,10 @@
             <div class="field-row">
               <input
                 id="daemon-port"
+                name="daemonPort"
                 class="text-input mono"
                 type="number"
+                inputmode="numeric"
                 min="1"
                 max="65535"
                 step="1"
@@ -47,13 +49,22 @@
             <div class="field-row">
               <input
                 id="auth-token"
+                name="authToken"
                 class="text-input mono"
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
                 aria-describedby="auth-token-help"
               />
-              <button id="toggle-token-btn" class="btn" type="button">Show</button>
+              <button
+                id="toggle-token-btn"
+                class="btn"
+                type="button"
+                aria-label="Show connection token"
+                aria-pressed="false"
+              >
+                Show
+              </button>
             </div>
             <p id="auth-token-help" class="field-help">
               Filled in automatically when you click Connect to LinDM in the popup. To enter it manually, click Copy Extension Token in LinDM Settings.
@@ -64,13 +75,14 @@
             <label class="field-label" for="extensions">File types to catch</label>
             <textarea
               id="extensions"
+              name="extensions"
               class="text-area mono"
               rows="3"
               spellcheck="false"
               aria-describedby="extensions-help"
             ></textarea>
             <div class="field-row">
-              <p id="extensions-help" class="field-help" style="flex: 1 1 240px;">
+              <p id="extensions-help" class="field-help field-help-grow">
                 Separate with commas or spaces, without dots. Leave empty to stop catching downloads automatically.
               </p>
               <button id="reset-extensions-btn" class="btn" type="button">Reset defaults</button>
@@ -81,8 +93,10 @@
             <label class="field-label" for="min-size-kb">Minimum file size (KB)</label>
             <input
               id="min-size-kb"
+              name="minSizeKb"
               class="text-input mono"
               type="number"
+              inputmode="numeric"
               min="0"
               step="1"
               required

@@ -103,8 +103,7 @@ interface DownloadRowRefs {
   li: HTMLLIElement;
   nameEl: HTMLParagraphElement;
   actionBtn: HTMLButtonElement;
-  trackEl: HTMLDivElement;
-  fillEl: HTMLDivElement;
+  progressEl: HTMLProgressElement;
   pctEl: HTMLSpanElement;
   speedEl: HTMLSpanElement;
   action: "pause" | "resume";
@@ -178,18 +177,15 @@ function renderActiveDownloads(
         className: "btn btn-compact",
         text: isPaused ? "Resume" : "Pause",
       });
-      const fillEl = el("div", { className: "dl-progress-fill" });
-      const trackEl = el("div", { className: "dl-progress-track" }, fillEl);
-      trackEl.setAttribute("role", "progressbar");
-      trackEl.setAttribute("aria-valuemin", "0");
-      trackEl.setAttribute("aria-valuemax", "100");
+      const progressEl = el("progress", { className: "dl-progress" });
+      progressEl.setAttribute("max", "100");
       const pctEl = el("span", { text: pctText });
       const speedEl = el("span", { text: isPaused ? "Paused" : formatSpeed(item.speed_bps) });
       const li = el(
         "li",
         { className: "dl-item" },
         el("div", { className: "dl-top" }, nameEl, actionBtn),
-        trackEl,
+        progressEl,
         el("div", { className: "dl-meta mono" }, pctEl, speedEl)
       );
       li.dataset["downloadId"] = item.id;
@@ -198,8 +194,7 @@ function renderActiveDownloads(
         li,
         nameEl,
         actionBtn,
-        trackEl,
-        fillEl,
+        progressEl,
         pctEl,
         speedEl,
         action: isPaused ? "resume" : "pause",
@@ -248,13 +243,12 @@ function renderActiveDownloads(
       row.actionBtn.disabled = false;
     }
 
-    row.trackEl.setAttribute("aria-label", `Progress for ${displayName}`);
+    row.progressEl.setAttribute("aria-label", `Progress for ${displayName}`);
     if (pct !== null) {
-      row.trackEl.setAttribute("aria-valuenow", String(pct));
+      row.progressEl.setAttribute("value", String(pct));
     } else {
-      row.trackEl.removeAttribute("aria-valuenow");
+      row.progressEl.removeAttribute("value");
     }
-    row.fillEl.style.width = `${pct ?? 0}%`;
     row.pctEl.textContent = pctText;
     row.speedEl.textContent = isPaused ? "Paused" : formatSpeed(item.speed_bps);
 
@@ -266,6 +260,7 @@ function renderActiveDownloads(
 function renderMediaList(
   listEl: HTMLUListElement,
   emptyEl: HTMLElement,
+  connectNoteEl: HTMLElement,
   countEl: HTMLElement,
   rows: Map<string, MediaRowRefs>,
   media: DetectedMediaItem[],
@@ -276,6 +271,7 @@ function renderMediaList(
   countEl.textContent = `${media.length} ${media.length === 1 ? "link" : "links"}`;
   listEl.classList.toggle("hidden", media.length === 0);
   emptyEl.classList.toggle("hidden", media.length > 0);
+  connectNoteEl.classList.toggle("hidden", media.length === 0 || canSend);
 
   const nextUrls = new Set(media.map((m) => m.url));
   for (const [url, row] of rows) {
@@ -370,7 +366,11 @@ function renderMediaList(
     row.sizeEl.textContent = formatBytes(item.sizeBytes);
     row.mimeEl.textContent = item.mimeType;
     row.actionBtn.setAttribute("aria-label", `Download ${item.filename}`);
-    row.actionBtn.title = canSend ? "" : "Connect LinDM before sending downloads";
+    if (canSend) {
+      row.actionBtn.removeAttribute("aria-describedby");
+    } else {
+      row.actionBtn.setAttribute("aria-describedby", "media-connect-note");
+    }
     if (!row.sending && !row.sent) {
       row.actionBtn.textContent = "Download with LinDM";
       row.actionBtn.disabled = !canSend;
@@ -403,6 +403,7 @@ export async function initPopup(): Promise<void> {
     mediaLoadingEl: HTMLElement;
     mediaEmptyEl: HTMLElement;
     mediaErrorEl: HTMLElement;
+    mediaConnectNoteEl: HTMLElement;
     mediaListEl: HTMLUListElement;
     mediaCountEl: HTMLElement;
     handoffCountEl: HTMLElement;
@@ -426,6 +427,7 @@ export async function initPopup(): Promise<void> {
     mediaLoadingEl: "media-loading",
     mediaEmptyEl: "media-empty",
     mediaErrorEl: "media-error",
+    mediaConnectNoteEl: "media-connect-note",
     mediaListEl: "media-list",
     mediaCountEl: "media-count",
     handoffCountEl: "handoff-count",
@@ -453,6 +455,7 @@ export async function initPopup(): Promise<void> {
     mediaLoadingEl,
     mediaEmptyEl,
     mediaErrorEl,
+    mediaConnectNoteEl,
     mediaListEl,
     mediaCountEl,
     handoffCountEl,
@@ -653,6 +656,7 @@ export async function initPopup(): Promise<void> {
     renderMediaList(
       mediaListEl,
       mediaEmptyEl,
+      mediaConnectNoteEl,
       mediaCountEl,
       mediaRows,
       snapshot.media,
@@ -677,6 +681,7 @@ export async function initPopup(): Promise<void> {
       mediaLoadingEl.classList.remove("hidden");
       mediaEmptyEl.classList.add("hidden");
       mediaErrorEl.classList.add("hidden");
+      mediaConnectNoteEl.classList.add("hidden");
       mediaListEl.classList.add("hidden");
     }
 
@@ -706,6 +711,7 @@ export async function initPopup(): Promise<void> {
       downloadRows.clear();
       downloadsCountEl.textContent = "0 active";
       mediaLoadingEl.classList.add("hidden");
+      mediaConnectNoteEl.classList.add("hidden");
       mediaListEl.classList.add("hidden");
       mediaListEl.replaceChildren();
       mediaRows.clear();

@@ -138,9 +138,9 @@ export async function initOptions(): Promise<void> {
   });
 
   toggleTokenBtn.addEventListener("click", () => {
-    const showing = tokenInput.type === "text";
-    tokenInput.type = showing ? "password" : "text";
-    toggleTokenBtn.textContent = showing ? "Show" : "Hide";
+    const nextShowing = tokenInput.type !== "text";
+    tokenInput.type = nextShowing ? "text" : "password";
+    toggleTokenBtn.setAttribute("aria-pressed", String(nextShowing));
   });
 
   resetExtBtn.addEventListener("click", () => {
@@ -155,6 +155,7 @@ export async function initOptions(): Promise<void> {
       portInput.setAttribute("aria-invalid", "true");
       portError.textContent = "Enter a valid port number between 1 and 65535.";
       portError.classList.remove("hidden");
+      portInput.focus();
       return;
     }
     portInput.removeAttribute("aria-invalid");
@@ -185,25 +186,26 @@ export async function initOptions(): Promise<void> {
 
     const portNum = Number(portInput.value);
     const kbNum = Number(minSizeInput.value);
-    let valid = true;
+    let firstInvalid: HTMLInputElement | null = null;
 
     if (!isValidPort(portNum)) {
       portInput.setAttribute("aria-invalid", "true");
       portError.textContent = "Enter a whole port number between 1 and 65535.";
       portError.classList.remove("hidden");
-      valid = false;
+      firstInvalid ??= portInput;
     }
 
     if (!Number.isFinite(kbNum) || kbNum < 0) {
       minSizeInput.setAttribute("aria-invalid", "true");
       minSizeError.textContent = "Enter 0 or a positive size in KB.";
       minSizeError.classList.remove("hidden");
-      valid = false;
+      firstInvalid ??= minSizeInput;
     }
 
-    if (!valid) {
+    if (firstInvalid) {
       saveStatus.dataset["tone"] = "error";
       saveStatus.textContent = "Fix highlighted fields before saving.";
+      firstInvalid.focus();
       return;
     }
 
