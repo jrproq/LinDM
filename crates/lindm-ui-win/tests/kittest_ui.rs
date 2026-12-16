@@ -165,7 +165,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                     |ctx, st: &mut State| {
                         let (_resolved, palette) = apply_theme(ctx, st.theme);
                         let _ = render_pairing_banner(ctx, &st.pairing, true, false, &palette);
-                        let _ = render_update_banner(ctx, "0.4.8", &palette);
+                        let _ = render_update_banner(ctx, "0.4.9", &palette);
                         render_status_bar(
                             ctx,
                             "",
@@ -187,7 +187,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                             picking_folder: false,
                             error: Some("Download folder must be an absolute path."),
                             token_copy_feedback: None,
-                            daemon_version: Some("0.4.8"),
+                            daemon_version: Some("0.4.9"),
                             connected: true,
                             update_checking: false,
                             can_check_updates: true,
@@ -499,7 +499,7 @@ fn settings_tabs_have_non_zero_padding_and_clearance() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.4.8"),
+                daemon_version: Some("0.4.9"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -559,7 +559,7 @@ fn settings_about_is_read_only_and_general_has_update_checkbox_and_browse_button
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.4.8"),
+                daemon_version: Some("0.4.9"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -635,7 +635,7 @@ fn settings_passwords_bounded_to_720px_at_1920x1080() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.4.8"),
+                daemon_version: Some("0.4.9"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,

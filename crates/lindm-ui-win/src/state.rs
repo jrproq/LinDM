@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    DownloadItem, SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_TABLE_COLUMN_WIDTHS,
-    MAX_TABLE_COLUMN_WIDTH, MIN_TABLE_COLUMN_WIDTHS, TABLE_COLUMN_COUNT,
+    clamp_table_column_width, initial_table_column_widths, DownloadItem, SortColumn, SortDirection,
+    UiLayoutPrefs, DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS,
+    TABLE_COLUMN_COUNT,
 };
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
@@ -172,7 +173,7 @@ pub const TABLE_DIVIDER_HIT_W: f32 = 8.0;
 pub const TABLE_AUTO_FIT_PAD_X: f32 = 24.0;
 pub const TABLE_COLUMN_DEFAULTS: [f32; TABLE_COLUMN_COUNT] = DEFAULT_TABLE_COLUMN_WIDTHS;
 pub const TABLE_COLUMN_MINS: [f32; TABLE_COLUMN_COUNT] = MIN_TABLE_COLUMN_WIDTHS;
-pub const TABLE_COLUMN_MAX: f32 = MAX_TABLE_COLUMN_WIDTH;
+pub const TABLE_COLUMN_MAXS: [f32; TABLE_COLUMN_COUNT] = MAX_TABLE_COLUMN_WIDTHS;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColumnSpan {
@@ -196,11 +197,7 @@ impl TableColumnLayout {
         let mut columns = [ColumnSpan { x: 0.0, width: 0.0 }; TABLE_COLUMN_COUNT];
         let mut cursor_x = 0.0_f32;
         for (idx, raw) in widths.into_iter().enumerate() {
-            let width = if raw.is_finite() {
-                raw.clamp(TABLE_COLUMN_MINS[idx], TABLE_COLUMN_MAX)
-            } else {
-                TABLE_COLUMN_DEFAULTS[idx]
-            };
+            let width = clamp_table_column_width(idx, raw);
             columns[idx] = ColumnSpan { x: cursor_x, width };
             cursor_x += width + TABLE_DIVIDER_W;
         }
@@ -208,12 +205,7 @@ impl TableColumnLayout {
     }
 
     pub fn initial_widths(viewport_width: f32) -> [f32; TABLE_COLUMN_COUNT] {
-        let mut widths = TABLE_COLUMN_DEFAULTS;
-        let default_total: f32 = TABLE_COLUMN_DEFAULTS.iter().sum::<f32>()
-            + TABLE_DIVIDER_W * (TABLE_COLUMN_COUNT.saturating_sub(1) as f32);
-        let surplus = (viewport_width - default_total).max(0.0);
-        widths[0] = (widths[0] + surplus).clamp(TABLE_COLUMN_MINS[0], TABLE_COLUMN_MAX);
-        widths
+        initial_table_column_widths(viewport_width, TABLE_DIVIDER_W)
     }
 
     pub fn compute_initial(viewport_width: f32) -> Self {
@@ -275,8 +267,7 @@ impl TableViewState {
         let Some(width) = self.column_widths.get_mut(col_idx) else {
             return false;
         };
-        let min_w = TABLE_COLUMN_MINS[col_idx];
-        let next = (*width + delta_x).clamp(min_w, TABLE_COLUMN_MAX);
+        let next = clamp_table_column_width(col_idx, *width + delta_x);
         self.auto_expand_filename = false;
         if (next - *width).abs() > f32::EPSILON {
             *width = next;
@@ -292,7 +283,14 @@ impl TableViewState {
         }
         if let Some(width) = self.column_widths.get_mut(col_idx) {
             self.auto_expand_filename = false;
-            *width = new_width.clamp(TABLE_COLUMN_MINS[col_idx], TABLE_COLUMN_MAX);
+            *width = clamp_table_column_width(col_idx, new_width);
+        }
+    }
+
+    pub fn reset_column_width(&mut self, col_idx: usize) {
+        if let Some(width) = self.column_widths.get_mut(col_idx) {
+            self.auto_expand_filename = false;
+            *width = clamp_table_column_width(col_idx, TABLE_COLUMN_DEFAULTS[col_idx]);
         }
     }
 

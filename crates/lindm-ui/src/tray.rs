@@ -55,7 +55,11 @@ impl ksni::Tray for LindmTray {
     }
 
     fn icon_name(&self) -> String {
-        "folder-download".to_string()
+        "lindm".to_string()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        tray_icon_pixmaps()
     }
 
     fn title(&self) -> String {
@@ -141,6 +145,76 @@ impl ksni::Tray for LindmTray {
             .into(),
         ]
     }
+}
+
+const TRAY_ICON_SIZES: [i32; 3] = [24, 32, 48];
+
+fn tray_icon_pixmaps() -> Vec<ksni::Icon> {
+    TRAY_ICON_SIZES
+        .into_iter()
+        .map(render_argb32_tray_icon)
+        .collect()
+}
+
+// StatusNotifierItem IconPixmap requires big-endian ARGB32 ([a, r, g, b]) per pixel.
+fn render_argb32_tray_icon(size: i32) -> ksni::Icon {
+    let dim = size.max(1) as usize;
+    let mut data = vec![0u8; dim * dim * 4];
+    let radius = (dim * 3 / 16).max(3);
+    let inner_radius = radius.saturating_sub(1);
+    let dim_f = dim as f32;
+
+    for y in 0..dim {
+        for x in 0..dim {
+            if !is_inside_rounded_box(x, y, dim, radius) {
+                continue;
+            }
+            let u = (x as f32 + 0.5) / dim_f;
+            let v = (y as f32 + 0.5) / dim_f;
+            let is_shaft = (0.40625..=0.59375).contains(&u) && (0.1875..=0.5625).contains(&v);
+            let is_head = (0.46875..=0.72).contains(&v) && (u - 0.5).abs() <= (0.72 - v);
+            let is_bar = (0.21875..=0.78125).contains(&u) && (0.75..=0.84375).contains(&v);
+            let is_inner = x > 0
+                && y > 0
+                && x + 1 < dim
+                && y + 1 < dim
+                && is_inside_rounded_box(x - 1, y - 1, dim - 2, inner_radius);
+
+            let argb = if is_shaft || is_head {
+                [255u8, 255, 255, 255]
+            } else if is_bar {
+                [255u8, 131, 215, 234]
+            } else if is_inner {
+                [255u8, 48, 75, 142]
+            } else {
+                [255u8, 30, 47, 87]
+            };
+            let idx = (y * dim + x) * 4;
+            data[idx..idx + 4].copy_from_slice(&argb);
+        }
+    }
+
+    ksni::Icon {
+        width: size,
+        height: size,
+        data,
+    }
+}
+
+fn is_inside_rounded_box(x: usize, y: usize, size: usize, radius: usize) -> bool {
+    let min = radius;
+    let max = size.saturating_sub(radius + 1);
+    let dx = if x < min {
+        min - x
+    } else {
+        x.saturating_sub(max)
+    };
+    let dy = if y < min {
+        min - y
+    } else {
+        y.saturating_sub(max)
+    };
+    dx * dx + dy * dy <= radius * radius
 }
 
 pub async fn spawn_tray(
@@ -295,6 +369,33 @@ mod tests {
         assert!(labels.iter().any(|l| l == "Resume All"));
         assert_eq!(rx.try_recv().ok(), Some(TrayCommand::PauseAll));
         assert_eq!(rx.try_recv().ok(), Some(TrayCommand::ResumeAll));
+    }
+
+    #[test]
+    fn tray_icon_pixmap_returns_valid_argb32_buffers() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let online = Arc::new(AtomicBool::new(false));
+        let tray = LindmTray::new(tx, online);
+
+        assert_eq!(tray.icon_name(), "lindm");
+        let icons = tray.icon_pixmap();
+        assert_eq!(icons.len(), TRAY_ICON_SIZES.len());
+
+        for (icon, expected_size) in icons.iter().zip(TRAY_ICON_SIZES) {
+            assert_eq!(icon.width, expected_size);
+            assert_eq!(icon.height, expected_size);
+            assert_eq!(
+                icon.data.len(),
+                (expected_size as usize) * (expected_size as usize) * 4
+            );
+
+            // Outer corner is transparent; interior contains opaque ARGB32 brand pixels.
+            assert_eq!(&icon.data[0..4], &[0, 0, 0, 0]);
+            let chunks = icon.data.as_chunks::<4>().0;
+            assert!(chunks.contains(&[255, 255, 255, 255]));
+            assert!(chunks.contains(&[255, 131, 215, 234]));
+            assert!(chunks.contains(&[255, 48, 75, 142]));
+        }
     }
 
     #[test]

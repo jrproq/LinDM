@@ -998,10 +998,10 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     use std::path::PathBuf;
 
     use lindm_client::{
-        format_last_try, format_last_try_with_offset, format_timestamp_local, load_ui_layout,
-        save_ui_layout, DownloadItem, SortColumn, SortDirection, UiLayoutPrefs,
-        DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTH, MIN_TABLE_COLUMN_WIDTHS,
-        UI_LAYOUT_FILENAME,
+        clamp_table_column_width, format_last_try, format_last_try_with_offset,
+        format_timestamp_local, load_ui_layout, save_ui_layout, DownloadItem, SortColumn,
+        SortDirection, UiLayoutPrefs, DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTHS,
+        MIN_TABLE_COLUMN_WIDTHS, UI_LAYOUT_FILENAME,
     };
     use lindm_core::PersistedStatus;
 
@@ -1065,12 +1065,30 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     let clamped = load_ui_layout(dir.path());
     assert_eq!(clamped.column_widths[0], MIN_TABLE_COLUMN_WIDTHS[0]);
     assert_eq!(clamped.column_widths[1], MIN_TABLE_COLUMN_WIDTHS[1]);
-    assert_eq!(clamped.column_widths[2], MAX_TABLE_COLUMN_WIDTH);
+    assert_eq!(clamped.column_widths[2], MAX_TABLE_COLUMN_WIDTHS[2]);
     assert_eq!(clamped.column_widths[3], MIN_TABLE_COLUMN_WIDTHS[3]);
-    assert_eq!(clamped.column_widths[4], MAX_TABLE_COLUMN_WIDTH);
+    assert_eq!(clamped.column_widths[4], MAX_TABLE_COLUMN_WIDTHS[4]);
     assert_eq!(clamped.column_widths[5], MIN_TABLE_COLUMN_WIDTHS[5]);
     assert_eq!(clamped.sort_column, SortColumn::Size);
     assert_eq!(clamped.sort_direction, SortDirection::Asc);
+
+    // Every column has finite, ordered bounds and clamps extremes cleanly.
+    for idx in 0..DEFAULT_TABLE_COLUMN_WIDTHS.len() {
+        assert!(MIN_TABLE_COLUMN_WIDTHS[idx] <= DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
+        assert!(DEFAULT_TABLE_COLUMN_WIDTHS[idx] <= MAX_TABLE_COLUMN_WIDTHS[idx]);
+        assert_eq!(
+            clamp_table_column_width(idx, -10_000.0),
+            MIN_TABLE_COLUMN_WIDTHS[idx]
+        );
+        assert_eq!(
+            clamp_table_column_width(idx, 10_000.0),
+            MAX_TABLE_COLUMN_WIDTHS[idx]
+        );
+        assert_eq!(
+            clamp_table_column_width(idx, f32::NAN),
+            DEFAULT_TABLE_COLUMN_WIDTHS[idx]
+        );
+    }
 
     // Malformed JSON falls back cleanly to safe defaults.
     std::fs::write(&layout_path, "{not valid json")?;

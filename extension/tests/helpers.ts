@@ -142,7 +142,7 @@ export async function createTestContext(options: TestContextOptions = {}): Promi
     options.fetchHandler ??
     (options.routes
       ? createRouteFetch(options.routes)
-      : async () => jsonResponse({ status: "ok", version: "0.4.8" }));
+      : async () => jsonResponse({ status: "ok", version: "0.4.9" }));
 
   const pausedIds: number[] = [];
   const resumedIds: number[] = [];

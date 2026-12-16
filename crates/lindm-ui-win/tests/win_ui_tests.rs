@@ -19,7 +19,7 @@ use lindm_ui_win::state::{
     ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
     TableColumnLayout, TableViewState, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
     PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X, TABLE_COLUMN_DEFAULTS,
-    TABLE_COLUMN_MAX, TABLE_COLUMN_MINS, TABLE_DIVIDER_W, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
+    TABLE_COLUMN_MAXS, TABLE_COLUMN_MINS, TABLE_DIVIDER_W, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -561,17 +561,17 @@ fn table_column_layout_supports_initial_expansion_clamping_and_excel_resize() {
         assert_eq!(mid.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
     }
 
-    // Wide viewport caps File Name at TABLE_COLUMN_MAX (800px).
+    // Wide viewport caps File Name at its per-column max width.
     let wide = TableColumnLayout::compute_initial(1920.0);
-    assert_eq!(wide.columns[0].width, TABLE_COLUMN_MAX);
+    assert_eq!(wide.columns[0].width, TABLE_COLUMN_MAXS[0]);
 
-    // Clamping out-of-range widths respects per-column mins and global max.
+    // Clamping out-of-range widths respects per-column mins and maxs.
     let clamped = TableColumnLayout::from_widths([10.0, 5.0, 9999.0, -20.0, 1200.0, 0.0]);
     assert_eq!(clamped.columns[0].width, TABLE_COLUMN_MINS[0]);
     assert_eq!(clamped.columns[1].width, TABLE_COLUMN_MINS[1]);
-    assert_eq!(clamped.columns[2].width, TABLE_COLUMN_MAX);
+    assert_eq!(clamped.columns[2].width, TABLE_COLUMN_MAXS[2]);
     assert_eq!(clamped.columns[3].width, TABLE_COLUMN_MINS[3]);
-    assert_eq!(clamped.columns[4].width, TABLE_COLUMN_MAX);
+    assert_eq!(clamped.columns[4].width, TABLE_COLUMN_MAXS[4]);
     assert_eq!(clamped.columns[5].width, TABLE_COLUMN_MINS[5]);
 
     // Excel/Explorer resize mutates only the dragged column and disables auto-expand.
@@ -585,6 +585,29 @@ fn table_column_layout_supports_initial_expansion_clamping_and_excel_resize() {
     assert_eq!(state.column_widths[1], orig_size);
     assert!(state.resize_column(0, -1000.0));
     assert_eq!(state.column_widths[0], TABLE_COLUMN_MINS[0]);
+
+    // Extreme positive and negative drags clamp strictly to [min, max] for every column,
+    // and double-click reset restores each column to its default width.
+    for col_idx in 0..TABLE_COLUMN_DEFAULTS.len() {
+        let mut drag_state = TableViewState::default();
+        drag_state.resize_column(col_idx, 10_000.0);
+        assert_eq!(
+            drag_state.column_widths[col_idx],
+            TABLE_COLUMN_MAXS[col_idx]
+        );
+
+        drag_state.resize_column(col_idx, -10_000.0);
+        assert_eq!(
+            drag_state.column_widths[col_idx],
+            TABLE_COLUMN_MINS[col_idx]
+        );
+
+        drag_state.reset_column_width(col_idx);
+        assert_eq!(
+            drag_state.column_widths[col_idx],
+            TABLE_COLUMN_DEFAULTS[col_idx]
+        );
+    }
 }
 
 #[test]

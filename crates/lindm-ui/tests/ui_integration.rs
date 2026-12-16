@@ -579,3 +579,30 @@ fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<
         lindm_ui::window::exercise_column_view_and_progress_lifecycle(endpoint)
     })
 }
+
+#[test]
+fn column_width_bounds_match_shared_clamping_parity() {
+    use lindm_client::{
+        clamp_table_column_width, initial_table_column_widths, DEFAULT_TABLE_COLUMN_WIDTHS,
+        MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS, TABLE_COLUMN_COUNT,
+    };
+
+    for idx in 0..TABLE_COLUMN_COUNT {
+        assert!(MIN_TABLE_COLUMN_WIDTHS[idx] <= DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
+        assert!(DEFAULT_TABLE_COLUMN_WIDTHS[idx] <= MAX_TABLE_COLUMN_WIDTHS[idx]);
+        assert_eq!(
+            clamp_table_column_width(idx, -10_000.0),
+            MIN_TABLE_COLUMN_WIDTHS[idx]
+        );
+        assert_eq!(
+            clamp_table_column_width(idx, 10_000.0),
+            MAX_TABLE_COLUMN_WIDTHS[idx]
+        );
+    }
+
+    let wide = initial_table_column_widths(2000.0, 1.0);
+    assert_eq!(wide[0], MAX_TABLE_COLUMN_WIDTHS[0]);
+    for idx in 1..TABLE_COLUMN_COUNT {
+        assert_eq!(wide[idx], DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
+    }
+}

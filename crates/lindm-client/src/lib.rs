@@ -94,7 +94,37 @@ pub const DEFAULT_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
     [300.0, 136.0, 132.0, 92.0, 104.0, 124.0];
 pub const MIN_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
     [120.0, 90.0, 96.0, 76.0, 86.0, 108.0];
-pub const MAX_TABLE_COLUMN_WIDTH: f32 = 800.0;
+pub const MAX_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
+    [720.0, 220.0, 240.0, 160.0, 180.0, 220.0];
+
+pub fn clamp_table_column_width(col_idx: usize, width: f32) -> f32 {
+    if col_idx >= TABLE_COLUMN_COUNT {
+        return 0.0;
+    }
+    if width.is_finite() {
+        width.clamp(
+            MIN_TABLE_COLUMN_WIDTHS[col_idx],
+            MAX_TABLE_COLUMN_WIDTHS[col_idx],
+        )
+    } else {
+        DEFAULT_TABLE_COLUMN_WIDTHS[col_idx]
+    }
+}
+
+pub fn initial_table_column_widths(
+    viewport_width: f32,
+    divider_width: f32,
+) -> [f32; TABLE_COLUMN_COUNT] {
+    let mut widths = DEFAULT_TABLE_COLUMN_WIDTHS;
+    if !viewport_width.is_finite() || !divider_width.is_finite() {
+        return widths;
+    }
+    let default_total: f32 = DEFAULT_TABLE_COLUMN_WIDTHS.iter().sum::<f32>()
+        + divider_width.max(0.0) * (TABLE_COLUMN_COUNT.saturating_sub(1) as f32);
+    let surplus = (viewport_width - default_total).max(0.0);
+    widths[0] = clamp_table_column_width(0, widths[0] + surplus);
+    widths
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,11 +218,7 @@ impl Default for UiLayoutPrefs {
 impl UiLayoutPrefs {
     pub fn clamped(mut self) -> Self {
         for (idx, width) in self.column_widths.iter_mut().enumerate() {
-            if !width.is_finite() {
-                *width = DEFAULT_TABLE_COLUMN_WIDTHS[idx];
-            } else {
-                *width = width.clamp(MIN_TABLE_COLUMN_WIDTHS[idx], MAX_TABLE_COLUMN_WIDTH);
-            }
+            *width = clamp_table_column_width(idx, *width);
         }
         self
     }

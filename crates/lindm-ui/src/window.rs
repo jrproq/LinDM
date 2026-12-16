@@ -22,21 +22,21 @@ use gtk4::{
     ToggleButton, Window, WindowGroup, INVALID_LIST_POSITION,
 };
 use lindm_client::{
-    apply_never_show_completion_dialog, clipboard_download_url, completion_dialog_subtitle,
-    count_label, detect_newly_started_ids, filter_view_ids, format_bandwidth, format_batch_status,
-    format_bytes, format_eta_verbose, format_last_try, format_pairing_banner_label,
-    format_progress_downloaded, format_progress_file_size, format_progress_status,
-    format_progress_window_title, format_properties_file_size, format_properties_status,
-    format_remaining_time, format_speed_precise, format_table_size, format_table_status,
-    format_timestamp_local, is_pausable_status, is_resumable_status, last_try_timestamp,
-    load_ui_layout, load_ui_theme, matches_search, non_empty_trimmed, parent_folder,
-    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
-    save_ui_layout, segment_bar_slices, segment_fraction, should_delete_file_for,
-    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
-    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, PairingRequest, RemoveMode,
-    SelectionSummary, SettingsTab, SortColumn, SortDirection, UiLayoutPrefs, UiTheme,
-    MAX_TABLE_COLUMN_WIDTH, MIN_TABLE_COLUMN_WIDTHS, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
-    TABLE_COLUMN_COUNT,
+    apply_never_show_completion_dialog, clamp_table_column_width, clipboard_download_url,
+    completion_dialog_subtitle, count_label, detect_newly_started_ids, filter_view_ids,
+    format_bandwidth, format_batch_status, format_bytes, format_eta_verbose, format_last_try,
+    format_pairing_banner_label, format_progress_downloaded, format_progress_file_size,
+    format_progress_status, format_progress_window_title, format_properties_file_size,
+    format_properties_status, format_remaining_time, format_speed_precise, format_table_size,
+    format_table_status, format_timestamp_local, initial_table_column_widths, is_pausable_status,
+    is_resumable_status, last_try_timestamp, load_ui_layout, load_ui_layout_opt, load_ui_theme,
+    matches_search, non_empty_trimmed, parent_folder, persist_disable_completion_dialog,
+    redownload_request, sanitize_disconnect_message, save_ui_layout, segment_bar_slices,
+    segment_fraction, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
+    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
+    PairingQueue, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn,
+    SortDirection, UiLayoutPrefs, UiTheme, MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL, TABLE_COLUMN_COUNT,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -461,6 +461,7 @@ struct UiController {
     selection_model: MultiSelection,
     column_view: ColumnView,
     columns: [ColumnViewColumn; TABLE_COLUMN_COUNT],
+    table_scroller: ScrolledWindow,
     table_stack: Stack,
     empty_label: Label,
     empty_clear_btn: Button,
@@ -469,6 +470,7 @@ struct UiController {
     layout_prefs: Rc<RefCell<UiLayoutPrefs>>,
     layout_save_source: Rc<RefCell<Option<glib::SourceId>>>,
     suppress_sort_save: Rc<Cell<bool>>,
+    auto_expand_filename: Rc<Cell<bool>>,
 
     add_btn: Button,
     pause_btn: Button,
@@ -661,7 +663,9 @@ impl UiController {
         search_revealer.set_child(Some(&search_bar));
         root.append(&search_revealer);
 
-        let saved_layout = load_ui_layout(&endpoint.config_dir);
+        let saved_layout_opt = load_ui_layout_opt(&endpoint.config_dir);
+        let auto_expand_filename = Rc::new(Cell::new(saved_layout_opt.is_none()));
+        let saved_layout = saved_layout_opt.unwrap_or_default();
         let mut initial_model = DownloadTableModel::default();
         initial_model.set_sort(saved_layout.sort_column, saved_layout.sort_direction);
         let model = Rc::new(RefCell::new(initial_model));
@@ -827,10 +831,11 @@ impl UiController {
             let col = ColumnViewColumn::new(Some(sort_col.label()), Some(factory));
             col.set_sorter(Some(&sorter));
             col.set_resizable(true);
-            col.set_fixed_width(saved_layout.column_widths[col_idx].round() as i32);
-            if sort_col == SortColumn::FileName {
-                col.set_expand(true);
-            }
+            col.set_expand(false);
+            col.set_fixed_width(
+                clamp_table_column_width(col_idx, saved_layout.column_widths[col_idx]).round()
+                    as i32,
+            );
             column_view.append_column(&col);
             col
         });
@@ -977,6 +982,7 @@ impl UiController {
             selection_model,
             column_view,
             columns,
+            table_scroller,
             table_stack,
             empty_label,
             empty_clear_btn,
@@ -985,6 +991,7 @@ impl UiController {
             layout_prefs,
             layout_save_source,
             suppress_sort_save,
+            auto_expand_filename,
             add_btn,
             pause_btn,
             resume_btn,
@@ -1079,16 +1086,22 @@ impl UiController {
             let save_slot = self.layout_save_source.clone();
             let cfg_dir = self.endpoint.config_dir.clone();
             let suppress = self.suppress_sort_save.clone();
+            let auto_expand = self.auto_expand_filename.clone();
             col.connect_fixed_width_notify(move |c| {
                 if suppress.get() {
                     return;
                 }
                 let raw = c.fixed_width();
-                if raw <= 0 {
+                if raw < 0 {
                     return;
                 }
-                let clamped =
-                    (raw as f32).clamp(MIN_TABLE_COLUMN_WIDTHS[idx], MAX_TABLE_COLUMN_WIDTH);
+                let clamped = clamp_table_column_width(idx, raw as f32);
+                let clamped_px = clamped.round() as i32;
+                if raw != clamped_px {
+                    c.set_fixed_width(clamped_px);
+                    return;
+                }
+                auto_expand.set(false);
                 let changed = {
                     let mut p = prefs.borrow_mut();
                     if (p.column_widths[idx] - clamped).abs() >= 1.0 {
@@ -1102,6 +1115,34 @@ impl UiController {
                     schedule_layout_save(cfg_dir.clone(), prefs.clone(), save_slot.clone());
                 }
             });
+        }
+
+        // Absorb extra horizontal viewport width into File Name until the user resizes manually.
+        {
+            let file_col = self.columns[SortColumn::FileName.index()].clone();
+            let auto_expand = self.auto_expand_filename.clone();
+            let suppress = self.suppress_sort_save.clone();
+            let prefs = self.layout_prefs.clone();
+            self.table_scroller
+                .hadjustment()
+                .connect_page_size_notify(move |adj| {
+                    if !auto_expand.get() {
+                        return;
+                    }
+                    let page_size = adj.page_size();
+                    if !page_size.is_finite() || page_size <= 0.0 {
+                        return;
+                    }
+                    let desired_px =
+                        initial_table_column_widths(page_size as f32, 1.0)[0].round() as i32;
+                    if file_col.fixed_width() != desired_px {
+                        suppress.set(true);
+                        file_col.set_fixed_width(desired_px);
+                        prefs.borrow_mut().column_widths[SortColumn::FileName.index()] =
+                            desired_px as f32;
+                        suppress.set(false);
+                    }
+                });
         }
 
         if let Some(cv_sorter) = self.column_view.sorter().and_downcast::<ColumnViewSorter>() {
@@ -4151,10 +4192,19 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
     );
     let ctrl = UiController::new(&app, endpoint.clone(), rt);
 
-    // 1) Verify ColumnView has 6 resizable columns.
+    // 1) Verify ColumnView has 6 non-reorderable, resizable, explicitly sized columns.
+    assert!(!ctrl.column_view.is_reorderable());
     assert_eq!(ctrl.columns.len(), TABLE_COLUMN_COUNT);
     for col in &ctrl.columns {
         assert!(col.is_resizable(), "expected all columns to be resizable");
+        assert!(
+            !col.expands(),
+            "columns must not combine expand with resizable"
+        );
+        assert!(
+            col.fixed_width() > 0,
+            "expected explicit positive fixed_width on all columns"
+        );
     }
 
     let make_item =
@@ -4327,7 +4377,19 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
         Some("table")
     );
 
-    // 6) Resize a column and flush pending save -> persisted to ui-layout.json.
+    // 6) Enforce per-column min/max clamping on widget drags, then persist Size=180.
+    for (idx, col) in ctrl.columns.iter().enumerate() {
+        col.set_fixed_width(0);
+        assert_eq!(
+            col.fixed_width(),
+            MIN_TABLE_COLUMN_WIDTHS[idx].round() as i32
+        );
+        col.set_fixed_width(10_000);
+        assert_eq!(
+            col.fixed_width(),
+            MAX_TABLE_COLUMN_WIDTHS[idx].round() as i32
+        );
+    }
     ctrl.columns[SortColumn::Size.index()].set_fixed_width(180);
     if let Some(src) = ctrl.layout_save_source.borrow_mut().take() {
         src.remove();
