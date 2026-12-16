@@ -17,9 +17,10 @@ use lindm_ui_win::state::{
     decide_close_action, should_standalone_progress_run, should_tray_spawn_popup,
     should_tray_spawn_progress_window, AtomicFlagGuard, CloseAction, ProgressDispatchTracker,
     ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
-    TableColumnLayout, TableViewState, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X, TABLE_COLUMN_DEFAULTS,
-    TABLE_COLUMN_MAXS, TABLE_COLUMN_MINS, TABLE_DIVIDER_W, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
+    TableColumnLayout, TableViewState, MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X,
+    TABLE_COLUMN_DEFAULTS, TABLE_COLUMN_MAXS, TABLE_COLUMN_MINS, TABLE_DIVIDER_W,
+    TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -553,17 +554,37 @@ fn table_column_layout_supports_initial_expansion_clamping_and_excel_resize() {
         }
     }
 
-    // Mid-width viewport expands File Name to absorb surplus width flush.
-    let mid = TableColumnLayout::compute_initial(1280.0);
-    assert!((mid.total_width() - 1280.0).abs() < 0.01);
-    assert!(mid.columns[0].width > TABLE_COLUMN_DEFAULTS[0]);
-    for idx in 1..6 {
-        assert_eq!(mid.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
+    // Default unmaximized window fits all 6 columns without clipping Last Try.
+    let metric_defaults_sum: f32 = TABLE_COLUMN_DEFAULTS[1..].iter().sum();
+    assert!(
+        metric_defaults_sum + TABLE_COLUMN_MINS[0] <= MAIN_WINDOW_DEFAULT_WIDTH,
+        "metric defaults ({metric_defaults_sum}) + File Name min ({}) exceed default width ({MAIN_WINDOW_DEFAULT_WIDTH})",
+        TABLE_COLUMN_MINS[0]
+    );
+    assert!(
+        TABLE_COLUMN_DEFAULTS[lindm_client::SortColumn::LastTry.index()] >= 140.0,
+        "Last Try default width must be >= 140px"
+    );
+    let default_layout = TableColumnLayout::compute_initial(MAIN_WINDOW_DEFAULT_WIDTH);
+    assert!((default_layout.total_width() - MAIN_WINDOW_DEFAULT_WIDTH).abs() < 0.01);
+
+    // Mid-width and maximized viewports expand File Name flush with zero trailing dead space.
+    for viewport in [1280.0_f32, 1920.0_f32, 2560.0_f32] {
+        let wide = TableColumnLayout::compute_initial(viewport);
+        assert!(
+            (wide.total_width() - viewport).abs() < 0.01,
+            "viewport {viewport} left trailing dead space (total {})",
+            wide.total_width()
+        );
+        assert!(wide.columns[0].width > TABLE_COLUMN_DEFAULTS[0]);
+        for idx in 1..6 {
+            assert_eq!(wide.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
+        }
     }
 
-    // Wide viewport caps File Name at its per-column max width.
-    let wide = TableColumnLayout::compute_initial(1920.0);
-    assert_eq!(wide.columns[0].width, TABLE_COLUMN_MAXS[0]);
+    // Extreme viewport still caps File Name at its per-column max width.
+    let huge = TableColumnLayout::compute_initial(10_000.0);
+    assert_eq!(huge.columns[0].width, TABLE_COLUMN_MAXS[0]);
 
     // Clamping out-of-range widths respects per-column mins and maxs.
     let clamped = TableColumnLayout::from_widths([10.0, 5.0, 9999.0, -20.0, 1200.0, 0.0]);
@@ -578,10 +599,11 @@ fn table_column_layout_supports_initial_expansion_clamping_and_excel_resize() {
     let mut state = TableViewState::default();
     assert!(state.auto_expand_filename);
     state.column_widths = TableColumnLayout::initial_widths(1200.0);
+    let orig_name = state.column_widths[0];
     let orig_size = state.column_widths[1];
     assert!(state.resize_column(0, -400.0));
     assert!(!state.auto_expand_filename);
-    assert_eq!(state.column_widths[0], 207.0);
+    assert_eq!(state.column_widths[0], orig_name - 400.0);
     assert_eq!(state.column_widths[1], orig_size);
     assert!(state.resize_column(0, -1000.0));
     assert_eq!(state.column_widths[0], TABLE_COLUMN_MINS[0]);

@@ -91,11 +91,11 @@ pub fn save_ui_theme(config_dir: &Path, theme: UiTheme) -> std::io::Result<()> {
 pub const UI_LAYOUT_FILENAME: &str = "ui-layout.json";
 pub const TABLE_COLUMN_COUNT: usize = 6;
 pub const DEFAULT_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
-    [300.0, 136.0, 132.0, 92.0, 104.0, 124.0];
+    [300.0, 92.0, 112.0, 104.0, 124.0, 148.0];
 pub const MIN_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
-    [120.0, 90.0, 96.0, 76.0, 86.0, 108.0];
+    [200.0, 76.0, 92.0, 88.0, 108.0, 136.0];
 pub const MAX_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
-    [720.0, 220.0, 240.0, 160.0, 180.0, 220.0];
+    [4096.0, 180.0, 200.0, 180.0, 180.0, 220.0];
 
 pub fn clamp_table_column_width(col_idx: usize, width: f32) -> f32 {
     if col_idx >= TABLE_COLUMN_COUNT {

@@ -583,8 +583,9 @@ fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<
 #[test]
 fn column_width_bounds_match_shared_clamping_parity() {
     use lindm_client::{
-        clamp_table_column_width, initial_table_column_widths, DEFAULT_TABLE_COLUMN_WIDTHS,
-        MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS, TABLE_COLUMN_COUNT,
+        clamp_table_column_width, initial_table_column_widths, SortColumn,
+        DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS,
+        TABLE_COLUMN_COUNT,
     };
 
     for idx in 0..TABLE_COLUMN_COUNT {
@@ -600,9 +601,39 @@ fn column_width_bounds_match_shared_clamping_parity() {
         );
     }
 
-    let wide = initial_table_column_widths(2000.0, 1.0);
-    assert_eq!(wide[0], MAX_TABLE_COLUMN_WIDTHS[0]);
-    for idx in 1..TABLE_COLUMN_COUNT {
-        assert_eq!(wide[idx], DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
+    // 1) All 6 columns fit inside the default unmaximized window without clipping.
+    let metric_defaults_sum: f32 = DEFAULT_TABLE_COLUMN_WIDTHS[1..].iter().sum();
+    let default_window_w = lindm_ui::window::MAIN_WINDOW_DEFAULT_WIDTH as f32;
+    assert!(
+        metric_defaults_sum + MIN_TABLE_COLUMN_WIDTHS[0] <= default_window_w,
+        "metric defaults ({metric_defaults_sum}) + File Name min ({}) exceed default window width ({default_window_w})",
+        MIN_TABLE_COLUMN_WIDTHS[0]
+    );
+    assert!(
+        metric_defaults_sum + DEFAULT_TABLE_COLUMN_WIDTHS[0] <= default_window_w,
+        "all column defaults exceed default window width ({default_window_w})"
+    );
+
+    // 2) Maximized viewports leave zero trailing dead space.
+    for viewport in [1920.0_f32, 2560.0_f32] {
+        let wide = initial_table_column_widths(viewport, 1.0);
+        let total = wide.iter().sum::<f32>() + (TABLE_COLUMN_COUNT - 1) as f32;
+        assert!(
+            (total - viewport).abs() < 0.01,
+            "viewport {viewport} left trailing dead space (total {total})"
+        );
+        for idx in 1..TABLE_COLUMN_COUNT {
+            assert_eq!(wide[idx], DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
+        }
     }
+
+    // 3) Last Try default width fits timestamp + sort arrow without truncation.
+    assert!(
+        DEFAULT_TABLE_COLUMN_WIDTHS[SortColumn::LastTry.index()] >= 140.0,
+        "Last Try default width must be >= 140px"
+    );
+
+    // 4) Extreme viewport still caps File Name at its upper bound.
+    let huge = initial_table_column_widths(10_000.0, 1.0);
+    assert_eq!(huge[0], MAX_TABLE_COLUMN_WIDTHS[0]);
 }

@@ -95,7 +95,7 @@ pub enum ConnectionState {
     Disconnected(String),
 }
 
-pub const MAIN_WINDOW_DEFAULT_WIDTH: f32 = 900.0;
+pub const MAIN_WINDOW_DEFAULT_WIDTH: f32 = 980.0;
 pub const MAIN_WINDOW_DEFAULT_HEIGHT: f32 = 540.0;
 pub const MAIN_WINDOW_MIN_WIDTH: f32 = 768.0;
 pub const MAIN_WINDOW_MIN_HEIGHT: f32 = 440.0;
