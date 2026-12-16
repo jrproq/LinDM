@@ -301,6 +301,18 @@ describe("HTML vs TS DOM ID parity", () => {
     const captureTag = /<input\b[^>]*\bid="toggle-enabled"[^>]*>/.exec(popupHtml)?.[0] ?? "";
     assert.ok(captureTag.length > 0, "popup.html must define #toggle-enabled");
     assert.equal(/\brole="switch"/.test(captureTag), false);
+
+    // popup.html and styles.css fix intrinsic popup width on <html> and <body> so browsers do not overextend the right edge
+    assert.ok(/<html\b[^>]*\bclass="popup-html"/.test(popupHtml), "popup.html must set class=popup-html on <html>");
+    const stylesCss = await readFile(path.join(extensionRoot, "styles.css"), "utf8");
+    assert.ok(
+      /\.popup-html\s*\{[^}]*\bwidth:\s*356px;[^}]*\boverflow-x:\s*hidden;/s.test(stylesCss),
+      "styles.css must constrain .popup-html width to 356px with overflow-x: hidden"
+    );
+    assert.ok(
+      /\.popup-body\s*\{[^}]*\bwidth:\s*356px;[^}]*\bmax-width:\s*100%;/s.test(stylesCss),
+      "styles.css must constrain .popup-body to 356px with max-width: 100%"
+    );
   });
 });
 
@@ -464,7 +476,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
         query: async () => [{ id: 7, url: "https://video.example/watch" }],
       },
       runtime: {
-        getManifest: () => ({ version: "0.4.9" }),
+        getManifest: () => ({ version: "0.5.0" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             if (failState) {
@@ -480,7 +492,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.4.9",
+                daemonVersion: "0.5.0",
                 lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -600,7 +612,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 9, url: "https://video.example/watch" }] },
       runtime: {
-        getManifest: () => ({ version: "0.4.9" }),
+        getManifest: () => ({ version: "0.5.0" }),
         sendMessage: async () => ({
           settings: {
             enabled: true,
@@ -611,7 +623,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
           },
           session: {
             daemonReachable: true,
-            daemonVersion: "0.4.9",
+            daemonVersion: "0.5.0",
             lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
             lastError: null,
             activeHandoffs: [],

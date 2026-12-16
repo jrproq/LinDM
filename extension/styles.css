@@ -101,9 +101,16 @@ textarea:disabled {
   display: none !important;
 }
 
+.popup-html {
+  width: 356px;
+  overflow-x: hidden;
+}
+
 .popup-body {
-  width: min(100%, 356px);
-  min-width: 320px;
+  width: 356px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 .options-body {
@@ -167,6 +174,7 @@ textarea:disabled {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 12px;
+  min-width: 0;
 }
 
 .status-row {
@@ -301,6 +309,7 @@ textarea:disabled {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .media-info {
@@ -321,6 +330,7 @@ textarea:disabled {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  overflow-wrap: anywhere;
 }
 
 .kind-label {
@@ -443,6 +453,7 @@ textarea:disabled {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .dl-top {
@@ -450,6 +461,7 @@ textarea:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .dl-name {
@@ -459,7 +471,12 @@ textarea:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.dl-top .btn {
+  flex-shrink: 0;
 }
 
 .dl-progress {
@@ -471,6 +488,7 @@ textarea:disabled {
 
 .dl-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -530,6 +548,7 @@ textarea:disabled {
 
 .field-row .text-input {
   flex: 1 1 200px;
+  min-width: 0;
 }
 
 .text-area {
