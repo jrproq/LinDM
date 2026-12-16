@@ -540,7 +540,7 @@ describe("Pairing, context menu, and active downloads", () => {
       storage,
       install: true,
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.4.9" }),
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-fail", code: "111222" }),
         "GET /api/v1/pair/status/req-fail": jsonResponse({
           status: "approved",
