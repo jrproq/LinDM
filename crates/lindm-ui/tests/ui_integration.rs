@@ -444,7 +444,7 @@ where
 {
     use std::sync::{mpsc, OnceLock};
 
-    type Job = Box<dyn FnOnce() + Send + 'static>;
+    type Job = Box<dyn FnOnce(Result<bool, String>) + Send + 'static>;
     static GTK_TX: OnceLock<Result<mpsc::Sender<Job>, String>> = OnceLock::new();
 
     let tx = GTK_TX
@@ -453,8 +453,19 @@ where
             std::thread::Builder::new()
                 .name("gtk-test-main".to_string())
                 .spawn(move || {
+                    // Initialize GTK exactly once on this thread; calling gtk_init_check()
+                    // repeatedly after a headless failure can crash inside libgtk.
+                    let has_display = std::env::var_os("DISPLAY").is_some()
+                        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+                    let gtk_ready: Result<bool, String> = match gtk4::init() {
+                        Ok(()) => Ok(true),
+                        Err(err) if has_display => Err(format!(
+                            "gtk4::init() failed despite display being available: {err}"
+                        )),
+                        Err(_) => Ok(false),
+                    };
                     while let Ok(job) = rx.recv() {
-                        job();
+                        job(gtk_ready.clone());
                     }
                 })
                 .map(|_| tx)
@@ -464,17 +475,11 @@ where
         .map_err(|err| anyhow::anyhow!("failed to spawn gtk test thread: {err}"))?;
 
     let (done_tx, done_rx) = mpsc::channel();
-    tx.send(Box::new(move || {
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let has_display = std::env::var_os("DISPLAY").is_some()
-                || std::env::var_os("WAYLAND_DISPLAY").is_some();
-            match gtk4::init() {
-                Ok(()) => f(),
-                Err(err) if has_display => {
-                    anyhow::bail!("gtk4::init() failed despite display being available: {err}")
-                }
-                Err(_) => Ok(()),
-            }
+    tx.send(Box::new(move |gtk_ready| {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match gtk_ready {
+            Ok(true) => f(),
+            Ok(false) => Ok(()),
+            Err(msg) => Err(anyhow::anyhow!(msg)),
         }));
         let res = match caught {
             Ok(inner) => inner,
