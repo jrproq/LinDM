@@ -17,10 +17,9 @@ use lindm_ui_win::state::{
     decide_close_action, should_standalone_progress_run, should_tray_spawn_popup,
     should_tray_spawn_progress_window, AtomicFlagGuard, CloseAction, ProgressDispatchTracker,
     ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
-    TableColumnLayout, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_BANDWIDTH_W, TABLE_COL_GAP,
-    TABLE_HEADER_HEIGHT, TABLE_LAST_TRY_W, TABLE_NAME_MIN_W, TABLE_PAD_X, TABLE_REMAINING_W,
-    TABLE_ROW_HEIGHT, TABLE_SIZE_W, TABLE_STATUS_W,
+    TableColumnLayout, TableViewState, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X, TABLE_COLUMN_DEFAULTS,
+    TABLE_COLUMN_MAX, TABLE_COLUMN_MINS, TABLE_DIVIDER_W, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -536,58 +535,56 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
 }
 
 #[test]
-fn table_column_layout_fills_width_and_keeps_ndm_columns_flush() {
-    assert!((26.0..=28.0).contains(&TABLE_ROW_HEIGHT));
-    assert!((24.0..=28.0).contains(&TABLE_HEADER_HEIGHT));
+fn table_column_layout_supports_initial_expansion_clamping_and_excel_resize() {
+    assert_eq!(TABLE_ROW_HEIGHT, 30.0);
+    assert_eq!(TABLE_HEADER_HEIGHT, 30.0);
+    assert_eq!(TABLE_CELL_PAD_X, 10.0);
 
-    for window_w in [768.0_f32, 980.0, 1280.0, 1440.0, 1920.0, 2560.0] {
-        let inner_w = window_w - TABLE_PAD_X * 2.0;
-        let layout = TableColumnLayout::compute(inner_w);
-
-        assert_eq!(layout.filename.x, 0.0);
-        assert!(layout.filename.width >= TABLE_NAME_MIN_W);
-        assert_eq!(layout.size.width, TABLE_SIZE_W);
-        assert_eq!(layout.status.width, TABLE_STATUS_W);
-        assert_eq!(layout.bandwidth.width, TABLE_BANDWIDTH_W);
-        assert_eq!(layout.remaining_time.width, TABLE_REMAINING_W);
-        assert_eq!(layout.last_try.width, TABLE_LAST_TRY_W);
-
-        assert_eq!(
-            layout.size.x,
-            layout.filename.x + layout.filename.width + TABLE_COL_GAP
-        );
-        assert_eq!(
-            layout.status.x,
-            layout.size.x + layout.size.width + TABLE_COL_GAP
-        );
-        assert_eq!(
-            layout.bandwidth.x,
-            layout.status.x + layout.status.width + TABLE_COL_GAP
-        );
-        assert_eq!(
-            layout.remaining_time.x,
-            layout.bandwidth.x + layout.bandwidth.width + TABLE_COL_GAP
-        );
-        assert_eq!(
-            layout.last_try.x,
-            layout.remaining_time.x + layout.remaining_time.width + TABLE_COL_GAP
-        );
-        assert!((layout.total_width() - inner_w).abs() < 0.01);
+    // Narrow viewport keeps default widths without crushing columns (horizontal scroll engages).
+    let narrow = TableColumnLayout::compute_initial(768.0);
+    assert_eq!(narrow.columns[0].x, 0.0);
+    for idx in 0..6 {
+        assert_eq!(narrow.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
+        if idx > 0 {
+            assert_eq!(
+                narrow.columns[idx].x,
+                narrow.columns[idx - 1].right() + TABLE_DIVIDER_W
+            );
+        }
     }
 
-    // Even with a 12px non-floating scrollbar reserved at 768px, total width stays flush.
-    let min_with_scroll = 768.0 - TABLE_PAD_X * 2.0 - 12.0;
-    let min_layout = TableColumnLayout::compute(min_with_scroll);
-    assert!((min_layout.total_width() - min_with_scroll).abs() < 0.01);
+    // Mid-width viewport expands File Name to absorb surplus width flush.
+    let mid = TableColumnLayout::compute_initial(1280.0);
+    assert!((mid.total_width() - 1280.0).abs() < 0.01);
+    assert!(mid.columns[0].width > TABLE_COLUMN_DEFAULTS[0]);
+    for idx in 1..6 {
+        assert_eq!(mid.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
+    }
 
-    let wide = TableColumnLayout::compute(1280.0 - TABLE_PAD_X * 2.0);
-    let min_win = TableColumnLayout::compute(768.0 - TABLE_PAD_X * 2.0);
-    assert!(wide.filename.width > min_win.filename.width + 500.0);
-    assert_eq!(wide.last_try.width, min_win.last_try.width);
+    // Wide viewport caps File Name at TABLE_COLUMN_MAX (800px).
+    let wide = TableColumnLayout::compute_initial(1920.0);
+    assert_eq!(wide.columns[0].width, TABLE_COLUMN_MAX);
 
-    let narrow = TableColumnLayout::compute(500.0);
-    assert_eq!(narrow.filename.width, TABLE_NAME_MIN_W);
-    assert_eq!(narrow.last_try.width, TABLE_LAST_TRY_W);
+    // Clamping out-of-range widths respects per-column mins and global max.
+    let clamped = TableColumnLayout::from_widths([10.0, 5.0, 9999.0, -20.0, 1200.0, 0.0]);
+    assert_eq!(clamped.columns[0].width, TABLE_COLUMN_MINS[0]);
+    assert_eq!(clamped.columns[1].width, TABLE_COLUMN_MINS[1]);
+    assert_eq!(clamped.columns[2].width, TABLE_COLUMN_MAX);
+    assert_eq!(clamped.columns[3].width, TABLE_COLUMN_MINS[3]);
+    assert_eq!(clamped.columns[4].width, TABLE_COLUMN_MAX);
+    assert_eq!(clamped.columns[5].width, TABLE_COLUMN_MINS[5]);
+
+    // Excel/Explorer resize mutates only the dragged column and disables auto-expand.
+    let mut state = TableViewState::default();
+    assert!(state.auto_expand_filename);
+    state.column_widths = TableColumnLayout::initial_widths(1200.0);
+    let orig_size = state.column_widths[1];
+    assert!(state.resize_column(0, -400.0));
+    assert!(!state.auto_expand_filename);
+    assert_eq!(state.column_widths[0], 207.0);
+    assert_eq!(state.column_widths[1], orig_size);
+    assert!(state.resize_column(0, -1000.0));
+    assert_eq!(state.column_widths[0], TABLE_COLUMN_MINS[0]);
 }
 
 #[test]

@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-#[cfg(unix)]
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use futures_util::StreamExt;
 use lindm_core::api::CancelDownloadRequest;
 use lindm_core::{
@@ -87,6 +86,135 @@ pub fn load_ui_theme(config_dir: &Path) -> UiTheme {
 pub fn save_ui_theme(config_dir: &Path, theme: UiTheme) -> std::io::Result<()> {
     fs::create_dir_all(config_dir)?;
     fs::write(config_dir.join(UI_THEME_FILENAME), theme.as_str())
+}
+
+pub const UI_LAYOUT_FILENAME: &str = "ui-layout.json";
+pub const TABLE_COLUMN_COUNT: usize = 6;
+pub const DEFAULT_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
+    [300.0, 136.0, 132.0, 92.0, 104.0, 124.0];
+pub const MIN_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
+    [120.0, 90.0, 96.0, 76.0, 86.0, 108.0];
+pub const MAX_TABLE_COLUMN_WIDTH: f32 = 800.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortColumn {
+    FileName,
+    Size,
+    Status,
+    Bandwidth,
+    RemainingTime,
+    #[default]
+    LastTry,
+}
+
+impl SortColumn {
+    pub const ALL: [Self; TABLE_COLUMN_COUNT] = [
+        Self::FileName,
+        Self::Size,
+        Self::Status,
+        Self::Bandwidth,
+        Self::RemainingTime,
+        Self::LastTry,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::FileName => 0,
+            Self::Size => 1,
+            Self::Status => 2,
+            Self::Bandwidth => 3,
+            Self::RemainingTime => 4,
+            Self::LastTry => 5,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FileName => "File Name",
+            Self::Size => "Size",
+            Self::Status => "Status",
+            Self::Bandwidth => "Bandwidth",
+            Self::RemainingTime => "Remaining Time",
+            Self::LastTry => "Last Try",
+        }
+    }
+
+    pub const fn default_direction(self) -> SortDirection {
+        match self {
+            Self::LastTry => SortDirection::Desc,
+            Self::FileName | Self::Size | Self::Status | Self::Bandwidth | Self::RemainingTime => {
+                SortDirection::Asc
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl SortDirection {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiLayoutPrefs {
+    pub column_widths: [f32; TABLE_COLUMN_COUNT],
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+}
+
+impl Default for UiLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            column_widths: DEFAULT_TABLE_COLUMN_WIDTHS,
+            sort_column: SortColumn::LastTry,
+            sort_direction: SortDirection::Desc,
+        }
+    }
+}
+
+impl UiLayoutPrefs {
+    pub fn clamped(mut self) -> Self {
+        for (idx, width) in self.column_widths.iter_mut().enumerate() {
+            if !width.is_finite() {
+                *width = DEFAULT_TABLE_COLUMN_WIDTHS[idx];
+            } else {
+                *width = width.clamp(MIN_TABLE_COLUMN_WIDTHS[idx], MAX_TABLE_COLUMN_WIDTH);
+            }
+        }
+        self
+    }
+}
+
+pub fn load_ui_layout_opt(config_dir: &Path) -> Option<UiLayoutPrefs> {
+    fs::read_to_string(config_dir.join(UI_LAYOUT_FILENAME))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<UiLayoutPrefs>(&raw).ok())
+        .map(UiLayoutPrefs::clamped)
+}
+
+pub fn load_ui_layout(config_dir: &Path) -> UiLayoutPrefs {
+    load_ui_layout_opt(config_dir).unwrap_or_default()
+}
+
+pub fn save_ui_layout(config_dir: &Path, prefs: &UiLayoutPrefs) -> std::io::Result<()> {
+    fs::create_dir_all(config_dir)?;
+    let normalized = prefs.clamped();
+    let payload = serde_json::to_string_pretty(&normalized)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    fs::write(config_dir.join(UI_LAYOUT_FILENAME), payload)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -910,6 +1038,8 @@ pub struct DownloadTableModel {
     items: BTreeMap<String, DownloadView>,
     pending_refresh_ids: BTreeSet<String>,
     initialized: bool,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
 }
 
 impl DownloadTableModel {
@@ -993,16 +1123,42 @@ impl DownloadTableModel {
         newly_completed
     }
 
+    pub fn sort_column(&self) -> SortColumn {
+        self.sort_column
+    }
+
+    pub fn sort_direction(&self) -> SortDirection {
+        self.sort_direction
+    }
+
+    pub fn set_sort(&mut self, column: SortColumn, direction: SortDirection) {
+        self.sort_column = column;
+        self.sort_direction = direction;
+        self.sort_order();
+    }
+
+    pub fn toggle_sort(&mut self, column: SortColumn) -> (SortColumn, SortDirection) {
+        if self.sort_column == column {
+            self.sort_direction = self.sort_direction.toggle();
+        } else {
+            self.sort_column = column;
+            self.sort_direction = column.default_direction();
+        }
+        self.sort_order();
+        (self.sort_column, self.sort_direction)
+    }
+
     fn sort_order(&mut self) {
         let items = &self.items;
+        let column = self.sort_column;
+        let direction = self.sort_direction;
         self.order.sort_by(|a, b| {
             let va = items.get(a);
             let vb = items.get(b);
             match (va, vb) {
-                (Some(va), Some(vb)) => last_try_timestamp(&vb.item)
-                    .cmp(&last_try_timestamp(&va.item))
-                    .then_with(|| vb.item.created_at.cmp(&va.item.created_at))
-                    .then_with(|| a.cmp(b)),
+                (Some(va), Some(vb)) => {
+                    compare_download_views(va, vb, column, direction).then_with(|| a.cmp(b))
+                }
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => a.cmp(b),
@@ -1397,6 +1553,117 @@ pub fn format_timestamp_utc(unix_secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
+pub fn format_timestamp_local(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_string();
+    }
+    if let Some(dt) = Local.timestamp_opt(unix_secs, 0).earliest() {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        )
+    } else {
+        format_timestamp_utc(unix_secs)
+    }
+}
+
+fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.chars().flat_map(char::to_lowercase);
+    let mut ib = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => match ca.cmp(&cb) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            },
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return a.cmp(b),
+        }
+    }
+}
+
+fn status_sort_key(view: &DownloadView) -> (u8, i64) {
+    let group = if view.verifying {
+        0
+    } else {
+        match view.item.status {
+            PersistedStatus::Downloading => 1,
+            PersistedStatus::Queued => 2,
+            PersistedStatus::Paused => 3,
+            PersistedStatus::Failed => 4,
+            PersistedStatus::Completed if view.item.file_missing => 5,
+            PersistedStatus::Completed => 6,
+        }
+    };
+    let progress_bps = view
+        .progress_fraction()
+        .map_or(-1, |frac| (frac * 10_000.0).round() as i64);
+    (group, progress_bps)
+}
+
+fn effective_speed_bps(view: &DownloadView) -> u64 {
+    if view.item.status == PersistedStatus::Downloading && !view.verifying {
+        view.speed_bps
+    } else {
+        0
+    }
+}
+
+fn effective_eta_seconds(view: &DownloadView) -> Option<u64> {
+    if view.item.status == PersistedStatus::Downloading && !view.verifying {
+        view.eta_seconds
+    } else {
+        None
+    }
+}
+
+fn compare_download_views(
+    va: &DownloadView,
+    vb: &DownloadView,
+    column: SortColumn,
+    direction: SortDirection,
+) -> std::cmp::Ordering {
+    // Keep downloads without an active ETA at the bottom regardless of sort direction.
+    if column == SortColumn::RemainingTime {
+        return match (effective_eta_seconds(va), effective_eta_seconds(vb)) {
+            (Some(a), Some(b)) => match direction {
+                SortDirection::Asc => a.cmp(&b),
+                SortDirection::Desc => b.cmp(&a),
+            },
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+    }
+
+    let asc_ord = match column {
+        SortColumn::FileName => cmp_case_insensitive(&va.item.filename, &vb.item.filename),
+        SortColumn::Size => va
+            .item
+            .total_bytes
+            .unwrap_or(va.item.downloaded_bytes)
+            .cmp(&vb.item.total_bytes.unwrap_or(vb.item.downloaded_bytes))
+            .then_with(|| va.item.downloaded_bytes.cmp(&vb.item.downloaded_bytes)),
+        SortColumn::Status => status_sort_key(va).cmp(&status_sort_key(vb)),
+        SortColumn::Bandwidth => effective_speed_bps(va).cmp(&effective_speed_bps(vb)),
+        SortColumn::RemainingTime => std::cmp::Ordering::Equal,
+        SortColumn::LastTry => last_try_timestamp(&va.item)
+            .cmp(&last_try_timestamp(&vb.item))
+            .then_with(|| va.item.created_at.cmp(&vb.item.created_at)),
+    };
+
+    match direction {
+        SortDirection::Asc => asc_ord,
+        SortDirection::Desc => asc_ord.reverse(),
+    }
+}
+
 pub fn last_try_timestamp(item: &DownloadItem) -> i64 {
     item.updated_at.max(item.created_at)
 }
@@ -1495,129 +1762,11 @@ pub fn format_last_try(unix_secs: i64) -> String {
     format_last_try_with_offset(unix_secs, local_utc_offset_secs(unix_secs))
 }
 
-#[cfg(unix)]
-struct TzifData {
-    transitions: Vec<i64>,
-    type_indices: Vec<u8>,
-    offsets: Vec<i32>,
-}
-
-#[cfg(unix)]
-impl TzifData {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let read_be_u32 = |pos: usize| -> Option<usize> {
-            let chunk: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
-            usize::try_from(u32::from_be_bytes(chunk)).ok()
-        };
-        if bytes.get(0..4) != Some(b"TZif") || bytes.len() < 44 {
-            return None;
-        }
-        let version = *bytes.get(4)?;
-        let v1_isut = read_be_u32(20)?;
-        let v1_isstd = read_be_u32(24)?;
-        let v1_leap = read_be_u32(28)?;
-        let v1_time = read_be_u32(32)?;
-        let v1_type = read_be_u32(36)?;
-        let v1_char = read_be_u32(40)?;
-
-        let (offset_start, time_size) = if version >= b'2' {
-            let v1_data = v1_time
-                .checked_mul(5)?
-                .checked_add(v1_type.checked_mul(6)?)?
-                .checked_add(v1_char)?
-                .checked_add(v1_leap.checked_mul(8)?)?
-                .checked_add(v1_isstd)?
-                .checked_add(v1_isut)?;
-            let v2_hdr = 44usize.checked_add(v1_data)?;
-            if bytes.get(v2_hdr..v2_hdr + 4) != Some(b"TZif") {
-                return None;
-            }
-            (v2_hdr, 8usize)
-        } else {
-            (0usize, 4usize)
-        };
-
-        let time_cnt = read_be_u32(offset_start + 32)?;
-        let type_cnt = read_be_u32(offset_start + 36)?;
-        if type_cnt == 0 {
-            return None;
-        }
-        let mut cursor = offset_start.checked_add(44)?;
-        let mut transitions = Vec::with_capacity(time_cnt);
-        for _ in 0..time_cnt {
-            let t = if time_size == 8 {
-                let chunk: [u8; 8] = bytes.get(cursor..cursor + 8)?.try_into().ok()?;
-                i64::from_be_bytes(chunk)
-            } else {
-                let chunk: [u8; 4] = bytes.get(cursor..cursor + 4)?.try_into().ok()?;
-                i64::from(i32::from_be_bytes(chunk))
-            };
-            transitions.push(t);
-            cursor = cursor.checked_add(time_size)?;
-        }
-        let type_indices = bytes.get(cursor..cursor.checked_add(time_cnt)?)?.to_vec();
-        cursor = cursor.checked_add(time_cnt)?;
-
-        let mut offsets = Vec::with_capacity(type_cnt);
-        for _ in 0..type_cnt {
-            let chunk: [u8; 4] = bytes.get(cursor..cursor + 4)?.try_into().ok()?;
-            offsets.push(i32::from_be_bytes(chunk));
-            cursor = cursor.checked_add(6)?;
-        }
-
-        Some(Self {
-            transitions,
-            type_indices,
-            offsets,
-        })
-    }
-
-    fn offset_at(&self, unix_secs: i64) -> i64 {
-        let idx = self.transitions.partition_point(|&t| t <= unix_secs);
-        let type_idx = if idx == 0 {
-            0usize
-        } else {
-            self.type_indices
-                .get(idx - 1)
-                .map(|&b| usize::from(b))
-                .unwrap_or(0)
-        };
-        i64::from(
-            self.offsets
-                .get(type_idx)
-                .copied()
-                .or_else(|| self.offsets.first().copied())
-                .unwrap_or(0),
-        )
-    }
-}
-
-#[cfg(unix)]
 fn local_utc_offset_secs(unix_secs: i64) -> i64 {
-    static TZIF: OnceLock<Option<TzifData>> = OnceLock::new();
-    let tz = TZIF.get_or_init(|| {
-        let path = std::env::var("TZ")
-            .ok()
-            .and_then(|v| {
-                let trimmed = v.trim();
-                let candidate = trimmed.strip_prefix(':').unwrap_or(trimmed);
-                if candidate.starts_with('/') {
-                    Some(PathBuf::from(candidate))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| PathBuf::from("/etc/localtime"));
-        let bytes = fs::read(path).ok()?;
-        TzifData::parse(&bytes)
-    });
-    tz.as_ref().map_or(0, |data| data.offset_at(unix_secs))
-}
-
-#[cfg(not(unix))]
-fn local_utc_offset_secs(_unix_secs: i64) -> i64 {
-    // shortcut: Windows falls back to UTC because workspace forbids unsafe FFI and no tz crate is linked; upgrade when adding a safe tz dependency
-    0
+    Local
+        .timestamp_opt(unix_secs, 0)
+        .earliest()
+        .map_or(0, |dt| i64::from(dt.offset().local_minus_utc()))
 }
 
 pub fn format_eta(eta_seconds: Option<u64>) -> String {

@@ -12,10 +12,19 @@ impl MainWindowApp {
             &self.model,
             &visible_ids,
             &mut self.selection,
+            &mut self.table_state,
             &self.connection_state,
             &palette,
             allow_keyboard_nav,
         );
+
+        if let Some(col) = actions.sort_clicked {
+            self.model.toggle_sort(col);
+            self.persist_ui_layout();
+        }
+        if actions.layout_changed {
+            self.persist_ui_layout();
+        }
 
         if let Some((id, ctrl, shift)) = actions.click_event {
             self.selection.click_row(&id, &visible_ids, ctrl, shift);

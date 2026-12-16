@@ -8,6 +8,7 @@ description = "Shared headless HTTP/WebSocket daemon client and UI model for lin
 
 [dependencies]
 anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 lindm-core.workspace = true
 reqwest.workspace = true

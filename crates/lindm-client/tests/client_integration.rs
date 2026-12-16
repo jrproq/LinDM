@@ -992,3 +992,187 @@ async fn events_loop_without_auto_spawn_emits_shutdown_when_daemon_stops() -> an
     );
     Ok(())
 }
+
+#[test]
+fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
+    use std::path::PathBuf;
+
+    use lindm_client::{
+        format_last_try, format_last_try_with_offset, format_timestamp_local, load_ui_layout,
+        save_ui_layout, DownloadItem, SortColumn, SortDirection, UiLayoutPrefs,
+        DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTH, MIN_TABLE_COLUMN_WIDTHS,
+        UI_LAYOUT_FILENAME,
+    };
+    use lindm_core::PersistedStatus;
+
+    // 1. Offset and local timestamp formatting
+    assert_eq!(format_last_try_with_offset(0, 8 * 3600), "");
+    assert_eq!(format_last_try_with_offset(-5, 8 * 3600), "");
+    assert_eq!(
+        format_last_try_with_offset(1_797_335_880, 0),
+        "Dec 15 11:58:00"
+    );
+    assert_eq!(
+        format_last_try_with_offset(1_797_335_880, 8 * 3600),
+        "Dec 15 19:58:00"
+    );
+    assert_eq!(
+        format_last_try_with_offset(1_797_335_880, -5 * 3600),
+        "Dec 15 06:58:00"
+    );
+
+    assert_eq!(format_timestamp_local(0), "-");
+    assert_eq!(format_timestamp_local(-10), "-");
+    let local_ts = format_timestamp_local(1_797_335_880);
+    assert_eq!(
+        local_ts.len(),
+        19,
+        "expected YYYY-MM-DD HH:MM:SS, got {local_ts}"
+    );
+    assert!(
+        !local_ts.ends_with("UTC"),
+        "local timestamp must not append UTC: {local_ts}"
+    );
+    let local_try = format_last_try(1_797_335_880);
+    // Both format_timestamp_local and format_last_try use the same local timezone for the same instant.
+    assert_eq!(
+        &local_ts[11..19],
+        &local_try[7..15],
+        "local timestamp '{local_ts}' and last_try '{local_try}' time-of-day must agree"
+    );
+
+    // 2. UiLayoutPrefs defaults, roundtrip, malformed fallback, and clamping
+    let dir = TempDir::new()?;
+    let defaults = load_ui_layout(dir.path());
+    assert_eq!(defaults.column_widths, DEFAULT_TABLE_COLUMN_WIDTHS);
+    assert_eq!(defaults.sort_column, SortColumn::LastTry);
+    assert_eq!(defaults.sort_direction, SortDirection::Desc);
+
+    let custom = UiLayoutPrefs {
+        column_widths: [240.0, 150.0, 180.0, 110.0, 120.0, 160.0],
+        sort_column: SortColumn::FileName,
+        sort_direction: SortDirection::Asc,
+    };
+    save_ui_layout(dir.path(), &custom)?;
+    assert_eq!(load_ui_layout(dir.path()), custom);
+
+    // Out-of-range values in JSON are safely clamped to [MIN, MAX].
+    let layout_path = dir.path().join(UI_LAYOUT_FILENAME);
+    std::fs::write(
+        &layout_path,
+        r#"{"column_widths":[-20.0, 10.0, 9999.0, 0.0, 1200.0, 50.0],"sort_column":"size","sort_direction":"asc"}"#,
+    )?;
+    let clamped = load_ui_layout(dir.path());
+    assert_eq!(clamped.column_widths[0], MIN_TABLE_COLUMN_WIDTHS[0]);
+    assert_eq!(clamped.column_widths[1], MIN_TABLE_COLUMN_WIDTHS[1]);
+    assert_eq!(clamped.column_widths[2], MAX_TABLE_COLUMN_WIDTH);
+    assert_eq!(clamped.column_widths[3], MIN_TABLE_COLUMN_WIDTHS[3]);
+    assert_eq!(clamped.column_widths[4], MAX_TABLE_COLUMN_WIDTH);
+    assert_eq!(clamped.column_widths[5], MIN_TABLE_COLUMN_WIDTHS[5]);
+    assert_eq!(clamped.sort_column, SortColumn::Size);
+    assert_eq!(clamped.sort_direction, SortDirection::Asc);
+
+    // Malformed JSON falls back cleanly to safe defaults.
+    std::fs::write(&layout_path, "{not valid json")?;
+    assert_eq!(load_ui_layout(dir.path()), UiLayoutPrefs::default());
+
+    // 3. DownloadTableModel sorting across columns + deterministic ID tie-breaker
+    let make_item = |id: &str,
+                     filename: &str,
+                     status: PersistedStatus,
+                     total: Option<u64>,
+                     speed: u64,
+                     updated: i64| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://example.com/{filename}"),
+        filename: filename.to_string(),
+        dest_path: PathBuf::from(format!("/tmp/{filename}")),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 100,
+        updated_at: updated,
+        status,
+        downloaded_bytes: total.unwrap_or(0) / 2,
+        total_bytes: total,
+        speed_bps: speed,
+        active_workers: usize::from(status == PersistedStatus::Downloading),
+        segments: vec![],
+        last_error: None,
+        file_missing: false,
+    };
+
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        make_item(
+            "id-b",
+            "Beta.iso",
+            PersistedStatus::Completed,
+            Some(200),
+            0,
+            200,
+        ),
+        make_item(
+            "id-a",
+            "alpha.iso",
+            PersistedStatus::Downloading,
+            Some(500),
+            5000,
+            100,
+        ),
+        make_item(
+            "id-c",
+            "gamma.iso",
+            PersistedStatus::Paused,
+            Some(200),
+            0,
+            300,
+        ),
+    ]);
+    // Default sort is (LastTry, Desc)
+    fn ids(m: &DownloadTableModel) -> Vec<&str> {
+        m.iter().map(|v| v.item.id.as_str()).collect()
+    }
+    assert_eq!(ids(&model), vec!["id-c", "id-b", "id-a"]);
+
+    model.set_sort(SortColumn::FileName, SortDirection::Asc);
+    assert_eq!(ids(&model), vec!["id-a", "id-b", "id-c"]);
+    model.toggle_sort(SortColumn::FileName);
+    assert_eq!(model.sort_direction(), SortDirection::Desc);
+    assert_eq!(ids(&model), vec!["id-c", "id-b", "id-a"]);
+
+    // Size Asc: id-b and id-c both have 200 -> deterministic id tie-breaker puts id-b before id-c
+    model.set_sort(SortColumn::Size, SortDirection::Asc);
+    assert_eq!(ids(&model), vec!["id-b", "id-c", "id-a"]);
+    model.set_sort(SortColumn::Size, SortDirection::Desc);
+    assert_eq!(ids(&model), vec!["id-a", "id-b", "id-c"]);
+
+    model.set_sort(SortColumn::Bandwidth, SortDirection::Desc);
+    assert_eq!(ids(&model)[0], "id-a");
+
+    // Status sort groups Downloading < Paused < Completed in Asc and reverses in Desc.
+    model.set_sort(SortColumn::Status, SortDirection::Asc);
+    assert_eq!(ids(&model), vec!["id-a", "id-c", "id-b"]);
+    model.set_sort(SortColumn::Status, SortDirection::Desc);
+    assert_eq!(ids(&model), vec!["id-b", "id-c", "id-a"]);
+
+    // RemainingTime keeps items without an active ETA at the bottom in both Asc and Desc.
+    model.apply_progress(&ProgressFrame {
+        download_id: "id-a".to_string(),
+        status: "downloading".to_string(),
+        downloaded_bytes: 250,
+        total_bytes: Some(500),
+        total_speed_bps: 5000,
+        eta_seconds: Some(30),
+        segments: vec![],
+        last_error: None,
+        file_missing: false,
+    });
+    model.set_sort(SortColumn::RemainingTime, SortDirection::Asc);
+    assert_eq!(ids(&model)[0], "id-a");
+    model.set_sort(SortColumn::RemainingTime, SortDirection::Desc);
+    assert_eq!(ids(&model)[0], "id-a");
+
+    Ok(())
+}

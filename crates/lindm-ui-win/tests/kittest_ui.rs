@@ -5,14 +5,16 @@ use std::time::{Duration, Instant};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use lindm_client::{
-    sanitize_disconnect_message, DownloadItem, DownloadTableModel, DownloadView, PairingRequest,
-    RemoveMode, SelectionSummary, SettingsTab,
+    load_ui_layout, sanitize_disconnect_message, save_ui_layout, DownloadItem, DownloadTableModel,
+    DownloadView, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn,
+    SortDirection,
 };
 use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
 use lindm_ui_win::state::{
     AddUrlModalState, ConnectionState, PropertiesDraft, SelectionState, SettingsDraft, StatusToast,
-    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT,
-    MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL,
+    TableColumnLayout, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
+    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_COLUMN_MINS, TABLE_HEADER_HEIGHT,
 };
 use lindm_ui_win::theme::egui_theme::{apply_theme, sync_system_theme_if_needed};
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
@@ -23,6 +25,7 @@ use lindm_ui_win::views::{
     render_settings_panel, render_status_bar, render_top_bar, render_update_banner,
     AddUrlModalAction, RemoveModalState, SettingsViewState, TopBarState,
 };
+use tempfile::TempDir;
 
 const SCALE_FACTORS: [f32; 3] = [1.0, 1.25, 1.5];
 const THEMES: [ThemePreference; 2] = [ThemePreference::Light, ThemePreference::Dark];
@@ -232,6 +235,19 @@ fn properties_modal_worst_case_never_clips_footer_at_768x440() {
                 let node = harness.get_by_label(label);
                 assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
+            // UX-006: Properties displays local timestamps (not UTC).
+            assert!(
+                harness
+                    .query_by_label(&lindm_client::format_timestamp_local(item.created_at))
+                    .is_some(),
+                "Properties Added On must show local timestamp"
+            );
+            assert!(
+                harness
+                    .query_by_label(&lindm_client::format_timestamp_utc(item.created_at))
+                    .is_none(),
+                "Properties Added On must not show UTC timestamp"
+            );
         }
     }
 }
@@ -324,6 +340,7 @@ fn table_100_rows_renders_and_supports_arrow_and_enter_navigation() {
                 model: DownloadTableModel,
                 visible_ids: Vec<String>,
                 selection: SelectionState,
+                table_state: TableViewState,
                 activated: Option<String>,
                 theme: ThemePreference,
             }
@@ -331,6 +348,7 @@ fn table_100_rows_renders_and_supports_arrow_and_enter_navigation() {
                 model,
                 visible_ids,
                 selection: SelectionState::default(),
+                table_state: TableViewState::default(),
                 activated: None,
                 theme,
             };
@@ -345,6 +363,7 @@ fn table_100_rows_renders_and_supports_arrow_and_enter_navigation() {
                             &st.model,
                             &st.visible_ids,
                             &mut st.selection,
+                            &mut st.table_state,
                             &ConnectionState::Connected,
                             &palette,
                             true,
@@ -1102,4 +1121,300 @@ fn system_theme_sync_reacts_to_os_theme_change() {
         .visuals
         .override_text_color
         .is_none());
+}
+
+fn simulate_pointer_drag<S>(harness: &mut Harness<'_, S>, from: egui::Pos2, to: egui::Pos2) {
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(from));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(to));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+}
+
+#[test]
+fn table_column_drag_resizes_and_clamps_to_min_width() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let size = egui::vec2(1040.0, 480.0);
+    let mut model = DownloadTableModel::default();
+    model.upsert_item(sample_download("dl-drag", PersistedStatus::Downloading));
+
+    struct State {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+        config_dir: PathBuf,
+    }
+    let state = State {
+        model,
+        selection: SelectionState::default(),
+        table_state: TableViewState::default(),
+        config_dir: dir.path().to_path_buf(),
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            if actions.layout_changed {
+                let prefs = st
+                    .table_state
+                    .to_prefs(st.model.sort_column(), st.model.sort_direction());
+                let _ = save_ui_layout(&st.config_dir, &prefs);
+            }
+        },
+        state,
+    );
+    harness.run();
+
+    // Initial launch expands File Name to absorb surplus width above defaults.
+    let initial_name_w = harness.state().table_state.column_widths[0];
+    assert!(
+        initial_name_w > 350.0,
+        "expected File Name to expand on initial launch, got {initial_name_w}"
+    );
+    let initial_size_w = harness.state().table_state.column_widths[1];
+
+    // Drag File Name divider far left to verify clamping to min width AND that shrinking sticks.
+    let layout0 = TableColumnLayout::from_widths(harness.state().table_state.column_widths);
+    let div0_x = layout0.divider_x(0);
+    let header_y = TABLE_HEADER_HEIGHT * 0.5;
+    simulate_pointer_drag(
+        &mut harness,
+        egui::pos2(div0_x, header_y),
+        egui::pos2(div0_x - 500.0, header_y),
+    );
+    assert_eq!(
+        harness.state().table_state.column_widths[0],
+        TABLE_COLUMN_MINS[0],
+        "File Name must clamp to min width"
+    );
+    assert_eq!(
+        harness.state().table_state.column_widths[1],
+        initial_size_w,
+        "dragging File Name divider must not alter Size column"
+    );
+    assert!(!harness.state().table_state.auto_expand_filename);
+
+    // Extra frames must not snap File Name back after shrinking.
+    harness.run();
+    assert_eq!(
+        harness.state().table_state.column_widths[0],
+        TABLE_COLUMN_MINS[0]
+    );
+    assert_eq!(
+        load_ui_layout(dir.path()).column_widths[0],
+        TABLE_COLUMN_MINS[0]
+    );
+
+    // Drag Size | Status divider right by +44px, then far left to clamp to Size min width.
+    let layout1 = TableColumnLayout::from_widths(harness.state().table_state.column_widths);
+    let div1_x = layout1.divider_x(1);
+    simulate_pointer_drag(
+        &mut harness,
+        egui::pos2(div1_x, header_y),
+        egui::pos2(div1_x + 44.0, header_y),
+    );
+    let widened_size = harness.state().table_state.column_widths[1];
+    assert!(
+        (widened_size - (initial_size_w + 44.0)).abs() <= 1.5,
+        "expected Size width ~{}, got {widened_size}",
+        initial_size_w + 44.0
+    );
+    assert_eq!(
+        load_ui_layout(dir.path()).column_widths[1],
+        widened_size,
+        "persisted ui-layout.json must match dragged Size width"
+    );
+
+    let layout2 = TableColumnLayout::from_widths(harness.state().table_state.column_widths);
+    let div1_x2 = layout2.divider_x(1);
+    simulate_pointer_drag(
+        &mut harness,
+        egui::pos2(div1_x2, header_y),
+        egui::pos2(div1_x2 - 300.0, header_y),
+    );
+    assert_eq!(
+        harness.state().table_state.column_widths[1],
+        TABLE_COLUMN_MINS[1],
+        "Size column must clamp to min width"
+    );
+    assert_eq!(
+        load_ui_layout(dir.path()).column_widths[1],
+        TABLE_COLUMN_MINS[1]
+    );
+    Ok(())
+}
+
+#[test]
+fn table_header_click_sorts_ascending_and_descending() {
+    let size = egui::vec2(1040.0, 480.0);
+    let mut a = sample_download("dl-a", PersistedStatus::Completed);
+    a.filename = "alpha.iso".to_string();
+    a.total_bytes = Some(100 * 1024);
+    a.downloaded_bytes = 100 * 1024;
+    a.updated_at = 100;
+
+    let mut b = sample_download("dl-b", PersistedStatus::Completed);
+    b.filename = "beta.iso".to_string();
+    b.total_bytes = Some(5 * 1024 * 1024);
+    b.downloaded_bytes = 5 * 1024 * 1024;
+    b.updated_at = 300;
+
+    let mut c = sample_download("dl-c", PersistedStatus::Completed);
+    c.filename = "gamma.iso".to_string();
+    c.total_bytes = Some(1024 * 1024);
+    c.downloaded_bytes = 1024 * 1024;
+    c.updated_at = 200;
+
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![a, b, c]);
+
+    struct State {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+    }
+    let state = State {
+        model,
+        selection: SelectionState::default(),
+        table_state: TableViewState::default(),
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            if let Some(col) = actions.sort_clicked {
+                st.model.toggle_sort(col);
+            }
+        },
+        state,
+    );
+    harness.run();
+
+    let y_of = |h: &Harness<'_, State>, label: &str| -> f64 {
+        h.get_by_label(label)
+            .raw_bounds()
+            .expect("row label bounds")
+            .y0
+    };
+
+    // Click File Name -> Ascending (alpha < beta < gamma).
+    harness.get_by_label("File Name").click();
+    harness.run();
+    assert_eq!(harness.state().model.sort_column(), SortColumn::FileName);
+    assert_eq!(harness.state().model.sort_direction(), SortDirection::Asc);
+    assert!(y_of(&harness, "alpha.iso") < y_of(&harness, "beta.iso"));
+    assert!(y_of(&harness, "beta.iso") < y_of(&harness, "gamma.iso"));
+
+    // Click File Name again -> Descending (gamma < beta < alpha).
+    harness.get_by_label("File Name").click();
+    harness.run();
+    assert_eq!(harness.state().model.sort_direction(), SortDirection::Desc);
+    assert!(y_of(&harness, "gamma.iso") < y_of(&harness, "beta.iso"));
+    assert!(y_of(&harness, "beta.iso") < y_of(&harness, "alpha.iso"));
+
+    // Click Size -> Ascending (100 KB alpha < 1 MB gamma < 5 MB beta).
+    harness.get_by_label("Size").click();
+    harness.run();
+    assert_eq!(harness.state().model.sort_column(), SortColumn::Size);
+    assert_eq!(harness.state().model.sort_direction(), SortDirection::Asc);
+    assert!(y_of(&harness, "alpha.iso") < y_of(&harness, "gamma.iso"));
+    assert!(y_of(&harness, "gamma.iso") < y_of(&harness, "beta.iso"));
+
+    // Click Size again -> Descending (5 MB beta < 1 MB gamma < 100 KB alpha).
+    harness.get_by_label("Size").click();
+    harness.run();
+    assert_eq!(harness.state().model.sort_direction(), SortDirection::Desc);
+    assert!(y_of(&harness, "beta.iso") < y_of(&harness, "gamma.iso"));
+    assert!(y_of(&harness, "gamma.iso") < y_of(&harness, "alpha.iso"));
+}
+
+#[test]
+fn size_and_status_cells_have_at_least_16px_visual_clearance() {
+    for viewport_w in [MAIN_WINDOW_MIN_WIDTH, 1040.0] {
+        let size = egui::vec2(viewport_w, MAIN_WINDOW_MIN_HEIGHT);
+        let mut model = DownloadTableModel::default();
+        model.upsert_item(sample_download("dl-gap", PersistedStatus::Downloading));
+
+        struct State {
+            model: DownloadTableModel,
+            selection: SelectionState,
+            table_state: TableViewState,
+        }
+        let state = State {
+            model,
+            selection: SelectionState::default(),
+            table_state: TableViewState::default(),
+        };
+        let mut harness = Harness::builder().with_size(size).build_state(
+            |ctx, st: &mut State| {
+                let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+                let _ = render_downloads_table(
+                    ctx,
+                    &st.model,
+                    &visible,
+                    &mut st.selection,
+                    &mut st.table_state,
+                    &ConnectionState::Connected,
+                    &palette,
+                    true,
+                );
+            },
+            state,
+        );
+        harness.run();
+
+        let size_rect = harness
+            .get_by_label("512.0 KB / 1.0 MB")
+            .raw_bounds()
+            .expect("Size cell bounds");
+        let status_rect = harness
+            .get_by_label("Downloading (50.0%)")
+            .raw_bounds()
+            .expect("Status cell bounds");
+        let clearance = status_rect.x0 - size_rect.x1;
+        assert!(
+            clearance >= 16.0,
+            "Size | Status clearance at width {viewport_w} is {clearance:.1}px, expected >= 16px (size={size_rect:?}, status={status_rect:?})"
+        );
+    }
 }

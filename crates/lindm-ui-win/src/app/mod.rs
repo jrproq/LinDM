@@ -9,11 +9,12 @@ use eframe::egui;
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, detect_newly_started_ids,
     filter_view_ids, format_batch_status, format_progress_window_title, is_pausable_status,
-    is_resumable_status, matches_search, non_empty_trimmed, persist_disable_completion_dialog,
-    redownload_request, sanitize_disconnect_message, should_delete_file_for,
-    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
-    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, RemoveMode, SelectionSummary,
-    SettingsTab, UpdateCheckResponse, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    is_resumable_status, load_ui_layout_opt, matches_search, non_empty_trimmed,
+    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
+    save_ui_layout, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
+    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
+    PairingQueue, RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, Settings};
 use tokio::sync::mpsc;
@@ -28,10 +29,11 @@ use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
     decide_close_action, should_standalone_progress_run, AddUrlModalState, AtomicFlagGuard,
     CloseAction, ConnectionState, ProgressDispatchTracker, PropertiesDraft, RaiseAction,
-    RaisePulse, SelectionState, SettingsDraft, StatusToast, COMPLETION_WINDOW_MIN_HEIGHT,
-    COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
-    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
+    RaisePulse, SelectionState, SettingsDraft, StatusToast, TableViewState,
+    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
+    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
+    PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
+    PROGRESS_WINDOW_WIDTH,
 };
 use crate::theme::egui_theme::{apply_theme, install_windows_fonts, sync_system_theme_if_needed};
 use crate::theme::{
@@ -225,6 +227,7 @@ struct MainWindowApp {
     rx: mpsc::UnboundedReceiver<UiMessage>,
     model: DownloadTableModel,
     selection: SelectionState,
+    table_state: TableViewState,
     settings: Settings,
     settings_draft: SettingsDraft,
     settings_tab: SettingsTab,
@@ -278,6 +281,11 @@ impl MainWindowApp {
         install_windows_fonts(&ctx);
         let theme_pref = load_theme_preference(&endpoint.config_dir);
         let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
+        let saved_layout = load_ui_layout_opt(&endpoint.config_dir);
+        let layout_prefs = saved_layout.unwrap_or_default();
+        let mut model = DownloadTableModel::default();
+        model.set_sort(layout_prefs.sort_column, layout_prefs.sort_direction);
+        let table_state = TableViewState::from_prefs(&layout_prefs, saved_layout.is_some());
 
         spawn_daemon_event_bridge(
             &rt,
@@ -314,8 +322,9 @@ impl MainWindowApp {
             client: None,
             tx,
             rx,
-            model: DownloadTableModel::default(),
+            model,
             selection: SelectionState::default(),
+            table_state,
             settings,
             settings_draft,
             settings_tab: SettingsTab::General,
@@ -362,6 +371,13 @@ impl MainWindowApp {
         if let Some(remaining) = self.status_toast.prune(Instant::now()) {
             ctx.request_repaint_after(remaining);
         }
+    }
+
+    pub(super) fn persist_ui_layout(&self) {
+        let prefs = self
+            .table_state
+            .to_prefs(self.model.sort_column(), self.model.sort_direction());
+        let _ = save_ui_layout(&self.endpoint.config_dir, &prefs);
     }
 
     pub(super) fn set_theme(&mut self, ctx: &egui::Context, pref: ThemePreference) {

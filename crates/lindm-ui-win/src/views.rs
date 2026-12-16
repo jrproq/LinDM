@@ -7,9 +7,10 @@ use lindm_client::{
     format_pairing_banner_label, format_progress_downloaded, format_progress_file_size,
     format_progress_status, format_properties_file_size, format_properties_status,
     format_remaining_time, format_speed_precise, format_table_size, format_table_status,
-    format_timestamp_utc, is_pausable_status, is_resumable_status, last_try_timestamp,
+    format_timestamp_local, is_pausable_status, is_resumable_status, last_try_timestamp,
     middle_truncate, segment_bar_slices, DownloadItem, DownloadTableModel, DownloadView,
-    PairingRequest, RemoveMode, SelectionSummary, SettingsTab, ABOUT_LINKS,
+    PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
+    ABOUT_LINKS, TABLE_COLUMN_COUNT,
 };
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
@@ -18,9 +19,11 @@ use lindm_core::{
 
 use crate::state::{
     AddUrlModalState, ColumnSpan, ConnectionState, PropertiesDraft, SelectionState, SettingsDraft,
-    TableColumnLayout, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y, PROGRESS_GRID_SPACING_Y,
-    PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN, PROGRESS_SECTION_GAP_SEGMENTS,
-    PROGRESS_SEGMENTS_BAR_H, TABLE_COL_GAP, TABLE_HEADER_HEIGHT, TABLE_PAD_X, TABLE_ROW_HEIGHT,
+    TableColumnLayout, TableViewState, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y,
+    PROGRESS_GRID_SPACING_Y, PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN,
+    PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H, TABLE_AUTO_FIT_PAD_X, TABLE_CELL_PAD_X,
+    TABLE_COLUMN_MAX, TABLE_COLUMN_MINS, TABLE_DIVIDER_HIT_W, TABLE_HEADER_HEIGHT,
+    TABLE_ROW_HEIGHT,
 };
 use crate::theme::egui_theme::{
     add_destructive_button, add_primary_button, add_primary_button_enabled,
@@ -143,6 +146,8 @@ pub enum UpdateBannerAction {
 pub struct DownloadsTableActions {
     pub click_event: Option<(String, bool, bool)>,
     pub activate_id: Option<String>,
+    pub sort_clicked: Option<SortColumn>,
+    pub layout_changed: bool,
     pub context_pause: Option<Vec<String>>,
     pub context_resume: Option<Vec<String>>,
     pub context_delete: Option<(Vec<String>, RemoveMode)>,
@@ -1554,7 +1559,8 @@ pub fn render_properties_modal(
                             egui::RichText::new("Added On:").color(palette.text_muted.to_color32()),
                         );
                         ui.label(
-                            egui::RichText::new(format_timestamp_utc(item.created_at)).monospace(),
+                            egui::RichText::new(format_timestamp_local(item.created_at))
+                                .monospace(),
                         );
                         ui.end_row();
 
@@ -1563,7 +1569,8 @@ pub fn render_properties_modal(
                                 .color(palette.text_muted.to_color32()),
                         );
                         ui.label(
-                            egui::RichText::new(format_timestamp_utc(item.updated_at)).monospace(),
+                            egui::RichText::new(format_timestamp_local(item.updated_at))
+                                .monospace(),
                         );
                         ui.end_row();
                     });
@@ -1816,6 +1823,7 @@ pub fn render_downloads_table(
     model: &DownloadTableModel,
     visible_ids: &[String],
     selection: &mut SelectionState,
+    table_state: &mut TableViewState,
     connection_state: &ConnectionState,
     palette: &ThemePalette,
     allow_keyboard_nav: bool,
@@ -1897,15 +1905,29 @@ pub fn render_downloads_table(
                 return;
             }
 
-            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             let scroll_reserve = if ui.style().spacing.scroll.floating {
                 0.0
             } else {
                 ui.style().spacing.scroll.bar_width + ui.style().spacing.scroll.bar_outer_margin
             };
-            let table_w = ui.available_width();
+            let viewport_w = ui.available_width().max(1.0);
+            let usable_viewport_w = (viewport_w - scroll_reserve).max(1.0);
+            if table_state.auto_expand_filename {
+                table_state.column_widths = TableColumnLayout::initial_widths(usable_viewport_w);
+            }
+
+            let scroll_area_id = ui.make_persistent_id(egui::Id::new("downloads_table_scroll"));
+            if let Some(scroll_state) = egui::scroll_area::State::load(ctx, scroll_area_id) {
+                table_state.scroll_offset_x = scroll_state.offset.x.max(0.0);
+            }
+
+            let initial_layout = TableColumnLayout::from_widths(table_state.column_widths);
+            let max_scroll_x = (initial_layout.total_width() - usable_viewport_w).max(0.0);
+            let scroll_x = table_state.scroll_offset_x.clamp(0.0, max_scroll_x);
+
             let (header_rect, _) = ui.allocate_exact_size(
-                egui::vec2(table_w, TABLE_HEADER_HEIGHT),
+                egui::vec2(viewport_w, TABLE_HEADER_HEIGHT),
                 egui::Sense::hover(),
             );
             ui.painter()
@@ -1918,82 +1940,262 @@ pub fn render_downloads_table(
                 egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
             );
 
-            let header_inner = egui::Rect::from_min_max(
-                egui::pos2(header_rect.left() + TABLE_PAD_X, header_rect.top()),
+            let header_clip = egui::Rect::from_min_max(
+                header_rect.min,
                 egui::pos2(
-                    (header_rect.right() - TABLE_PAD_X - scroll_reserve)
-                        .max(header_rect.left() + TABLE_PAD_X),
+                    (header_rect.right() - scroll_reserve).max(header_rect.left()),
                     header_rect.bottom(),
                 ),
             );
-            let header_cols = TableColumnLayout::compute(header_inner.width());
-            header_cell(
-                ui,
-                column_rect(header_inner, header_cols.filename),
-                "File Name",
-                egui::Align::Min,
-                palette,
-            );
-            header_cell(
-                ui,
-                column_rect(header_inner, header_cols.size),
-                "Size",
-                egui::Align::Max,
-                palette,
-            );
-            header_cell(
-                ui,
-                column_rect(header_inner, header_cols.status),
-                "Status",
-                egui::Align::Min,
-                palette,
-            );
-            header_cell(
-                ui,
-                column_rect(header_inner, header_cols.bandwidth),
-                "Bandwidth",
-                egui::Align::Max,
-                palette,
-            );
-            header_cell(
-                ui,
-                column_rect(header_inner, header_cols.remaining_time),
-                "Remaining Time",
-                egui::Align::Max,
-                palette,
-            );
-            header_cell(
-                ui,
-                column_rect(header_inner, header_cols.last_try),
-                "Last Try",
-                egui::Align::Max,
-                palette,
-            );
+            let origin_x = header_rect.left() - scroll_x;
+            let active_sort_col = model.sort_column();
+            let active_sort_dir = model.sort_direction();
+            let half_hit = TABLE_DIVIDER_HIT_W * 0.5;
+            let mut auto_fit_all = false;
+            let mut reset_widths = false;
+            let mut divider_hovered = [false; TABLE_COLUMN_COUNT];
+            let mut divider_hovered_or_dragged = false;
 
-            let sep_stroke = egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32());
-            for span in [
-                header_cols.size,
-                header_cols.status,
-                header_cols.bandwidth,
-                header_cols.remaining_time,
-                header_cols.last_try,
-            ] {
-                let sep_x = header_inner.left() + span.x - TABLE_COL_GAP * 0.5;
-                ui.painter().line_segment(
+            // 1. Interactive column dividers (evaluated before headers so drag cursor takes priority).
+            for (col_idx, hovered_slot) in divider_hovered.iter_mut().enumerate() {
+                let sep_x = origin_x + initial_layout.divider_x(col_idx);
+                let raw_hit = egui::Rect::from_center_size(
+                    egui::pos2(sep_x, header_rect.center().y),
+                    egui::vec2(TABLE_DIVIDER_HIT_W, TABLE_HEADER_HEIGHT),
+                );
+                let div_id = ui.id().with(("table_col_divider", col_idx));
+                let hit_rect = raw_hit.intersect(header_clip);
+                let is_drag_active = table_state.dragging_column == Some(col_idx)
+                    || ctx.dragged_id() == Some(div_id)
+                    || ctx.drag_stopped_id() == Some(div_id);
+                if hit_rect.width() <= 0.5 && !is_drag_active {
+                    continue;
+                }
+                let interact_rect = if hit_rect.width() > 0.5 {
+                    hit_rect
+                } else {
+                    raw_hit
+                };
+                // Pointer click-and-drag without Focusable so Tab does not land on invisible resize handles.
+                let div_resp = ui.interact(
+                    interact_rect,
+                    div_id,
+                    egui::Sense::CLICK | egui::Sense::DRAG,
+                );
+                let col_label = SortColumn::ALL[col_idx].label();
+                div_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Other,
+                        true,
+                        format!("Resize {col_label} column"),
+                    )
+                });
+
+                let active = div_resp.dragged();
+                let hovered = div_resp.hovered();
+                *hovered_slot = hovered;
+                if hovered || active {
+                    divider_hovered_or_dragged = true;
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+
+                if active {
+                    let delta_x = div_resp.drag_delta().x;
+                    if delta_x.abs() > 0.0 {
+                        table_state.resize_column(col_idx, delta_x);
+                    }
+                    table_state.dragging_column = Some(col_idx);
+                }
+                if div_resp.drag_stopped() {
+                    table_state.dragging_column = None;
+                    table_state.auto_expand_filename = false;
+                    actions.layout_changed = true;
+                }
+                if div_resp.double_clicked() {
+                    let fit_w = measure_column_autofit_width(
+                        ui,
+                        col_idx,
+                        model,
+                        visible_ids,
+                        &table_state.visible_row_range,
+                    );
+                    table_state.set_column_width(col_idx, fit_w);
+                    actions.layout_changed = true;
+                }
+            }
+
+            if !ctx.input(|i| i.pointer.any_down()) {
+                table_state.dragging_column = None;
+            }
+
+            // 2. Clickable column headers (inset from divider hit-zones).
+            let layout = TableColumnLayout::from_widths(table_state.column_widths);
+            let header_painter = ui.painter_at(header_clip);
+            for col in SortColumn::ALL {
+                let col_idx = col.index();
+                let span = layout.columns[col_idx];
+                let col_rect = egui::Rect::from_min_size(
+                    egui::pos2(origin_x + span.x, header_rect.top()),
+                    egui::vec2(span.width, header_rect.height()),
+                );
+                let click_left = col_rect.left() + if col_idx > 0 { half_hit } else { 0.0 };
+                let click_right = (col_rect.right() - half_hit).max(click_left);
+                let click_rect = egui::Rect::from_min_max(
+                    egui::pos2(click_left, header_rect.top()),
+                    egui::pos2(click_right, header_rect.bottom()),
+                )
+                .intersect(header_clip);
+
+                let mut hovered = false;
+                let mut active = false;
+                let mut focused = false;
+                if click_rect.width() > 1.0 {
+                    let header_id = ui.id().with(("table_col_header", col_idx));
+                    let header_resp = ui.interact(click_rect, header_id, egui::Sense::click());
+                    header_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, col.label())
+                    });
+                    hovered = header_resp.hovered() && !divider_hovered_or_dragged;
+                    active = header_resp.is_pointer_button_down_on();
+                    focused = header_resp.has_focus();
+                    if hovered {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if header_resp.clicked() {
+                        actions.sort_clicked = Some(col);
+                    }
+                    header_resp.context_menu(|ui| {
+                        if ui.button("Auto-Fit All Columns").clicked() {
+                            auto_fit_all = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Reset Column Widths").clicked() {
+                            reset_widths = true;
+                            ui.close_menu();
+                        }
+                    });
+                }
+
+                if col_rect.intersects(header_clip) {
+                    if active {
+                        header_painter.rect_filled(
+                            col_rect,
+                            0.0,
+                            palette.surface_active.to_color32(),
+                        );
+                    } else if hovered {
+                        header_painter.rect_filled(
+                            col_rect,
+                            0.0,
+                            palette.surface_hover.to_color32(),
+                        );
+                    }
+                    if focused {
+                        header_painter.rect_stroke(
+                            col_rect.shrink(1.0),
+                            0.0,
+                            egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let sort_dir = (active_sort_col == col).then_some(active_sort_dir);
+                    paint_header_label(
+                        ui,
+                        &header_painter,
+                        col_rect.shrink2(egui::vec2(TABLE_CELL_PAD_X, 0.0)),
+                        col.label(),
+                        column_align(col),
+                        sort_dir,
+                        palette,
+                    );
+                }
+            }
+
+            // Paint header column dividers on top of header fills.
+            for (col_idx, &is_hovered) in divider_hovered.iter().enumerate() {
+                let sep_x = origin_x + layout.divider_x(col_idx);
+                if sep_x < header_clip.left() - 2.0 || sep_x > header_clip.right() + 2.0 {
+                    continue;
+                }
+                let is_dragging = table_state.dragging_column == Some(col_idx);
+                if col_idx + 1 == TABLE_COLUMN_COUNT
+                    && !is_dragging
+                    && !is_hovered
+                    && sep_x >= header_clip.right() - 1.0
+                {
+                    continue;
+                }
+                let (stroke, y_inset) = if is_dragging || is_hovered {
+                    (egui::Stroke::new(2.0_f32, palette.accent.to_color32()), 0.0)
+                } else {
+                    (
+                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                        5.0,
+                    )
+                };
+                header_painter.line_segment(
                     [
-                        egui::pos2(sep_x, header_rect.top() + 4.0),
-                        egui::pos2(sep_x, header_rect.bottom() - 4.0),
+                        egui::pos2(sep_x, header_rect.top() + y_inset),
+                        egui::pos2(sep_x, header_rect.bottom() - y_inset),
                     ],
-                    sep_stroke,
+                    stroke,
                 );
             }
 
-            egui::ScrollArea::vertical()
+            if auto_fit_all {
+                for col_idx in 0..TABLE_COLUMN_COUNT {
+                    let fit_w = measure_column_autofit_width(
+                        ui,
+                        col_idx,
+                        model,
+                        visible_ids,
+                        &table_state.visible_row_range,
+                    );
+                    table_state.set_column_width(col_idx, fit_w);
+                }
+                actions.layout_changed = true;
+                ctx.request_repaint();
+            } else if reset_widths {
+                table_state.reset_widths(usable_viewport_w);
+                actions.layout_changed = true;
+                ctx.request_repaint();
+            }
+
+            let final_layout = TableColumnLayout::from_widths(table_state.column_widths);
+            let row_w = final_layout.total_width().max(usable_viewport_w);
+            let mut rendered_range = 0..0;
+
+            let scroll_output = egui::ScrollArea::both()
                 .id_salt("downloads_table_scroll")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (idx, id) in visible_ids.iter().enumerate() {
+                .show_rows(ui, TABLE_ROW_HEIGHT, visible_ids.len(), |ui, row_range| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    rendered_range = row_range.clone();
+
+                    if let Some(target_id) = &keyboard_scrolled_id {
+                        if let Some(target_idx) = visible_ids.iter().position(|id| id == target_id)
+                        {
+                            if !row_range.contains(&target_idx) {
+                                let offset_rows =
+                                    target_idx as f32 - row_range.start as f32;
+                                let target_y =
+                                    ui.cursor().top() + offset_rows * TABLE_ROW_HEIGHT;
+                                ui.scroll_to_rect(
+                                    egui::Rect::from_x_y_ranges(
+                                        ui.clip_rect().x_range(),
+                                        target_y..=(target_y + TABLE_ROW_HEIGHT),
+                                    ),
+                                    Some(egui::Align::Center),
+                                );
+                            }
+                        }
+                    }
+
+                    for idx in row_range {
+                        let Some(id) = visible_ids.get(idx) else {
+                            continue;
+                        };
                         let Some(view) = model.get(id) else {
                             continue;
                         };
@@ -2001,11 +2203,17 @@ pub fn render_downloads_table(
 
                         ui.push_id(id, |ui| {
                             let (row_rect, row_resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), TABLE_ROW_HEIGHT),
+                                egui::vec2(row_w, TABLE_ROW_HEIGHT),
                                 egui::Sense::click(),
                             );
                             if keyboard_scrolled_id.as_deref() == Some(id.as_str()) {
-                                row_resp.scroll_to_me(Some(egui::Align::Center));
+                                ui.scroll_to_rect(
+                                    egui::Rect::from_x_y_ranges(
+                                        ui.clip_rect().x_range(),
+                                        row_rect.top()..=row_rect.bottom(),
+                                    ),
+                                    Some(egui::Align::Center),
+                                );
                             }
 
                             let row_bg = if is_selected {
@@ -2049,17 +2257,9 @@ pub fn render_downloads_table(
                                 egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
                             );
 
-                            let inner_rect = egui::Rect::from_min_max(
-                                egui::pos2(row_rect.left() + TABLE_PAD_X, row_rect.top() + 2.0),
-                                egui::pos2(
-                                    (row_rect.right() - TABLE_PAD_X)
-                                        .max(row_rect.left() + TABLE_PAD_X),
-                                    row_rect.bottom() - 2.0,
-                                ),
+                            let filename_rect = padded_cell_rect(
+                                column_rect(row_rect, final_layout.span(SortColumn::FileName)),
                             );
-                            let cols = TableColumnLayout::compute(inner_rect.width());
-
-                            let filename_rect = column_rect(inner_rect, cols.filename);
                             aligned_cell(
                                 ui,
                                 filename_rect,
@@ -2071,7 +2271,9 @@ pub fn render_downloads_table(
                             let size_text = format_table_size(view);
                             mono_cell(
                                 ui,
-                                column_rect(inner_rect, cols.size),
+                                padded_cell_rect(
+                                    column_rect(row_rect, final_layout.span(SortColumn::Size)),
+                                ),
                                 &size_text,
                                 egui::Align::Max,
                                 palette.text.to_color32(),
@@ -2091,7 +2293,9 @@ pub fn render_downloads_table(
                             };
                             aligned_cell(
                                 ui,
-                                column_rect(inner_rect, cols.status),
+                                padded_cell_rect(
+                                    column_rect(row_rect, final_layout.span(SortColumn::Status)),
+                                ),
                                 egui::Align::Min,
                                 egui::RichText::new(&status_text).color(status_color),
                             );
@@ -2099,7 +2303,12 @@ pub fn render_downloads_table(
                             let bandwidth_text = format_bandwidth(view);
                             mono_cell(
                                 ui,
-                                column_rect(inner_rect, cols.bandwidth),
+                                padded_cell_rect(
+                                    column_rect(
+                                        row_rect,
+                                        final_layout.span(SortColumn::Bandwidth),
+                                    ),
+                                ),
                                 &bandwidth_text,
                                 egui::Align::Max,
                                 palette.text.to_color32(),
@@ -2108,7 +2317,10 @@ pub fn render_downloads_table(
                             let remaining_text = format_remaining_time(view);
                             mono_cell(
                                 ui,
-                                column_rect(inner_rect, cols.remaining_time),
+                                padded_cell_rect(column_rect(
+                                    row_rect,
+                                    final_layout.span(SortColumn::RemainingTime),
+                                )),
                                 &remaining_text,
                                 egui::Align::Max,
                                 palette.text.to_color32(),
@@ -2117,11 +2329,26 @@ pub fn render_downloads_table(
                             let last_try_text = format_last_try(last_try_timestamp(&view.item));
                             mono_cell(
                                 ui,
-                                column_rect(inner_rect, cols.last_try),
+                                padded_cell_rect(
+                                    column_rect(row_rect, final_layout.span(SortColumn::LastTry)),
+                                ),
                                 &last_try_text,
                                 egui::Align::Max,
                                 palette.text_muted.to_color32(),
                             );
+
+                            let row_a11y_label = format!(
+                                "{}, {}, {}",
+                                view.item.filename, size_text, status_text
+                            );
+                            row_resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    is_selected,
+                                    row_a11y_label.clone(),
+                                )
+                            });
 
                             if row_resp.double_clicked() {
                                 actions.activate_id = Some(id.clone());
@@ -2230,16 +2457,186 @@ pub fn render_downloads_table(
                         });
                     }
                 });
+
+            table_state.visible_row_range = rendered_range;
+
+            let actual_scroll_x = scroll_output.state.offset.x.max(0.0);
+            if (actual_scroll_x - table_state.scroll_offset_x).abs() > 0.01 {
+                table_state.scroll_offset_x = actual_scroll_x;
+                ctx.request_repaint();
+            }
+
+            // Paint 1px vertical guide through the table body while dragging a column divider.
+            if let Some(drag_col) = table_state.dragging_column {
+                let guide_x = header_rect.left() - actual_scroll_x + final_layout.divider_x(drag_col);
+                let body_rect = scroll_output.inner_rect;
+                if guide_x >= body_rect.left() && guide_x <= body_rect.right() {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(guide_x, header_rect.bottom()),
+                            egui::pos2(guide_x, body_rect.bottom()),
+                        ],
+                        egui::Stroke::new(1.0_f32, palette.accent.to_color32()),
+                    );
+                }
+            }
         });
 
     actions
 }
 
-fn column_rect(inner: egui::Rect, span: ColumnSpan) -> egui::Rect {
+fn column_align(col: SortColumn) -> egui::Align {
+    match col {
+        SortColumn::FileName | SortColumn::Status => egui::Align::Min,
+        SortColumn::Size
+        | SortColumn::Bandwidth
+        | SortColumn::RemainingTime
+        | SortColumn::LastTry => egui::Align::Max,
+    }
+}
+
+fn column_rect(row_rect: egui::Rect, span: ColumnSpan) -> egui::Rect {
     egui::Rect::from_min_size(
-        egui::pos2(inner.left() + span.x, inner.top()),
-        egui::vec2(span.width, inner.height()),
+        egui::pos2(row_rect.left() + span.x, row_rect.top()),
+        egui::vec2(span.width, row_rect.height()),
     )
+}
+
+fn padded_cell_rect(col_rect: egui::Rect) -> egui::Rect {
+    let min_x = (col_rect.left() + TABLE_CELL_PAD_X).min(col_rect.center().x);
+    let max_x = (col_rect.right() - TABLE_CELL_PAD_X).max(min_x);
+    let min_y = col_rect.top() + 2.0;
+    let max_y = (col_rect.bottom() - 2.0).max(min_y);
+    egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+}
+
+fn paint_header_label(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    align: egui::Align,
+    sort_dir: Option<SortDirection>,
+    palette: &ThemePalette,
+) {
+    if rect.width() <= 1.0 {
+        return;
+    }
+    let arrow_space = if sort_dir.is_some() { 13.0 } else { 0.0 };
+    let text_color = if sort_dir.is_some() {
+        palette.text.to_color32()
+    } else {
+        palette.text_muted.to_color32()
+    };
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let max_text_w = (rect.width() - arrow_space).max(0.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id,
+            color: text_color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley_size = galley.size();
+    let text_y = rect.center().y - galley_size.y * 0.5;
+    let (text_x, arrow_cx) = match align {
+        egui::Align::Max => {
+            let ax = rect.right() - 4.0;
+            let tx = (rect.right() - arrow_space - galley_size.x).max(rect.left());
+            (tx, ax)
+        }
+        _ => {
+            let tx = rect.left();
+            let ax = (tx + galley_size.x + 8.0).min(rect.right() - 4.0);
+            (tx, ax)
+        }
+    };
+    painter.galley(egui::pos2(text_x, text_y), galley, text_color);
+
+    if let Some(dir) = sort_dir {
+        let cy = rect.center().y;
+        let half_w = 3.5;
+        let half_h = 2.5;
+        let points = match dir {
+            SortDirection::Asc => vec![
+                egui::pos2(arrow_cx, cy - half_h),
+                egui::pos2(arrow_cx + half_w, cy + half_h),
+                egui::pos2(arrow_cx - half_w, cy + half_h),
+            ],
+            SortDirection::Desc => vec![
+                egui::pos2(arrow_cx - half_w, cy - half_h),
+                egui::pos2(arrow_cx + half_w, cy - half_h),
+                egui::pos2(arrow_cx, cy + half_h),
+            ],
+        };
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            text_color,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
+fn measure_column_autofit_width(
+    ui: &egui::Ui,
+    col_idx: usize,
+    model: &DownloadTableModel,
+    visible_ids: &[String],
+    visible_range: &std::ops::Range<usize>,
+) -> f32 {
+    let col = SortColumn::ALL[col_idx];
+    let header_font = egui::TextStyle::Small.resolve(ui.style());
+    let cell_font = match col {
+        SortColumn::FileName | SortColumn::Status => egui::TextStyle::Body.resolve(ui.style()),
+        SortColumn::Size
+        | SortColumn::Bandwidth
+        | SortColumn::RemainingTime
+        | SortColumn::LastTry => egui::TextStyle::Monospace.resolve(ui.style()),
+    };
+
+    let mut max_text_w = ui.fonts(|f| {
+        f.layout_no_wrap(col.label().to_string(), header_font, egui::Color32::WHITE)
+            .size()
+            .x
+    }) + 14.0;
+
+    let range = if visible_range.is_empty() {
+        0..visible_ids.len().min(64)
+    } else {
+        visible_range.start.min(visible_ids.len())..visible_range.end.min(visible_ids.len())
+    };
+    for id in &visible_ids[range] {
+        let Some(view) = model.get(id) else {
+            continue;
+        };
+        let text = match col {
+            SortColumn::FileName => view.item.filename.clone(),
+            SortColumn::Size => format_table_size(view),
+            SortColumn::Status => format_table_status(view),
+            SortColumn::Bandwidth => format_bandwidth(view),
+            SortColumn::RemainingTime => format_remaining_time(view),
+            SortColumn::LastTry => format_last_try(last_try_timestamp(&view.item)),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let w = ui.fonts(|f| {
+            f.layout_no_wrap(text, cell_font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        max_text_w = max_text_w.max(w);
+    }
+
+    (max_text_w + TABLE_AUTO_FIT_PAD_X).clamp(TABLE_COLUMN_MINS[col_idx], TABLE_COLUMN_MAX)
 }
 
 fn aligned_cell(ui: &mut egui::Ui, rect: egui::Rect, align: egui::Align, text: egui::RichText) {
@@ -2251,24 +2648,6 @@ fn aligned_cell(ui: &mut egui::Ui, rect: egui::Rect, align: egui::Align, text: e
     let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
     cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     cell_ui.add(egui::Label::new(text).truncate().selectable(false));
-}
-
-fn header_cell(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    align: egui::Align,
-    palette: &ThemePalette,
-) {
-    aligned_cell(
-        ui,
-        rect,
-        align,
-        egui::RichText::new(text)
-            .small()
-            .strong()
-            .color(palette.text_muted.to_color32()),
-    );
 }
 
 fn mono_cell(

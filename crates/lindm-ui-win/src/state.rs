@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lindm_client::DownloadItem;
+use lindm_client::{
+    DownloadItem, SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_TABLE_COLUMN_WIDTHS,
+    MAX_TABLE_COLUMN_WIDTH, MIN_TABLE_COLUMN_WIDTHS, TABLE_COLUMN_COUNT,
+};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS,
@@ -161,16 +164,15 @@ impl ProgressWindowLayout {
     }
 }
 
-pub const TABLE_PAD_X: f32 = 8.0;
-pub const TABLE_COL_GAP: f32 = 8.0;
-pub const TABLE_HEADER_HEIGHT: f32 = 26.0;
-pub const TABLE_ROW_HEIGHT: f32 = 27.0;
-pub const TABLE_NAME_MIN_W: f32 = 140.0;
-pub const TABLE_SIZE_W: f32 = 132.0;
-pub const TABLE_STATUS_W: f32 = 126.0;
-pub const TABLE_BANDWIDTH_W: f32 = 82.0;
-pub const TABLE_REMAINING_W: f32 = 94.0;
-pub const TABLE_LAST_TRY_W: f32 = 110.0;
+pub const TABLE_HEADER_HEIGHT: f32 = 30.0;
+pub const TABLE_ROW_HEIGHT: f32 = 30.0;
+pub const TABLE_CELL_PAD_X: f32 = 10.0;
+pub const TABLE_DIVIDER_W: f32 = 1.0;
+pub const TABLE_DIVIDER_HIT_W: f32 = 8.0;
+pub const TABLE_AUTO_FIT_PAD_X: f32 = 24.0;
+pub const TABLE_COLUMN_DEFAULTS: [f32; TABLE_COLUMN_COUNT] = DEFAULT_TABLE_COLUMN_WIDTHS;
+pub const TABLE_COLUMN_MINS: [f32; TABLE_COLUMN_COUNT] = MIN_TABLE_COLUMN_WIDTHS;
+pub const TABLE_COLUMN_MAX: f32 = MAX_TABLE_COLUMN_WIDTH;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColumnSpan {
@@ -178,63 +180,138 @@ pub struct ColumnSpan {
     pub width: f32,
 }
 
+impl ColumnSpan {
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableColumnLayout {
-    pub filename: ColumnSpan,
-    pub size: ColumnSpan,
-    pub status: ColumnSpan,
-    pub bandwidth: ColumnSpan,
-    pub remaining_time: ColumnSpan,
-    pub last_try: ColumnSpan,
+    pub columns: [ColumnSpan; TABLE_COLUMN_COUNT],
 }
 
 impl TableColumnLayout {
-    pub fn compute(inner_width: f32) -> Self {
-        let fixed_w = TABLE_SIZE_W
-            + TABLE_STATUS_W
-            + TABLE_BANDWIDTH_W
-            + TABLE_REMAINING_W
-            + TABLE_LAST_TRY_W
-            + TABLE_COL_GAP * 5.0;
-        let name_w = (inner_width - fixed_w).max(TABLE_NAME_MIN_W);
-
-        let filename = ColumnSpan {
-            x: 0.0,
-            width: name_w,
-        };
-        let size = ColumnSpan {
-            x: filename.x + filename.width + TABLE_COL_GAP,
-            width: TABLE_SIZE_W,
-        };
-        let status = ColumnSpan {
-            x: size.x + size.width + TABLE_COL_GAP,
-            width: TABLE_STATUS_W,
-        };
-        let bandwidth = ColumnSpan {
-            x: status.x + status.width + TABLE_COL_GAP,
-            width: TABLE_BANDWIDTH_W,
-        };
-        let remaining_time = ColumnSpan {
-            x: bandwidth.x + bandwidth.width + TABLE_COL_GAP,
-            width: TABLE_REMAINING_W,
-        };
-        let last_try = ColumnSpan {
-            x: remaining_time.x + remaining_time.width + TABLE_COL_GAP,
-            width: TABLE_LAST_TRY_W,
-        };
-
-        Self {
-            filename,
-            size,
-            status,
-            bandwidth,
-            remaining_time,
-            last_try,
+    pub fn from_widths(widths: [f32; TABLE_COLUMN_COUNT]) -> Self {
+        let mut columns = [ColumnSpan { x: 0.0, width: 0.0 }; TABLE_COLUMN_COUNT];
+        let mut cursor_x = 0.0_f32;
+        for (idx, raw) in widths.into_iter().enumerate() {
+            let width = if raw.is_finite() {
+                raw.clamp(TABLE_COLUMN_MINS[idx], TABLE_COLUMN_MAX)
+            } else {
+                TABLE_COLUMN_DEFAULTS[idx]
+            };
+            columns[idx] = ColumnSpan { x: cursor_x, width };
+            cursor_x += width + TABLE_DIVIDER_W;
         }
+        Self { columns }
+    }
+
+    pub fn initial_widths(viewport_width: f32) -> [f32; TABLE_COLUMN_COUNT] {
+        let mut widths = TABLE_COLUMN_DEFAULTS;
+        let default_total: f32 = TABLE_COLUMN_DEFAULTS.iter().sum::<f32>()
+            + TABLE_DIVIDER_W * (TABLE_COLUMN_COUNT.saturating_sub(1) as f32);
+        let surplus = (viewport_width - default_total).max(0.0);
+        widths[0] = (widths[0] + surplus).clamp(TABLE_COLUMN_MINS[0], TABLE_COLUMN_MAX);
+        widths
+    }
+
+    pub fn compute_initial(viewport_width: f32) -> Self {
+        Self::from_widths(Self::initial_widths(viewport_width))
+    }
+
+    pub fn span(self, col: SortColumn) -> ColumnSpan {
+        self.columns[col.index()]
+    }
+
+    pub fn divider_x(self, col_idx: usize) -> f32 {
+        self.columns
+            .get(col_idx)
+            .map_or(0.0, |span| span.right() + TABLE_DIVIDER_W * 0.5)
     }
 
     pub fn total_width(self) -> f32 {
-        self.last_try.x + self.last_try.width
+        self.columns[TABLE_COLUMN_COUNT - 1].right()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableViewState {
+    pub column_widths: [f32; TABLE_COLUMN_COUNT],
+    pub auto_expand_filename: bool,
+    pub scroll_offset_x: f32,
+    pub dragging_column: Option<usize>,
+    pub visible_row_range: std::ops::Range<usize>,
+}
+
+impl Default for TableViewState {
+    fn default() -> Self {
+        Self {
+            column_widths: TABLE_COLUMN_DEFAULTS,
+            auto_expand_filename: true,
+            scroll_offset_x: 0.0,
+            dragging_column: None,
+            visible_row_range: 0..0,
+        }
+    }
+}
+
+impl TableViewState {
+    pub fn from_prefs(prefs: &UiLayoutPrefs, has_saved_layout: bool) -> Self {
+        let clamped = prefs.clamped();
+        Self {
+            column_widths: clamped.column_widths,
+            auto_expand_filename: !has_saved_layout,
+            scroll_offset_x: 0.0,
+            dragging_column: None,
+            visible_row_range: 0..0,
+        }
+    }
+
+    pub fn resize_column(&mut self, col_idx: usize, delta_x: f32) -> bool {
+        if !delta_x.is_finite() {
+            return false;
+        }
+        let Some(width) = self.column_widths.get_mut(col_idx) else {
+            return false;
+        };
+        let min_w = TABLE_COLUMN_MINS[col_idx];
+        let next = (*width + delta_x).clamp(min_w, TABLE_COLUMN_MAX);
+        self.auto_expand_filename = false;
+        if (next - *width).abs() > f32::EPSILON {
+            *width = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_column_width(&mut self, col_idx: usize, new_width: f32) {
+        if !new_width.is_finite() {
+            return;
+        }
+        if let Some(width) = self.column_widths.get_mut(col_idx) {
+            self.auto_expand_filename = false;
+            *width = new_width.clamp(TABLE_COLUMN_MINS[col_idx], TABLE_COLUMN_MAX);
+        }
+    }
+
+    pub fn reset_widths(&mut self, viewport_width: f32) {
+        self.column_widths = TableColumnLayout::initial_widths(viewport_width);
+        self.auto_expand_filename = true;
+    }
+
+    pub fn to_prefs(
+        &self,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
+    ) -> UiLayoutPrefs {
+        UiLayoutPrefs {
+            column_widths: self.column_widths,
+            sort_column,
+            sort_direction,
+        }
+        .clamped()
     }
 }
 
