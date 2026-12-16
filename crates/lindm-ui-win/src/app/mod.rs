@@ -7,14 +7,13 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use eframe::egui;
 use lindm_client::{
-    apply_never_show_completion_dialog, clipboard_download_url, count_label,
-    detect_newly_started_ids, filter_view_ids, format_batch_status, format_progress_window_title,
-    is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed,
-    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
-    should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
-    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
-    RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse, PAIRING_APPROVE_DELAY,
-    PAIRING_BANNER_TTL,
+    apply_never_show_completion_dialog, clipboard_download_url, detect_newly_started_ids,
+    filter_view_ids, format_batch_status, format_progress_window_title, is_pausable_status,
+    is_resumable_status, matches_search, non_empty_trimmed, persist_disable_completion_dialog,
+    redownload_request, sanitize_disconnect_message, should_delete_file_for,
+    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
+    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, RemoveMode, SelectionSummary,
+    SettingsTab, UpdateCheckResponse, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, Settings};
 use tokio::sync::mpsc;
@@ -27,18 +26,17 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    decide_close_action, should_standalone_progress_run, AtomicFlagGuard, CloseAction,
-    ConnectionState, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse,
-    SelectionState, SettingsDraft, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
-    MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT,
-    MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
+    decide_close_action, should_standalone_progress_run, AddUrlModalState, AtomicFlagGuard,
+    CloseAction, ConnectionState, ProgressDispatchTracker, PropertiesDraft, RaiseAction,
+    RaisePulse, SelectionState, SettingsDraft, StatusToast, COMPLETION_WINDOW_MIN_HEIGHT,
+    COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
+    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
 };
-use crate::theme::egui_theme::{
-    apply_theme, chrome_frame, hint_text, install_windows_fonts, primary_button, secondary_button,
-    toolbar_button,
+use crate::theme::egui_theme::{apply_theme, install_windows_fonts, sync_system_theme_if_needed};
+use crate::theme::{
+    load_theme_preference, save_theme_preference, ResolvedTheme, ThemePalette, ThemePreference,
 };
-use crate::theme::{load_theme_preference, save_theme_preference, ThemePalette, ThemePreference};
 use crate::views::{FolderPickTarget, RemoveModalState};
 
 const RAISE_PULSE_INTERVAL: Duration = Duration::from_millis(16);
@@ -218,18 +216,6 @@ struct CompletionPopup {
     never_show: bool,
 }
 
-#[derive(Default)]
-struct AddUrlModal {
-    open: bool,
-    focus_url: bool,
-    url: String,
-    filename: String,
-    referer: String,
-    checksum: String,
-    error: Option<String>,
-    submitting: bool,
-}
-
 struct MainWindowApp {
     endpoint: DaemonEndpoint,
     rt: Arc<tokio::runtime::Runtime>,
@@ -257,7 +243,7 @@ struct MainWindowApp {
     search_open: bool,
     focus_search: bool,
     search_query: String,
-    add_modal: AddUrlModal,
+    add_modal: AddUrlModalState,
     remove_modal: Option<RemoveModalState>,
     properties_modal: Option<PropertiesDraft>,
     progress_window_ids: Vec<String>,
@@ -273,8 +259,9 @@ struct MainWindowApp {
     tray_bootstrapped: bool,
     refresh_in_flight: Arc<AtomicBool>,
     connection_state: ConnectionState,
-    status_text: String,
+    status_toast: StatusToast,
     theme_pref: ThemePreference,
+    resolved_theme: ResolvedTheme,
     palette: ThemePalette,
 }
 
@@ -290,7 +277,7 @@ impl MainWindowApp {
     ) -> Self {
         install_windows_fonts(&ctx);
         let theme_pref = load_theme_preference(&endpoint.config_dir);
-        let (_resolved, palette) = apply_theme(&ctx, theme_pref);
+        let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
 
         spawn_daemon_event_bridge(
             &rt,
@@ -304,7 +291,7 @@ impl MainWindowApp {
 
         let settings = Settings::default();
         let settings_draft = SettingsDraft::from_settings(&settings);
-        let mut add_modal = AddUrlModal::default();
+        let mut add_modal = AddUrlModalState::default();
         let mut show_settings = false;
         match startup_action {
             Some(StartupAction::AddUrl) => {
@@ -316,6 +303,9 @@ impl MainWindowApp {
             }
             None => {}
         }
+
+        let mut status_toast = StatusToast::default();
+        status_toast.set_sticky("Connecting to LinDM...");
 
         Self {
             endpoint,
@@ -360,9 +350,17 @@ impl MainWindowApp {
             tray_bootstrapped: false,
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             connection_state: ConnectionState::Connecting,
-            status_text: "Connecting to LinDM...".to_string(),
+            status_toast,
             theme_pref,
+            resolved_theme,
             palette,
+        }
+    }
+
+    pub(super) fn set_transient_status(&mut self, ctx: &egui::Context, message: impl Into<String>) {
+        self.status_toast.set_transient(message, Instant::now());
+        if let Some(remaining) = self.status_toast.prune(Instant::now()) {
+            ctx.request_repaint_after(remaining);
         }
     }
 
@@ -371,7 +369,8 @@ impl MainWindowApp {
             return;
         }
         self.theme_pref = pref;
-        let (_resolved, palette) = apply_theme(ctx, pref);
+        let (resolved, palette) = apply_theme(ctx, pref);
+        self.resolved_theme = resolved;
         self.palette = palette;
         save_theme_preference(&self.endpoint.config_dir, pref);
         ctx.request_repaint();
@@ -405,7 +404,7 @@ impl MainWindowApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 UiMessage::Daemon(ev) => self.handle_daemon_event(ctx, ev),
-                UiMessage::Status(text) => self.status_text = text,
+                UiMessage::Status(text) => self.set_transient_status(ctx, text),
                 UiMessage::AddDownloadResult(res) => {
                     self.add_modal.submitting = false;
                     match res {
@@ -414,12 +413,12 @@ impl MainWindowApp {
                             let started_active = item.status != PersistedStatus::Completed;
                             let done = self.model.upsert_item(item);
                             if let Some(completed) = done {
-                                self.enqueue_completion_popup(completed);
+                                self.enqueue_completion_popup(ctx, completed);
                             } else if started_active && self.settings.general.show_progress_window {
                                 self.open_progress_window(&id);
                             }
-                            self.add_modal = AddUrlModal::default();
-                            self.status_text = "Download started".to_string();
+                            self.add_modal = AddUrlModalState::default();
+                            self.set_transient_status(ctx, "Download started");
                         }
                         Err(err) => {
                             self.add_modal.error = Some(err);
@@ -430,7 +429,7 @@ impl MainWindowApp {
                     Ok(item) => {
                         self.model.upsert_item(item);
                         self.properties_modal = None;
-                        self.status_text = "Download URL updated".to_string();
+                        self.set_transient_status(ctx, "Download URL updated");
                     }
                     Err(err) => {
                         if let Some(modal) = &mut self.properties_modal {
@@ -467,7 +466,7 @@ impl MainWindowApp {
                             self.settings = saved;
                             self.settings_error = None;
                             self.show_settings = false;
-                            self.status_text = "Settings saved".to_string();
+                            self.set_transient_status(ctx, "Settings saved");
                         }
                         Err(err) => {
                             self.settings_error = Some(err);
@@ -536,14 +535,18 @@ impl MainWindowApp {
                         .finish_active_and_next(Instant::now(), PAIRING_BANNER_TTL);
                     match result {
                         Ok(()) => {
-                            self.status_text = if approve {
-                                "Browser extension connected".to_string()
+                            let msg = if approve {
+                                "Browser extension connected"
                             } else {
-                                "Connection request denied".to_string()
+                                "Connection request denied"
                             };
+                            self.set_transient_status(ctx, msg);
                         }
                         Err(err) => {
-                            self.status_text = format!("Connection update failed: {err}");
+                            self.set_transient_status(
+                                ctx,
+                                format!("Connection update failed: {err}"),
+                            );
                         }
                     }
                 }
@@ -552,8 +555,6 @@ impl MainWindowApp {
                 }
                 UiMessage::OpenAddUrl => {
                     self.main_raise_pulse = Some(RaisePulse::start());
-                    self.show_settings = false;
-                    self.settings_dirty = false;
                     self.open_add_url_modal(None);
                 }
                 UiMessage::OpenSettings => {
@@ -572,7 +573,7 @@ impl MainWindowApp {
         match ev {
             DaemonEvent::Connected => {
                 self.connection_state = ConnectionState::Connected;
-                self.status_text.clear();
+                self.status_toast.clear();
             }
             DaemonEvent::ClientUpdated(client) => {
                 self.client = Some(client);
@@ -612,7 +613,7 @@ impl MainWindowApp {
                     }
                 }
                 for item in completed {
-                    self.enqueue_completion_popup(item);
+                    self.enqueue_completion_popup(ctx, item);
                 }
             }
             DaemonEvent::Progress(frame) => {
@@ -630,7 +631,7 @@ impl MainWindowApp {
                     self.refresh_downloads(ctx);
                 }
                 if let Some(item) = completed {
-                    self.enqueue_completion_popup(item);
+                    self.enqueue_completion_popup(ctx, item);
                 }
             }
             DaemonEvent::SettingsLoaded(settings) => {
@@ -653,7 +654,7 @@ impl MainWindowApp {
                 if self.pairing_queue.enqueue(req, Instant::now()).is_some() {
                     ctx.request_repaint_after(PAIRING_APPROVE_DELAY);
                 }
-                self.status_text = "Browser extension wants to connect".to_string();
+                self.set_transient_status(ctx, "Browser extension wants to connect");
             }
             DaemonEvent::Shutdown => {
                 self.allow_close = true;
@@ -710,11 +711,11 @@ impl MainWindowApp {
         }
     }
 
-    fn enqueue_completion_popup(&mut self, item: DownloadItem) {
+    fn enqueue_completion_popup(&mut self, ctx: &egui::Context, item: DownloadItem) {
         self.progress_opened_ids.release(&item.id);
         self.progress_window_ids.retain(|id| id != &item.id);
         self.progress_raise_pulses.remove(&item.id);
-        self.status_text = format!("Completed: {}", item.filename);
+        self.set_transient_status(ctx, format!("Completed: {}", item.filename));
         if self.settings.general.show_completion_dialog {
             self.completion_popups.push_back(CompletionPopup {
                 item,
@@ -863,6 +864,15 @@ impl MainWindowApp {
 
 impl eframe::App for MainWindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        sync_system_theme_if_needed(
+            ctx,
+            self.theme_pref,
+            &mut self.resolved_theme,
+            &mut self.palette,
+        );
+        if let Some(remaining) = self.status_toast.prune(Instant::now()) {
+            ctx.request_repaint_after(remaining);
+        }
         self.drain_messages(ctx);
         self.step_main_raise_pulse(ctx);
         self.prune_expired_pairing(ctx);

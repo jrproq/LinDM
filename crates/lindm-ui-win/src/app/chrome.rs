@@ -1,118 +1,28 @@
 use super::*;
+use crate::views::{render_search_bar, render_top_bar, TopBarState};
 
 impl MainWindowApp {
     pub(super) fn render_top_bar(&mut self, ctx: &egui::Context) {
-        let mut open_add = false;
-        let mut toggle_settings = false;
-        let mut batch_pause_ids: Option<Vec<String>> = None;
-        let mut batch_resume_ids: Option<Vec<String>> = None;
-        let mut batch_delete_ids: Option<Vec<String>> = None;
-
         let selected_views = self.selected_views();
         let summary = SelectionSummary::from_views(&selected_views);
         let pause_ids = filter_view_ids(selected_views.iter().copied(), is_pausable_status);
         let resume_ids = filter_view_ids(selected_views.iter().copied(), is_resumable_status);
         let visible_selected_ids = self.selection.ids_in_order(&self.visible_ids());
-        let palette = self.palette;
 
-        egui::TopBottomPanel::top("toolbar")
-            .frame(chrome_frame(&palette))
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(primary_button("+ Add URL", &palette))
-                        .on_hover_text("Add download URL (Ctrl+N)")
-                        .clicked()
-                    {
-                        open_add = true;
-                    }
+        let actions = render_top_bar(
+            ctx,
+            &TopBarState {
+                show_settings: self.show_settings,
+                search_open: self.search_open,
+                summary,
+                palette: self.palette,
+            },
+        );
 
-                    if !self.show_settings && summary.total > 0 {
-                        ui.separator();
-                        let pause_lbl = count_label("Pause", summary.pausable, summary.total);
-                        if ui
-                            .add_enabled(
-                                summary.pausable > 0,
-                                toolbar_button(&pause_lbl, false, &palette),
-                            )
-                            .on_hover_text("Pause selected downloads (Space)")
-                            .clicked()
-                        {
-                            batch_pause_ids = Some(pause_ids.clone());
-                        }
-
-                        let resume_lbl = count_label("Resume", summary.resumable, summary.total);
-                        if ui
-                            .add_enabled(
-                                summary.resumable > 0,
-                                toolbar_button(&resume_lbl, false, &palette),
-                            )
-                            .on_hover_text("Resume selected downloads (Space)")
-                            .clicked()
-                        {
-                            batch_resume_ids = Some(resume_ids.clone());
-                        }
-
-                        let delete_lbl = count_label("Delete", summary.total, summary.total);
-                        if ui
-                            .add(toolbar_button(&delete_lbl, false, &palette))
-                            .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
-                            .clicked()
-                        {
-                            batch_delete_ids = Some(visible_selected_ids.clone());
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let about_selected =
-                            self.show_settings && self.settings_tab == SettingsTab::About;
-                        if ui
-                            .add(toolbar_button("About", about_selected, &palette))
-                            .on_hover_text("About LinDM and updates")
-                            .clicked()
-                        {
-                            self.open_settings_tab(ctx, SettingsTab::About);
-                        }
-
-                        let settings_label = if self.show_settings {
-                            "Downloads"
-                        } else {
-                            "Settings"
-                        };
-                        let settings_selected =
-                            self.show_settings && self.settings_tab != SettingsTab::About;
-                        if ui
-                            .add(toolbar_button(settings_label, settings_selected, &palette))
-                            .on_hover_text("Toggle Settings (Ctrl+,)")
-                            .clicked()
-                        {
-                            toggle_settings = true;
-                        }
-
-                        if !self.show_settings
-                            && ui
-                                .add(toolbar_button("Search", self.search_open, &palette))
-                                .on_hover_text("Filter downloads (Ctrl+F)")
-                                .clicked()
-                        {
-                            self.search_open = !self.search_open;
-                            if self.search_open {
-                                self.focus_search = true;
-                            } else {
-                                self.search_query.clear();
-                            }
-                        }
-                    });
-                });
-            });
-
-        if open_add {
-            self.show_settings = false;
-            self.settings_dirty = false;
+        if actions.open_add {
             self.open_add_url_modal(None);
         }
-        if toggle_settings {
+        if actions.toggle_settings {
             if self.show_settings {
                 self.settings_draft = SettingsDraft::from_settings(&self.settings);
                 self.settings_dirty = false;
@@ -122,14 +32,22 @@ impl MainWindowApp {
                 self.open_settings_view(ctx);
             }
         }
-        if let Some(ids) = batch_pause_ids {
-            self.run_batch_pause(ctx, ids);
+        if actions.toggle_search {
+            self.search_open = !self.search_open;
+            if self.search_open {
+                self.focus_search = true;
+            } else {
+                self.search_query.clear();
+            }
         }
-        if let Some(ids) = batch_resume_ids {
-            self.run_batch_resume(ctx, ids);
+        if actions.pause_clicked {
+            self.run_batch_pause(ctx, pause_ids);
         }
-        if let Some(ids) = batch_delete_ids {
-            self.open_remove_modal_for_ids(ids, RemoveMode::RemoveFromList);
+        if actions.resume_clicked {
+            self.run_batch_resume(ctx, resume_ids);
+        }
+        if actions.delete_clicked {
+            self.open_remove_modal_for_ids(visible_selected_ids, RemoveMode::RemoveFromList);
         }
     }
 
@@ -137,36 +55,24 @@ impl MainWindowApp {
         if !self.search_open || self.show_settings {
             return;
         }
+        let matched = self.visible_ids().len();
+        let total = self.model.len();
         let palette = self.palette;
-        egui::TopBottomPanel::top("search_bar")
-            .frame(chrome_frame(&palette))
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Search:").color(palette.text_muted.to_color32()));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width((ui.available_width() - 130.0).max(200.0))
-                            .hint_text(hint_text(
-                                "Filter by filename or URL (Esc to close)",
-                                &palette,
-                            )),
-                    );
-                    if self.focus_search {
-                        resp.request_focus();
-                        self.focus_search = false;
-                    }
-                    if !self.search_query.is_empty()
-                        && ui.add(toolbar_button("Clear", false, &palette)).clicked()
-                    {
-                        self.search_query.clear();
-                    }
-                    if ui.add(toolbar_button("Close", false, &palette)).clicked() {
-                        self.search_query.clear();
-                        self.search_open = false;
-                    }
-                });
-            });
+        let actions = render_search_bar(
+            ctx,
+            &mut self.search_query,
+            &mut self.focus_search,
+            matched,
+            total,
+            &palette,
+        );
+        if actions.clear_clicked {
+            self.search_query.clear();
+        }
+        if actions.close_clicked {
+            self.search_query.clear();
+            self.search_open = false;
+        }
     }
 
     pub(super) fn render_pairing_banner(&mut self, ctx: &egui::Context) {
@@ -203,7 +109,7 @@ impl MainWindowApp {
     pub(super) fn render_status_bar(&self, ctx: &egui::Context) {
         crate::views::render_status_bar(
             ctx,
-            &self.status_text,
+            self.status_toast.text(),
             &self.connection_state,
             self.selection.len(),
             self.show_settings,

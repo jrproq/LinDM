@@ -1,24 +1,27 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use lindm_client::{
     sanitize_disconnect_message, DownloadItem, DownloadTableModel, DownloadView, PairingRequest,
-    RemoveMode, SettingsTab,
+    RemoveMode, SelectionSummary, SettingsTab,
 };
 use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
 use lindm_ui_win::state::{
-    ConnectionState, PropertiesDraft, SelectionState, SettingsDraft, COMPLETION_WINDOW_MIN_HEIGHT,
-    COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
+    AddUrlModalState, ConnectionState, PropertiesDraft, SelectionState, SettingsDraft, StatusToast,
+    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT,
+    MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL,
 };
-use lindm_ui_win::theme::egui_theme::apply_theme;
-use lindm_ui_win::theme::{contrast_ratio, Rgb, ThemePreference};
+use lindm_ui_win::theme::egui_theme::{apply_theme, sync_system_theme_if_needed};
+use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 use lindm_ui_win::views::{
-    render_completion_window, render_downloads_table, render_pairing_banner,
-    render_progress_contents, render_properties_modal, render_remove_modal, render_settings_panel,
-    render_status_bar, render_update_banner, RemoveModalState, SettingsViewState,
+    render_add_url_modal, render_completion_modal, render_completion_window,
+    render_downloads_table, render_pairing_banner, render_progress_contents,
+    render_properties_modal, render_quit_modal, render_remove_modal, render_search_bar,
+    render_settings_panel, render_status_bar, render_top_bar, render_update_banner,
+    AddUrlModalAction, RemoveModalState, SettingsViewState, TopBarState,
 };
 
 const SCALE_FACTORS: [f32; 3] = [1.0, 1.25, 1.5];
@@ -428,4 +431,675 @@ fn remove_modal_fixed_id_and_escape_close_and_status_chrome_sanitization() {
         });
         theme_harness.run();
     }
+}
+
+#[test]
+fn about_links_use_hyperlink_color() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    for theme in THEMES {
+        let mut harness = Harness::builder().with_size(size).build(|ctx| {
+            let (_resolved, palette) = apply_theme(ctx, theme);
+            assert!(
+                ctx.style().visuals.override_text_color.is_none(),
+                "{theme:?} visuals.override_text_color must be None so hyperlinks and weak text work"
+            );
+            assert_eq!(
+                ctx.style().visuals.hyperlink_color,
+                palette.accent_link.to_color32(),
+                "{theme:?} hyperlink_color must match palette.accent_link"
+            );
+        });
+        harness.run();
+    }
+}
+
+#[test]
+fn settings_tabs_have_non_zero_padding_and_clearance() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    struct State {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+    }
+    let state = State {
+        tab: SettingsTab::General,
+        draft: SettingsDraft::from_settings(&Settings::default()),
+        dirty: false,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: ThemePreference::Light,
+                palette,
+                loading: false,
+                saving: false,
+                picking_folder: false,
+                error: None,
+                token_copy_feedback: None,
+                daemon_version: Some("0.4.7"),
+                connected: true,
+                update_checking: false,
+                can_check_updates: true,
+                update_status_text: None,
+            };
+            let _ = render_settings_panel(ctx, &mut view_state);
+        },
+        state,
+    );
+    harness.run();
+
+    let tab_labels = ["General", "Proxy / Socks", "Passwords", "About"];
+    let mut prev_right: Option<f64> = None;
+    for label in tab_labels {
+        let node = harness.get_by_label(label);
+        let rect = node.raw_bounds().expect("tab bounds");
+        let h = rect.y1 - rect.y0;
+        assert!(
+            h >= 28.0,
+            "Settings tab '{label}' height {h:.1} must be >= 28px"
+        );
+        if let Some(prev) = prev_right {
+            let gap = rect.x0 - prev;
+            assert!(
+                gap >= 8.0,
+                "gap before tab '{label}' is {gap:.1}px, expected >= 8px"
+            );
+        }
+        prev_right = Some(rect.x1);
+    }
+}
+
+#[test]
+fn settings_about_is_read_only_and_general_has_update_checkbox_and_browse_buttons() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    struct State {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+    }
+    let state = State {
+        tab: SettingsTab::About,
+        draft: SettingsDraft::from_settings(&Settings::default()),
+        dirty: false,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: ThemePreference::Light,
+                palette,
+                loading: false,
+                saving: false,
+                picking_folder: false,
+                error: None,
+                token_copy_feedback: None,
+                daemon_version: Some("0.4.7"),
+                connected: true,
+                update_checking: false,
+                can_check_updates: true,
+                update_status_text: None,
+            };
+            let _ = render_settings_panel(ctx, &mut view_state);
+        },
+        state,
+    );
+    harness.run();
+
+    // About tab is on screen (presence check before absence checks).
+    assert!(harness.query_by_label("GitHub Repository").is_some());
+    assert!(
+        harness.query_by_label("Save").is_none(),
+        "Save button must be hidden on read-only About tab"
+    );
+    assert!(
+        harness.query_by_label("Cancel").is_none(),
+        "Cancel button must be hidden on read-only About tab"
+    );
+    assert!(
+        harness
+            .query_by_label("Check for updates on startup")
+            .is_none(),
+        "Check for updates on startup should move from About to General -> Behavior"
+    );
+
+    // Switch to General tab and verify update checkbox + Browse... buttons.
+    harness.get_by_label("General").click();
+    harness.run();
+    assert!(harness
+        .query_by_label("Check for updates on startup")
+        .is_some());
+    let browse_buttons: Vec<_> = harness.query_all_by_label("Browse...").collect();
+    assert_eq!(
+        browse_buttons.len(),
+        2,
+        "General tab must label both folder pickers as 'Browse...'"
+    );
+}
+
+#[test]
+fn settings_passwords_bounded_to_720px_at_1920x1080() {
+    let size = egui::vec2(1920.0, 1080.0);
+    let mut draft = SettingsDraft::from_settings(&Settings::default());
+    draft.passwords.upsert(
+        "files.example.com".to_string(),
+        "alice".to_string(),
+        "secret".to_string(),
+    );
+    struct State {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+    }
+    let state = State {
+        tab: SettingsTab::Passwords,
+        draft,
+        dirty: false,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: ThemePreference::Light,
+                palette,
+                loading: false,
+                saving: false,
+                picking_folder: false,
+                error: None,
+                token_copy_feedback: None,
+                daemon_version: Some("0.4.7"),
+                connected: true,
+                update_checking: false,
+                can_check_updates: true,
+                update_status_text: None,
+            };
+            let _ = render_settings_panel(ctx, &mut view_state);
+        },
+        state,
+    );
+    harness.run();
+
+    let domain = harness.get_by_label("files.example.com");
+    let remove = harness.get_by_label("Remove");
+    let domain_rect = domain.raw_bounds().expect("domain bounds");
+    let remove_rect = remove.raw_bounds().expect("remove bounds");
+    let row_span = remove_rect.x1 - domain_rect.x0;
+    assert!(
+        row_span <= 740.0,
+        "Settings Passwords row stretched to {row_span:.1}px at 1920px viewport; expected <= 720px"
+    );
+}
+
+#[test]
+fn remove_and_properties_modals_stay_within_768x440_with_140_char_filename_at_150_zoom() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let long_name = format!("{}.tar.gz", "very-long-archive-segment-name".repeat(5));
+    assert!(long_name.len() >= 140);
+
+    // 1. Remove modal with 140-char filename at 1.5x zoom
+    let modal = RemoveModalState {
+        ids: vec!["dl-long".to_string()],
+        first_filename: long_name.clone(),
+        completed_snapshot: HashSet::from(["dl-long".to_string()]),
+        mode: RemoveMode::RemoveAndDeleteFile,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, state: &mut RemoveModalState| {
+            ctx.set_zoom_factor(1.5);
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            let _ = render_remove_modal(ctx, state, &palette);
+        },
+        modal,
+    );
+    harness.run();
+    let zoomed_size = size / 1.5;
+    for label in ["Remove & delete file", "Cancel"] {
+        let node = harness.get_by_label(label);
+        assert_node_within_viewport(&node, zoomed_size, &format!("Remove {label} @ 1.5x zoom"));
+    }
+
+    // 2. Properties modal with 140-char filename at 1.5x zoom
+    let mut item = sample_download("dl-long-props", PersistedStatus::Completed);
+    item.filename = long_name;
+    let draft = PropertiesDraft::from_item(&item);
+    let mut props_harness = Harness::builder().with_size(size).build_state(
+        |ctx, state: &mut (DownloadItem, PropertiesDraft)| {
+            ctx.set_zoom_factor(1.5);
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            let _ = render_properties_modal(ctx, &state.0, &mut state.1, &palette);
+        },
+        (item, draft),
+    );
+    props_harness.run();
+    for label in ["Copy", "Show Page", "OK"] {
+        let node = props_harness.get_by_label(label);
+        assert_node_within_viewport(
+            &node,
+            zoomed_size,
+            &format!("Properties {label} @ 1.5x zoom"),
+        );
+    }
+}
+
+#[test]
+fn progress_window_url_is_left_aligned_and_copy_shows_copied_feedback() {
+    let size = egui::vec2(PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT);
+    let mut item = sample_download("dl-short-url", PersistedStatus::Downloading);
+    item.url = "https://a.co/x".to_string();
+    let view = DownloadView::from_item(item);
+
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, v: &mut DownloadView| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_progress_contents(ctx, v, &palette, "dl-short-url");
+        },
+        view,
+    );
+    harness.run();
+
+    let lbl_rect = harness
+        .get_by_label("Download URL:")
+        .raw_bounds()
+        .expect("label bounds");
+    let url_rect = harness
+        .get_by_label("https://a.co/x")
+        .raw_bounds()
+        .expect("url bounds");
+    let gap = url_rect.x0 - lbl_rect.x1;
+    assert!(
+        gap <= 48.0,
+        "Download URL text gap after label is {gap:.1}px (centered instead of left-aligned!)"
+    );
+
+    harness.get_by_label("Copy").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Copied").is_some(),
+        "clicking Copy in Progress window should show brief 'Copied' feedback"
+    );
+}
+
+#[test]
+fn add_url_modal_inputs_are_wide_and_enter_submits_from_all_fields() {
+    for size in [
+        egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT),
+        egui::vec2(1920.0, 1080.0),
+    ] {
+        for theme in THEMES {
+            for ppp in [1.0_f32, 1.5] {
+                let modal = AddUrlModalState {
+                    open: true,
+                    url: "https://example.com/archive.iso".to_string(),
+                    filename: "archive.iso".to_string(),
+                    referer: "https://example.com/page".to_string(),
+                    checksum: "sha256:abcd".to_string(),
+                    ..Default::default()
+                };
+
+                let mut harness = Harness::builder()
+                    .with_size(size)
+                    .with_pixels_per_point(ppp)
+                    .build_state(
+                        |ctx, st: &mut (AddUrlModalState, AddUrlModalAction, ThemePreference)| {
+                            let (_resolved, palette) = apply_theme(ctx, st.2);
+                            egui::CentralPanel::default().show(ctx, |_| {});
+                            let act = render_add_url_modal(ctx, &mut st.0, &palette);
+                            if act != AddUrlModalAction::None {
+                                st.1 = act;
+                            }
+                        },
+                        (modal, AddUrlModalAction::None, theme),
+                    );
+                harness.run();
+
+                for (field, val) in [
+                    ("URL", "https://example.com/archive.iso"),
+                    ("Save as", "archive.iso"),
+                    ("Referer", "https://example.com/page"),
+                    ("Checksum", "sha256:abcd"),
+                ] {
+                    let node = harness
+                        .get_all_by_value(val)
+                        .find(|n| n.role() == egui::accesskit::Role::TextInput)
+                        .expect("TextInput node");
+                    let rect = node.raw_bounds().expect("input bounds");
+                    let width = rect.x1 - rect.x0;
+                    assert!(
+                        width >= 260.0,
+                        "Add URL '{field}' input width {width:.1}px < 260px at {size:?} ({theme:?} @ {ppp}x)"
+                    );
+                    assert_node_within_viewport(&node, size, field);
+                }
+                for label in ["Download", "Cancel"] {
+                    let node = harness.get_by_label(label);
+                    assert_node_within_viewport(&node, size, label);
+                }
+            }
+        }
+    }
+
+    // Pressing Enter from any of the 4 fields submits the modal.
+    for val in [
+        "https://example.com/archive.iso",
+        "archive.iso",
+        "https://example.com/page",
+        "sha256:abcd",
+    ] {
+        let modal = AddUrlModalState {
+            open: true,
+            url: "https://example.com/archive.iso".to_string(),
+            filename: "archive.iso".to_string(),
+            referer: "https://example.com/page".to_string(),
+            checksum: "sha256:abcd".to_string(),
+            ..Default::default()
+        };
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT))
+            .build_state(
+                |ctx, st: &mut (AddUrlModalState, AddUrlModalAction)| {
+                    let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                    egui::CentralPanel::default().show(ctx, |_| {});
+                    let act = render_add_url_modal(ctx, &mut st.0, &palette);
+                    if act != AddUrlModalAction::None {
+                        st.1 = act;
+                    }
+                },
+                (modal, AddUrlModalAction::None),
+            );
+        harness.run();
+        harness
+            .get_all_by_value(val)
+            .find(|n| n.role() == egui::accesskit::Role::TextInput)
+            .expect("TextInput node")
+            .focus();
+        harness.run();
+        harness.press_key(egui::Key::Enter);
+        harness.run();
+        assert_eq!(
+            harness.state().1,
+            AddUrlModalAction::Submit,
+            "pressing Enter in field with value '{val}' must submit Add URL modal"
+        );
+    }
+}
+
+#[test]
+fn all_five_modals_stay_within_768x440_at_150_zoom() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let zoomed = size / 1.5;
+    let long_name = format!("{}.tar.gz", "very-long-archive-segment-name".repeat(5));
+
+    // Completion modal
+    let mut item = sample_download("dl-comp-zoom", PersistedStatus::Completed);
+    item.filename = long_name;
+    let mut comp_harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut (DownloadItem, bool)| {
+            ctx.set_zoom_factor(1.5);
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            let _ = render_completion_modal(ctx, &st.0, &mut st.1, &palette);
+        },
+        (item, false),
+    );
+    comp_harness.run();
+    for label in ["Open File", "Open Folder", "Close", "Never show this again"] {
+        let node = comp_harness.get_by_label(label);
+        assert_node_within_viewport(&node, zoomed, &format!("Completion {label} @ 1.5x zoom"));
+    }
+
+    // Quit confirmation modal
+    let mut quit_harness = Harness::builder().with_size(size).build(|ctx| {
+        ctx.set_zoom_factor(1.5);
+        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+        egui::CentralPanel::default().show(ctx, |_| {});
+        let _ = render_quit_modal(ctx, 3, &palette);
+    });
+    quit_harness.run();
+    for label in ["Quit LinDM", "Cancel"] {
+        let node = quit_harness.get_by_label(label);
+        assert_node_within_viewport(&node, zoomed, &format!("Quit {label} @ 1.5x zoom"));
+    }
+
+    // Add URL modal at 1.5x zoom
+    let add_modal = AddUrlModalState {
+        open: true,
+        url: "https://example.com/file.bin".to_string(),
+        ..Default::default()
+    };
+    let mut add_harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut AddUrlModalState| {
+            ctx.set_zoom_factor(1.5);
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            let _ = render_add_url_modal(ctx, st, &palette);
+        },
+        add_modal,
+    );
+    add_harness.run();
+    for label in ["Download", "Cancel"] {
+        let node = add_harness.get_by_label(label);
+        assert_node_within_viewport(&node, zoomed, &format!("Add URL {label} @ 1.5x zoom"));
+    }
+    let url_rect = add_harness
+        .get_all_by_value("https://example.com/file.bin")
+        .find(|n| n.role() == egui::accesskit::Role::TextInput)
+        .expect("TextInput node")
+        .raw_bounds()
+        .expect("url bounds");
+    assert!(
+        url_rect.x1 - url_rect.x0 >= 260.0,
+        "Add URL input crushed at 768x440 @ 1.5x zoom: width={:.1}",
+        url_rect.x1 - url_rect.x0
+    );
+}
+
+#[test]
+fn top_bar_removes_duplicate_about_and_preserves_button_padding_and_clearance() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let v1 = DownloadView::from_item(sample_download("dl-a", PersistedStatus::Downloading));
+    let v2 = DownloadView::from_item(sample_download("dl-b", PersistedStatus::Paused));
+    let summary = SelectionSummary::from_views(&[&v1, &v2]);
+
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, show_settings: &mut bool| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_top_bar(
+                ctx,
+                &TopBarState {
+                    show_settings: *show_settings,
+                    search_open: false,
+                    summary,
+                    palette,
+                },
+            );
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        false,
+    );
+    harness.run();
+
+    // Presence check before absence check.
+    assert!(harness.query_by_label("Settings").is_some());
+    assert!(
+        harness.query_by_label("About").is_none(),
+        "Top bar must not show a duplicate About button"
+    );
+
+    let add_rect = harness.get_by_label("+ Add URL").raw_bounds().unwrap();
+    let pause_rect = harness.get_by_label("Pause (1)").raw_bounds().unwrap();
+    let resume_rect = harness.get_by_label("Resume (1)").raw_bounds().unwrap();
+    let delete_rect = harness.get_by_label("Delete (2)").raw_bounds().unwrap();
+    let search_rect = harness.get_by_label("Search").raw_bounds().unwrap();
+    let settings_rect = harness.get_by_label("Settings").raw_bounds().unwrap();
+
+    for (name, rect) in [
+        ("+ Add URL", add_rect),
+        ("Pause", pause_rect),
+        ("Resume", resume_rect),
+        ("Delete", delete_rect),
+        ("Search", search_rect),
+        ("Settings", settings_rect),
+    ] {
+        assert!(
+            rect.y1 - rect.y0 >= 28.0,
+            "toolbar button '{name}' height {:.1} must be >= 28px",
+            rect.y1 - rect.y0
+        );
+    }
+    assert!(
+        pause_rect.x0 - add_rect.x1 >= 14.0,
+        "separator gap between + Add URL and Pause must provide clear separation"
+    );
+    assert!(
+        resume_rect.x0 - pause_rect.x1 >= 5.5,
+        "gap between Pause and Resume must be >= 6px"
+    );
+    assert!(
+        delete_rect.x0 - resume_rect.x1 >= 5.5,
+        "gap between Resume and Delete must be >= 6px"
+    );
+    assert!(
+        settings_rect.x0 - search_rect.x1 >= 5.5,
+        "gap between Search and Settings must be >= 6px"
+    );
+
+    // When Settings is active, top bar shows Back to Downloads (not a highlighted Downloads tab).
+    *harness.state_mut() = true;
+    harness.run();
+    assert!(harness.query_by_label("Back to Downloads").is_some());
+    assert!(harness.query_by_label("About").is_none());
+}
+
+#[test]
+fn search_bar_is_bounded_at_1920x1080_and_shows_match_count() {
+    let size = egui::vec2(1920.0, 1080.0);
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut (String, bool)| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            let _ = render_search_bar(ctx, &mut st.0, &mut st.1, 123, 456, &palette);
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        ("ubuntu".to_string(), false),
+    );
+    harness.run();
+
+    for label in ["Search:", "123 of 456", "Clear", "Close"] {
+        let node = harness.get_by_label(label);
+        assert_node_within_viewport(&node, size, &format!("Search bar {label} @ 1920x1080"));
+    }
+    let label_rect = harness.get_by_label("Search:").raw_bounds().unwrap();
+    let close_rect = harness.get_by_label("Close").raw_bounds().unwrap();
+    let bar_span = close_rect.x1 - label_rect.x0;
+    assert!(
+        bar_span <= 420.0,
+        "Search bar stretched to {bar_span:.1}px at 1920px; expected bounded <= 420px"
+    );
+
+    // Also verify Search bar never clips at 768x440 @ 1.5x zoom.
+    let min_size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let zoomed = min_size / 1.5;
+    let mut narrow_harness = Harness::builder().with_size(min_size).build_state(
+        |ctx, st: &mut (String, bool)| {
+            ctx.set_zoom_factor(1.5);
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_search_bar(ctx, &mut st.0, &mut st.1, 123, 456, &palette);
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        ("ubuntu".to_string(), false),
+    );
+    narrow_harness.run();
+    for label in ["Search:", "123 of 456", "Clear", "Close"] {
+        let node = narrow_harness.get_by_label(label);
+        assert_node_within_viewport(&node, zoomed, &format!("Search bar {label} @ 768x440 1.5x"));
+    }
+}
+
+#[test]
+fn status_toast_auto_clears_after_ttl_and_disconnect_stays_sticky() {
+    let t0 = Instant::now();
+    let mut toast = StatusToast::default();
+    toast.set_transient("Removed 1 download", t0);
+    assert_eq!(toast.text(), "Removed 1 download");
+    assert!(toast.prune(t0 + Duration::from_secs(2)).is_some());
+    assert_eq!(toast.text(), "Removed 1 download");
+
+    assert!(toast.prune(t0 + STATUS_TOAST_TTL).is_none());
+    assert_eq!(toast.text(), "");
+
+    // Verify status bar still shows sticky disconnect message even when toast is empty.
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut harness = Harness::builder().with_size(size).build(|ctx| {
+        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+        render_status_bar(
+            ctx,
+            toast.text(),
+            &ConnectionState::Disconnected("Cannot reach LinDM background service.".to_string()),
+            0,
+            false,
+            0,
+            2,
+            &palette,
+        );
+        egui::CentralPanel::default().show(ctx, |_| {});
+    });
+    harness.run();
+    assert!(harness
+        .query_by_label("Cannot reach LinDM background service.")
+        .is_some());
+    assert!(harness.query_by_label("Disconnected").is_some());
+}
+
+#[test]
+fn system_theme_sync_reacts_to_os_theme_change() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut (ResolvedTheme, ThemePalette, bool)| {
+            let changed =
+                sync_system_theme_if_needed(ctx, ThemePreference::System, &mut st.0, &mut st.1);
+            st.2 = changed;
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        (ResolvedTheme::Light, ThemePalette::LIGHT, false),
+    );
+    harness.input_mut().system_theme = Some(egui::Theme::Dark);
+    harness.step();
+    assert_eq!(harness.state().0, ResolvedTheme::Dark);
+    assert_eq!(harness.state().1, ThemePalette::DARK);
+    assert!(harness.state().2);
+    // Subsequent frames with no OS theme change are no-ops.
+    harness.input_mut().system_theme = Some(egui::Theme::Dark);
+    harness.step();
+    assert!(!harness.state().2);
+
+    // Explicit Light preference stays on LinDM's Light palette even if OS theme flips Dark -> Light.
+    let mut explicit_harness = Harness::builder().with_size(size).build(|ctx| {
+        let (_resolved, _palette) = apply_theme(ctx, ThemePreference::Light);
+        egui::CentralPanel::default().show(ctx, |_| {});
+    });
+    explicit_harness.input_mut().system_theme = Some(egui::Theme::Dark);
+    explicit_harness.step();
+    explicit_harness.input_mut().system_theme = Some(egui::Theme::Light);
+    explicit_harness.step();
+    assert_eq!(
+        explicit_harness.ctx.style().visuals.panel_fill,
+        ThemePalette::LIGHT.canvas.to_color32()
+    );
+    assert!(explicit_harness
+        .ctx
+        .style()
+        .visuals
+        .override_text_color
+        .is_none());
 }

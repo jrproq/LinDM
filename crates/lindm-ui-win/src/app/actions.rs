@@ -400,7 +400,7 @@ impl MainWindowApp {
         }
         self.shutting_down = true;
         self.confirm_quit_active = false;
-        self.status_text = "Shutting down LinDM...".to_string();
+        self.status_toast.set_sticky("Shutting down LinDM...");
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
         let tx = self.tx.clone();
@@ -428,7 +428,7 @@ impl MainWindowApp {
                     .expire_active_and_next(&id, now, PAIRING_BANNER_TTL)
                     .is_some()
                 {
-                    self.status_text = "Connection request expired".to_string();
+                    self.set_transient_status(ctx, "Connection request expired");
                 }
             } else if elapsed < PAIRING_APPROVE_DELAY {
                 ctx.request_repaint_after(PAIRING_APPROVE_DELAY.saturating_sub(elapsed));

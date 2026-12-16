@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lindm_client::DownloadItem;
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
@@ -565,4 +566,55 @@ impl PropertiesDraft {
     pub fn validate_url(&self) -> Result<(), String> {
         lindm_core::validate_download_url(self.url.trim()).map_err(|err| err.to_string())
     }
+}
+
+pub const STATUS_TOAST_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Default, Clone)]
+pub struct StatusToast {
+    message: Option<String>,
+    expires_at: Option<Instant>,
+}
+
+impl StatusToast {
+    pub fn set_transient(&mut self, message: impl Into<String>, now: Instant) {
+        self.message = Some(message.into());
+        self.expires_at = Some(now + STATUS_TOAST_TTL);
+    }
+
+    pub fn set_sticky(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+        self.expires_at = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.message = None;
+        self.expires_at = None;
+    }
+
+    pub fn prune(&mut self, now: Instant) -> Option<Duration> {
+        let exp = self.expires_at?;
+        if now >= exp {
+            self.clear();
+            None
+        } else {
+            Some(exp.saturating_duration_since(now))
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.message.as_deref().unwrap_or("")
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AddUrlModalState {
+    pub open: bool,
+    pub focus_url: bool,
+    pub url: String,
+    pub filename: String,
+    pub referer: String,
+    pub checksum: String,
+    pub error: Option<String>,
+    pub submitting: bool,
 }

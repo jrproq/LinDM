@@ -224,7 +224,7 @@ impl MainWindowApp {
 
         if let Some(url) = copied_url {
             ctx.copy_text(url);
-            self.status_text = "URL copied to clipboard".to_string();
+            self.set_transient_status(ctx, "URL copied to clipboard");
         }
         if !to_close.is_empty() {
             self.progress_window_ids.retain(|id| !to_close.contains(id));

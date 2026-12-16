@@ -57,7 +57,7 @@ impl MainWindowApp {
         }
         if let Some(url) = actions.copied_url {
             ctx.copy_text(url);
-            self.status_text = "URL copied to clipboard".to_string();
+            self.set_transient_status(ctx, "URL copied to clipboard");
         }
         if actions.open_add_clicked {
             self.open_add_url_modal(None);

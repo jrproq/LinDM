@@ -1,6 +1,7 @@
 use super::*;
 use crate::views::{
-    render_completion_modal_body, render_properties_modal, render_remove_modal, CompletionAction,
+    render_add_url_modal, render_completion_modal, render_properties_modal, render_quit_modal,
+    render_remove_modal, AddUrlModalAction, CompletionAction,
 };
 
 impl MainWindowApp {
@@ -8,83 +9,14 @@ impl MainWindowApp {
         let palette = self.palette;
 
         if self.add_modal.open {
-            let mut submit = false;
-            let mut cancel = false;
-            let resp = egui::Modal::new(egui::Id::new("add_url_modal")).show(ctx, |ui| {
-                ui.label(egui::RichText::new("Add Download URL").strong().size(15.0));
-                ui.add_space(6.0);
-                egui::Grid::new("add_url_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("URL:");
-                        let url_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.add_modal.url)
-                                .desired_width(380.0)
-                                .hint_text(hint_text("https://example.com/file.iso", &palette)),
-                        );
-                        if self.add_modal.focus_url {
-                            url_resp.request_focus();
-                            self.add_modal.focus_url = false;
-                        }
-                        if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Save as:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_modal.filename)
-                                .desired_width(380.0)
-                                .hint_text(hint_text("Optional filename override", &palette)),
-                        );
-                        ui.end_row();
-
-                        ui.label("Referer:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_modal.referer)
-                                .desired_width(380.0)
-                                .hint_text(hint_text("Optional HTTP Referer", &palette)),
-                        );
-                        ui.end_row();
-
-                        ui.label("Checksum:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_modal.checksum)
-                                .desired_width(380.0)
-                                .hint_text(hint_text(
-                                    "Optional sha256:... or sha512:...",
-                                    &palette,
-                                )),
-                        );
-                        ui.end_row();
-                    });
-
-                if let Some(err) = &self.add_modal.error {
-                    ui.add_space(6.0);
-                    ui.colored_label(palette.error.to_color32(), err);
+            match render_add_url_modal(ctx, &mut self.add_modal, &palette) {
+                AddUrlModalAction::Cancel => {
+                    self.add_modal.open = false;
                 }
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.add_modal.submitting,
-                            primary_button("Download", &palette),
-                        )
-                        .clicked()
-                    {
-                        submit = true;
-                    }
-                    if ui.add(secondary_button("Cancel")).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-            if cancel || resp.should_close() {
-                self.add_modal.open = false;
-            } else if submit && !self.add_modal.submitting {
-                self.submit_add_url(ctx);
+                AddUrlModalAction::Submit => {
+                    self.submit_add_url(ctx);
+                }
+                AddUrlModalAction::None => {}
             }
         }
 
@@ -128,20 +60,8 @@ impl MainWindowApp {
         }
 
         if let Some(front) = self.completion_popups.front_mut() {
-            let mut action = CompletionAction::None;
             let dest_path = front.item.dest_path.clone();
-
-            let resp = egui::Modal::new(egui::Id::new("completion_modal")).show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.label(egui::RichText::new("Download Complete").strong().size(15.0));
-                ui.add_space(6.0);
-                action =
-                    render_completion_modal_body(ui, &front.item, &mut front.never_show, &palette);
-            });
-
-            if resp.should_close() && action == CompletionAction::None {
-                action = CompletionAction::Close;
-            }
+            let action = render_completion_modal(ctx, &front.item, &mut front.never_show, &palette);
             if action != CompletionAction::None {
                 if let Some(popped) = self.completion_popups.pop_front() {
                     if popped.never_show {
@@ -171,7 +91,7 @@ impl MainWindowApp {
                 }
                 if let Some(url) = actions.copy_url {
                     ctx.copy_text(url);
-                    self.status_text = "URL copied to clipboard".to_string();
+                    self.set_transient_status(ctx, "URL copied to clipboard");
                 }
                 if actions.save {
                     self.submit_url_update(ctx);
@@ -185,38 +105,10 @@ impl MainWindowApp {
 
         if self.confirm_quit_active {
             let active_count = self.model.active_or_queued_count();
-            let mut confirm_quit = false;
-            let mut cancel_quit = false;
-            let resp = egui::Modal::new(egui::Id::new("confirm_quit_modal")).show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.label(
-                    egui::RichText::new("Active Downloads in Progress")
-                        .strong()
-                        .size(15.0),
-                );
-                ui.add_space(6.0);
-                let noun = if active_count == 1 {
-                    "download is"
-                } else {
-                    "downloads are"
-                };
-                ui.label(format!(
-                    "{active_count} active or queued {noun} in progress. Quit LinDM and pause active downloads?"
-                ));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add(primary_button("Quit LinDM", &palette)).clicked() {
-                        confirm_quit = true;
-                    }
-                    if ui.add(secondary_button("Cancel")).clicked() {
-                        cancel_quit = true;
-                    }
-                });
-            });
-            if confirm_quit {
-                self.begin_shutdown_all(ctx);
-            } else if cancel_quit || resp.should_close() {
-                self.confirm_quit_active = false;
+            match render_quit_modal(ctx, active_count, &palette) {
+                Some(true) => self.begin_shutdown_all(ctx),
+                Some(false) => self.confirm_quit_active = false,
+                None => {}
             }
         }
     }

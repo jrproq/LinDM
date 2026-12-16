@@ -387,23 +387,39 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
         for (pair, fg, bg) in [
             ("text/canvas", palette.text, palette.canvas),
             ("text/chrome", palette.text, palette.chrome),
+            ("text/surface", palette.text, palette.surface),
             ("text/row_selected", palette.text, palette.row_selected),
             ("text/row_hover", palette.text, palette.row_hover),
             ("text_muted/canvas", palette.text_muted, palette.canvas),
             ("text_muted/chrome", palette.text_muted, palette.chrome),
+            ("text_muted/surface", palette.text_muted, palette.surface),
+            ("text_muted/input_bg", palette.text_muted, palette.input_bg),
             (
                 "text_muted/row_selected",
                 palette.text_muted,
                 palette.row_selected,
             ),
             ("accent_text/accent", palette.accent_text, palette.accent),
-            ("accent_link/canvas", palette.accent_link, palette.canvas),
             (
-                "accent_link/warning_bg",
-                palette.accent_link,
-                palette.warning_bg,
+                "accent_text/accent_hover",
+                palette.accent_text,
+                palette.accent_hover,
             ),
+            (
+                "accent_text/accent_active",
+                palette.accent_text,
+                palette.accent_active,
+            ),
+            ("accent_link/canvas", palette.accent_link, palette.canvas),
+            ("accent_link/surface", palette.accent_link, palette.surface),
+            (
+                "accent_link/row_selected",
+                palette.accent_link,
+                palette.row_selected,
+            ),
+            ("accent_link/info_bg", palette.accent_link, palette.info_bg),
             ("error/canvas", palette.error, palette.canvas),
+            ("error/surface", palette.error, palette.surface),
             ("error/row_selected", palette.error, palette.row_selected),
             ("success/canvas", palette.success, palette.canvas),
             (
@@ -417,6 +433,11 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
                 palette.warning_text,
                 palette.row_selected,
             ),
+            (
+                "destructive_text/destructive",
+                palette.destructive_text,
+                palette.destructive,
+            ),
         ] {
             let ratio = contrast_ratio(fg, bg);
             assert!(
@@ -424,8 +445,21 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
                 "{name} {pair} contrast {ratio:.2}:1 fell below WCAG AA 4.5:1"
             );
         }
-        assert!(contrast_ratio(palette.border, palette.canvas) >= 3.0);
-        assert!(contrast_ratio(palette.accent, palette.canvas) >= 3.0);
+        for (pair, fg, bg) in [
+            ("accent/chrome", palette.accent, palette.chrome),
+            ("accent/surface", palette.accent, palette.surface),
+            ("accent/canvas", palette.accent, palette.canvas),
+            ("border/surface", palette.border, palette.surface),
+            ("border/input_bg", palette.border, palette.input_bg),
+            ("border/chrome", palette.border, palette.chrome),
+            ("border/canvas", palette.border, palette.canvas),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.0,
+                "{name} {pair} non-text contrast {ratio:.2}:1 fell below WCAG 1.4.11 3.0:1"
+            );
+        }
     }
 
     let dir = TempDir::new()?;
