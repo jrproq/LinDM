@@ -33,6 +33,7 @@ import {
   loadSettings,
   loadTabMedia,
   normalizeExtensions,
+  recordHandoff,
   saveSessionState,
   saveSettings,
   StorageAreaLike,
@@ -330,6 +331,7 @@ describe("Passive media sniffer and popup actions", () => {
   test("detects video, audio, and .m3u8 streams, persists in storage.session, updates badge, and clears on navigation", async () => {
     const rt = await createTestContext({
       install: true,
+      settings: { authToken: "paired-token" },
       routes: {
         "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
         "POST /api/v1/downloads": jsonResponse(
@@ -1090,5 +1092,198 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     assert.equal(isExtensionNewerThanDaemon("0.4.0-rc.1", "0.3.0"), false);
     assert.equal(isExtensionNewerThanDaemon("0.4.0", null), false);
     assert.equal(isExtensionNewerThanDaemon(null, "0.3.0"), false);
+  });
+
+  test("serializes concurrent storage.session tab media and ping/handoff mutations without drops", async () => {
+    const baseSession = new InMemoryStorageArea();
+    const delayedSession: StorageAreaLike = {
+      async get(keys) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return baseSession.get(keys);
+      },
+      async set(items) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return baseSession.set(items);
+      },
+      async remove(keys) {
+        return baseSession.remove(keys);
+      },
+    };
+    const storage: ExtensionStorageBackend = {
+      local: new InMemoryStorageArea(),
+      session: delayedSession,
+    };
+
+    let releaseHealth!: () => void;
+    const healthGate = new Promise<void>((resolve) => {
+      releaseHealth = resolve;
+    });
+    const rt = await createTestContext({
+      storage,
+      install: true,
+      settings: { authToken: "paired-token" },
+      fetchHandler: async () => {
+        await healthGate;
+        return jsonResponse({ status: "ok", version: "0.5.0" });
+      },
+    });
+
+    await Promise.all([
+      handleHeadersReceived(rt.deps, {
+        tabId: 12,
+        url: "https://cdn.example.net/stream-a.mp4",
+        responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+      }),
+      handleHeadersReceived(rt.deps, {
+        tabId: 12,
+        url: "https://cdn.example.net/stream-b.mp4",
+        responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+      }),
+    ]);
+    const media = await loadTabMedia(rt.storage, 12);
+    assert.equal(media.length, 2, "concurrent media detections on same tab must both persist");
+    assert.deepEqual(
+      media.map((m) => m.url).sort(),
+      ["https://cdn.example.net/stream-a.mp4", "https://cdn.example.net/stream-b.mp4"]
+    );
+
+    const pingPromise = handlePingDaemon(rt.deps);
+    await recordHandoff(rt.storage, {
+      downloadId: "dl-concurrent",
+      url: "https://example.org/file.zip",
+      filename: "file.zip",
+      createdAtIso: "2026-12-23T00:00:00.000Z",
+    });
+    releaseHealth();
+    const afterPing = await pingPromise;
+    assert.equal(afterPing.daemonReachable, true);
+    assert.equal(afterPing.activeHandoffs.length, 1);
+    assert.equal(afterPing.activeHandoffs[0]?.downloadId, "dl-concurrent");
+  });
+
+  test("preserves denied pairing outcome across dual pollers instead of reporting expired", async () => {
+    let now = 1_700_000_000_000;
+    const rt = await createTestContext({
+      install: true,
+      nowMs: () => now,
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "POST /api/v1/pair/request": jsonResponse({ request_id: "req-deny", code: "112233" }),
+        "GET /api/v1/pair/status/req-deny": jsonResponse({ status: "denied" }),
+      },
+    });
+
+    const started = await handleStartPairing(rt.deps);
+    assert.deepEqual(started, { ok: true, status: "pending", code: "112233", requestId: "req-deny" });
+
+    // Background poller sees "denied" and clears pendingPairing.
+    const bgPoll = await handlePollPairing(rt.deps);
+    assert.deepEqual(bgPoll, { ok: true, status: "denied" });
+
+    // Popup poller runs shortly after and must still receive "denied", not "expired".
+    now += 500;
+    const popupPoll = await handlePollPairing(rt.deps);
+    assert.deepEqual(popupPoll, { ok: true, status: "denied" });
+
+    // Once consumed, a subsequent poll with no pending pairing reports "expired".
+    const nextPoll = await handlePollPairing(rt.deps);
+    assert.deepEqual(nextPoll, { ok: true, status: "expired" });
+  });
+
+  test("resumes browser download when storage.local.set throws during 401 native token refresh", async () => {
+    const localArea = new InMemoryStorageArea();
+    let failLocalWrite = false;
+    const storage: ExtensionStorageBackend = {
+      local: {
+        get: (keys) => localArea.get(keys),
+        remove: (keys) => localArea.remove(keys),
+        async set(items) {
+          if (failLocalWrite) {
+            throw new Error("QuotaExceededError");
+          }
+          return localArea.set(items);
+        },
+      },
+      session: new InMemoryStorageArea(),
+    };
+
+    const rt = await createTestContext({
+      storage,
+      install: true,
+      settings: { authToken: "stale-token", extensions: ["iso"], minSizeBytes: 0 },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "POST /api/v1/downloads": jsonResponse({ error: "unauthorized" }, 401),
+      },
+      sendNativeMessage: async () => ({ ok: true, token: "rotated-token" }),
+    });
+
+    failLocalWrite = true;
+    const outcome = await handleDownloadCreated(rt.deps, {
+      id: 777,
+      url: "https://example.org/ubuntu.iso",
+      fileSize: 5 * 1024 * 1024,
+    });
+    assert.equal(outcome.intercepted, true);
+    assert.equal(outcome.result.ok, false);
+    assert.deepEqual(rt.pausedIds, [777]);
+    assert.deepEqual(rt.resumedIds, [777]);
+    assert.deepEqual(rt.cancelledIds, []);
+  });
+
+  test("ignores HLS and DASH chunk segments while capturing playlists and full media", async () => {
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "paired-token" },
+    });
+
+    const ignoredCases: Array<{ url: string; contentType: string }> = [
+      { url: "https://cdn.example.net/seg001.ts", contentType: "video/mp2t" },
+      { url: "https://cdn.example.net/chunk", contentType: "video/mp2t" },
+      { url: "https://cdn.example.net/chunk-1.m4s", contentType: "video/mp4" },
+      { url: "https://cdn.example.net/chunk-2", contentType: "video/iso.segment" },
+      { url: "https://cdn.example.net/audio-2", contentType: "audio/iso.segment" },
+      { url: "https://cdn.example.net/seg.m4f", contentType: "video/mp4" },
+      { url: "https://cdn.example.net/seg.cmfv", contentType: "video/mp4" },
+      { url: "https://cdn.example.net/seg.cmfa", contentType: "audio/mp4" },
+    ];
+    for (const c of ignoredCases) {
+      const res = await handleHeadersReceived(rt.deps, {
+        tabId: 19,
+        url: c.url,
+        responseHeaders: [{ name: "Content-Type", value: c.contentType }],
+      });
+      assert.equal(res, null, `expected chunk segment to be ignored: ${c.url} (${c.contentType})`);
+    }
+    assert.deepEqual(await loadTabMedia(rt.storage, 19), []);
+    assert.deepEqual(rt.badges, []);
+
+    const playlist = await handleHeadersReceived(rt.deps, {
+      tabId: 19,
+      url: "https://cdn.example.net/master.m3u8",
+      responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }],
+    });
+    assert.equal(playlist?.length, 1);
+    assert.equal(playlist?.[0]?.kind, "hls");
+  });
+
+  test("unpaired download_media returns error without querying cookies or contacting daemon", async () => {
+    const targetUrl = "https://cdn.example.net/video.mp4";
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "" },
+      cookies: { [targetUrl]: [{ name: "sid", value: "must-not-leak" }] },
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+      },
+    });
+
+    const res = await handleExtensionMessage(rt.deps, {
+      kind: "download_media",
+      url: targetUrl,
+    });
+    assert.ok("ok" in res && !res.ok);
+    assert.equal(rt.cookieQueries.length, 0);
+    assert.equal(rt.requests.length, 0);
   });
 });

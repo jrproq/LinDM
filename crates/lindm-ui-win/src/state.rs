@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    clamp_metric_column_width, DownloadItem, SortColumn, SortDirection, UiLayoutPrefs,
+    clamp_metric_column_width, matches_search, sanitize_disconnect_message, DownloadItem,
+    DownloadTableModel, DownloadView, SortColumn, SortDirection, UiLayoutPrefs,
     DEFAULT_METRIC_COLUMN_WIDTHS, FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS,
     METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, TABLE_COLUMN_COUNT, UI_LAYOUT_VERSION,
 };
@@ -296,9 +297,22 @@ impl TableViewState {
         if !delta_x.is_finite() || delta_x == 0.0 || !viewport_width.is_finite() {
             return false;
         }
-        if divider_idx == 0 {
-            let old_size = clamp_metric_column_width(0, self.metric_widths[0]);
-            let other_metrics: f32 = self.metric_widths[1..].iter().sum();
+        let mut next_widths = self.metric_widths;
+        let mut clamped_sum = 0.0_f32;
+        for (idx, w) in next_widths.iter_mut().enumerate() {
+            *w = clamp_metric_column_width(idx, *w);
+            clamped_sum += *w;
+        }
+        if viewport_width < FILE_NAME_MIN_WIDTH + clamped_sum {
+            let rendered = TableColumnLayout::compute(viewport_width, next_widths);
+            for idx in 0..METRIC_COLUMN_COUNT {
+                next_widths[idx] = clamp_metric_column_width(idx, rendered.columns[idx + 1].width);
+            }
+        }
+
+        let changed = if divider_idx == 0 {
+            let old_size = next_widths[0];
+            let other_metrics: f32 = next_widths[1..].iter().sum();
             let next_size = if delta_x > 0.0 {
                 (old_size - delta_x).max(MIN_METRIC_COLUMN_WIDTHS[0])
             } else {
@@ -307,7 +321,7 @@ impl TableViewState {
                 (old_size - delta_x).min(upper)
             };
             if (next_size - old_size).abs() > f32::EPSILON {
-                self.metric_widths[0] = next_size;
+                next_widths[0] = next_size;
                 true
             } else {
                 false
@@ -315,8 +329,8 @@ impl TableViewState {
         } else if divider_idx < METRIC_COLUMN_COUNT {
             let left = divider_idx - 1;
             let right = divider_idx;
-            let old_left = clamp_metric_column_width(left, self.metric_widths[left]);
-            let old_right = clamp_metric_column_width(right, self.metric_widths[right]);
+            let old_left = next_widths[left];
+            let old_right = next_widths[right];
             let max_pos = (MAX_METRIC_COLUMN_WIDTHS[left] - old_left)
                 .min(old_right - MIN_METRIC_COLUMN_WIDTHS[right])
                 .max(0.0);
@@ -325,15 +339,20 @@ impl TableViewState {
                 .max(0.0);
             let applied = delta_x.clamp(-max_neg, max_pos);
             if applied.abs() > f32::EPSILON {
-                self.metric_widths[left] = old_left + applied;
-                self.metric_widths[right] = old_right - applied;
+                next_widths[left] = old_left + applied;
+                next_widths[right] = old_right - applied;
                 true
             } else {
                 false
             }
         } else {
             false
+        };
+
+        if changed {
+            self.metric_widths = next_widths;
         }
+        changed
     }
 
     pub fn set_metric_width(&mut self, metric_idx: usize, new_width: f32) {
@@ -495,41 +514,59 @@ impl SettingsDraft {
         self.passwords.remove(domain)
     }
 
+    pub fn has_saveable_change_since(&self, previous: &Self) -> bool {
+        let mut curr = self.clone();
+        let mut prev = previous.clone();
+        let _ = curr.add_credential();
+        let _ = prev.add_credential();
+        curr.new_cred_domain.clear();
+        curr.new_cred_username.clear();
+        curr.new_cred_password.clear();
+        prev.new_cred_domain.clear();
+        prev.new_cred_username.clear();
+        prev.new_cred_password.clear();
+        curr != prev
+    }
+
     pub fn apply_to(&self, base: &Settings) -> Result<Settings, String> {
+        let mut committed = self.clone();
+        let _ = committed.add_credential();
         let mut next = base.clone();
-        next.general.download_dir = PathBuf::from(self.download_dir.trim());
-        next.general.temp_dir = PathBuf::from(self.temp_dir.trim());
-        next.general.create_category_folders = self.create_category_folders;
-        next.general.preserve_server_mtime = self.preserve_server_mtime;
-        next.general.max_connections = self.max_connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
-        next.general.max_concurrent_downloads = self
+        next.general.download_dir = PathBuf::from(committed.download_dir.trim());
+        next.general.temp_dir = PathBuf::from(committed.temp_dir.trim());
+        next.general.create_category_folders = committed.create_category_folders;
+        next.general.preserve_server_mtime = committed.preserve_server_mtime;
+        next.general.max_connections = committed
+            .max_connections
+            .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+        next.general.max_concurrent_downloads = committed
             .max_concurrent_downloads
             .clamp(MIN_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_DOWNLOADS);
-        next.general.spawn_mode = self.spawn_mode;
-        next.general.bandwidth_limit_kbps = self.bandwidth_limit_kbps;
-        next.general.default_ua = self.default_ua.trim().to_string();
-        next.general.force_default_ua = self.force_default_ua;
-        next.general.autostart = self.autostart;
-        next.general.close_to_tray = self.close_to_tray;
-        next.general.show_progress_window = self.show_progress_window;
-        next.general.show_completion_dialog = self.show_completion_dialog;
-        next.general.check_updates_on_startup = self.check_updates_on_startup;
+        next.general.spawn_mode = committed.spawn_mode;
+        next.general.bandwidth_limit_kbps = committed.bandwidth_limit_kbps;
+        next.general.default_ua = committed.default_ua.trim().to_string();
+        next.general.force_default_ua = committed.force_default_ua;
+        next.general.autostart = committed.autostart;
+        next.general.close_to_tray = committed.close_to_tray;
+        next.general.show_progress_window = committed.show_progress_window;
+        next.general.show_completion_dialog = committed.show_completion_dialog;
+        next.general.check_updates_on_startup = committed.check_updates_on_startup;
 
-        let auth = if self.proxy_mode != ProxyMode::None && self.proxy_use_auth {
+        let auth = if committed.proxy_mode != ProxyMode::None && committed.proxy_use_auth {
             Some(ProxyAuth {
-                username: self.proxy_username.clone(),
-                password: self.proxy_password.clone(),
+                username: committed.proxy_username.clone(),
+                password: committed.proxy_password.clone(),
             })
         } else {
             None
         };
         next.proxy = ProxySettings {
-            mode: self.proxy_mode,
-            host: self.proxy_host.trim().to_string(),
-            port: self.proxy_port,
+            mode: committed.proxy_mode,
+            host: committed.proxy_host.trim().to_string(),
+            port: committed.proxy_port,
             auth,
         };
-        next.passwords = self.passwords.clone();
+        next.passwords = committed.passwords;
 
         next.validate().map_err(|err| err.to_string())?;
         Ok(next)
@@ -756,4 +793,96 @@ pub struct AddUrlModalState {
     pub checksum: String,
     pub error: Option<String>,
     pub submitting: bool,
+}
+
+pub fn visible_selected_views<'a>(
+    model: &'a DownloadTableModel,
+    selection: &SelectionState,
+    search_query: &str,
+) -> Vec<&'a DownloadView> {
+    let query_lower = search_query.trim().to_lowercase();
+    model
+        .iter()
+        .filter(|v| selection.is_selected(&v.item.id) && matches_search(v, &query_lower))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeTarget {
+    QuitModal,
+    PropertiesModal,
+    CompletionPopup,
+    RemoveModal,
+    AddModal,
+    SearchBar,
+    Settings,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EscapeContext {
+    pub any_popup_open: bool,
+    pub confirm_quit_active: bool,
+    pub properties_open: bool,
+    pub completion_open: bool,
+    pub remove_open: bool,
+    pub add_open: bool,
+    pub search_open: bool,
+    pub show_settings: bool,
+}
+
+// Matches reverse modal paint order in app/modals.rs so Escape dismisses the topmost overlay.
+pub const fn resolve_escape_target(ctx: EscapeContext) -> EscapeTarget {
+    if ctx.any_popup_open {
+        return EscapeTarget::None;
+    }
+    if ctx.confirm_quit_active {
+        EscapeTarget::QuitModal
+    } else if ctx.properties_open {
+        EscapeTarget::PropertiesModal
+    } else if ctx.completion_open {
+        EscapeTarget::CompletionPopup
+    } else if ctx.remove_open {
+        EscapeTarget::RemoveModal
+    } else if ctx.add_open {
+        EscapeTarget::AddModal
+    } else if ctx.search_open {
+        EscapeTarget::SearchBar
+    } else if ctx.show_settings {
+        EscapeTarget::Settings
+    } else {
+        EscapeTarget::None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateDownloadSource {
+    AddModal,
+    Redownload,
+}
+
+pub fn apply_create_download_to_add_modal(
+    add_modal: &mut AddUrlModalState,
+    source: CreateDownloadSource,
+    result: Result<(), String>,
+) {
+    if source != CreateDownloadSource::AddModal {
+        return;
+    }
+    add_modal.submitting = false;
+    match result {
+        Ok(()) => *add_modal = AddUrlModalState::default(),
+        Err(err) => add_modal.error = Some(err),
+    }
+}
+
+pub fn reset_on_disconnect(
+    daemon_version: &mut Option<String>,
+    settings_loading: &mut bool,
+    connection_state: &mut ConnectionState,
+    reason: &str,
+) {
+    *daemon_version = None;
+    *settings_loading = false;
+    *connection_state = ConnectionState::Disconnected(sanitize_disconnect_message(reason));
 }

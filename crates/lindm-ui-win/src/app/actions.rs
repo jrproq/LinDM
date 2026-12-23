@@ -248,15 +248,11 @@ impl MainWindowApp {
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
         self.rt.spawn(async move {
-            match client.create_download(&req).await {
-                Ok(created) => {
-                    let _ = tx.send(UiMessage::AddDownloadResult(Ok(created)));
-                    let _ = tx.send(UiMessage::Status("Redownload started".to_string()));
-                }
-                Err(err) => {
-                    let _ = tx.send(UiMessage::Status(format!("Redownload failed: {err}")));
-                }
-            }
+            let res = client
+                .create_download(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiMessage::RedownloadResult(res));
             repaint_ctx.request_repaint();
         });
     }

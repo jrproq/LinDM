@@ -11,20 +11,21 @@ use lindm_client::{
 };
 use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
 use lindm_ui_win::state::{
-    AddUrlModalState, ConnectionState, PropertiesDraft, SelectionState, SettingsDraft, StatusToast,
-    TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
-    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_HEADER_HEIGHT,
-    TABLE_METRIC_DEFAULTS, TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
+    reset_on_disconnect, resolve_escape_target, AddUrlModalState, ConnectionState, EscapeContext,
+    EscapeTarget, PropertiesDraft, SelectionState, SettingsDraft, StatusToast, TableViewState,
+    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_WIDTH,
+    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS,
+    TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
 };
 use lindm_ui_win::theme::egui_theme::{apply_theme, sync_system_theme_if_needed};
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 use lindm_ui_win::views::{
-    render_add_url_modal, render_completion_modal, render_completion_window,
-    render_downloads_table, render_pairing_banner, render_progress_contents,
-    render_properties_modal, render_quit_modal, render_remove_modal, render_search_bar,
-    render_settings_panel, render_status_bar, render_top_bar, render_update_banner,
-    AddUrlModalAction, RemoveModalState, SettingsViewState, TopBarState,
+    can_handle_global_activation_key, render_add_url_modal, render_completion_modal,
+    render_completion_window, render_downloads_table, render_pairing_banner,
+    render_progress_contents, render_properties_modal, render_quit_modal, render_remove_modal,
+    render_search_bar, render_settings_panel, render_status_bar, render_top_bar,
+    render_update_banner, AddUrlModalAction, RemoveModalState, SettingsViewState, TopBarState,
 };
 use tempfile::TempDir;
 
@@ -1475,4 +1476,277 @@ fn size_and_status_cells_have_at_least_16px_visual_clearance() {
             "Size cell must be center-aligned inside its column span"
         );
     }
+}
+
+#[test]
+fn focused_column_header_enter_sorts_without_activating_selected_row() {
+    let size = egui::vec2(1040.0, 480.0);
+    let mut model = DownloadTableModel::default();
+    model.upsert_item(sample_download("dl-1", PersistedStatus::Downloading));
+    let mut selection = SelectionState::default();
+    selection.select_single("dl-1");
+
+    struct State {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+        sort_clicked: Option<SortColumn>,
+        activated: Option<String>,
+    }
+    let state = State {
+        model,
+        selection,
+        table_state: TableViewState::default(),
+        sort_clicked: None,
+        activated: None,
+    };
+
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            if let Some(col) = actions.sort_clicked {
+                st.sort_clicked = Some(col);
+            }
+            if let Some(id) = actions.activate_id {
+                st.activated = Some(id);
+            }
+        },
+        state,
+    );
+    harness.run();
+
+    harness.get_by_label("Size").focus();
+    harness.run();
+    harness.press_key(egui::Key::Enter);
+    harness.run();
+
+    assert_eq!(
+        harness.state().sort_clicked,
+        Some(SortColumn::Size),
+        "pressing Enter on focused Size header must sort by Size"
+    );
+    assert_eq!(
+        harness.state().activated,
+        None,
+        "pressing Enter on focused column header must not activate the selected row"
+    );
+}
+
+#[test]
+fn focused_add_url_button_space_opens_add_modal_instead_of_global_space_shortcut() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    struct State {
+        open_add: bool,
+        global_space_fired: bool,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            if can_handle_global_activation_key(ctx)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            {
+                st.global_space_fired = true;
+            }
+            let actions = render_top_bar(
+                ctx,
+                &TopBarState {
+                    show_settings: false,
+                    search_open: false,
+                    summary: SelectionSummary::default(),
+                    palette,
+                },
+            );
+            if actions.open_add {
+                st.open_add = true;
+            }
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        State {
+            open_add: false,
+            global_space_fired: false,
+        },
+    );
+    harness.run();
+
+    harness.get_by_label("+ Add URL").focus();
+    harness.run();
+    harness.press_key(egui::Key::Space);
+    harness.run();
+
+    assert!(
+        harness.state().open_add,
+        "pressing Space on focused + Add URL button must trigger open_add"
+    );
+    assert!(
+        !harness.state().global_space_fired,
+        "global Space shortcut must not hijack focused + Add URL button"
+    );
+}
+
+#[test]
+fn settings_combobox_escape_dismisses_popup_without_closing_settings() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, 800.0);
+    struct State {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+        show_settings: bool,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let any_popup_open = ctx.memory(|m| m.any_popup_open());
+            if !any_popup_open
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                && resolve_escape_target(EscapeContext {
+                    any_popup_open,
+                    show_settings: st.show_settings,
+                    ..Default::default()
+                }) == EscapeTarget::Settings
+            {
+                st.show_settings = false;
+            }
+            if st.show_settings {
+                let mut view_state = SettingsViewState {
+                    tab: &mut st.tab,
+                    draft: &mut st.draft,
+                    dirty: &mut st.dirty,
+                    theme_pref: ThemePreference::Light,
+                    palette,
+                    loading: false,
+                    saving: false,
+                    picking_folder: false,
+                    error: None,
+                    token_copy_feedback: None,
+                    daemon_version: Some("0.5.0"),
+                    connected: true,
+                    update_checking: false,
+                    can_check_updates: true,
+                    update_status_text: None,
+                };
+                let _ = render_settings_panel(ctx, &mut view_state);
+            } else {
+                egui::CentralPanel::default().show(ctx, |_| {});
+            }
+        },
+        State {
+            tab: SettingsTab::General,
+            draft: SettingsDraft::from_settings(&Settings::default()),
+            dirty: true,
+            show_settings: true,
+        },
+    );
+    harness.run();
+
+    // Open the Start connections ComboBox popup, then press Escape.
+    harness.get_by_role(egui::accesskit::Role::ComboBox).click();
+    harness.run();
+    assert!(
+        harness.ctx.memory(|m| m.any_popup_open()),
+        "ComboBox popup should be open after clicking"
+    );
+
+    harness.press_key(egui::Key::Escape);
+    harness.run();
+    assert!(
+        harness.state().show_settings,
+        "Escape while ComboBox popup is open must not close Settings"
+    );
+    assert!(
+        !harness.ctx.memory(|m| m.any_popup_open()),
+        "Escape should close the open ComboBox popup"
+    );
+
+    // Pressing Escape again with no popup open closes Settings.
+    harness.press_key(egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().show_settings);
+}
+
+#[test]
+fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut daemon_version = Some("0.5.0".to_string());
+    let mut settings_loading = true;
+    let mut connection_state = ConnectionState::Connected;
+
+    // Simulate DaemonEvent::Disconnected (client cleared to None).
+    let client_present = false;
+    reset_on_disconnect(
+        &mut daemon_version,
+        &mut settings_loading,
+        &mut connection_state,
+        "error sending request for url (http://127.0.0.1:47291/health): connection refused",
+    );
+    assert!(daemon_version.is_none());
+    assert!(!settings_loading);
+
+    struct State {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+        loading: bool,
+        daemon_version: Option<String>,
+        connection_state: ConnectionState,
+        client_present: bool,
+        check_updates_clicked: bool,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: ThemePreference::Dark,
+                palette,
+                loading: st.loading,
+                saving: false,
+                picking_folder: false,
+                error: None,
+                token_copy_feedback: None,
+                daemon_version: st.daemon_version.as_deref(),
+                connected: matches!(st.connection_state, ConnectionState::Connected),
+                update_checking: false,
+                can_check_updates: st.client_present,
+                update_status_text: None,
+            };
+            let actions = render_settings_panel(ctx, &mut view_state);
+            if actions.check_updates {
+                st.check_updates_clicked = true;
+            }
+        },
+        State {
+            tab: SettingsTab::About,
+            draft: SettingsDraft::from_settings(&Settings::default()),
+            dirty: false,
+            loading: settings_loading,
+            daemon_version,
+            connection_state,
+            client_present,
+            check_updates_clicked: false,
+        },
+    );
+    harness.run();
+
+    assert!(harness.query_by_label("Unavailable").is_some());
+    assert!(harness.query_by_label("Refreshing...").is_none());
+    assert!(harness.query_by_label("v0.5.0").is_some()); // App version stays shown
+    harness.get_by_label("Check Now").click();
+    harness.run();
+    assert!(
+        !harness.state().check_updates_clicked,
+        "Check Now must stay disabled while disconnected"
+    );
 }

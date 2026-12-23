@@ -23,6 +23,17 @@ use crate::window::{
     spawn_rt_local,
 };
 
+fn set_settings_status(lbl: &Label, text: &str, is_error: bool) {
+    lbl.set_text(text);
+    if is_error {
+        lbl.remove_css_class("dim-label");
+        lbl.add_css_class("lindm-status-error");
+    } else {
+        lbl.remove_css_class("lindm-status-error");
+        lbl.add_css_class("dim-label");
+    }
+}
+
 pub fn open_settings_dialog<F>(
     parent: &Window,
     client: DaemonClient,
@@ -158,17 +169,21 @@ where
                         applying_get.set(false);
                     }
                     if let Some(lbl) = status_get.upgrade() {
-                        lbl.set_text("");
+                        set_settings_status(&lbl, "", false);
                     }
                 }
                 Ok(Err(err)) => {
                     if let Some(lbl) = status_get.upgrade() {
-                        lbl.set_text(&format!("Could not refresh settings: {err}"));
+                        set_settings_status(
+                            &lbl,
+                            &format!("Could not refresh settings: {err}"),
+                            true,
+                        );
                     }
                 }
                 Err(err) => {
                     if let Some(lbl) = status_get.upgrade() {
-                        lbl.set_text(&format!("Settings task failed: {err}"));
+                        set_settings_status(&lbl, &format!("Settings task failed: {err}"), true);
                     }
                 }
             },
@@ -188,7 +203,7 @@ where
 
         if let Err(err) = candidate.validate() {
             if let Some(lbl) = save_status.upgrade() {
-                lbl.set_text(&format!("Invalid settings: {err}"));
+                set_settings_status(&lbl, &format!("Invalid settings: {err}"), true);
             }
             return;
         }
@@ -197,7 +212,7 @@ where
             btn.set_sensitive(false);
         }
         if let Some(lbl) = save_status.upgrade() {
-            lbl.set_text("Saving…");
+            set_settings_status(&lbl, "Saving…", false);
         }
 
         let client_put = client.clone();
@@ -218,7 +233,7 @@ where
                 }
                 Ok(Err(err)) => {
                     if let Some(lbl) = status_put.upgrade() {
-                        lbl.set_text(&format!("Save failed: {err}"));
+                        set_settings_status(&lbl, &format!("Save failed: {err}"), true);
                     }
                     if let Some(btn) = btn_put.upgrade() {
                         btn.set_sensitive(true);
@@ -226,7 +241,7 @@ where
                 }
                 Err(err) => {
                     if let Some(lbl) = status_put.upgrade() {
-                        lbl.set_text(&format!("Save task failed: {err}"));
+                        set_settings_status(&lbl, &format!("Save task failed: {err}"), true);
                     }
                     if let Some(btn) = btn_put.upgrade() {
                         btn.set_sensitive(true);
@@ -1102,4 +1117,26 @@ fn make_dir_picker_row(parent: &Window, entry: &Entry, title: &'static str) -> G
     });
     row.append(&browse);
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_status_styles_errors_with_error_class_not_dim_label() -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let lbl = Label::new(Some("Loading…"));
+            lbl.add_css_class("dim-label");
+
+            set_settings_status(&lbl, "Invalid settings: proxy port must be > 0", true);
+            assert!(lbl.has_css_class("lindm-status-error"));
+            assert!(!lbl.has_css_class("dim-label"));
+
+            set_settings_status(&lbl, "Saving…", false);
+            assert!(!lbl.has_css_class("lindm-status-error"));
+            assert!(lbl.has_css_class("dim-label"));
+            Ok(())
+        })
+    }
 }

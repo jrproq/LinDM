@@ -134,6 +134,24 @@ fn is_editable_focused(window: &ApplicationWindow) -> bool {
     GtkWindowExt::focus(window).is_some_and(|w| w.is::<gtk4::Editable>())
 }
 
+fn is_focus_inside_table_row(widget: &gtk4::Widget, column_view: &ColumnView) -> bool {
+    let mut cur = Some(widget.clone());
+    while let Some(w) = cur {
+        if w == *column_view {
+            return false;
+        }
+        if w.css_name() == "row" {
+            return true;
+        }
+        cur = w.parent();
+    }
+    false
+}
+
+fn should_send_completion_notification(show_dialog: bool, app_active: bool) -> bool {
+    !show_dialog || !app_active
+}
+
 const COMPACT_CSS: &str = r#"
 .lindm-search-bar {
     padding: 5px 10px;
@@ -1453,6 +1471,31 @@ impl UiController {
         }));
     }
 
+    fn open_context_menu_for_selection(&self) -> bool {
+        let bitset = self.selection_model.selection();
+        if bitset.is_empty() {
+            return false;
+        }
+        let pos = bitset.minimum();
+        let (x, y) = GtkWindowExt::focus(&self.window)
+            .filter(|w| is_focus_inside_table_row(w, &self.column_view))
+            .and_then(|w| {
+                w.compute_point(
+                    &self.column_view,
+                    &gtk4::graphene::Point::new(24.0, (w.height() as f32) * 0.5),
+                )
+            })
+            .map(|pt| (pt.x().max(0.0) as i32, pt.y().max(0.0) as i32))
+            .unwrap_or((24, (self.column_view.height() / 2).max(32)));
+        let handler = self.context_menu_cb.borrow().clone();
+        if let Some(cb) = handler {
+            cb(pos, x, y);
+            true
+        } else {
+            false
+        }
+    }
+
     fn wire_shortcuts(self: &Rc<Self>) {
         let sc = ShortcutController::new();
         sc.set_scope(ShortcutScope::Local);
@@ -1525,11 +1568,25 @@ impl UiController {
         key_ctrl.set_propagation_phase(PropagationPhase::Capture);
         let c = self.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            if key != gdk::Key::space
-                || mods.intersects(gtk4::accelerator_get_default_mod_mask())
-                || GtkWindowExt::focus(&c.window)
-                    .is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<Button>())
+            let default_mods = mods & gtk4::accelerator_get_default_mod_mask();
+            if key == gdk::Key::Menu && default_mods.is_empty()
+                || key == gdk::Key::F10 && default_mods == gdk::ModifierType::SHIFT_MASK
             {
+                return if c.open_context_menu_for_selection() {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
+            if key != gdk::Key::space || !default_mods.is_empty() {
+                return glib::Propagation::Proceed;
+            }
+            let focused_in_row = GtkWindowExt::focus(&c.window).is_some_and(|w| {
+                !w.is::<gtk4::Editable>()
+                    && !w.is::<Button>()
+                    && is_focus_inside_table_row(&w, &c.column_view)
+            });
+            if !focused_in_row {
                 return glib::Propagation::Proceed;
             }
             let s = c.selection_summary();
@@ -1544,6 +1601,23 @@ impl UiController {
             }
         });
         self.column_view.add_controller(key_ctrl);
+
+        let menu_sc = ShortcutController::new();
+        menu_sc.set_scope(ShortcutScope::Local);
+        for trigger in ["<Shift>F10", "Menu"] {
+            let c_menu = self.clone();
+            menu_sc.add_shortcut(Shortcut::new(
+                ShortcutTrigger::parse_string(trigger),
+                Some(CallbackAction::new(move |_, _| {
+                    if c_menu.open_context_menu_for_selection() {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                })),
+            ));
+        }
+        self.column_view.add_controller(menu_sc);
     }
 
     fn quit_ui(&self) {
@@ -2452,6 +2526,8 @@ impl UiController {
         let err_label = Label::new(None);
         err_label.set_halign(Align::Start);
         err_label.set_wrap(true);
+        err_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        err_label.set_max_width_chars(52);
         err_label.add_css_class("lindm-status-error");
         root.append(&err_label);
 
@@ -2840,6 +2916,7 @@ impl UiController {
                     }
                 }
                 self.rebuild_or_update_table();
+                self.sync_all_progress_windows();
                 let msg = format_batch_status(verb, ok, failed, suffix);
                 if failed > 0 {
                     self.set_sticky_status(&msg);
@@ -3079,10 +3156,14 @@ impl UiController {
     }
 
     fn on_download_completed(self: &Rc<Self>, item: &DownloadItem) {
+        let app_active = self.window.is_active()
+            || self
+                .app
+                .active_window()
+                .is_some_and(|w| w.is_visible() && w.is_active());
         self.close_progress_window(&item.id);
         let show_dialog = self.settings.borrow().general.show_completion_dialog;
-        let main_active = self.window.is_visible() && self.window.is_active();
-        if !show_dialog || !main_active {
+        if should_send_completion_notification(show_dialog, app_active) {
             let filename = item.filename.clone();
             let dest_path = item.dest_path.clone();
             self.rt.spawn(async move {
@@ -3093,7 +3174,7 @@ impl UiController {
 
         if show_dialog {
             let ctrl = self.clone();
-            show_completion_dialog(
+            let _ = show_completion_dialog(
                 self.window.upcast_ref::<Window>(),
                 item,
                 self.rt.clone(),
@@ -3445,6 +3526,8 @@ impl UiController {
                 let err_lbl = Label::new(Some(err));
                 err_lbl.set_halign(Align::Start);
                 err_lbl.set_wrap(true);
+                err_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                err_lbl.set_max_width_chars(52);
                 err_lbl.add_css_class("lindm-status-error");
                 status_box.append(&err_lbl);
             }
@@ -3515,6 +3598,8 @@ impl UiController {
         let url_err_lbl = Label::new(None);
         url_err_lbl.set_halign(Align::Start);
         url_err_lbl.set_wrap(true);
+        url_err_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        url_err_lbl.set_max_width_chars(52);
         url_err_lbl.add_css_class("lindm-status-error");
         url_err_lbl.set_visible(false);
         if url_editable {
@@ -3573,14 +3658,14 @@ impl UiController {
         let footer = GtkBox::new(Orientation::Horizontal, 8);
         footer.set_halign(Align::End);
 
-        let ok_btn = Button::with_label("OK");
-        let dlg_ok = dialog.downgrade();
-        ok_btn.connect_clicked(move |_| {
-            if let Some(d) = dlg_ok.upgrade() {
+        let close_btn = Button::with_label(if url_editable { "Cancel" } else { "Close" });
+        let dlg_close = dialog.downgrade();
+        close_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_close.upgrade() {
                 d.close();
             }
         });
-        footer.append(&ok_btn);
+        footer.append(&close_btn);
 
         let save_btn = Button::with_label("Save");
         save_btn.add_css_class("suggested-action");
@@ -3607,6 +3692,15 @@ impl UiController {
                 } else {
                     err_lbl.set_visible(false);
                     btn.set_sensitive(true);
+                }
+            });
+
+            let save_btn_activate = save_btn.downgrade();
+            url_entry.connect_activate(move |_| {
+                if let Some(btn) = save_btn_activate.upgrade() {
+                    if btn.is_sensitive() {
+                        btn.emit_clicked();
+                    }
                 }
             });
 
@@ -4049,7 +4143,8 @@ fn show_completion_dialog<F>(
     item: &DownloadItem,
     rt: Arc<tokio::runtime::Runtime>,
     on_never_show: F,
-) where
+) -> Window
+where
     F: Fn() + 'static,
 {
     let mut builder = Window::builder()
@@ -4070,12 +4165,15 @@ fn show_completion_dialog<F>(
     let title = Label::new(Some(&item.filename));
     title.set_halign(Align::Start);
     title.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    title.set_max_width_chars(52);
     title.set_tooltip_text(Some(&item.filename));
     title.add_css_class("lindm-prop-title");
 
     let detail = Label::new(Some(&completion_dialog_subtitle(item)));
     detail.set_halign(Align::Start);
     detail.set_wrap(true);
+    detail.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    detail.set_max_width_chars(52);
     detail.add_css_class("dim-label");
 
     let never_show_cb = CheckButton::with_label("Never show this again");
@@ -4138,8 +4236,11 @@ fn show_completion_dialog<F>(
         }
     });
 
+    dialog.set_default_widget(Some(&open_file_btn));
     attach_escape_close(&dialog);
     dialog.present();
+    open_file_btn.grab_focus();
+    dialog
 }
 
 #[doc(hidden)]
@@ -4530,63 +4631,336 @@ mod tests {
     #[test]
     fn close_progress_window_handles_realized_and_unrealized_windows_without_borrow_panic(
     ) -> anyhow::Result<()> {
-        if gtk4::init().is_err() {
-            return Ok(());
-        }
-        let app = Application::builder()
-            .flags(ApplicationFlags::NON_UNIQUE)
-            .build();
-        let endpoint = DaemonEndpoint {
-            port: 1,
-            config_dir: PathBuf::from("/tmp/lindm-test-p0-1"),
-            daemon_bin: None,
-        };
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        );
-        let ctrl = UiController::new(&app, endpoint, rt);
-        ctrl.model
-            .borrow_mut()
-            .upsert_item(sample_download_item("dl-realized"));
-        ctrl.model
-            .borrow_mut()
-            .upsert_item(sample_download_item("dl-unrealized"));
+        crate::run_on_gtk_thread(|| {
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let endpoint = DaemonEndpoint {
+                port: 1,
+                config_dir: PathBuf::from("/tmp/lindm-test-p0-1"),
+                daemon_bin: None,
+            };
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let ctrl = UiController::new(&app, endpoint, rt);
+            ctrl.model
+                .borrow_mut()
+                .upsert_item(sample_download_item("dl-realized"));
+            ctrl.model
+                .borrow_mut()
+                .upsert_item(sample_download_item("dl-unrealized"));
 
-        // 1) Realized window: close_progress_window must not hold RefMut across close().
-        ctrl.open_or_focus_progress_window("dl-realized");
-        let realized_win = ctrl
-            .progress_windows
-            .borrow()
-            .get("dl-realized")
-            .map(|s| s.window.clone())
-            .ok_or_else(|| anyhow::anyhow!("expected dl-realized progress window"))?;
-        gtk4::prelude::WidgetExt::realize(&realized_win);
-        assert!(realized_win.is_realized());
-        ctrl.close_progress_window("dl-realized");
-        assert!(!ctrl.progress_windows.borrow().contains_key("dl-realized"));
+            // 1) Realized window: close_progress_window must not hold RefMut across close().
+            ctrl.open_or_focus_progress_window("dl-realized");
+            let realized_win = ctrl
+                .progress_windows
+                .borrow()
+                .get("dl-realized")
+                .map(|s| s.window.clone())
+                .ok_or_else(|| anyhow::anyhow!("expected dl-realized progress window"))?;
+            gtk4::prelude::WidgetExt::realize(&realized_win);
+            assert!(realized_win.is_realized());
+            ctrl.close_progress_window("dl-realized");
+            assert!(!ctrl.progress_windows.borrow().contains_key("dl-realized"));
 
-        // 2) Unrealized window: close_progress_window must destroy it so idle_add_local_once
-        //    from bring_window_to_front cannot re-present it.
-        ctrl.open_or_focus_progress_window("dl-unrealized");
-        let unrealized_win = ctrl
-            .progress_windows
-            .borrow()
-            .get("dl-unrealized")
-            .map(|s| s.window.clone())
-            .ok_or_else(|| anyhow::anyhow!("expected dl-unrealized progress window"))?;
-        gtk4::prelude::WidgetExt::unrealize(&unrealized_win);
-        assert!(!unrealized_win.is_realized());
-        ctrl.close_progress_window("dl-unrealized");
-        let ctx = glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
+            // 2) Unrealized window: close_progress_window must destroy it so idle_add_local_once
+            //    from bring_window_to_front cannot re-present it.
+            ctrl.open_or_focus_progress_window("dl-unrealized");
+            let unrealized_win = ctrl
+                .progress_windows
+                .borrow()
+                .get("dl-unrealized")
+                .map(|s| s.window.clone())
+                .ok_or_else(|| anyhow::anyhow!("expected dl-unrealized progress window"))?;
+            gtk4::prelude::WidgetExt::unrealize(&unrealized_win);
+            assert!(!unrealized_win.is_realized());
+            ctrl.close_progress_window("dl-unrealized");
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            assert!(
+                !unrealized_win.is_visible(),
+                "unrealized progress window must stay closed after idle flush"
+            );
+            ctrl.window.destroy();
+            Ok(())
+        })
+    }
+
+    fn collect_descendants(root: &gtk4::Widget, out: &mut Vec<gtk4::Widget>) {
+        out.push(root.clone());
+        let mut child = root.first_child();
+        while let Some(w) = child {
+            collect_descendants(&w, out);
+            child = w.next_sibling();
         }
-        assert!(
-            !unrealized_win.is_visible(),
-            "unrealized progress window must stay closed after idle flush"
-        );
-        Ok(())
+    }
+
+    #[test]
+    fn completion_notification_suppressed_when_dialog_enabled_and_app_active() {
+        assert!(!should_send_completion_notification(true, true));
+        assert!(should_send_completion_notification(true, false));
+        assert!(should_send_completion_notification(false, true));
+        assert!(should_send_completion_notification(false, false));
+    }
+
+    #[test]
+    fn batch_outcomes_sync_open_progress_windows() -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let endpoint = DaemonEndpoint {
+                port: 1,
+                config_dir: PathBuf::from("/tmp/lindm-test-e02"),
+                daemon_bin: None,
+            };
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let ctrl = UiController::new(&app, endpoint, rt);
+            let mut item = sample_download_item("dl-queued");
+            item.status = PersistedStatus::Queued;
+            ctrl.model.borrow_mut().upsert_item(item.clone());
+            ctrl.open_or_focus_progress_window("dl-queued");
+            let btn_before = ctrl
+                .progress_windows
+                .borrow()
+                .get("dl-queued")
+                .and_then(|s| s.pause_resume_btn.label())
+                .map(|s| s.to_string());
+            assert_eq!(btn_before.as_deref(), Some("Pause"));
+
+            let mut paused = item;
+            paused.status = PersistedStatus::Paused;
+            ctrl.apply_item_batch_outcomes(Ok(vec![Ok(paused)]), "Paused", "", "Paused");
+
+            let btn_after = ctrl
+                .progress_windows
+                .borrow()
+                .get("dl-queued")
+                .and_then(|s| s.pause_resume_btn.label())
+                .map(|s| s.to_string());
+            assert_eq!(
+                btn_after.as_deref(),
+                Some("Resume"),
+                "batch pause must sync open Progress Window button to Resume"
+            );
+            ctrl.close_progress_window("dl-queued");
+            ctrl.window.destroy();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn completion_dialog_wraps_200_char_spaceless_path_and_sets_default_open_file(
+    ) -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let parent = Window::builder().build();
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let mut item = sample_download_item("dl-longpath");
+            item.status = PersistedStatus::Completed;
+            let long_segment = "a".repeat(200);
+            item.dest_path = PathBuf::from(format!("/tmp/{long_segment}/archive.tar.gz"));
+
+            let dialog = show_completion_dialog(&parent, &item, rt, || {});
+            let mut widgets = Vec::new();
+            collect_descendants(dialog.upcast_ref::<gtk4::Widget>(), &mut widgets);
+
+            let detail_lbl = widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Label>())
+                .find(|lbl| lbl.text().contains(&long_segment))
+                .ok_or_else(|| anyhow::anyhow!("expected completion detail label"))?;
+            assert_eq!(detail_lbl.wrap_mode(), gtk4::pango::WrapMode::WordChar);
+            assert_eq!(detail_lbl.max_width_chars(), 52);
+
+            let (_, natural) = dialog.preferred_size();
+            assert!(
+                natural.width() <= 680,
+                "completion dialog natural width {} exceeded bounded wrap width on 200-char spaceless path",
+                natural.width()
+            );
+
+            let default_btn = dialog
+                .default_widget()
+                .and_downcast::<Button>()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("expected default widget button in Completion Dialog")
+                })?;
+            assert_eq!(default_btn.label().as_deref(), Some("Open File"));
+
+            dialog.destroy();
+            parent.destroy();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn column_view_space_ignores_header_and_keyboard_opens_context_menu() -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let endpoint = DaemonEndpoint {
+                port: 1,
+                config_dir: PathBuf::from("/tmp/lindm-test-e04-e05"),
+                daemon_bin: None,
+            };
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let ctrl = UiController::new(&app, endpoint, rt);
+            ctrl.model
+                .borrow_mut()
+                .upsert_item(sample_download_item("dl-1"));
+            ctrl.rebuild_or_update_table();
+            ctrl.window.present();
+            let ctx = glib::MainContext::default();
+            for _ in 0..10 {
+                if !ctx.pending() {
+                    break;
+                }
+                ctx.iteration(false);
+            }
+
+            let mut descendants = Vec::new();
+            collect_descendants(
+                ctrl.column_view.upcast_ref::<gtk4::Widget>(),
+                &mut descendants,
+            );
+            let header_title = descendants
+                .iter()
+                .find(|w| {
+                    w.css_name() == "button" && w.parent().is_some_and(|p| p.css_name() == "header")
+                })
+                .ok_or_else(|| anyhow::anyhow!("expected column header title widget"))?;
+            assert!(
+                !is_focus_inside_table_row(header_title, &ctrl.column_view),
+                "column header button must not be treated as a table row"
+            );
+            if let Some(row_widget) = descendants.iter().find(|w| w.css_name() == "row") {
+                assert!(
+                    is_focus_inside_table_row(row_widget, &ctrl.column_view),
+                    "table row widget must be recognized as inside a table row"
+                );
+            }
+
+            // Verify keyboard context menu opens for selected row.
+            ctrl.selection_model.select_item(0, true);
+            let opened_pos = Rc::new(Cell::new(None::<u32>));
+            let opened_cb = opened_pos.clone();
+            *ctrl.context_menu_cb.borrow_mut() = Some(Rc::new(move |pos, _x, _y| {
+                opened_cb.set(Some(pos));
+            }));
+            assert!(ctrl.open_context_menu_for_selection());
+            assert_eq!(opened_pos.get(), Some(0));
+
+            ctrl.window.destroy();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn properties_dialog_labels_cancel_for_editable_close_for_readonly_and_wires_enter(
+    ) -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let endpoint = DaemonEndpoint {
+                port: 1,
+                config_dir: PathBuf::from("/tmp/lindm-test-e07"),
+                daemon_bin: None,
+            };
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let ctrl = UiController::new(&app, endpoint, rt);
+
+            let mut paused = sample_download_item("dl-paused");
+            paused.status = PersistedStatus::Paused;
+            let mut completed = sample_download_item("dl-done");
+            completed.status = PersistedStatus::Completed;
+            ctrl.model.borrow_mut().upsert_item(paused);
+            ctrl.model.borrow_mut().upsert_item(completed);
+
+            // Editable (Paused): footer has Cancel + Save (not OK), and Enter on url_entry activates save.
+            ctrl.open_properties_dialog("dl-paused");
+            let dlg_paused = ctrl
+                .properties_dialog
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("expected paused properties dialog"))?;
+            let mut widgets = Vec::new();
+            collect_descendants(dlg_paused.upcast_ref::<gtk4::Widget>(), &mut widgets);
+            let btn_labels: Vec<String> = widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .filter_map(|b| b.label().map(|s| s.to_string()))
+                .collect();
+            assert!(btn_labels.iter().any(|l| l == "Cancel"));
+            assert!(btn_labels.iter().any(|l| l == "Save"));
+            assert!(!btn_labels.iter().any(|l| l == "OK"));
+
+            let url_entry = widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Entry>())
+                .find(|e| e.is_editable())
+                .ok_or_else(|| anyhow::anyhow!("expected editable url entry"))?;
+            url_entry.set_text("https://mirror.example.com/archive.tar.gz");
+            url_entry.emit_activate();
+            // Without a connected daemon client, activate runs save handler and shows inline error.
+            let err_visible = widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Label>())
+                .any(|l| {
+                    l.has_css_class("lindm-status-error")
+                        && l.is_visible()
+                        && l.text().contains("Not connected")
+                });
+            assert!(
+                err_visible,
+                "pressing Enter in editable URL entry must trigger the Save handler"
+            );
+            dlg_paused.close();
+            *ctrl.properties_dialog.borrow_mut() = None;
+
+            // Read-only (Completed): footer has Close (no OK, no Save).
+            ctrl.open_properties_dialog("dl-done");
+            let dlg_done = ctrl
+                .properties_dialog
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("expected completed properties dialog"))?;
+            let mut done_widgets = Vec::new();
+            collect_descendants(dlg_done.upcast_ref::<gtk4::Widget>(), &mut done_widgets);
+            let done_labels: Vec<String> = done_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .filter_map(|b| b.label().map(|s| s.to_string()))
+                .collect();
+            assert!(done_labels.iter().any(|l| l == "Close"));
+            assert!(!done_labels.iter().any(|l| l == "OK"));
+            assert!(!done_labels.iter().any(|l| l == "Save"));
+
+            dlg_done.destroy();
+            ctrl.window.destroy();
+            Ok(())
+        })
     }
 }

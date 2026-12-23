@@ -414,6 +414,17 @@ describe("Options page stability and accessibility", () => {
 
       await doc.getElementById("options-form")!.dispatch("submit");
       assert.equal(doc.activeElement, minSizeInput, "submit error must focus min-size-kb when port is valid");
+
+      // Blank "" and non-integer "1.5" must both be rejected without coercing to 0 or saving.
+      for (const badKb of ["", "   ", "1.5"]) {
+        minSizeInput.value = badKb;
+        await minSizeInput.dispatch("input");
+        assert.equal(doc.getElementById("min-size-preview")!.textContent, "Invalid");
+        await doc.getElementById("options-form")!.dispatch("submit");
+        assert.equal(minSizeInput.getAttribute("aria-invalid"), "true", `expected invalid for "${badKb}"`);
+        assert.equal((await loadSettings(rt.storage)).minSizeBytes, 512 * 1024);
+      }
+
       minSizeInput.value = "512";
       await minSizeInput.dispatch("input");
       assert.equal(minSizeInput.getAttribute("aria-invalid"), null);
@@ -654,6 +665,121 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(mediaBtn.disabled, true);
       assert.equal(mediaBtn.title, "");
       assert.equal(mediaBtn.getAttribute("aria-describedby"), "media-connect-note");
+    });
+  });
+
+  test("keeps polling on queued downloads, refreshes after media click, and formats unknown-size paused/queued rows cleanly", async () => {
+    let stateLoads = 0;
+    let handoffCount = 0;
+    let downloads = [
+      {
+        id: "dl-queued",
+        url: "https://cdn.example/queued.bin",
+        filename: "queued.bin",
+        status: "queued",
+        downloaded_bytes: 0,
+        total_bytes: null as number | null,
+        speed_bps: 0,
+      },
+      {
+        id: "dl-paused-unknown",
+        url: "https://cdn.example/stream.bin",
+        filename: "stream.bin",
+        status: "paused",
+        downloaded_bytes: 4096,
+        total_bytes: null as number | null,
+        speed_bps: 0,
+      },
+    ];
+
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: { query: async () => [{ id: 15, url: "https://video.example/watch" }] },
+      runtime: {
+        getManifest: () => ({ version: "0.5.0" }),
+        sendMessage: async (msg: ExtensionMessage) => {
+          if (msg.kind === "get_popup_state") {
+            stateLoads += 1;
+            return {
+              settings: {
+                enabled: true,
+                daemonPort: 47291,
+                authToken: "tok",
+                extensions: ["mp4"],
+                minSizeBytes: 1024,
+              },
+              session: {
+                daemonReachable: true,
+                daemonVersion: "0.5.0",
+                lastCheckedAtIso: "2026-12-23T00:00:00.000Z",
+                lastError: null,
+                activeHandoffs: Array.from({ length: handoffCount }, (_, i) => ({
+                  downloadId: `dl-${i}`,
+                  url: "https://cdn.example/clip.mp4",
+                  filename: "clip.mp4",
+                  createdAtIso: "2026-12-23T00:00:00.000Z",
+                })),
+                pendingPairing: null,
+              },
+              tabId: 15,
+              media: [
+                {
+                  url: "https://cdn.example/clip.mp4",
+                  mimeType: "video/mp4",
+                  kind: "video",
+                  filename: "clip.mp4",
+                  sizeBytes: 2048,
+                  detectedAtIso: "2026-12-23T00:00:00.000Z",
+                },
+              ],
+              downloads,
+              authValid: true,
+            };
+          }
+          if (msg.kind === "download_media") {
+            handoffCount += 1;
+            downloads = [
+              ...downloads,
+              {
+                id: "dl-clip",
+                url: "https://cdn.example/clip.mp4",
+                filename: "clip.mp4",
+                status: "queued",
+                downloaded_bytes: 0,
+                total_bytes: 2048,
+                speed_bps: 0,
+              },
+            ];
+            return { ok: true, downloadId: "dl-clip" };
+          }
+          return { ok: false, error: "unexpected" };
+        },
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+      assert.equal(stateLoads, 1);
+
+      // F-12: queued shows "Queued", unknown-size paused shows byte count + "Paused" (not "Paused Paused").
+      const dlList = doc.getElementById("downloads-list")!;
+      const queuedSpans = dlList.children[0]!.findAll((el) => el.tagName === "SPAN").map((s) => s.textContent);
+      assert.deepEqual(queuedSpans, ["0 B", "Queued"]);
+      const pausedSpans = dlList.children[1]!.findAll((el) => el.tagName === "SPAN").map((s) => s.textContent);
+      assert.deepEqual(pausedSpans, ["4.0 KB", "Paused"]);
+
+      // F-01: clicking "Download with LinDM" triggers immediate popup refresh updating Sent & Active count.
+      const mediaBtn = doc.getElementById("media-list")!.children[0]!.findAll((el) => el.tagName === "BUTTON")[0]!;
+      await mediaBtn.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(stateLoads, 2);
+      assert.equal(doc.getElementById("handoff-count")!.textContent, "1");
+      assert.equal(doc.getElementById("downloads-count")!.textContent, "3 active");
+
+      // F-01: queued downloads keep background polling alive.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      assert.ok(stateLoads >= 3, `expected queued download polling to refresh state, got ${stateLoads}`);
     });
   });
 });

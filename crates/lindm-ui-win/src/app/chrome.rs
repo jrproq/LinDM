@@ -111,7 +111,7 @@ impl MainWindowApp {
             ctx,
             self.status_toast.text(),
             &self.connection_state,
-            self.selection.len(),
+            self.selected_views().len(),
             self.show_settings,
             self.model.active_count(),
             self.model.len(),

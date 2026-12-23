@@ -213,8 +213,7 @@ export function isLoopbackUrl(rawUrl: string): boolean {
     return (
       host === "localhost" ||
       host.endsWith(".localhost") ||
-      host === "127.0.0.1" ||
-      host.startsWith("127.") ||
+      /^127(?:\.\d{1,3}){3}$/.test(host) ||
       host === "::1" ||
       host === "[::1]"
     );
@@ -384,11 +383,10 @@ export function detectDownloadFromHeaders(
   const ext = extractExtension(dispositionFilename, rawUrl);
 
   const isAttachment = isAttachmentDisposition(disposition);
-  if (isAttachment) {
-    if (ext !== null && !extensions.includes(ext)) {
-      return null;
-    }
-  } else if (NON_DOWNLOAD_CONTENT_TYPES.has(mimeType) || ext === null || !extensions.includes(ext)) {
+  if (ext === null || !extensions.includes(ext)) {
+    return null;
+  }
+  if (!isAttachment && NON_DOWNLOAD_CONTENT_TYPES.has(mimeType)) {
     return null;
   }
 
@@ -397,6 +395,14 @@ export function detectDownloadFromHeaders(
     sizeBytes: parseContentLength(responseHeaders),
   };
 }
+
+const IGNORED_MEDIA_SEGMENT_MIMES = new Set([
+  "video/mp2t",
+  "video/iso.segment",
+  "audio/iso.segment",
+]);
+
+const IGNORED_MEDIA_SEGMENT_EXTS = [".ts", ".m4s", ".m4f", ".cmfv", ".cmfa"] as const;
 
 export function detectMediaFromResponse(
   rawUrl: string,
@@ -414,6 +420,12 @@ export function detectMediaFromResponse(
   }
 
   const mimeType = parseMimeType(responseHeaders);
+  if (
+    IGNORED_MEDIA_SEGMENT_MIMES.has(mimeType) ||
+    IGNORED_MEDIA_SEGMENT_EXTS.some((ext) => pathname.endsWith(ext))
+  ) {
+    return null;
+  }
   const isM3u8Url = pathname.endsWith(".m3u8");
   const isHlsMime = HLS_MIME_TYPES.has(mimeType);
 

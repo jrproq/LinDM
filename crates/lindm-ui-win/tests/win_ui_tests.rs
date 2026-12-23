@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lindm_client::{
-    load_ui_layout, save_ui_layout, DownloadItem, SortColumn, SortDirection, FILE_NAME_MIN_WIDTH,
-    METRIC_COLUMN_COUNT,
+    filter_view_ids, is_pausable_status, is_resumable_status, load_ui_layout, matches_search,
+    save_ui_layout, DownloadItem, DownloadTableModel, SelectionSummary, SortColumn, SortDirection,
+    FILE_NAME_MIN_WIDTH, METRIC_COLUMN_COUNT,
 };
 use lindm_core::{PersistedStatus, ProxyMode, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
@@ -17,13 +18,14 @@ use lindm_ui_win::instance::{
 };
 use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
-    decide_close_action, should_standalone_progress_run, should_tray_spawn_popup,
-    should_tray_spawn_progress_window, AtomicFlagGuard, CloseAction, ProgressDispatchTracker,
-    ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
-    TableColumnLayout, TableViewState, MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X,
-    TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS, TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
-    TABLE_ROW_HEIGHT,
+    apply_create_download_to_add_modal, decide_close_action, resolve_escape_target,
+    should_standalone_progress_run, should_tray_spawn_popup, should_tray_spawn_progress_window,
+    visible_selected_views, AddUrlModalState, AtomicFlagGuard, CloseAction, CreateDownloadSource,
+    EscapeContext, EscapeTarget, ProgressDispatchTracker, ProgressWindowLayout, RaiseAction,
+    RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TableViewState,
+    MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X, TABLE_HEADER_HEIGHT,
+    TABLE_METRIC_DEFAULTS, TABLE_METRIC_MAXS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -358,6 +360,255 @@ fn settings_draft_supports_all_three_tabs_and_credentials() -> anyhow::Result<()
 }
 
 #[test]
+fn settings_draft_auto_commits_pending_credential_on_apply() -> anyhow::Result<()> {
+    let base = Settings::default();
+    let initial = SettingsDraft::from_settings(&base);
+    let mut draft = initial.clone();
+
+    // Typing only username/password without a domain must not mark form dirty.
+    draft.new_cred_username = "alice".to_string();
+    draft.new_cred_password = "s3cret".to_string();
+    assert!(!draft.has_saveable_change_since(&initial));
+
+    // Once a non-empty domain is entered, form becomes dirty and apply_to commits it.
+    draft.new_cred_domain = "  cdn.example.com  ".to_string();
+    assert!(draft.has_saveable_change_since(&initial));
+
+    let updated = draft
+        .apply_to(&base)
+        .map_err(|err| anyhow::anyhow!("unexpected validation error: {err}"))?;
+    assert_eq!(updated.passwords.entries.len(), 1);
+    assert_eq!(updated.passwords.entries[0].domain, "cdn.example.com");
+    assert_eq!(updated.passwords.entries[0].username, "alice");
+    assert_eq!(updated.passwords.entries[0].password, "s3cret");
+    Ok(())
+}
+
+#[test]
+fn visible_selected_views_scopes_toolbar_actions_and_counts_during_search() {
+    let make_item = |id: &str, filename: &str, status: PersistedStatus| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://example.com/{filename}"),
+        filename: filename.to_string(),
+        dest_path: PathBuf::from(format!("/tmp/{filename}")),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        status,
+        downloaded_bytes: 0,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+        last_error: None,
+        file_missing: false,
+    };
+
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        make_item("dl-1", "ubuntu.iso", PersistedStatus::Downloading),
+        make_item("dl-2", "fedora.iso", PersistedStatus::Paused),
+        make_item("dl-3", "debian.iso", PersistedStatus::Downloading),
+    ]);
+    let all_ids: Vec<String> = model.iter().map(|v| v.item.id.clone()).collect();
+    let mut selection = SelectionState::default();
+    selection.select_all(&all_ids);
+
+    // Filter to 1 visible item ("fedora").
+    let query = "fedora";
+    let query_lower = query.to_lowercase();
+    let visible_ids: Vec<String> = model
+        .iter()
+        .filter(|v| matches_search(v, &query_lower))
+        .map(|v| v.item.id.clone())
+        .collect();
+    let selected = visible_selected_views(&model, &selection, query);
+    let summary = SelectionSummary::from_views(&selected);
+    let pause_ids = filter_view_ids(selected.iter().copied(), is_pausable_status);
+    let resume_ids = filter_view_ids(selected.iter().copied(), is_resumable_status);
+    let delete_ids = selection.ids_in_order(&visible_ids);
+
+    assert_eq!(selected.len(), 1);
+    assert_eq!(summary.total, 1);
+    assert_eq!(summary.pausable, 0);
+    assert_eq!(summary.resumable, 1);
+    assert!(pause_ids.is_empty());
+    assert_eq!(resume_ids, vec!["dl-2"]);
+    assert_eq!(delete_ids, vec!["dl-2"]);
+
+    // Filter to 0 visible items ("arch").
+    let empty_selected = visible_selected_views(&model, &selection, "arch");
+    let empty_summary = SelectionSummary::from_views(&empty_selected);
+    assert_eq!(empty_selected.len(), 0);
+    assert_eq!(empty_summary.total, 0);
+}
+
+#[test]
+fn escape_target_respects_open_popups_and_reverse_modal_paint_order() {
+    // Open popup (ComboBox / context menu) suppresses Escape at app level.
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            any_popup_open: true,
+            confirm_quit_active: true,
+            properties_open: true,
+            completion_open: true,
+            remove_open: true,
+            add_open: true,
+            search_open: true,
+            show_settings: true,
+        }),
+        EscapeTarget::None
+    );
+
+    // Reverse paint order: Quit -> Properties -> Completion -> Remove -> Add -> Search -> Settings.
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            confirm_quit_active: true,
+            properties_open: true,
+            completion_open: true,
+            remove_open: true,
+            add_open: true,
+            search_open: true,
+            show_settings: true,
+            ..Default::default()
+        }),
+        EscapeTarget::QuitModal
+    );
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            properties_open: true,
+            completion_open: true,
+            remove_open: true,
+            add_open: true,
+            ..Default::default()
+        }),
+        EscapeTarget::PropertiesModal
+    );
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            completion_open: true,
+            remove_open: true,
+            add_open: true,
+            ..Default::default()
+        }),
+        EscapeTarget::CompletionPopup
+    );
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            remove_open: true,
+            add_open: true,
+            ..Default::default()
+        }),
+        EscapeTarget::RemoveModal
+    );
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            add_open: true,
+            search_open: true,
+            show_settings: true,
+            ..Default::default()
+        }),
+        EscapeTarget::AddModal
+    );
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            search_open: true,
+            show_settings: true,
+            ..Default::default()
+        }),
+        EscapeTarget::SearchBar
+    );
+    assert_eq!(
+        resolve_escape_target(EscapeContext {
+            show_settings: true,
+            ..Default::default()
+        }),
+        EscapeTarget::Settings
+    );
+}
+
+#[test]
+fn redownload_result_never_resets_open_add_url_modal() {
+    let mut modal = AddUrlModalState {
+        open: true,
+        url: "https://example.com/in-progress-edit.iso".to_string(),
+        filename: "custom.iso".to_string(),
+        submitting: false,
+        ..Default::default()
+    };
+
+    apply_create_download_to_add_modal(&mut modal, CreateDownloadSource::Redownload, Ok(()));
+    assert!(modal.open);
+    assert_eq!(modal.url, "https://example.com/in-progress-edit.iso");
+    assert_eq!(modal.filename, "custom.iso");
+    assert!(modal.error.is_none());
+
+    apply_create_download_to_add_modal(
+        &mut modal,
+        CreateDownloadSource::Redownload,
+        Err("network error".to_string()),
+    );
+    assert!(modal.open);
+    assert!(modal.error.is_none());
+
+    // AddModal submit result still resets modal on success.
+    modal.submitting = true;
+    apply_create_download_to_add_modal(&mut modal, CreateDownloadSource::AddModal, Ok(()));
+    assert!(!modal.open);
+    assert!(modal.url.is_empty());
+    assert!(!modal.submitting);
+}
+
+#[test]
+fn table_splitter_drag_at_768px_moves_dragged_divider_without_jumping_others() {
+    let viewport = 768.0_f32;
+    let mut state = TableViewState::default();
+    let before = state.layout(viewport);
+    assert!(
+        state.drag_divider(0, 10.0, viewport),
+        "dragging divider 0 right at 768px must succeed"
+    );
+    let after = state.layout(viewport);
+    assert!(
+        ((after.divider_x(0) - before.divider_x(0)) - 10.0).abs() < 0.01,
+        "divider 0 should move by +10px, moved by {}",
+        after.divider_x(0) - before.divider_x(0)
+    );
+    for col_idx in 2..6 {
+        assert!(
+            (after.columns[col_idx].width - before.columns[col_idx].width).abs() < 0.01,
+            "non-neighbor column {col_idx} jumped from {} to {}",
+            before.columns[col_idx].width,
+            after.columns[col_idx].width
+        );
+    }
+
+    let mut state_internal = TableViewState::default();
+    let before_int = state_internal.layout(viewport);
+    assert!(
+        state_internal.drag_divider(2, 10.0, viewport),
+        "dragging internal divider 2 at 768px must succeed"
+    );
+    let after_int = state_internal.layout(viewport);
+    assert!(
+        ((after_int.divider_x(2) - before_int.divider_x(2)) - 10.0).abs() < 0.01,
+        "divider 2 should move by +10px, moved by {}",
+        after_int.divider_x(2) - before_int.divider_x(2)
+    );
+    for col_idx in [0, 1, 4, 5] {
+        assert!(
+            (after_int.columns[col_idx].width - before_int.columns[col_idx].width).abs() < 0.01,
+            "non-neighbor column {col_idx} jumped from {} to {}",
+            before_int.columns[col_idx].width,
+            after_int.columns[col_idx].width
+        );
+    }
+}
+
+#[test]
 fn selection_state_tracks_click_shift_ctrl_and_select_all() {
     let order = vec!["a".to_string(), "b".to_string(), "c".to_string()];
     let mut sel = SelectionState::default();
@@ -396,6 +647,11 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
             ("text_muted/canvas", palette.text_muted, palette.canvas),
             ("text_muted/chrome", palette.text_muted, palette.chrome),
             ("text_muted/surface", palette.text_muted, palette.surface),
+            (
+                "text_muted/surface_active",
+                palette.text_muted,
+                palette.surface_active,
+            ),
             ("text_muted/input_bg", palette.text_muted, palette.input_bg),
             (
                 "text_muted/row_selected",
@@ -452,6 +708,21 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
             ("accent/chrome", palette.accent, palette.chrome),
             ("accent/surface", palette.accent, palette.surface),
             ("accent/canvas", palette.accent, palette.canvas),
+            (
+                "accent_link/progress_track",
+                palette.accent_link,
+                palette.progress_track,
+            ),
+            (
+                "accent_link/row_selected",
+                palette.accent_link,
+                palette.row_selected,
+            ),
+            (
+                "accent_link/surface_active",
+                palette.accent_link,
+                palette.surface_active,
+            ),
             ("border/surface", palette.border, palette.surface),
             ("border/input_bg", palette.border, palette.input_bg),
             ("border/chrome", palette.border, palette.chrome),

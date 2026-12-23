@@ -755,7 +755,7 @@ pub fn render_progress_contents(
                             ui.painter().rect_filled(
                                 fill_rect,
                                 egui::CornerRadius::same(4),
-                                palette.accent.to_color32(),
+                                palette.accent_link.to_color32(),
                             );
                         }
                     } else if is_pausable_status(view.item.status) || view.verifying {
@@ -769,7 +769,7 @@ pub fn render_progress_contents(
                         ui.painter().rect_filled(
                             pulse_rect,
                             egui::CornerRadius::same(4),
-                            palette.accent.to_color32(),
+                            palette.accent_link.to_color32(),
                         );
                         vp_ctx.request_repaint_after(Duration::from_millis(33));
                     }
@@ -798,7 +798,7 @@ pub fn render_progress_contents(
                         let fill_color = if slice.completed {
                             palette.success.to_color32()
                         } else {
-                            palette.accent.to_color32()
+                            palette.accent_link.to_color32()
                         };
                         if fill_w > 0.0 {
                             ui.painter().rect_filled(
@@ -948,7 +948,7 @@ pub fn render_settings_panel(
                         }
                     });
                 });
-            if *state.draft != prev_draft {
+            if state.draft.has_saveable_change_since(&prev_draft) {
                 *state.dirty = true;
             }
         });
@@ -1817,6 +1817,11 @@ pub fn render_status_bar(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn can_handle_global_activation_key(ctx: &egui::Context) -> bool {
+    !ctx.wants_keyboard_input() && ctx.memory(|m| m.focused().is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_downloads_table(
     ctx: &egui::Context,
     model: &DownloadTableModel,
@@ -1836,7 +1841,9 @@ pub fn render_downloads_table(
             keyboard_scrolled_id = selection.move_selection(visible_ids, 1);
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
             keyboard_scrolled_id = selection.move_selection(visible_ids, -1);
-        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+        } else if can_handle_global_activation_key(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
             if let Some(id) = selection.primary_selected(visible_ids) {
                 actions.activate_id = Some(id);
             }
@@ -2112,7 +2119,7 @@ pub fn render_downloads_table(
                 }
                 let is_dragging = table_state.dragging_divider == Some(div_idx);
                 let stroke = if is_dragging || is_hovered {
-                    egui::Stroke::new(2.0_f32, palette.accent.to_color32())
+                    egui::Stroke::new(2.0_f32, palette.accent_link.to_color32())
                 } else {
                     egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32())
                 };
@@ -2217,7 +2224,7 @@ pub fn render_downloads_table(
                                 ui.painter().rect_filled(
                                     accent_bar,
                                     0.0,
-                                    palette.accent.to_color32(),
+                                    palette.accent_link.to_color32(),
                                 );
                             }
                             if row_resp.has_focus() {
@@ -2448,7 +2455,7 @@ pub fn render_downloads_table(
                 let sep_x = header_rect.left() + final_layout.divider_x(div_idx);
                 if sep_x >= body_rect.left() && sep_x <= body_rect.right() {
                     let color = if table_state.dragging_divider == Some(div_idx) {
-                        palette.accent.to_color32()
+                        palette.accent_link.to_color32()
                     } else {
                         palette.border_subtle.to_color32()
                     };

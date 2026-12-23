@@ -10,11 +10,10 @@ use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, detect_newly_started_ids,
     filter_view_ids, format_batch_status, format_progress_window_title, is_pausable_status,
     is_resumable_status, load_ui_layout, matches_search, non_empty_trimmed,
-    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
-    save_ui_layout, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
-    DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
-    PairingQueue, RemoveMode, SelectionSummary, SettingsTab, UpdateCheckResponse,
-    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    persist_disable_completion_dialog, redownload_request, save_ui_layout, should_delete_file_for,
+    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
+    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, RemoveMode, SelectionSummary,
+    SettingsTab, UpdateCheckResponse, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, Settings};
 use tokio::sync::mpsc;
@@ -27,13 +26,14 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    decide_close_action, should_standalone_progress_run, AddUrlModalState, AtomicFlagGuard,
-    CloseAction, ConnectionState, ProgressDispatchTracker, PropertiesDraft, RaiseAction,
-    RaisePulse, SelectionState, SettingsDraft, StatusToast, TableViewState,
-    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
-    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_WIDTH,
+    apply_create_download_to_add_modal, decide_close_action, reset_on_disconnect,
+    resolve_escape_target, should_standalone_progress_run, visible_selected_views,
+    AddUrlModalState, AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource,
+    EscapeContext, EscapeTarget, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse,
+    SelectionState, SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
+    COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
+    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
 };
 use crate::theme::egui_theme::{apply_theme, install_windows_fonts, sync_system_theme_if_needed};
 use crate::theme::{
@@ -193,6 +193,7 @@ enum UiMessage {
     Daemon(DaemonEvent),
     Status(String),
     AddDownloadResult(Result<DownloadItem, String>),
+    RedownloadResult(Result<DownloadItem, String>),
     UrlUpdated(Result<DownloadItem, String>),
     SettingsRefreshed(Result<Settings, String>),
     SettingsSaved(Result<Settings, String>),
@@ -415,31 +416,48 @@ impl MainWindowApp {
         self.refresh_daemon_health(ctx);
     }
 
+    fn handle_created_download(&mut self, ctx: &egui::Context, item: DownloadItem, status: &str) {
+        let id = item.id.clone();
+        let started_active = item.status != PersistedStatus::Completed;
+        let done = self.model.upsert_item(item);
+        if let Some(completed) = done {
+            self.enqueue_completion_popup(ctx, completed);
+        } else if started_active && self.settings.general.show_progress_window {
+            self.open_progress_window(&id);
+        }
+        self.set_transient_status(ctx, status);
+    }
+
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 UiMessage::Daemon(ev) => self.handle_daemon_event(ctx, ev),
                 UiMessage::Status(text) => self.set_transient_status(ctx, text),
-                UiMessage::AddDownloadResult(res) => {
-                    self.add_modal.submitting = false;
-                    match res {
-                        Ok(item) => {
-                            let id = item.id.clone();
-                            let started_active = item.status != PersistedStatus::Completed;
-                            let done = self.model.upsert_item(item);
-                            if let Some(completed) = done {
-                                self.enqueue_completion_popup(ctx, completed);
-                            } else if started_active && self.settings.general.show_progress_window {
-                                self.open_progress_window(&id);
-                            }
-                            self.add_modal = AddUrlModalState::default();
-                            self.set_transient_status(ctx, "Download started");
-                        }
-                        Err(err) => {
-                            self.add_modal.error = Some(err);
-                        }
+                UiMessage::AddDownloadResult(res) => match res {
+                    Ok(item) => {
+                        self.handle_created_download(ctx, item, "Download started");
+                        apply_create_download_to_add_modal(
+                            &mut self.add_modal,
+                            CreateDownloadSource::AddModal,
+                            Ok(()),
+                        );
                     }
-                }
+                    Err(err) => {
+                        apply_create_download_to_add_modal(
+                            &mut self.add_modal,
+                            CreateDownloadSource::AddModal,
+                            Err(err),
+                        );
+                    }
+                },
+                UiMessage::RedownloadResult(res) => match res {
+                    Ok(item) => {
+                        self.handle_created_download(ctx, item, "Redownload started");
+                    }
+                    Err(err) => {
+                        self.set_transient_status(ctx, format!("Redownload failed: {err}"));
+                    }
+                },
                 UiMessage::UrlUpdated(res) => match res {
                     Ok(item) => {
                         self.model.upsert_item(item);
@@ -598,8 +616,13 @@ impl MainWindowApp {
                 }
             }
             DaemonEvent::Disconnected(reason) => {
-                self.connection_state =
-                    ConnectionState::Disconnected(sanitize_disconnect_message(&reason));
+                self.client = None;
+                reset_on_disconnect(
+                    &mut self.daemon_version,
+                    &mut self.settings_loading,
+                    &mut self.connection_state,
+                    &reason,
+                );
             }
             DaemonEvent::DownloadsLoaded(items) => {
                 let was_initialized = self.model.is_initialized();
@@ -688,10 +711,7 @@ impl MainWindowApp {
     }
 
     fn selected_views(&self) -> Vec<&DownloadView> {
-        self.model
-            .iter()
-            .filter(|v| self.selection.is_selected(&v.item.id))
-            .collect()
+        visible_selected_views(&self.model, &self.selection, &self.search_query)
     }
 
     fn open_progress_window(&mut self, id: &str) {
@@ -750,40 +770,57 @@ impl MainWindowApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.wants_keyboard_input();
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self.properties_modal.is_some() {
-                self.properties_modal = None;
-                return;
-            }
-            if self.remove_modal.is_some() {
-                self.remove_modal = None;
-                return;
-            }
-            if self.confirm_quit_active {
-                self.confirm_quit_active = false;
-                return;
-            }
-            if self.add_modal.open {
-                self.add_modal.open = false;
-                return;
-            }
-            if let Some(popped) = self.completion_popups.pop_front() {
-                if popped.never_show {
-                    self.disable_completion_dialog(ctx);
+        let any_popup_open = ctx.memory(|m| m.any_popup_open());
+        if !any_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            match resolve_escape_target(EscapeContext {
+                any_popup_open,
+                confirm_quit_active: self.confirm_quit_active,
+                properties_open: self.properties_modal.is_some(),
+                completion_open: !self.completion_popups.is_empty(),
+                remove_open: self.remove_modal.is_some(),
+                add_open: self.add_modal.open,
+                search_open: self.search_open,
+                show_settings: self.show_settings,
+            }) {
+                EscapeTarget::QuitModal => {
+                    self.confirm_quit_active = false;
+                    return;
                 }
-                return;
-            }
-            if self.search_open {
-                self.search_query.clear();
-                self.search_open = false;
-                return;
-            }
-            if self.show_settings {
-                self.settings_draft = SettingsDraft::from_settings(&self.settings);
-                self.settings_dirty = false;
-                self.settings_error = None;
-                self.show_settings = false;
-                return;
+                EscapeTarget::PropertiesModal => {
+                    self.properties_modal = None;
+                    return;
+                }
+                EscapeTarget::CompletionPopup => {
+                    if let Some(popped) = self.completion_popups.pop_front() {
+                        if popped.never_show {
+                            self.disable_completion_dialog(ctx);
+                        }
+                    }
+                    return;
+                }
+                EscapeTarget::RemoveModal => {
+                    self.remove_modal = None;
+                    return;
+                }
+                EscapeTarget::AddModal => {
+                    self.add_modal.open = false;
+                    return;
+                }
+                EscapeTarget::SearchBar => {
+                    self.search_query.clear();
+                    self.search_open = false;
+                    return;
+                }
+                EscapeTarget::Settings => {
+                    self.settings_draft = SettingsDraft::from_settings(&self.settings);
+                    self.settings_dirty = false;
+                    self.settings_error = None;
+                    self.show_settings = false;
+                    return;
+                }
+                EscapeTarget::None => {}
             }
         }
 
@@ -845,7 +882,9 @@ impl MainWindowApp {
             return;
         }
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+        if crate::views::can_handle_global_activation_key(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        {
             let views = self.selected_views();
             let summary = SelectionSummary::from_views(&views);
             if summary.pausable > 0 {

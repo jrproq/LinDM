@@ -43,6 +43,7 @@ import {
   saveSessionState,
   saveSettings,
   SessionState,
+  updateSessionState,
 } from "./storage.js";
 
 export interface DownloadCreatedItem {
@@ -169,6 +170,7 @@ export const CONTEXT_MENU_ID = "lindm-download-target";
 export const PAIRING_POLL_ALARM = "lindm-pairing-poll";
 const BADGE_BG_COLOR = "#1D4ED8";
 const PAIRING_TTL_MS = 120_000;
+const PAIRING_DENIED_NOTICE_TTL_MS = 15_000;
 const PAIRING_POLL_INTERVAL_MS = 1_000;
 const PAIRING_ALARM_DELAY_MINUTES = 0.5;
 const MAX_POPUP_DOWNLOADS = 5;
@@ -244,23 +246,32 @@ async function persistAuthToken(
   token: string
 ): Promise<void> {
   await saveSettings(deps.storage, { ...settings, authToken: token }, true);
-  if (session.lastError !== null || session.pendingPairing !== null) {
-    await saveSessionState(deps.storage, {
-      ...session,
+  if (
+    session.lastError !== null ||
+    session.pendingPairing !== null ||
+    session.lastPairingOutcome !== undefined
+  ) {
+    await updateSessionState(deps.storage, (current) => ({
+      ...current,
       lastError: null,
       pendingPairing: null,
-    });
+      lastPairingOutcome: null,
+    }));
     await deps.alarms?.clear(PAIRING_POLL_ALARM);
   }
 }
 
 async function clearPendingPairing(
   deps: BackgroundDependencies,
-  session: SessionState,
-  clearAlarm = true
+  clearAlarm = true,
+  deniedExpiresAtMs?: number
 ): Promise<SessionState> {
-  const next: SessionState = { ...session, pendingPairing: null };
-  await saveSessionState(deps.storage, next);
+  const next = await updateSessionState(deps.storage, (current) => ({
+    ...current,
+    pendingPairing: null,
+    lastPairingOutcome:
+      deniedExpiresAtMs !== undefined ? { status: "denied", expiresAtMs: deniedExpiresAtMs } : null,
+  }));
   if (clearAlarm) {
     await deps.alarms?.clear(PAIRING_POLL_ALARM);
   }
@@ -335,19 +346,16 @@ async function withAuthRetry<T extends { ok: boolean; status?: number }>(
 
 export async function handlePingDaemon(deps: BackgroundDependencies): Promise<SessionState> {
   const settings = await loadSettings(deps.storage);
-  const session = await loadSessionState(deps.storage);
   const timestamp = nowDate(deps).toISOString();
   const health = await pingDaemonHealth(deps.fetchFn, settings.daemonPort, HEALTH_TIMEOUT_MS);
 
-  const next: SessionState = {
+  return updateSessionState(deps.storage, (session) => ({
     ...session,
     daemonReachable: health.ok,
     daemonVersion: health.version,
     lastCheckedAtIso: timestamp,
     lastError: health.ok ? session.lastError : null,
-  };
-  await saveSessionState(deps.storage, next);
-  return next;
+  }));
 }
 
 async function resolveCookieStore(
@@ -409,18 +417,27 @@ async function resolveCookieStore(
 const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
   "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
   "com.br", "co.nz", "co.za", "co.in", "com.cn", "com.sg", "com.tw", "com.hk", "com.mx", "co.kr",
-  "github.io", "pages.dev", "vercel.app", "netlify.app",
+  "github.io", "gitlab.io", "pages.dev", "vercel.app", "netlify.app",
+  "cloudfront.net", "herokuapp.com", "azurewebsites.net", "r2.dev",
 ]);
 
 const THREE_LABEL_PUBLIC_SUFFIXES = new Set([
   "s3.amazonaws.com",
 ]);
 
+const REGIONAL_S3_SUFFIX_RE = /^s3[.-][a-z0-9-]+\.amazonaws\.com$/;
+
 function registrableSite(host: string): string {
   const labels = host.split(".").filter(Boolean);
   if (labels.length <= 2) return labels.join(".");
+  if (labels.length >= 4) {
+    const lastFour = labels.slice(-4).join(".");
+    if (REGIONAL_S3_SUFFIX_RE.test(lastFour)) {
+      return labels.length >= 5 ? labels.slice(-5).join(".") : lastFour;
+    }
+  }
   const lastThree = labels.slice(-3).join(".");
-  if (THREE_LABEL_PUBLIC_SUFFIXES.has(lastThree)) {
+  if (THREE_LABEL_PUBLIC_SUFFIXES.has(lastThree) || REGIONAL_S3_SUFFIX_RE.test(lastThree)) {
     return labels.length >= 4 ? labels.slice(-4).join(".") : lastThree;
   }
   const lastTwo = labels.slice(-2).join(".");
@@ -496,12 +513,11 @@ async function submitToDaemon(
       createdAtIso: nowDate(deps).toISOString(),
     });
   } else {
-    const session = await loadSessionState(deps.storage);
     const errorMessage =
       result.status === 401
         ? "LinDM rejected the connection token. Click Connect to LinDM in the popup."
         : `Could not send download: ${result.error}`;
-    await saveSessionState(deps.storage, { ...session, lastError: errorMessage });
+    await updateSessionState(deps.storage, (session) => ({ ...session, lastError: errorMessage }));
   }
 
   return result;
@@ -537,11 +553,10 @@ export async function handleContextMenuClick(
 
   const settings = await loadSettings(deps.storage);
   if (settings.authToken.trim().length === 0) {
-    const session = await loadSessionState(deps.storage);
-    await saveSessionState(deps.storage, {
+    await updateSessionState(deps.storage, (session) => ({
       ...session,
       lastError: "Not connected to LinDM. Click Connect to LinDM in the popup.",
-    });
+    }));
     return { ok: false, status: 401, error: "Not connected to LinDM." };
   }
 
@@ -553,10 +568,10 @@ export async function handleContextMenuClick(
     incognito: info.incognito,
   });
   if (!outcome.reachable) {
-    await saveSessionState(deps.storage, {
-      ...outcome.session,
+    await updateSessionState(deps.storage, (session) => ({
+      ...session,
       lastError: `LinDM is not running on port ${settings.daemonPort}.`,
-    });
+    }));
     return { ok: false, status: 0, error: "LinDM is not running." };
   }
   return outcome.result;
@@ -583,15 +598,16 @@ export async function handleStartPairing(deps: BackgroundDependencies): Promise<
     return { ok: false, error: res.error };
   }
 
-  await saveSessionState(deps.storage, {
-    ...session,
+  await updateSessionState(deps.storage, (current) => ({
+    ...current,
     lastError: null,
+    lastPairingOutcome: null,
     pendingPairing: {
       requestId: res.request_id,
       code: res.code,
       expiresAtMs: nowMs(deps) + PAIRING_TTL_MS,
     },
-  });
+  }));
   await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
 
   return { ok: true, status: "pending", code: res.code, requestId: res.request_id };
@@ -605,18 +621,31 @@ async function runPollPairing(deps: BackgroundDependencies): Promise<PairingPoll
   const pending = session.pendingPairing;
   if (!pending) {
     await deps.alarms?.clear(PAIRING_POLL_ALARM);
-    return { ok: true, status: settings.authToken.trim().length > 0 ? "approved" : "expired" };
+    if (settings.authToken.trim().length > 0) {
+      return { ok: true, status: "approved" };
+    }
+    if (
+      session.lastPairingOutcome?.status === "denied" &&
+      nowMs(deps) < session.lastPairingOutcome.expiresAtMs
+    ) {
+      await updateSessionState(deps.storage, (current) => ({
+        ...current,
+        lastPairingOutcome: null,
+      }));
+      return { ok: true, status: "denied" };
+    }
+    return { ok: true, status: "expired" };
   }
 
   if (nowMs(deps) >= pending.expiresAtMs) {
-    await clearPendingPairing(deps, session);
+    await clearPendingPairing(deps);
     return { ok: true, status: "expired" };
   }
 
   const res = await pollDaemonPairingStatus(deps.fetchFn, settings.daemonPort, pending.requestId);
   if (!res.ok) {
     if (res.status === 404) {
-      await clearPendingPairing(deps, session);
+      await clearPendingPairing(deps);
     } else {
       await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
     }
@@ -628,9 +657,14 @@ async function runPollPairing(deps: BackgroundDependencies): Promise<PairingPoll
     return { ok: true, status: "approved" };
   }
 
-  if (res.status === "denied" || res.status === "expired") {
-    await clearPendingPairing(deps, session);
-    return { ok: true, status: res.status };
+  if (res.status === "denied") {
+    await clearPendingPairing(deps, true, nowMs(deps) + PAIRING_DENIED_NOTICE_TTL_MS);
+    return { ok: true, status: "denied" };
+  }
+
+  if (res.status === "expired") {
+    await clearPendingPairing(deps);
+    return { ok: true, status: "expired" };
   }
 
   await deps.alarms?.create(PAIRING_POLL_ALARM, PAIRING_ALARM_DELAY_MINUTES);
@@ -705,7 +739,7 @@ async function buildPopupSnapshot(
 
   const effectiveSession =
     session.pendingPairing && nowMs(deps) >= session.pendingPairing.expiresAtMs
-      ? await clearPendingPairing(deps, session, false)
+      ? await clearPendingPairing(deps, false)
       : session;
 
   return {
@@ -770,22 +804,41 @@ export async function handleDownloadCreated(
     return { intercepted: false, reason: "extension_filtered" };
   }
 
-  const outcome = await pingAndSubmit(
-    deps,
-    settings,
-    {
-      url: targetUrl,
-      filename: cleanFilename,
-      referer: item.referrer,
-      cookieStoreId: item.cookieStoreId,
-      incognito: item.incognito,
-    },
-    async () => {
+  let pausedBrowserDownload = false;
+  let outcome: Awaited<ReturnType<typeof pingAndSubmit>>;
+  try {
+    outcome = await pingAndSubmit(
+      deps,
+      settings,
+      {
+        url: targetUrl,
+        filename: cleanFilename,
+        referer: item.referrer,
+        cookieStoreId: item.cookieStoreId,
+        incognito: item.incognito,
+      },
+      async () => {
+        try {
+          await deps.downloads.pause(item.id);
+          pausedBrowserDownload = true;
+        } catch {}
+      }
+    );
+  } catch (err) {
+    if (pausedBrowserDownload) {
       try {
-        await deps.downloads.pause(item.id);
+        await deps.downloads.resume(item.id);
       } catch {}
     }
-  );
+    return {
+      intercepted: true,
+      result: {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : "Failed to submit download.",
+      },
+    };
+  }
   if (!outcome.reachable) {
     return { intercepted: false, reason: "daemon_offline" };
   }
@@ -950,6 +1003,9 @@ export async function handleExtensionMessage(
         return { ok: false, error: "Unsupported media URL." };
       }
       const settings = await loadSettings(deps.storage);
+      if (settings.authToken.trim().length === 0) {
+        return { ok: false, error: "Not connected: click Connect to LinDM in the popup." };
+      }
       const resolvedTabId =
         message.tabId !== undefined
           ? message.tabId
@@ -985,15 +1041,14 @@ export async function handleExtensionMessage(
       const current = await loadSettings(deps.storage);
       const saved = await saveSettings(deps.storage, { ...current, ...message.settings }, true);
       if (typeof message.settings.authToken === "string" && saved.authToken.length > 0) {
-        const session = await loadSessionState(deps.storage);
-        if (session.lastError !== null || session.pendingPairing !== null) {
-          await saveSessionState(deps.storage, {
-            ...session,
-            lastError: null,
-            pendingPairing: null,
-          });
-          await deps.alarms?.clear(PAIRING_POLL_ALARM);
-        }
+        await updateSessionState(deps.storage, (session) =>
+          session.lastError !== null ||
+          session.pendingPairing !== null ||
+          session.lastPairingOutcome !== undefined
+            ? { ...session, lastError: null, pendingPairing: null, lastPairingOutcome: null }
+            : session
+        );
+        await deps.alarms?.clear(PAIRING_POLL_ALARM);
       }
       return saved;
     }

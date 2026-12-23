@@ -16,6 +16,8 @@ import {
   cleanBrowserDuplicateFilename,
   detectDownloadFromHeaders,
   filenameFromContentDisposition,
+  isLoopbackUrl,
+  matchesExtensionWhitelist,
 } from "../src/messaging.js";
 import { DEFAULT_SETTINGS } from "../src/storage.js";
 import { createTestContext, jsonResponse, type RouteValue } from "./helpers.js";
@@ -114,7 +116,25 @@ describe("Content-Disposition and header download detection", () => {
       ],
       ["zip", "exe"]
     );
-    assert.deepEqual(extensionlessAttachment, { filename: "README", sizeBytes: null });
+    assert.equal(extensionlessAttachment, null);
+    assert.equal(
+      matchesExtensionWhitelist(["zip", "exe"], "README", "https://example.com/download?id=42"),
+      false
+    );
+    assert.equal(
+      matchesExtensionWhitelist(["zip", "exe"], "setup.exe", "https://example.com/download?id=99"),
+      true
+    );
+  });
+
+  test("isLoopbackUrl matches loopback IPv4/localhost/IPv6 without blocking 127.example.com", () => {
+    assert.equal(isLoopbackUrl("http://localhost:8080/file.zip"), true);
+    assert.equal(isLoopbackUrl("http://sub.localhost/file.zip"), true);
+    assert.equal(isLoopbackUrl("http://127.0.0.1:47291/file.zip"), true);
+    assert.equal(isLoopbackUrl("http://127.0.0.2/file.zip"), true);
+    assert.equal(isLoopbackUrl("http://[::1]:8080/file.zip"), true);
+    assert.equal(isLoopbackUrl("https://127.example.com/file.zip"), false);
+    assert.equal(isLoopbackUrl("https://127.0.0.1.example.com/file.zip"), false);
   });
 
   test("ignores loopback URLs in handleDownloadCreated", async () => {
@@ -388,7 +408,14 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
   test("treats sibling tenants on multi-tenant hosting suffixes as cross-site for SameSite=Strict cookies", () => {
     const tenantPairs: Array<[string, string]> = [
       ["https://alice.github.io/page", "https://bob.github.io/file.zip"],
+      ["https://alice.gitlab.io/page", "https://bob.gitlab.io/file.zip"],
       ["https://bucket-a.s3.amazonaws.com/page", "https://bucket-b.s3.amazonaws.com/file.zip"],
+      ["https://bucket-a.s3.us-east-1.amazonaws.com/page", "https://bucket-b.s3.us-east-1.amazonaws.com/file.zip"],
+      ["https://bucket-a.s3-eu-west-1.amazonaws.com/page", "https://bucket-b.s3-eu-west-1.amazonaws.com/file.zip"],
+      ["https://d111.cloudfront.net/page", "https://d222.cloudfront.net/file.zip"],
+      ["https://app-a.herokuapp.com/page", "https://app-b.herokuapp.com/file.zip"],
+      ["https://app-a.azurewebsites.net/page", "https://app-b.azurewebsites.net/file.zip"],
+      ["https://pub-a.r2.dev/page", "https://pub-b.r2.dev/file.zip"],
       ["https://site-a.pages.dev/page", "https://site-b.pages.dev/file.zip"],
       ["https://app-a.vercel.app/page", "https://app-b.vercel.app/file.zip"],
       ["https://app-a.netlify.app/page", "https://app-b.netlify.app/file.zip"],
@@ -415,6 +442,13 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
     );
     assert.equal(
       isSameSite("https://cdn.bucket-a.s3.amazonaws.com/page", "https://bucket-a.s3.amazonaws.com/file.zip"),
+      true
+    );
+    assert.equal(
+      isSameSite(
+        "https://sub.bucket-a.s3.us-east-1.amazonaws.com/page",
+        "https://bucket-a.s3.us-east-1.amazonaws.com/file.zip"
+      ),
       true
     );
   });

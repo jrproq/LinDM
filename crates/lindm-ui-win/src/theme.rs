@@ -149,7 +149,7 @@ impl ThemePalette {
         border: Rgb(0x6D, 0x77, 0x8A),
         border_subtle: Rgb(0x2A, 0x30, 0x3D),
         text: Rgb(0xEC, 0xEF, 0xF4),
-        text_muted: Rgb(0x9A, 0xA6, 0xB8),
+        text_muted: Rgb(0xA2, 0xAE, 0xC0),
         accent: Rgb(0x28, 0x6B, 0xE6),
         accent_hover: Rgb(0x2F, 0x71, 0xE8),
         accent_active: Rgb(0x1F, 0x5A, 0xC9),
@@ -693,7 +693,7 @@ pub mod egui_theme {
                     egui::pos2(resp.rect.left() + 4.0, y),
                     egui::pos2(resp.rect.right() - 4.0, y),
                 ],
-                Stroke::new(2.0_f32, palette.accent.to_color32()),
+                Stroke::new(2.0_f32, palette.accent_link.to_color32()),
             );
         }
         resp

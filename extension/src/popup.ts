@@ -158,6 +158,7 @@ function renderActiveDownloads(
   const orderedNodes: HTMLLIElement[] = [];
   for (const item of downloads) {
     const isPaused = item.status === "paused";
+    const isQueued = item.status === "queued";
     const displayName = item.filename || item.url;
     const pct = progressPercent(item);
     const pctText =
@@ -165,9 +166,8 @@ function renderActiveDownloads(
         ? isPaused
           ? `Paused ${pct}%`
           : `${pct}%`
-        : isPaused
-          ? "Paused"
-          : formatBytes(item.downloaded_bytes ?? 0);
+        : formatBytes(item.downloaded_bytes ?? 0);
+    const speedText = isPaused ? "Paused" : isQueued ? "Queued" : formatSpeed(item.speed_bps);
 
     let row = rows.get(item.id);
     if (!row) {
@@ -180,7 +180,7 @@ function renderActiveDownloads(
       const progressEl = el("progress", { className: "dl-progress" });
       progressEl.setAttribute("max", "100");
       const pctEl = el("span", { text: pctText });
-      const speedEl = el("span", { text: isPaused ? "Paused" : formatSpeed(item.speed_bps) });
+      const speedEl = el("span", { text: speedText });
       const li = el(
         "li",
         { className: "dl-item" },
@@ -250,7 +250,7 @@ function renderActiveDownloads(
       row.progressEl.removeAttribute("value");
     }
     row.pctEl.textContent = pctText;
-    row.speedEl.textContent = isPaused ? "Paused" : formatSpeed(item.speed_bps);
+    row.speedEl.textContent = speedText;
 
     orderedNodes.push(row.li);
   }
@@ -266,7 +266,8 @@ function renderMediaList(
   media: DetectedMediaItem[],
   getActiveTab: () => ActiveTabInfo,
   canSend: boolean,
-  onTransientError: (message: string | null) => void
+  onTransientError: (message: string | null) => void,
+  onRefresh: () => void
 ): void {
   countEl.textContent = `${media.length} ${media.length === 1 ? "link" : "links"}`;
   listEl.classList.toggle("hidden", media.length === 0);
@@ -335,6 +336,7 @@ function renderMediaList(
           if ("ok" in res && res.ok) {
             createdRow.sent = true;
             actionBtn.textContent = "Sent to LinDM";
+            onRefresh();
           } else {
             onTransientError(
               "error" in res ? res.error : "Could not send download to LinDM."
@@ -635,8 +637,10 @@ export async function initPopup(): Promise<void> {
         }
       );
 
-      const hasDownloading = snapshot.downloads.some((d) => d.status === "downloading");
-      if (hasDownloading) {
+      const hasActiveTransfers = snapshot.downloads.some(
+        (d) => d.status === "downloading" || d.status === "queued"
+      );
+      if (hasActiveTransfers) {
         scheduleDownloadsRefresh();
       } else {
         stopDownloadsRefresh();
@@ -662,7 +666,10 @@ export async function initPopup(): Promise<void> {
       snapshot.media,
       () => currentTab,
       connected,
-      setTransientError
+      setTransientError,
+      () => {
+        void loadState(false);
+      }
     );
   };
 

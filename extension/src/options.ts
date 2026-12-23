@@ -11,8 +11,17 @@ import {
   PersistedSettings,
 } from "./storage.js";
 
-function formatThresholdPreview(kb: number): string {
-  if (!Number.isFinite(kb) || kb < 0) {
+function parseMinSizeKb(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const num = Number(trimmed);
+  return Number.isInteger(num) && num >= 0 ? num : null;
+}
+
+function formatThresholdPreview(kb: number | null): string {
+  if (kb === null || !Number.isInteger(kb) || kb < 0) {
     return "Invalid";
   }
   if (kb === 0) {
@@ -95,8 +104,7 @@ export async function initOptions(): Promise<void> {
     portPreview.textContent = isValidPort(portNum)
       ? `http://127.0.0.1:${portNum}`
       : "Invalid port (enter 1 to 65535)";
-    const kbNum = Number(minSizeInput.value);
-    minSizePreview.textContent = formatThresholdPreview(kbNum);
+    minSizePreview.textContent = formatThresholdPreview(parseMinSizeKb(minSizeInput.value));
   };
 
   try {
@@ -185,7 +193,8 @@ export async function initOptions(): Promise<void> {
     saveStatus.textContent = "";
 
     const portNum = Number(portInput.value);
-    const kbNum = Number(minSizeInput.value);
+    const rawKb = minSizeInput.value.trim();
+    const kbNum = Number(rawKb);
     let firstInvalid: HTMLInputElement | null = null;
 
     if (!isValidPort(portNum)) {
@@ -195,9 +204,9 @@ export async function initOptions(): Promise<void> {
       firstInvalid ??= portInput;
     }
 
-    if (!Number.isFinite(kbNum) || kbNum < 0) {
+    if (rawKb === "" || !Number.isInteger(kbNum) || kbNum < 0) {
       minSizeInput.setAttribute("aria-invalid", "true");
-      minSizeError.textContent = "Enter 0 or a positive size in KB.";
+      minSizeError.textContent = "Enter 0 or a positive whole number in KB.";
       minSizeError.classList.remove("hidden");
       firstInvalid ??= minSizeInput;
     }

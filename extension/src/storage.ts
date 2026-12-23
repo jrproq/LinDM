@@ -61,6 +61,11 @@ export interface PendingPairing {
   expiresAtMs: number;
 }
 
+export interface PairingOutcomeNotice {
+  status: "denied";
+  expiresAtMs: number;
+}
+
 export interface SessionState {
   daemonReachable: boolean;
   daemonVersion: string | null;
@@ -68,6 +73,7 @@ export interface SessionState {
   lastError: string | null;
   activeHandoffs: ActiveHandoff[];
   pendingPairing: PendingPairing | null;
+  lastPairingOutcome?: PairingOutcomeNotice | null;
 }
 
 export type MediaKind = "video" | "audio" | "hls";
@@ -200,7 +206,8 @@ export async function loadSessionState(storage: ExtensionStorageBackend): Promis
 
     const candidate = raw as Partial<SessionState>;
     const pending = candidate.pendingPairing;
-    return {
+    const outcome = candidate.lastPairingOutcome;
+    const parsed: SessionState = {
       daemonReachable:
         typeof candidate.daemonReachable === "boolean"
           ? candidate.daemonReachable
@@ -218,9 +225,45 @@ export async function loadSessionState(storage: ExtensionStorageBackend): Promis
           ? { requestId: pending.requestId, code: pending.code, expiresAtMs: pending.expiresAtMs }
           : null,
     };
+    if (
+      outcome &&
+      typeof outcome === "object" &&
+      outcome.status === "denied" &&
+      typeof outcome.expiresAtMs === "number"
+    ) {
+      parsed.lastPairingOutcome = { status: "denied", expiresAtMs: outcome.expiresAtMs };
+    }
+    return parsed;
   } catch {
     return defaultSessionCopy();
   }
+}
+
+const sessionMutationQueues = new WeakMap<StorageAreaLike, Map<string, Promise<void>>>();
+
+function enqueueSessionMutation<T>(
+  storage: ExtensionStorageBackend,
+  key: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  let areaQueues = sessionMutationQueues.get(storage.session);
+  if (!areaQueues) {
+    areaQueues = new Map();
+    sessionMutationQueues.set(storage.session, areaQueues);
+  }
+  const prev = areaQueues.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(fn);
+  const settled = run.then(
+    () => undefined,
+    () => undefined
+  );
+  areaQueues.set(key, settled);
+  void settled.then(() => {
+    if (areaQueues?.get(key) === settled) {
+      areaQueues.delete(key);
+    }
+  });
+  return run;
 }
 
 export async function saveSessionState(
@@ -232,18 +275,27 @@ export async function saveSessionState(
   } catch {}
 }
 
-export async function recordHandoff(
+export function updateSessionState(
+  storage: ExtensionStorageBackend,
+  updater: (current: SessionState) => SessionState
+): Promise<SessionState> {
+  return enqueueSessionMutation(storage, SESSION_KEY, async () => {
+    const current = await loadSessionState(storage);
+    const next = updater(current);
+    await saveSessionState(storage, next);
+    return next;
+  });
+}
+
+export function recordHandoff(
   storage: ExtensionStorageBackend,
   handoff: ActiveHandoff
 ): Promise<SessionState> {
-  const current = await loadSessionState(storage);
-  const next: SessionState = {
+  return updateSessionState(storage, (current) => ({
     ...current,
     lastError: null,
     activeHandoffs: [handoff, ...current.activeHandoffs].slice(0, MAX_HANDOFFS),
-  };
-  await saveSessionState(storage, next);
-  return next;
+  }));
 }
 
 export function tabMediaKey(tabId: number): string {
@@ -267,33 +319,39 @@ export async function loadTabMedia(
   }
 }
 
-export async function addTabMedia(
+export function addTabMedia(
   storage: ExtensionStorageBackend,
   tabId: number,
   item: DetectedMediaItem
 ): Promise<DetectedMediaItem[]> {
   if (tabId < 0) {
-    return [];
+    return Promise.resolve([]);
   }
-  const existing = await loadTabMedia(storage, tabId);
-  const deduped = existing.filter((entry) => entry.url !== item.url);
-  const next = [item, ...deduped].slice(0, MAX_MEDIA_PER_TAB);
-  try {
-    await storage.session.set({ [tabMediaKey(tabId)]: next });
-    return next;
-  } catch {
-    return existing;
-  }
+  const key = tabMediaKey(tabId);
+  return enqueueSessionMutation(storage, key, async () => {
+    const existing = await loadTabMedia(storage, tabId);
+    const deduped = existing.filter((entry) => entry.url !== item.url);
+    const next = [item, ...deduped].slice(0, MAX_MEDIA_PER_TAB);
+    try {
+      await storage.session.set({ [key]: next });
+      return next;
+    } catch {
+      return existing;
+    }
+  });
 }
 
-export async function clearTabMedia(
+export function clearTabMedia(
   storage: ExtensionStorageBackend,
   tabId: number
 ): Promise<void> {
   if (tabId < 0) {
-    return;
+    return Promise.resolve();
   }
-  try {
-    await storage.session.remove(tabMediaKey(tabId));
-  } catch {}
+  const key = tabMediaKey(tabId);
+  return enqueueSessionMutation(storage, key, async () => {
+    try {
+      await storage.session.remove(key);
+    } catch {}
+  });
 }
