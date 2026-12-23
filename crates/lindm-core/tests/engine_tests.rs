@@ -2804,3 +2804,483 @@ async fn download_time_redirect_blocks_restricted_ssrf_targets(
     let _ = stop_tx.send(());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_bandwidth_limit_caps_aggregate_rate_across_concurrent_downloads(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(256 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let payload_get = payload.clone();
+    let payload_head = payload.len();
+    let app = Router::new().route(
+        "/throttled.bin",
+        get(move |headers: HeaderMap| {
+            let data = payload_get.clone();
+            async move {
+                if let Some((start, end)) = headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| parse_single_range(raw, data.len()))
+                {
+                    let slice = data.slice(start..=end);
+                    let mut r = (StatusCode::PARTIAL_CONTENT, Body::from(slice)).into_response();
+                    insert_header(
+                        r.headers_mut(),
+                        CONTENT_LENGTH,
+                        &(end - start + 1).to_string(),
+                    );
+                    insert_header(
+                        r.headers_mut(),
+                        CONTENT_RANGE,
+                        &format!("bytes {start}-{end}/{}", data.len()),
+                    );
+                    r
+                } else {
+                    let mut r = (StatusCode::OK, Body::from(data.clone())).into_response();
+                    insert_header(r.headers_mut(), CONTENT_LENGTH, &data.len().to_string());
+                    r
+                }
+            }
+        })
+        .head(move || async move { head_response(payload_head, Some("bytes"), None) }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 2, 256);
+    let engine = DownloadEngine::new(settings, temp.path().join("global-throttle.sqlite"))?;
+
+    let start = Instant::now();
+    let (r1, r2) = tokio::join!(
+        engine.download(DownloadTaskSpec {
+            url: format!("http://{addr}/throttled.bin"),
+            filename: Some("t1.bin".to_string()),
+            ..Default::default()
+        }),
+        engine.download(DownloadTaskSpec {
+            url: format!("http://{addr}/throttled.bin"),
+            filename: Some("t2.bin".to_string()),
+            ..Default::default()
+        }),
+    );
+    let elapsed = start.elapsed();
+    let c1 = expect_completed(r1?);
+    let c2 = expect_completed(r2?);
+    assert_eq!(sha256_file(&c1.final_path)?, expected_sha);
+    assert_eq!(sha256_file(&c2.final_path)?, expected_sha);
+
+    let total_bytes = (2 * payload.len()) as f64;
+    let aggregate_kbps = (total_bytes / elapsed.as_secs_f64()) / (BYTES_PER_KB as f64);
+    assert!(
+        aggregate_kbps <= 295.0,
+        "2 concurrent downloads must share global 256 KB/s cap, got {aggregate_kbps:.1} KB/s in {elapsed:?}"
+    );
+    assert!(
+        aggregate_kbps >= 180.0,
+        "aggregate rate dropped too far below 256 KB/s cap: {aggregate_kbps:.1} KB/s in {elapsed:?}"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_unknown_size_206_truncates_stale_trailing_bytes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+
+    let first_payload = generate_deterministic_payload(100 * 1024);
+    let second_payload = generate_deterministic_payload(50 * 1024);
+    let expected_sha = sha256_bytes(&second_payload);
+    let first_p = first_payload.clone();
+    let second_p = second_payload.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        fn read_req(stream: &mut std::net::TcpStream) -> Option<String> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            return Some(String::from_utf8_lossy(&buf).into_owned());
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        let mut full_gets = 0usize;
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some(req) = read_req(&mut stream) else {
+                continue;
+            };
+            if req.starts_with("HEAD ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let has_range = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+            if has_range {
+                let header = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/*\r\nContent-Length: 1\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header);
+                let _ = stream.write_all(&first_p[..1]);
+                continue;
+            }
+            full_gets += 1;
+            if full_gets == 1 {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&first_p);
+                let _ = stream.flush();
+                let _ = sent_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&second_p);
+                let _ = stream.flush();
+                return;
+            }
+        }
+    });
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 4, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("unknown-206.sqlite"))?;
+
+    let (handle, join) = engine
+        .start_download(DownloadTaskSpec {
+            url: format!("http://{addr}/unknown-206.bin"),
+            filename: Some("unknown-206.bin".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let id = handle.download_id().to_string();
+
+    sent_rx.recv_timeout(Duration::from_secs(3))?;
+    // Allow reqwest to read the 100 KiB chunk into single-stream's write_buf before pausing.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    handle.pause();
+    let _ = release_tx.send(());
+    let paused_outcome = join.await??;
+    match paused_outcome {
+        DownloadOutcome::Paused(p) => assert_eq!(p.downloaded_bytes, 100 * 1024),
+        other => panic!("expected Paused(100 KiB), got {other:?}"),
+    }
+
+    let resumed = expect_completed(engine.resume(&id).await?);
+    let _ = server_thread.join();
+
+    let final_bytes = std::fs::read(&resumed.final_path)?;
+    assert_eq!(
+        final_bytes.len(),
+        50 * 1024,
+        "resumed unknown-size 206 download must truncate stale trailing bytes"
+    );
+    assert_eq!(sha256_bytes(&final_bytes), expected_sha);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segmented_download_falls_back_to_single_stream_when_get_ignores_range(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(64 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let payload_get = payload.clone();
+    let payload_len = payload.len();
+
+    let app = Router::new().route(
+        "/ignore-range.bin",
+        get(move || {
+            let data = payload_get.clone();
+            async move {
+                let mut r = (StatusCode::OK, Body::from(data.clone())).into_response();
+                insert_header(r.headers_mut(), CONTENT_LENGTH, &data.len().to_string());
+                insert_header(r.headers_mut(), ETAG, "\"ignore-range-v1\"");
+                r
+            }
+        })
+        .head(move || async move {
+            let mut r = head_response(payload_len, Some("bytes"), None);
+            insert_header(r.headers_mut(), ETAG, "\"ignore-range-v1\"");
+            r
+        }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 4, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("fallback-single.sqlite"))?;
+
+    let completed = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/ignore-range.bin"),
+                filename: Some("fallback.bin".to_string()),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert!(!completed.segmented, "must fall back to single-stream");
+    assert_eq!(sha256_file(&completed.final_path)?, expected_sha);
+    let record = engine.store().load_download(&completed.download_id)?;
+    assert!(
+        !record.accept_ranges,
+        "persisted record must record accept_ranges = false after fallback"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_capped_cdn_completes_without_retry_backoff_sleep(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(2 * 1024 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let payload_get = payload.clone();
+    let payload_len = payload.len();
+    let max_chunk: usize = 128 * 1024;
+
+    let app = Router::new().route(
+        "/capped.bin",
+        get(move |headers: HeaderMap| {
+            let data = payload_get.clone();
+            async move {
+                let Some((start, req_end)) = headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| parse_single_range(raw, data.len()))
+                else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let capped_end = req_end.min(start + max_chunk - 1);
+                let slice = data.slice(start..=capped_end);
+                let mut r = (StatusCode::PARTIAL_CONTENT, Body::from(slice)).into_response();
+                insert_header(
+                    r.headers_mut(),
+                    CONTENT_LENGTH,
+                    &(capped_end - start + 1).to_string(),
+                );
+                insert_header(
+                    r.headers_mut(),
+                    CONTENT_RANGE,
+                    &format!("bytes {start}-{capped_end}/{}", data.len()),
+                );
+                r
+            }
+        })
+        .head(move || async move { head_response(payload_len, Some("bytes"), None) }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 1, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("range-capped.sqlite"))?;
+
+    let start = Instant::now();
+    let completed = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/capped.bin"),
+                filename: Some("capped.bin".to_string()),
+                ..Default::default()
+            })
+            .await?,
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(sha256_file(&completed.final_path)?, expected_sha);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "128 KiB range-capped 2 MiB download took too long ({elapsed:?}), likely sleeping on clean range-cap EOF"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segment_worker_retries_after_idle_keep_alive_connection_reset(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+
+    let payload = generate_deterministic_payload(16 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let payload_srv = payload.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let dropped_reused_conn = Arc::new(AtomicBool::new(false));
+    let dropped_flag = Arc::clone(&dropped_reused_conn);
+
+    let server_thread = std::thread::spawn(move || {
+        fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            return Some(String::from_utf8_lossy(&buf).into_owned());
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        let mut served_first_half = false;
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            while let Some(req) = read_http_request(&mut stream) {
+                if req.starts_with("HEAD ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                if req.starts_with("GET ") {
+                    if !served_first_half {
+                        served_first_half = true;
+                        let part = &payload_srv[..8192];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-8191/{}\r\nConnection: keep-alive\r\n\r\n",
+                            part.len(),
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(part);
+                        let _ = stream.flush();
+                        // Read the second request sent on this reused keep-alive socket, then close abruptly.
+                        if read_http_request(&mut stream).is_some() {
+                            dropped_flag.store(true, Ordering::SeqCst);
+                        }
+                        break;
+                    } else {
+                        let part = &payload_srv[8192..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 8192-16383/{}\r\nConnection: close\r\n\r\n",
+                            part.len(),
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(part);
+                        let _ = stream.flush();
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 1, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("keepalive-reset.sqlite"))?;
+
+    let completed = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/reset.bin"),
+                filename: Some("reset.bin".to_string()),
+                ..Default::default()
+            })
+            .await?,
+    );
+    let _ = server_thread.join();
+
+    assert!(
+        dropped_reused_conn.load(Ordering::SeqCst),
+        "test server must have dropped a reused keep-alive connection"
+    );
+    assert_eq!(sha256_file(&completed.final_path)?, expected_sha);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segmented_download_rejects_mid_download_last_modified_mismatch_without_etag(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(1024 * 1024);
+    let payload_get = payload.clone();
+    let payload_len = payload.len();
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls_h = Arc::clone(&get_calls);
+
+    let app = Router::new().route(
+        "/lm-only.bin",
+        get(move |headers: HeaderMap| {
+            let data = payload_get.clone();
+            let get_calls = Arc::clone(&get_calls_h);
+            async move {
+                let Some((start, end)) = headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| parse_single_range(raw, data.len()))
+                else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let call = get_calls.fetch_add(1, Ordering::SeqCst);
+                let lm = if call == 0 {
+                    TEST_LAST_MODIFIED
+                } else {
+                    "Thu, 22 Oct 2015 07:28:00 GMT"
+                };
+                let slice = data.slice(start..=end);
+                let mut r = (StatusCode::PARTIAL_CONTENT, Body::from(slice)).into_response();
+                insert_header(
+                    r.headers_mut(),
+                    CONTENT_LENGTH,
+                    &(end - start + 1).to_string(),
+                );
+                insert_header(
+                    r.headers_mut(),
+                    CONTENT_RANGE,
+                    &format!("bytes {start}-{end}/{}", data.len()),
+                );
+                insert_header(r.headers_mut(), LAST_MODIFIED, lm);
+                r
+            }
+        })
+        .head(move || async move {
+            let mut r = head_response(payload_len, Some("bytes"), None);
+            insert_header(r.headers_mut(), LAST_MODIFIED, TEST_LAST_MODIFIED);
+            r
+        }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 2, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("lm-mismatch.sqlite"))?;
+
+    let res = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/lm-only.bin"),
+            filename: Some("lm-only.bin".to_string()),
+            ..Default::default()
+        })
+        .await;
+    let _ = stop_tx.send(());
+
+    assert!(
+        matches!(res, Err(CoreError::ValidatorMismatch { .. })),
+        "expected ValidatorMismatch on mid-download Last-Modified change, got {res:?}"
+    );
+    Ok(())
+}

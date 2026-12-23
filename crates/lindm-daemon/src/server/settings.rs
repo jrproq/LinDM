@@ -7,8 +7,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use lindm_core::{
-    is_newer_version, parse_semver, validate_download_url, DownloadEngine, ProxyMode,
-    ProxySettings, Settings, UpdateCheckResponse,
+    is_newer_version, parse_semver, validate_download_url, ProxyMode, ProxySettings, Settings,
+    UpdateCheckResponse,
 };
 use serde::Deserialize;
 
@@ -86,25 +86,37 @@ fn build_update_http_client(
         .map_err(|err| format!("failed to build HTTP client: {err}"))
 }
 
-async fn persist_update_metadata(
-    state: &AppState,
-    checked_at: i64,
-    etag: Option<String>,
-    latest_version: Option<String>,
-    release_url: Option<String>,
-) {
+enum UpdateMetadata {
+    TouchTimestamp {
+        checked_at: i64,
+    },
+    Replace {
+        checked_at: i64,
+        etag: Option<String>,
+        latest_version: Option<String>,
+        release_url: Option<String>,
+    },
+}
+
+async fn persist_update_metadata(state: &AppState, metadata: UpdateMetadata) {
     let _write_lock = state.settings_write_lock.lock().await;
     let serialized = {
         let mut guard = state.lock_inner();
-        guard.settings.general.last_update_check_ts = Some(checked_at);
-        if etag.is_some() {
-            guard.settings.general.last_update_etag = etag;
-        }
-        if latest_version.is_some() {
-            guard.settings.general.last_known_latest_version = latest_version;
-        }
-        if release_url.is_some() {
-            guard.settings.general.last_known_release_url = release_url;
+        match metadata {
+            UpdateMetadata::TouchTimestamp { checked_at } => {
+                guard.settings.general.last_update_check_ts = Some(checked_at);
+            }
+            UpdateMetadata::Replace {
+                checked_at,
+                etag,
+                latest_version,
+                release_url,
+            } => {
+                guard.settings.general.last_update_check_ts = Some(checked_at);
+                guard.settings.general.last_update_etag = etag;
+                guard.settings.general.last_known_latest_version = latest_version;
+                guard.settings.general.last_known_release_url = release_url;
+            }
         }
         serde_json::to_vec_pretty(&guard.settings)
     };
@@ -239,7 +251,11 @@ pub(super) async fn check_updates(
         .map_err(|err| ApiError::bad_gateway(format!("failed to check for updates: {err}")))?;
 
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-        persist_update_metadata(&state, now_ts, None, None, None).await;
+        persist_update_metadata(
+            &state,
+            UpdateMetadata::TouchTimestamp { checked_at: now_ts },
+        )
+        .await;
         return Ok(build_update_check_response(
             current_version,
             last_version,
@@ -261,10 +277,12 @@ pub(super) async fn check_updates(
         .map_err(ApiError::bad_gateway)?;
         persist_update_metadata(
             &state,
-            now_ts,
-            None,
-            latest_version.clone(),
-            Some(release_url.clone()),
+            UpdateMetadata::Replace {
+                checked_at: now_ts,
+                etag: None,
+                latest_version: latest_version.clone(),
+                release_url: Some(release_url.clone()),
+            },
         )
         .await;
         return Ok(build_update_check_response(
@@ -305,10 +323,12 @@ pub(super) async fn check_updates(
 
     persist_update_metadata(
         &state,
-        now_ts,
-        next_etag,
-        latest_version.clone(),
-        Some(release_url.clone()),
+        UpdateMetadata::Replace {
+            checked_at: now_ts,
+            etag: next_etag,
+            latest_version: latest_version.clone(),
+            release_url: Some(release_url.clone()),
+        },
     )
     .await;
 
@@ -323,19 +343,29 @@ pub(super) async fn check_updates(
 
 pub(super) async fn update_settings(
     State(state): State<AppState>,
-    Json(new_settings): Json<Settings>,
+    Json(mut new_settings): Json<Settings>,
 ) -> Result<(StatusCode, Json<Settings>), ApiError> {
     new_settings.validate()?;
-    let new_engine = DownloadEngine::with_store(new_settings.clone(), state.store.clone())?;
+
+    let _write_lock = state.settings_write_lock.lock().await;
+    let (prev_autostart, current_engine) = {
+        let guard = state.lock_inner();
+        let cur = &guard.settings.general;
+        // Preserve daemon-managed update cache fields written concurrently while Settings was open.
+        new_settings.general.last_update_check_ts = cur.last_update_check_ts;
+        new_settings.general.last_update_etag = cur.last_update_etag.clone();
+        new_settings.general.last_known_latest_version = cur.last_known_latest_version.clone();
+        new_settings.general.last_known_release_url = cur.last_known_release_url.clone();
+        (cur.autostart, guard.engine.clone())
+    };
+    let new_engine = current_engine.with_settings(new_settings.clone())?;
     let serialized = serde_json::to_vec_pretty(&new_settings)
         .map_err(|err| ApiError::internal(format!("failed to serialize settings: {err}")))?;
 
-    let _write_lock = state.settings_write_lock.lock().await;
     let settings_path = state.settings_path.clone();
     let autostart_path = state.autostart_path.clone();
     let exec_path = state.exec_path.clone();
     let autostart_enabled = new_settings.general.autostart;
-    let prev_autostart = state.lock_inner().settings.general.autostart;
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         if autostart_enabled != prev_autostart {
@@ -360,6 +390,7 @@ pub(super) async fn update_settings(
     {
         let mut guard = state.lock_inner();
         let limit = new_settings.general.bandwidth_limit_kbps;
+        guard.engine.set_bandwidth_limit_kbps(limit);
         for active in guard.active.values() {
             active.handle.set_bandwidth_limit_kbps(limit);
         }

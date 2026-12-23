@@ -53,16 +53,58 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\lindm-tray.exe"; Description: "Launch LinDM"; Flags: nowait postinstall skipifsilent
 
 [Code]
+function RequestDaemonShutdown: Boolean;
+var
+  TokenPath: String;
+  RawToken: AnsiString;
+  Token: String;
+  Http: Variant;
+begin
+  Result := False;
+  TokenPath := ExpandConstant('{localappdata}\lindm\auth.token');
+  if not FileExists(TokenPath) then
+    Exit;
+  if not LoadStringFromFile(TokenPath, RawToken) then
+    Exit;
+  Token := Trim(String(RawToken));
+  if Token = '' then
+    Exit;
+  try
+    Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
+    Http.SetTimeouts(2000, 2000, 2000, 2000);
+    Http.Open('POST', 'http://127.0.0.1:47291/api/v1/shutdown', False);
+    Http.SetRequestHeader('Authorization', 'Bearer ' + Token);
+    Http.Send('');
+    Result := (Http.Status >= 200) and (Http.Status < 300);
+  except
+    Result := False;
+  end;
+end;
+
 procedure StopLinDMProcesses;
 var
   ResultCode: Integer;
+  Attempts: Integer;
 begin
   // Request graceful shutdown first so active downloads can pause and flush state cleanly.
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-ui-win.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-native-host.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(1000);
+  if RequestDaemonShutdown then
+  begin
+    // Wait up to 2s for lindm-daemon.exe to pause active downloads and exit cleanly.
+    for Attempts := 1 to 10 do
+    begin
+      Sleep(200);
+      if Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 128) then
+        Break;
+    end;
+  end
+  else
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(1000);
+  end;
   // Fallback force-kill for any process that did not exit within the grace period.
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-ui-win.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM lindm-tray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

@@ -38,6 +38,11 @@ describe("Live lindm-daemon HTTP/CORS/pairing contract", () => {
   test("verifies health, CORS preflight, pairing approval, one-time consumption, and authenticated downloads against real lindm-daemon", async (t) => {
     const daemonBin = await findDaemonBinary();
     if (!daemonBin) {
+      if (process.env["CI"] === "true") {
+        throw new Error(
+          "lindm-daemon binary not built in CI; build lindm-daemon before running extension tests"
+        );
+      }
       t.skip("lindm-daemon binary not built; run cargo build -p lindm-daemon to enable");
       return;
     }

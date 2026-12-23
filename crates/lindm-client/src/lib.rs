@@ -1208,6 +1208,8 @@ impl DownloadTableModel {
         };
 
         let prev_status = view.item.status;
+        let prev_verifying = view.verifying;
+        let prev_file_missing = view.item.file_missing;
         view.verifying = frame.status == "verifying";
         let parsed_status = if view.verifying {
             Some(PersistedStatus::Downloading)
@@ -1247,6 +1249,8 @@ impl DownloadTableModel {
             view.eta_seconds = None;
         }
 
+        let state_changed = (view.item.status, view.verifying, view.item.file_missing)
+            != (prev_status, prev_verifying, prev_file_missing);
         let completed = if self.initialized
             && view.item.status == PersistedStatus::Completed
             && prev_status != PersistedStatus::Completed
@@ -1255,6 +1259,10 @@ impl DownloadTableModel {
         } else {
             None
         };
+
+        if state_changed {
+            self.sort_order();
+        }
 
         (false, completed)
     }
@@ -2170,5 +2178,89 @@ mod tests {
         assert_eq!(resolve_sibling_binary("sub/evil"), None);
         assert_eq!(resolve_sibling_binary("sub\\evil"), None);
         assert_eq!(resolve_sibling_binary(""), None);
+    }
+
+    #[test]
+    fn apply_progress_resorts_on_state_transitions_and_skips_speed_only_ticks() {
+        fn make_item(id: &str, status: PersistedStatus, speed_bps: u64) -> DownloadItem {
+            DownloadItem {
+                id: id.to_string(),
+                url: format!("https://example.com/{id}.bin"),
+                filename: format!("{id}.bin"),
+                dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+                category: None,
+                referer: None,
+                resumable: true,
+                temp_path: None,
+                created_at: 100,
+                updated_at: 100,
+                status,
+                downloaded_bytes: 500,
+                total_bytes: Some(1000),
+                speed_bps,
+                active_workers: 1,
+                segments: Vec::new(),
+                last_error: None,
+                file_missing: false,
+            }
+        }
+
+        let mut model = DownloadTableModel::default();
+        model.sync_downloads(vec![
+            make_item("dl-a", PersistedStatus::Downloading, 100),
+            make_item("dl-b", PersistedStatus::Paused, 0),
+        ]);
+        model.set_sort(SortColumn::Status, SortDirection::Asc);
+        let initial_order: Vec<&str> = model.iter().map(|v| v.item.id.as_str()).collect();
+        assert_eq!(initial_order, vec!["dl-a", "dl-b"]);
+
+        // Transition dl-a from Downloading -> Completed; Status Asc must re-sort (Paused < Completed).
+        let (needs_refresh, completed) = model.apply_progress(&ProgressFrame {
+            download_id: "dl-a".to_string(),
+            status: "completed".to_string(),
+            downloaded_bytes: 1000,
+            total_bytes: Some(1000),
+            total_speed_bps: 0,
+            eta_seconds: Some(0),
+            segments: Vec::new(),
+            last_error: None,
+            file_missing: false,
+        });
+        assert!(!needs_refresh);
+        assert!(completed.is_some());
+        let after_complete: Vec<&str> = model.iter().map(|v| v.item.id.as_str()).collect();
+        assert_eq!(
+            after_complete,
+            vec!["dl-b", "dl-a"],
+            "apply_progress must re-sort when status transitions"
+        );
+
+        // Speed-only tick must NOT re-sort even when sorted by Bandwidth.
+        let mut speed_model = DownloadTableModel::default();
+        speed_model.sync_downloads(vec![
+            make_item("dl-1", PersistedStatus::Downloading, 500),
+            make_item("dl-2", PersistedStatus::Downloading, 100),
+        ]);
+        speed_model.set_sort(SortColumn::Bandwidth, SortDirection::Desc);
+        let before_tick: Vec<&str> = speed_model.iter().map(|v| v.item.id.as_str()).collect();
+        assert_eq!(before_tick, vec!["dl-1", "dl-2"]);
+
+        speed_model.apply_progress(&ProgressFrame {
+            download_id: "dl-2".to_string(),
+            status: "downloading".to_string(),
+            downloaded_bytes: 700,
+            total_bytes: Some(1000),
+            total_speed_bps: 9000,
+            eta_seconds: Some(1),
+            segments: Vec::new(),
+            last_error: None,
+            file_missing: false,
+        });
+        let after_tick: Vec<&str> = speed_model.iter().map(|v| v.item.id.as_str()).collect();
+        assert_eq!(
+            after_tick,
+            vec!["dl-1", "dl-2"],
+            "speed-only progress ticks must not jump rows"
+        );
     }
 }

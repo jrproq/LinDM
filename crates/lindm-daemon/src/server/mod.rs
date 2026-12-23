@@ -21,7 +21,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use lindm_core::{
     CheckpointStore, CoreError, DownloadEngine, DownloadHandle, DownloadProgress, DownloadTaskSpec,
-    ErrorBody, HealthResponse, PairingRequestedEvent, ProgressFrame, Settings,
+    ErrorBody, HealthResponse, PairingRequestedEvent, ProgressFrame, Settings, StartAbort,
 };
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -197,11 +197,18 @@ struct PairingRequest {
     expires_at: Instant,
 }
 
+struct StartingControl {
+    abort_tx: watch::Sender<StartAbort>,
+    done_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
 struct DaemonInner {
     engine: DownloadEngine,
     settings: Settings,
     active: HashMap<String, ActiveDownload>,
     starting: HashSet<String>,
+    starting_controls: HashMap<String, StartingControl>,
     cancelled_starting: HashSet<String>,
     // Value tracks whether a `paused` WS frame was already emitted for this `starting` download.
     paused_starting: HashMap<String, bool>,
@@ -248,9 +255,7 @@ impl Drop for StartGuard {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.starting.remove(&self.id);
-        guard.cancelled_starting.remove(&self.id);
-        guard.paused_starting.remove(&self.id);
+        guard.finish_starting(&self.id);
     }
 }
 
@@ -279,6 +284,30 @@ impl AppState {
 }
 
 impl DaemonInner {
+    fn begin_starting(&mut self, id: &str) -> watch::Receiver<StartAbort> {
+        self.starting.insert(id.to_string());
+        let (abort_tx, abort_rx) = watch::channel(StartAbort::None);
+        let (done_tx, done_rx) = watch::channel(false);
+        self.starting_controls.insert(
+            id.to_string(),
+            StartingControl {
+                abort_tx,
+                done_tx,
+                done_rx,
+            },
+        );
+        abort_rx
+    }
+
+    fn finish_starting(&mut self, id: &str) {
+        self.starting.remove(id);
+        self.cancelled_starting.remove(id);
+        self.paused_starting.remove(id);
+        if let Some(ctrl) = self.starting_controls.remove(id) {
+            let _ = ctrl.done_tx.send(true);
+        }
+    }
+
     fn override_spec_for(&self, id: &str) -> Option<DownloadTaskSpec> {
         self.extra_headers.get(id).map(|headers| DownloadTaskSpec {
             headers: headers.clone(),
@@ -453,6 +482,7 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
             settings,
             active: HashMap::new(),
             starting: HashSet::new(),
+            starting_controls: HashMap::new(),
             cancelled_starting: HashSet::new(),
             paused_starting: HashMap::new(),
             queue: VecDeque::from(queued_ids),

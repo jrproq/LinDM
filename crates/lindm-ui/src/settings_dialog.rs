@@ -403,7 +403,7 @@ fn build_general_tab(
 
     let bandwidth_limit = SpinButton::with_range(0.0, 1_000_000.0, 64.0);
     bandwidth_limit.set_halign(Align::Start);
-    bandwidth_limit.set_tooltip_text(Some("Per-download speed limit in KB/s (0 = unlimited)"));
+    bandwidth_limit.set_tooltip_text(Some("Global speed limit in KB/s (0 = unlimited)"));
 
     let default_ua = Entry::new();
     default_ua.set_hexpand(true);
@@ -932,7 +932,7 @@ fn build_about_tab(client: DaemonClient, rt: Arc<tokio::runtime::Runtime>) -> Ab
     let platform = Label::new(Some("Linux (GTK4)"));
     platform.set_halign(Align::Start);
 
-    let license = Label::new(Some("MIT OR Apache-2.0"));
+    let license = Label::new(Some("MIT License"));
     license.set_halign(Align::Start);
 
     attach_row(&info_grid, 0, "App version:", &app_ver);

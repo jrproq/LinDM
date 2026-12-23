@@ -27,12 +27,12 @@ pub use config::{
 pub use engine::{
     sum_segment_bytes, CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle,
     DownloadOutcome, DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus,
-    SegmentSnapshot,
+    SegmentSnapshot, StartAbort,
 };
 pub use error::CoreError;
 pub use probe::{
-    build_http_client, is_ignored_custom_header, parse_content_disposition, probe_url, same_origin,
-    sanitize_filename, ProbeOptions,
+    build_http_client, is_ignored_custom_header, parse_content_disposition, probe_url,
+    probe_url_with_cancel, same_origin, sanitize_filename, ProbeOptions,
 };
 pub use throttle::BYTES_PER_KB;
 

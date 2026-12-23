@@ -12,8 +12,7 @@ members = [
 version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
-license = "MIT OR Apache-2.0"
-description = "lindm: pure-Rust Linux download manager workspace"
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"

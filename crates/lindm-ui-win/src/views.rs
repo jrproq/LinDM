@@ -1313,7 +1313,7 @@ fn render_settings_about_tab(
             ui.end_row();
 
             ui.label(egui::RichText::new("License:").color(palette.text_muted.to_color32()));
-            ui.label("MIT OR Apache-2.0");
+            ui.label("MIT License");
             ui.end_row();
         });
 

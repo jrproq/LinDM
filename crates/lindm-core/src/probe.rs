@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONNECTION,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONNECTION,
     CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, HOST, IF_RANGE,
     LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, REFERER, RETRY_AFTER, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE, USER_AGENT,
@@ -11,6 +13,7 @@ use reqwest::header::{
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Proxy, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use url::{Host, Url};
 
 use crate::config::{ProxyMode, Settings};
@@ -77,19 +80,39 @@ fn is_loopback_host(url: &Url) -> bool {
 }
 
 fn is_restricted_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_multicast()
         || ip.is_unspecified()
+        || ip.is_broadcast()
+        || a == 0
+        || (a == 100 && (b & 0xc0) == 64)
+        || a >= 240
 }
 
 fn is_restricted_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let is_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    let is_ipv4_compat = segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xfe00) == 0xfc00
+        || is_nat64
+        || is_ipv4_compat
         || ip.to_ipv4_mapped().is_some_and(is_restricted_ipv4)
 }
 
@@ -148,6 +171,81 @@ async fn is_restricted_redirect_target(url: &Url, proxied: bool) -> bool {
     }
 }
 
+struct SystemDnsResolver;
+
+impl Resolve for SystemDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS lookup timed out")
+            })??;
+            let list: Vec<SocketAddr> = addrs.collect();
+            let iter: Addrs = Box::new(list.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let allow_loopback = is_localhost_domain(host);
+    let list: Vec<SocketAddr> = addrs.into_iter().collect();
+    if list.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    for addr in &list {
+        let allowed = allow_loopback && addr.ip().is_loopback();
+        if !allowed && is_restricted_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS resolution returned restricted local/private address",
+            ));
+        }
+    }
+    Ok(list)
+}
+
+struct ValidatingDnsResolver {
+    inner: Arc<dyn Resolve>,
+}
+
+impl ValidatingDnsResolver {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(SystemDnsResolver),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_inner(inner: Arc<dyn Resolve>) -> Self {
+        Self { inner }
+    }
+}
+
+impl Resolve for ValidatingDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let fut = self.inner.resolve(name);
+        Box::pin(async move {
+            let addrs = fut.await?;
+            let validated = validate_resolved_addrs(&host, addrs)?;
+            let iter: Addrs = Box::new(validated.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     settings.validate()?;
 
@@ -157,7 +255,7 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
 
-    if settings.proxy.mode != ProxyMode::None {
+    if is_proxied(settings) {
         if let Some(proxy_url) = settings.proxy.proxy_url() {
             let mut proxy = Proxy::all(&proxy_url)?;
             if let Some(auth) = &settings.proxy.auth {
@@ -165,6 +263,9 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
             }
             builder = builder.proxy(proxy);
         }
+    } else {
+        // Pin and validate DNS at connect time only when unproxied to preserve proxy DNS privacy.
+        builder = builder.dns_resolver(Arc::new(ValidatingDnsResolver::new()));
     }
 
     builder.build().map_err(CoreError::from)
@@ -210,6 +311,7 @@ fn is_ignored_custom_header_name(name: &HeaderName) -> bool {
         *name,
         RANGE
             | IF_RANGE
+            | ACCEPT_ENCODING
             | USER_AGENT
             | COOKIE
             | REFERER
@@ -382,12 +484,25 @@ pub(crate) fn exponential_backoff_with_jitter(attempt: u32, seed: u64) -> Durati
     Duration::from_millis((base_ms * permille) / 1_000)
 }
 
-async fn wait_probe_rate_limit(
+async fn wait_for_cancel_watch(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn wait_probe_rate_limit<F: std::future::Future<Output = ()> + Unpin>(
     method: &str,
     resp: &reqwest::Response,
     attempt: usize,
     seed_offset: u64,
-) -> Result<(), CoreError> {
+    cancel: &mut F,
+) -> Result<bool, CoreError> {
     let url = resp.url().as_str();
     let retry_after = retry_after_from_headers(resp.headers(), url)?;
     if attempt == MAX_PROBE_RATE_LIMIT_RETRIES {
@@ -403,8 +518,11 @@ async fn wait_probe_rate_limit(
     let delay = retry_after.unwrap_or_else(|| {
         exponential_backoff_with_jitter(attempt as u32, attempt as u64 + seed_offset)
     });
-    tokio::time::sleep(delay).await;
-    Ok(())
+    tokio::select! {
+        biased;
+        _ = cancel => Ok(false),
+        _ = tokio::time::sleep(delay) => Ok(true),
+    }
 }
 
 pub(crate) enum RequestHopError {
@@ -502,39 +620,77 @@ pub async fn probe_url(
     settings: &Settings,
     options: &ProbeOptions,
 ) -> Result<ProbeResult, CoreError> {
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    probe_url_with_cancel(raw_url, settings, options, cancel_rx)
+        .await?
+        .ok_or_else(|| CoreError::InvalidState("probe cancelled".to_string()))
+}
+
+pub async fn probe_url_with_cancel(
+    raw_url: &str,
+    settings: &Settings,
+    options: &ProbeOptions,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<ProbeResult>, CoreError> {
+    if *cancel_rx.borrow() {
+        validate_download_url(raw_url)?;
+        return Ok(None);
+    }
+    probe_url_until(
+        raw_url,
+        settings,
+        options,
+        wait_for_cancel_watch(&mut cancel_rx),
+    )
+    .await
+}
+
+pub(crate) async fn probe_url_until<F: std::future::Future<Output = ()>>(
+    raw_url: &str,
+    settings: &Settings,
+    options: &ProbeOptions,
+    cancel: F,
+) -> Result<Option<ProbeResult>, CoreError> {
     validate_download_url(raw_url)?;
     let origin_url = raw_url.trim();
     let probe_client = build_http_client(settings)?;
 
+    tokio::pin!(cancel);
+
     let mut head_partial: Option<ProbeResult> = None;
 
     for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
-        let resp = match send_request_with_redirects(
-            &probe_client,
-            Method::HEAD,
-            origin_url,
-            origin_url,
-            None,
-            None,
-            settings,
-            options,
-        )
-        .await
-        {
+        let hop_res = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(None),
+            res = send_request_with_redirects(
+                &probe_client,
+                Method::HEAD,
+                origin_url,
+                origin_url,
+                None,
+                None,
+                settings,
+                options,
+            ) => res,
+        };
+        let resp = match hop_res {
             Ok(resp) => resp,
             Err(RequestHopError::Hard(err)) => return Err(err),
             Err(RequestHopError::Transport(_)) => break,
         };
         let status = resp.status();
         if is_rate_limit_status(status) {
-            wait_probe_rate_limit("HEAD", &resp, attempt, 1).await?;
+            if !wait_probe_rate_limit("HEAD", &resp, attempt, 1, &mut cancel).await? {
+                return Ok(None);
+            }
             continue;
         }
         if status.is_success() {
             let result = extract_from_headers(resp.url().as_str(), resp.headers());
 
             if result.content_length.is_some() || header_explicitly_forbids_ranges(resp.headers()) {
-                return Ok(result);
+                return Ok(Some(result));
             }
             head_partial = Some(result);
         }
@@ -543,23 +699,28 @@ pub async fn probe_url(
 
     let mut get_resp = None;
     for attempt in 0..=MAX_PROBE_RATE_LIMIT_RETRIES {
-        let resp = send_request_with_redirects(
-            &probe_client,
-            Method::GET,
-            origin_url,
-            origin_url,
-            Some("bytes=0-0"),
-            None,
-            settings,
-            options,
-        )
-        .await
-        .map_err(|err| match err {
+        let hop_res = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(None),
+            res = send_request_with_redirects(
+                &probe_client,
+                Method::GET,
+                origin_url,
+                origin_url,
+                Some("bytes=0-0"),
+                None,
+                settings,
+                options,
+            ) => res,
+        };
+        let resp = hop_res.map_err(|err| match err {
             RequestHopError::Transport(e) => CoreError::from(e),
             RequestHopError::Hard(e) => e,
         })?;
         if is_rate_limit_status(resp.status()) {
-            wait_probe_rate_limit("GET", &resp, attempt, 17).await?;
+            if !wait_probe_rate_limit("GET", &resp, attempt, 17, &mut cancel).await? {
+                return Ok(None);
+            }
             continue;
         }
         get_resp = Some(resp);
@@ -579,25 +740,25 @@ pub async fn probe_url(
         // Never fall back to the 1-byte range response's Content-Length when total is unknown.
         result.content_length = content_range_total(headers);
         result.accept_ranges = true;
-        return Ok(merge_probe_results(result, head_partial));
+        return Ok(Some(merge_probe_results(result, head_partial)));
     }
 
     if status.is_success() {
         let mut result = extract_from_headers(final_url, headers);
 
         result.accept_ranges = false;
-        return Ok(merge_probe_results(result, head_partial));
+        return Ok(Some(merge_probe_results(result, head_partial)));
     }
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE && content_range_total(headers) == Some(0) {
         let mut result = extract_from_headers(final_url, headers);
         result.content_length = Some(0);
         result.accept_ranges = false;
-        return Ok(merge_probe_results(result, head_partial));
+        return Ok(Some(merge_probe_results(result, head_partial)));
     }
 
     if let Some(partial) = head_partial {
-        return Ok(partial);
+        return Ok(Some(partial));
     }
 
     Err(CoreError::HttpStatus {
@@ -938,6 +1099,7 @@ mod tests {
         headers.insert("TE".to_string(), "trailers".to_string());
         headers.insert("Trailer".to_string(), "X-Check".to_string());
         headers.insert("Upgrade".to_string(), "websocket".to_string());
+        headers.insert("Accept-Encoding".to_string(), "gzip, br".to_string());
         headers.insert("Authorization".to_string(), "Bearer custom-tok".to_string());
         headers.insert("X-Custom".to_string(), "keep-me".to_string());
 
@@ -960,6 +1122,8 @@ mod tests {
         assert!(h.get(TE).is_none());
         assert!(h.get(TRAILER).is_none());
         assert!(h.get(UPGRADE).is_none());
+        assert!(h.get(reqwest::header::ACCEPT_ENCODING).is_none());
+        assert!(is_ignored_custom_header("Accept-Encoding"));
         assert_eq!(
             h.get("x-custom").and_then(|v| v.to_str().ok()),
             Some("keep-me")
@@ -1002,6 +1166,37 @@ mod tests {
         assert!(is_restricted_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
         assert!(is_restricted_ip(IpAddr::V6(
             "ff02::1".parse::<Ipv6Addr>().unwrap()
+        )));
+        // CGNAT 100.64.0.0/10
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 127, 255, 254
+        ))));
+        assert!(!is_restricted_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 63, 255, 255
+        ))));
+        assert!(!is_restricted_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
+        // 0.0.0.0/8, 240.0.0.0/4, broadcast 255.255.255.255
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1))));
+        assert!(is_restricted_ip(IpAddr::V4(Ipv4Addr::BROADCAST)));
+        // NAT64 64:ff9b::/96 and IPv4-compatible ::/96
+        assert!(is_restricted_ip(IpAddr::V6(
+            "64:ff9b::127.0.0.1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_restricted_ip(IpAddr::V6(
+            "64:ff9b::93.184.216.34".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_restricted_ip(IpAddr::V6(
+            "::10.0.0.1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_restricted_ip(IpAddr::V6(
+            "::ffff:100.64.0.1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(!is_restricted_ip(IpAddr::V6(
+            "2606:2800:220:1:248:1893:25c8:1946"
+                .parse::<Ipv6Addr>()
+                .unwrap()
         )));
     }
 
@@ -1064,6 +1259,139 @@ mod tests {
         assert!(is_restricted_redirect_target(&literal_private, true).await);
         let literal_localhost = Url::parse("http://localhost/admin")?;
         assert!(is_restricted_redirect_target(&literal_localhost, true).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validating_dns_resolver_blocks_dns_rebinding_at_connect_time(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Direct unit check of validate_resolved_addrs for public vs restricted and mixed responses.
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0);
+        let cgnat = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 0);
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        assert_eq!(
+            validate_resolved_addrs("rebind.example", [public])?,
+            vec![public]
+        );
+        assert!(validate_resolved_addrs("rebind.example", [loopback]).is_err());
+        assert!(validate_resolved_addrs("rebind.example", [public, cgnat]).is_err());
+        assert!(validate_resolved_addrs("localhost", [loopback]).is_ok());
+
+        struct RebindResolver {
+            calls: Arc<AtomicUsize>,
+            rebind_addr: SocketAddr,
+        }
+
+        impl Resolve for RebindResolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let addr = self.rebind_addr;
+                Box::pin(async move {
+                    let iter: Addrs = Box::new(std::iter::once(addr));
+                    Ok(iter)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = listener.local_addr()?;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let accept_handle = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let mock = Arc::new(RebindResolver {
+            calls: Arc::clone(&dns_calls),
+            rebind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        });
+        let client = Client::builder()
+            .dns_resolver(Arc::new(ValidatingDnsResolver::with_inner(mock)))
+            .build()?;
+
+        let res = client
+            .get(format!(
+                "http://rebind.example:{}/secret",
+                local_addr.port()
+            ))
+            .send()
+            .await;
+        accept_handle.abort();
+
+        assert!(
+            res.is_err(),
+            "rebound restricted IP must be rejected at connect time"
+        );
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "client must never open a TCP connection to the rebound loopback address"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_url_with_cancel_aborts_429_retry_after_promptly(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use std::time::Instant;
+
+        let app = Router::new().route(
+            "/rate-limited.bin",
+            get(|| async {
+                let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("60"));
+                resp
+            })
+            .head(|| async {
+                let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("60"));
+                resp
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let start = Instant::now();
+        let res = probe_url_with_cancel(
+            &format!("http://{addr}/rate-limited.bin"),
+            &Settings::default(),
+            &ProbeOptions::default(),
+            cancel_rx,
+        )
+        .await?;
+        let elapsed = start.elapsed();
+        let _ = stop_tx.send(());
+
+        assert!(res.is_none(), "probe should return Ok(None) when cancelled");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled 429 Retry-After: 60 probe took too long: {elapsed:?}"
+        );
         Ok(())
     }
 }

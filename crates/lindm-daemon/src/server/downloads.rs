@@ -15,7 +15,7 @@ use lindm_core::{
     same_origin, sum_segment_bytes, validate_download_url, CancelResponse, CoreError,
     CreateDownloadRequest, DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome,
     DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus, ProgressFrame,
-    UpdateDownloadUrlRequest,
+    StartAbort, UpdateDownloadUrlRequest,
 };
 use tokio::sync::watch;
 
@@ -62,14 +62,17 @@ pub(super) async fn create_download(
         .map(|hex| format!("dl-{hex}"))
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
-    let (engine, start_guard) = {
+    let (engine, start_slot) = {
         let mut guard = state.lock_inner();
         let cap = usize::from(guard.settings.general.max_concurrent_downloads);
-        let start_guard = (guard.active.len() + guard.starting.len() < cap).then(|| {
-            guard.starting.insert(download_id.clone());
-            StartGuard::new(state.inner.clone(), download_id.clone())
+        let start_slot = (guard.active.len() + guard.starting.len() < cap).then(|| {
+            let abort_rx = guard.begin_starting(&download_id);
+            (
+                StartGuard::new(state.inner.clone(), download_id.clone()),
+                abort_rx,
+            )
         });
-        (guard.engine.clone(), start_guard)
+        (guard.engine.clone(), start_slot)
     };
 
     let extra_headers: BTreeMap<String, String> = req
@@ -90,7 +93,7 @@ pub(super) async fn create_download(
         checksum,
     };
 
-    let Some(start_guard) = start_guard else {
+    let Some((start_guard, abort_rx)) = start_slot else {
         let record = engine.enqueue_record(spec).await?;
         {
             let mut guard = state.lock_inner();
@@ -110,10 +113,7 @@ pub(super) async fn create_download(
             .into_response());
     };
 
-    let (handle, join_handle) = match engine
-        .start_download_with_cancel(spec, cancel_starting_checker(&state, &download_id))
-        .await
-    {
+    let (handle, join_handle) = match engine.start_download_with_abort(spec, abort_rx).await {
         Ok(Some(pair)) => pair,
         Ok(None) => {
             drop(start_guard);
@@ -182,7 +182,7 @@ pub(super) async fn pause_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
-    let (active_pair, was_queued, was_starting) = {
+    let (active_pair, was_queued, starting_done_rx) = {
         let mut guard = state.lock_inner();
         let active = guard
             .active
@@ -190,16 +190,32 @@ pub(super) async fn pause_download(
             .map(|a| (a.handle.clone(), a.done_rx.clone()));
         let before = guard.queue.len();
         guard.queue.retain(|q| q != &id);
-        let starting = guard.starting.contains(&id);
-        if starting {
+        let starting_done = if guard.starting.contains(&id) {
             guard.paused_starting.entry(id.clone()).or_insert(false);
-        }
-        (active, guard.queue.len() < before, starting)
+            guard.starting_controls.get(&id).map(|ctrl| {
+                let _ = ctrl.abort_tx.send_if_modified(|v| {
+                    if *v == StartAbort::None {
+                        *v = StartAbort::Pause;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                ctrl.done_rx.clone()
+            })
+        } else {
+            None
+        };
+        (active, guard.queue.len() < before, starting_done)
     };
 
+    let was_starting = starting_done_rx.is_some();
     let was_active = active_pair.is_some();
     if let Some((handle, mut done_rx)) = active_pair {
         handle.pause();
+        let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
+    }
+    if let Some(mut done_rx) = starting_done_rx {
         let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
     }
 
@@ -283,7 +299,7 @@ pub(super) async fn resume_download(
         } else if guard.active.len() + guard.starting.len()
             < usize::from(guard.settings.general.max_concurrent_downloads)
         {
-            guard.starting.insert(id.clone());
+            let abort_rx = guard.begin_starting(&id);
             let spec = guard.override_spec_for(&id);
             (
                 None,
@@ -292,6 +308,7 @@ pub(super) async fn resume_download(
                     guard.engine.clone(),
                     spec,
                     StartGuard::new(state.inner.clone(), id.clone()),
+                    abort_rx,
                 )),
             )
         } else {
@@ -303,7 +320,7 @@ pub(super) async fn resume_download(
         return load_item_response(&state, &id, StatusCode::OK, already_live).await;
     }
 
-    let Some((engine, override_spec, start_guard)) = start_bundle else {
+    let Some((engine, override_spec, start_guard, abort_rx)) = start_bundle else {
         let id_q = id.clone();
         let (record, file_missing) = run_store(&state.store, move |store| {
             let mut rec = store.load_download(&id_q)?;
@@ -335,16 +352,16 @@ pub(super) async fn resume_download(
             .into_response());
     };
 
-    match start_persisted_download(&state, &id, engine, override_spec, start_guard).await? {
-        Some((RegisterOutcome::Active, handle)) => {
+    match start_persisted_download(&state, &id, engine, override_spec, start_guard, abort_rx)
+        .await?
+    {
+        StartPersistedOutcome::Active(handle) => {
             load_item_response(&state, &id, StatusCode::OK, Some(handle.progress())).await
         }
-        Some((RegisterOutcome::Paused, _)) => {
+        StartPersistedOutcome::Paused => {
             load_item_response(&state, &id, StatusCode::OK, None).await
         }
-        Some((RegisterOutcome::Cancelled, _)) | None => {
-            Err(ApiError::not_found("download was cancelled"))
-        }
+        StartPersistedOutcome::Cancelled => Err(ApiError::not_found("download was cancelled")),
     }
 }
 
@@ -363,22 +380,31 @@ pub(super) async fn cancel_download(
             "master token required to delete files from disk",
         ));
     }
-    let (active_pair, was_starting) = {
+    let (active_pair, starting_done_rx) = {
         let mut guard = state.lock_inner();
         guard.queue.retain(|q| q != &id);
-        let starting = guard.starting.contains(&id);
-        if starting {
+        let starting_done = if guard.starting.contains(&id) {
             guard.cancelled_starting.insert(id.clone());
-        }
+            guard.starting_controls.get(&id).map(|ctrl| {
+                let _ = ctrl.abort_tx.send(StartAbort::Cancel);
+                ctrl.done_rx.clone()
+            })
+        } else {
+            None
+        };
         let active = guard
             .active
             .get(&id)
             .map(|a| (a.handle.clone(), a.done_rx.clone()));
-        (active, starting)
+        (active, starting_done)
     };
 
+    let was_starting = starting_done_rx.is_some();
     if let Some((handle, mut done_rx)) = active_pair {
         handle.pause();
+        let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
+    }
+    if let Some(mut done_rx) = starting_done_rx {
         let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, done_rx.wait_for(|done| *done)).await;
     }
 
@@ -482,9 +508,10 @@ pub(super) async fn update_download_url(
     Ok((StatusCode::OK, Json(item)))
 }
 
-fn cancel_starting_checker(state: &AppState, id: &str) -> impl Fn() -> bool + Send + Sync {
-    let (state_chk, id_chk) = (state.clone(), id.to_string());
-    move || state_chk.lock_inner().cancelled_starting.contains(&id_chk)
+enum StartPersistedOutcome {
+    Active(DownloadHandle),
+    Paused,
+    Cancelled,
 }
 
 async fn finish_started_download(
@@ -517,32 +544,52 @@ async fn start_persisted_download(
     engine: DownloadEngine,
     override_spec: Option<DownloadTaskSpec>,
     start_guard: StartGuard,
-) -> Result<Option<(RegisterOutcome, DownloadHandle)>, CoreError> {
+    abort_rx: watch::Receiver<StartAbort>,
+) -> Result<StartPersistedOutcome, CoreError> {
     match engine
-        .start_persisted_with_cancel(id, override_spec, cancel_starting_checker(state, id))
+        .start_persisted_with_abort(id, override_spec, abort_rx)
         .await
     {
         Ok(Some((handle, join_handle))) => {
             let outcome =
                 register_active_or_abort(state, handle.clone(), join_handle, start_guard).await;
-            if outcome != RegisterOutcome::Active {
-                promote_queued(state);
+            match outcome {
+                RegisterOutcome::Active => Ok(StartPersistedOutcome::Active(handle)),
+                RegisterOutcome::Paused => {
+                    promote_queued(state);
+                    Ok(StartPersistedOutcome::Paused)
+                }
+                RegisterOutcome::Cancelled => {
+                    promote_queued(state);
+                    Ok(StartPersistedOutcome::Cancelled)
+                }
             }
-            Ok(Some((outcome, handle)))
         }
         Ok(None) => {
+            let cancelled = {
+                let mut guard = state.lock_inner();
+                let is_cancelled = guard.cancelled_starting.contains(id);
+                if is_cancelled {
+                    guard.extra_headers.remove(id);
+                }
+                is_cancelled
+            };
             drop(start_guard);
             promote_queued(state);
-            Ok(None)
+            if cancelled {
+                Ok(StartPersistedOutcome::Cancelled)
+            } else {
+                Ok(StartPersistedOutcome::Paused)
+            }
         }
         Err(err) => {
             let (cancelled, paused_emitted) = {
                 let mut guard = state.lock_inner();
-                guard.extra_headers.remove(id);
-                (
-                    guard.cancelled_starting.remove(id),
-                    guard.paused_starting.remove(id),
-                )
+                let is_cancelled = guard.cancelled_starting.remove(id);
+                if is_cancelled {
+                    guard.extra_headers.remove(id);
+                }
+                (is_cancelled, guard.paused_starting.remove(id))
             };
             if let Some(already_emitted) = paused_emitted {
                 if !cancelled && !already_emitted {
@@ -586,7 +633,7 @@ async fn start_persisted_download(
 }
 
 pub(super) fn promote_queued(state: &AppState) {
-    let to_start: Vec<(String, DownloadEngine, Option<DownloadTaskSpec>, StartGuard)> = {
+    let to_start = {
         let mut guard = state.lock_inner();
         let cap = usize::from(guard.settings.general.max_concurrent_downloads);
         let mut batch = Vec::new();
@@ -594,25 +641,34 @@ pub(super) fn promote_queued(state: &AppState) {
             let Some(next_id) = guard.queue.pop_front() else {
                 break;
             };
-            if guard.active.contains_key(&next_id) || !guard.starting.insert(next_id.clone()) {
+            if guard.active.contains_key(&next_id) || guard.starting.contains(&next_id) {
                 continue;
             }
+            let abort_rx = guard.begin_starting(&next_id);
             let spec = guard.override_spec_for(&next_id);
             batch.push((
                 next_id.clone(),
                 guard.engine.clone(),
                 spec,
                 StartGuard::new(state.inner.clone(), next_id),
+                abort_rx,
             ));
         }
         batch
     };
 
-    for (id, engine, override_spec, start_guard) in to_start {
+    for (id, engine, override_spec, start_guard, abort_rx) in to_start {
         let state_clone = state.clone();
         tokio::spawn(async move {
-            let _ = start_persisted_download(&state_clone, &id, engine, override_spec, start_guard)
-                .await;
+            let _ = start_persisted_download(
+                &state_clone,
+                &id,
+                engine,
+                override_spec,
+                start_guard,
+                abort_rx,
+            )
+            .await;
         });
     }
 }
@@ -637,9 +693,7 @@ async fn register_active_or_abort(
         } else if guard.paused_starting.contains_key(&id) {
             RegisterOutcome::Paused
         } else {
-            guard.starting.remove(&id);
-            guard.cancelled_starting.remove(&id);
-            guard.paused_starting.remove(&id);
+            guard.finish_starting(&id);
             start_guard.disarm();
             guard.active.insert(
                 id.clone(),
@@ -745,7 +799,7 @@ async fn register_active_or_abort(
 
         let removed = {
             let mut guard = watcher_state.lock_inner();
-            if matches!(status, PersistedStatus::Completed | PersistedStatus::Failed) {
+            if status == PersistedStatus::Completed {
                 guard.extra_headers.remove(&id);
             }
             guard.active.remove(&id)
@@ -797,17 +851,26 @@ pub(super) async fn pause_all_active(state: &AppState) {
 
         guard.queue.clear();
         let starting_ids: Vec<String> = guard.starting.iter().cloned().collect();
+        let mut rxs: Vec<watch::Receiver<bool>> = Vec::new();
         for id in starting_ids {
-            guard.paused_starting.entry(id).or_insert(false);
+            guard.paused_starting.entry(id.clone()).or_insert(false);
+            if let Some(ctrl) = guard.starting_controls.get(&id) {
+                let _ = ctrl.abort_tx.send_if_modified(|v| {
+                    if *v == StartAbort::None {
+                        *v = StartAbort::Pause;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                rxs.push(ctrl.done_rx.clone());
+            }
         }
-        guard
-            .active
-            .values()
-            .map(|entry| {
-                entry.handle.pause();
-                entry.done_rx.clone()
-            })
-            .collect()
+        rxs.extend(guard.active.values().map(|entry| {
+            entry.handle.pause();
+            entry.done_rx.clone()
+        }));
+        rxs
     };
 
     let _ = tokio::time::timeout(PAUSE_WAIT_TIMEOUT, async move {

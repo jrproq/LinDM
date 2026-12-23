@@ -551,10 +551,9 @@ fn table_column_layout_viewport_locks_and_splits_neighbors() -> anyhow::Result<(
         metric_defaults_sum + FILE_NAME_MIN_WIDTH <= MAIN_WINDOW_DEFAULT_WIDTH,
         "metric defaults ({metric_defaults_sum}) + File Name min ({FILE_NAME_MIN_WIDTH}) exceed default width ({MAIN_WINDOW_DEFAULT_WIDTH})"
     );
-    assert!(
-        TABLE_METRIC_DEFAULTS[4] >= 140.0,
-        "Last Try default width must be >= 140px"
-    );
+    const {
+        assert!(TABLE_METRIC_DEFAULTS[4] >= 140.0);
+    }
 
     // Every viewport width (narrow, default, wide, maximized, ultra-wide) yields exact 100% fill.
     for viewport in [

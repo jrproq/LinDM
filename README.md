@@ -7,7 +7,7 @@
   <h1>LinDM</h1>
 </div>
 
-LinDM is an open-source download manager for Linux and Windows. It pairs a Rust background service with a native desktop window and a Manifest V3 browser extension for Chrome and Firefox. Because it uses `rustls` with no Electron or Node.js runtime, it stays small and installs cleanly across Linux distributions and Windows 10/11.
+LinDM is an open-source download manager for Linux and Windows. It pairs a Rust background service with a native desktop window and browser extensions for Chrome (Manifest V3) and Firefox (Manifest V2). Because it uses `rustls` with no Electron or Node.js runtime, it stays small and installs cleanly across Linux distributions and Windows 10/11.
 
 ## Supported Platforms
 
@@ -20,7 +20,7 @@ LinDM is an open-source download manager for Linux and Windows. It pairs a Rust 
 - Saves progress to a local SQLite database with WAL checkpoints so active and paused downloads pick up where they left off after a restart.
 - Tags finished Windows files with NTFS Mark of the Web (`Zone.Identifier`) so Windows knows they came from the internet.
 - Listens on `127.0.0.1` only with token authentication, keeping the browser extension's scoped `extension.token` separate from full app access.
-- Pairs automatically with the Firefox and Chromium extensions over Native Messaging, with a pairing popup and manual token copy as fallbacks.
+- Pairs automatically with Firefox over Native Messaging and with Chromium-based browsers via a 6-digit pairing code popup, with manual token copy as a fallback.
 - Keeps downloads running in the system tray when you close the window (`close_to_tray`, on by default).
 - Shows a completion dialog when a download finishes, with a "Never show this again" checkbox.
 - Includes an optional desktop update check that only fetches public release metadata from GitHub with no user identifiers and can be disabled in Settings.

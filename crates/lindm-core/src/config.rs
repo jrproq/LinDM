@@ -190,7 +190,8 @@ impl ProxySettings {
             return Ok(());
         }
 
-        if self.host.trim().is_empty() {
+        let host = self.host.trim();
+        if host.is_empty() {
             return Err(CoreError::InvalidConfig {
                 field: "proxy.host",
                 reason: "must not be empty when proxy mode is enabled".to_string(),
@@ -204,15 +205,57 @@ impl ProxySettings {
             });
         }
 
+        if host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#')
+        }) {
+            return Err(CoreError::InvalidConfig {
+                field: "proxy.host",
+                reason:
+                    "must be a bare hostname or IP address without scheme, path, or credentials"
+                        .to_string(),
+            });
+        }
+
+        let Some(url_str) = self.proxy_url() else {
+            return Err(CoreError::InvalidConfig {
+                field: "proxy.host",
+                reason: "invalid proxy configuration".to_string(),
+            });
+        };
+        let parsed = Url::parse(&url_str).map_err(|_| CoreError::InvalidConfig {
+            field: "proxy.host",
+            reason: "must be a valid hostname or IP address".to_string(),
+        })?;
+        if parsed.host().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !matches!(parsed.path(), "" | "/")
+            || parsed.port_or_known_default() != Some(self.port)
+        {
+            return Err(CoreError::InvalidConfig {
+                field: "proxy.host",
+                reason:
+                    "must be a bare hostname or IP address without authority or path components"
+                        .to_string(),
+            });
+        }
+
         Ok(())
     }
 
     pub fn proxy_url(&self) -> Option<String> {
         let host = self.host.trim();
+        let formatted_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
         match self.mode {
             ProxyMode::None => None,
-            ProxyMode::Http => Some(format!("http://{host}:{}", self.port)),
-            ProxyMode::Socks5 => Some(format!("socks5h://{host}:{}", self.port)),
+            ProxyMode::Http => Some(format!("http://{formatted_host}:{}", self.port)),
+            ProxyMode::Socks5 => Some(format!("socks5h://{formatted_host}:{}", self.port)),
         }
     }
 }
@@ -558,5 +601,72 @@ mod tests {
         assert_eq!(defaults.general.last_known_latest_version, None);
         assert_eq!(defaults.general.last_known_release_url, None);
         assert_eq!(defaults.general.dismissed_update_version, None);
+    }
+
+    #[test]
+    fn proxy_settings_brackets_ipv6_and_rejects_authority_injection() {
+        let ipv6_bare = ProxySettings {
+            mode: ProxyMode::Http,
+            host: "::1".to_string(),
+            port: 8080,
+            auth: None,
+        };
+        assert!(ipv6_bare.validate().is_ok());
+        assert_eq!(ipv6_bare.proxy_url().as_deref(), Some("http://[::1]:8080"));
+
+        let ipv6_socks = ProxySettings {
+            mode: ProxyMode::Socks5,
+            host: "2001:db8::1".to_string(),
+            port: 1080,
+            auth: None,
+        };
+        assert!(ipv6_socks.validate().is_ok());
+        assert_eq!(
+            ipv6_socks.proxy_url().as_deref(),
+            Some("socks5h://[2001:db8::1]:1080")
+        );
+
+        let ipv6_bracketed = ProxySettings {
+            mode: ProxyMode::Http,
+            host: "[::1]".to_string(),
+            port: 8080,
+            auth: None,
+        };
+        assert!(ipv6_bracketed.validate().is_ok());
+        assert_eq!(
+            ipv6_bracketed.proxy_url().as_deref(),
+            Some("http://[::1]:8080")
+        );
+
+        let http_default_port = ProxySettings {
+            mode: ProxyMode::Http,
+            host: "proxy.example.com".to_string(),
+            port: 80,
+            auth: None,
+        };
+        assert!(http_default_port.validate().is_ok());
+
+        for bad_host in [
+            "http://proxy",
+            "proxy:8080",
+            "user:pass@proxy",
+            "@proxy",
+            "proxy/a",
+            "proxy?a=1",
+            "proxy#frag",
+            "pro xy",
+            "[::1",
+        ] {
+            let bad = ProxySettings {
+                mode: ProxyMode::Http,
+                host: bad_host.to_string(),
+                port: 8080,
+                auth: None,
+            };
+            assert!(
+                bad.validate().is_err(),
+                "expected invalid proxy host `{bad_host}` to fail validation"
+            );
+        }
     }
 }

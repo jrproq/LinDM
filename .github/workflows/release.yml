@@ -37,13 +37,12 @@ jobs:
       - name: Install cargo-deb
         run: cargo install cargo-deb --version 3.8.0 --locked
 
-      - name: Build and verify browser extensions
+      - name: Build and lint browser extensions
         working-directory: extension
         run: |
           npm ci
           npm run build:all
           npm run lint
-          npm test
 
       - name: Package standalone extension archives
         run: |
@@ -63,6 +62,12 @@ jobs:
           cargo build --release --locked --bin lindm-daemon --bin lindm-ui
           chmod 0755 packaging/debian/postinst packaging/debian/postrm packaging/native-messaging/lindm-native-host
           cargo deb -p lindm-ui --no-build --output release-assets/
+
+      - name: Test browser extensions against release daemon
+        working-directory: extension
+        env:
+          LINDM_DAEMON_BIN: ${{ github.workspace }}/target/release/lindm-daemon
+        run: npm test
 
       - name: Verify Debian package contents
         run: |

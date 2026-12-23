@@ -2915,23 +2915,32 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
     assert_eq!(p_res.status(), StatusCode::OK);
     assert_eq!(
         r2_res.status(),
-        StatusCode::CONFLICT,
-        "concurrent resume while starting/cleaning up must be rejected with 409 Conflict"
+        StatusCode::OK,
+        "after mid-probe pause releases starting promptly, subsequent resume must succeed"
     );
 
     let mut paused_frames = 0usize;
+    let mut completed = false;
     while let Ok(Some(Ok(WsMessage::Text(text)))) =
-        tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+        tokio::time::timeout(Duration::from_millis(600), ws.next()).await
     {
         if let Ok(frame) = serde_json::from_str::<ProgressFrame>(&text) {
-            if frame.download_id == "dl-race-pause" && frame.status == "paused" {
-                paused_frames += 1;
+            if frame.download_id == "dl-race-pause" {
+                if frame.status == "paused" {
+                    paused_frames += 1;
+                } else if frame.status == "completed" {
+                    completed = true;
+                }
             }
         }
     }
     assert_eq!(
         paused_frames, 1,
         "pausing a starting download must emit paused WS frame exactly once"
+    );
+    assert!(
+        completed,
+        "re-resumed download must complete cleanly after mid-probe pause"
     );
 
     daemon.shutdown().await?;
@@ -2953,11 +2962,27 @@ async fn cross_origin_update_download_url_clears_cookies_and_extra_headers() -> 
     let payload = Bytes::from(vec![b'B'; 32 * 1024]);
     let total_len = payload.len();
 
-    // Origin A: HEAD succeeds so the download record is created, GET fails with 500 so it lands in Failed
-    // while retaining stored cookies and extra_headers.
+    // Origin A: HEAD succeeds so the download starts, GET blocks briefly so we can pause cleanly
+    // while retaining stored cookies and extra_headers (proving PATCH /url strips them, not Failed).
+    let (get_started_tx, get_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let get_started_tx = Arc::new(Mutex::new(Some(get_started_tx)));
     let app_a = Router::new().route(
         "/secret.bin",
-        get(|| async { StatusCode::INTERNAL_SERVER_ERROR }).head(move || async move {
+        get(move || {
+            let get_started_tx = Arc::clone(&get_started_tx);
+            async move {
+                if let Some(tx) = get_started_tx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                StatusCode::OK
+            }
+        })
+        .head(move || async move {
             let mut resp = Response::new(Body::empty());
             *resp.status_mut() = StatusCode::OK;
             if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
@@ -3092,22 +3117,15 @@ async fn cross_origin_update_download_url_clears_cookies_and_extra_headers() -> 
     assert_eq!(create_resp.status(), StatusCode::CREATED);
     let created: DownloadItem = create_resp.json().await?;
 
-    // Wait for the failed download to finish transitioning to Failed.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let items = api.list_downloads().await?;
-        if items
-            .iter()
-            .any(|item| item.id == created.id && item.status == PersistedStatus::Failed)
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for download to enter Failed"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // Wait for GET to begin, then pause cleanly (instead of failing) before PATCH /url.
+    let _ = tokio::time::timeout(Duration::from_secs(3), get_started_rx).await;
+    let pause_resp = api
+        .post(&format!("/api/v1/downloads/{}/pause", created.id))
+        .send()
+        .await?;
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+    let paused_item: DownloadItem = pause_resp.json().await?;
+    assert_eq!(paused_item.status, PersistedStatus::Paused);
 
     // Update URL to a different origin (Origin B).
     let patch_resp = api
@@ -3195,5 +3213,517 @@ async fn startup_enforces_private_permissions_on_existing_settings_json() -> any
         "startup must tighten existing settings.json permissions to 0600, got {mode:#o}"
     );
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_origin_retry_after_failure_preserves_extra_headers() -> anyhow::Result<()> {
+    use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH};
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let payload = Bytes::from(vec![b'R'; 32 * 1024]);
+    let total_len = payload.len();
+    let fail_first_get = Arc::new(AtomicBool::new(true));
+    let fail_first_h = Arc::clone(&fail_first_get);
+    let seen_retry_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_retry_auth_h = Arc::clone(&seen_retry_auth);
+    let seen_retry_key = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_retry_key_h = Arc::clone(&seen_retry_key);
+    let payload_get = payload.clone();
+
+    let app = Router::new().route(
+        "/retry-auth.bin",
+        get(move |headers: HeaderMap| {
+            let fail = Arc::clone(&fail_first_h);
+            let seen_auth = Arc::clone(&seen_retry_auth_h);
+            let seen_key = Arc::clone(&seen_retry_key_h);
+            let body = payload_get.clone();
+            async move {
+                if fail.swap(false, Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if let Some(v) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                    seen_auth
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(v.to_string());
+                }
+                if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+                    seen_key
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(v.to_string());
+                }
+                let mut resp = Response::new(Body::from(body));
+                *resp.status_mut() = StatusCode::OK;
+                if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                    resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                resp
+            }
+        })
+        .head(move || async move {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+            }
+            resp.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+            resp
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let api = TestApi::new(&daemon);
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer keep-me-on-retry".to_string(),
+    );
+    headers.insert("X-Api-Key".to_string(), "keep-key-123".to_string());
+
+    let created: DownloadItem = api
+        .post("/api/v1/downloads")
+        .json(&CreateDownloadRequest {
+            url: format!("http://{addr}/retry-auth.bin"),
+            filename: Some("retry-auth.bin".to_string()),
+            headers,
+            ..Default::default()
+        })
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.list_downloads().await?;
+        if items
+            .iter()
+            .any(|i| i.id == created.id && i.status == PersistedStatus::Failed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let resume_resp = api
+        .post(&format!("/api/v1/downloads/{}/resume", created.id))
+        .send()
+        .await?;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.list_downloads().await?;
+        if items
+            .iter()
+            .any(|i| i.id == created.id && i.status == PersistedStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        *seen_retry_auth.lock().unwrap_or_else(|p| p.into_inner()),
+        vec!["Bearer keep-me-on-retry".to_string()],
+        "Authorization header must be preserved when retrying a Failed download"
+    );
+    assert_eq!(
+        *seen_retry_key.lock().unwrap_or_else(|p| p.into_inner()),
+        vec!["keep-key-123".to_string()],
+        "custom headers must be preserved when retrying a Failed download"
+    );
+
+    daemon.shutdown().await?;
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_bandwidth_update_applies_to_starting_download() -> anyhow::Result<()> {
+    let payload = make_payload(512 * 1024);
+    let mock = start_mock_file_server(payload).await?;
+    mock.head_delay.store(true, Ordering::SeqCst);
+
+    let temp = TempDir::new()?;
+    let mut cfg = test_server_config(&temp, 0);
+    let mut initial = Settings::default();
+    initial.general.download_dir = temp.path().join("downloads");
+    initial.general.temp_dir = temp.path().join("tmp");
+    initial.general.bandwidth_limit_kbps = 32;
+    cfg.initial_settings = Some(initial);
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let url = format!("http://{}/file.bin", mock.addr);
+    let create_req = api
+        .post("/api/v1/downloads")
+        .json(&CreateDownloadRequest {
+            url,
+            filename: Some("slow-start.bin".to_string()),
+            ..Default::default()
+        })
+        .send();
+
+    let update_task = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut settings: Settings = api.get("/api/v1/settings").send().await?.json().await?;
+        settings.general.bandwidth_limit_kbps = 0;
+        let put_resp = api.put("/api/v1/settings").json(&settings).send().await?;
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let start = tokio::time::Instant::now();
+    let (create_res, update_res) = tokio::join!(create_req, update_task);
+    update_res?;
+    let created: DownloadItem = create_res?.json().await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let items = api.list_downloads().await?;
+        if items
+            .iter()
+            .any(|i| i.id == created.id && i.status == PersistedStatus::Completed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "starting download stayed stuck on old 32 KB/s limit after PUT /settings 0"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "expected unthrottled completion after live bandwidth update, took {:?}",
+        start.elapsed()
+    );
+
+    daemon.shutdown().await?;
+    let _ = mock.stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_probe_pause_prevents_get_workers_and_allows_immediate_re_resume() -> anyhow::Result<()>
+{
+    use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH};
+    use axum::http::HeaderValue;
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use std::sync::atomic::AtomicUsize;
+
+    let payload = make_payload(32 * 1024);
+    let total_len = payload.len();
+    let head_delay = Arc::new(AtomicBool::new(true));
+    let head_delay_h = Arc::clone(&head_delay);
+    let head_started = Arc::new(tokio::sync::Notify::new());
+    let head_started_h = Arc::clone(&head_started);
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let get_count_h = Arc::clone(&get_count);
+    let payload_get = payload.clone();
+
+    let app = Router::new().route(
+        "/small.bin",
+        get(move || {
+            let get_count = Arc::clone(&get_count_h);
+            let body = payload_get.clone();
+            async move {
+                get_count.fetch_add(1, Ordering::SeqCst);
+                let mut resp = Response::new(Body::from(body));
+                *resp.status_mut() = StatusCode::OK;
+                if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                    resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                resp
+            }
+        })
+        .head(move || {
+            let head_delay = Arc::clone(&head_delay_h);
+            let head_started = Arc::clone(&head_started_h);
+            async move {
+                head_started.notify_waiters();
+                if head_delay.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                if let Ok(len_val) = HeaderValue::from_str(&total_len.to_string()) {
+                    resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                resp
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    std::fs::create_dir_all(&cfg.config_dir)?;
+    let store = CheckpointStore::open(cfg.config_dir.join("state.sqlite"))?;
+    let part_path = temp.path().join("tmp").join("dl-midprobe.part");
+    std::fs::create_dir_all(temp.path().join("tmp"))?;
+    std::fs::write(&part_path, b"partial-placeholder")?;
+    store.save_download(&lindm_core::PersistedDownload {
+        id: "dl-midprobe".to_string(),
+        url: format!("http://{addr}/small.bin"),
+        final_url: format!("http://{addr}/small.bin"),
+        filename: "small.bin".to_string(),
+        dest_path: temp.path().join("downloads").join("small.bin"),
+        part_path: part_path.clone(),
+        total_size: None,
+        accept_ranges: false,
+        etag: None,
+        last_modified: None,
+        category: None,
+        referer: None,
+        user_agent: None,
+        cookies: None,
+        expected_checksum: None,
+        last_error: None,
+        status: PersistedStatus::Paused,
+        created_at: 0,
+        updated_at: 0,
+        segments: Vec::new(),
+    })?;
+    drop(store);
+
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let resume_handle = tokio::spawn({
+        let req = api.post("/api/v1/downloads/dl-midprobe/resume");
+        async move { req.send().await }
+    });
+    head_started.notified().await;
+    let pause_start = tokio::time::Instant::now();
+    let pause_resp = api
+        .post("/api/v1/downloads/dl-midprobe/pause")
+        .send()
+        .await?;
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+    let paused: DownloadItem = pause_resp.json().await?;
+    assert_eq!(paused.status, PersistedStatus::Paused);
+    assert!(
+        pause_start.elapsed() < Duration::from_millis(500),
+        "mid-probe pause must abort slow probe promptly, took {:?}",
+        pause_start.elapsed()
+    );
+
+    assert_eq!(
+        get_count.load(Ordering::SeqCst),
+        0,
+        "mid-probe pause must not spawn GET workers"
+    );
+    assert!(
+        part_path.exists(),
+        "mid-probe pause must not delete existing .part file"
+    );
+
+    // Immediate re-resume right after /pause returns must succeed (never 409 Conflict).
+    head_delay.store(false, Ordering::SeqCst);
+    let re_resume = api
+        .post("/api/v1/downloads/dl-midprobe/resume")
+        .send()
+        .await?;
+    assert_eq!(
+        re_resume.status(),
+        StatusCode::OK,
+        "immediate re-resume after mid-probe pause must not return 409"
+    );
+    let first_resume_resp = resume_handle.await??;
+    assert_eq!(first_resume_resp.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.list_downloads().await?;
+        if items
+            .iter()
+            .any(|i| i.id == "dl-midprobe" && i.status == PersistedStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    daemon.shutdown().await?;
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_metadata_clears_stale_version_on_prerelease_and_survives_put_settings(
+) -> anyhow::Result<()> {
+    use axum::http::HeaderValue;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use std::sync::atomic::AtomicUsize;
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_h = Arc::clone(&mode);
+    let app = Router::new().route(
+        "/releases/latest",
+        get(move || {
+            let mode = Arc::clone(&mode_h);
+            async move {
+                match mode.load(Ordering::SeqCst) {
+                    0 => {
+                        let body = serde_json::json!({
+                            "tag_name": "v9.1.0",
+                            "html_url": "https://github.com/jrproq/LinDM/releases/tag/v9.1.0",
+                            "prerelease": false,
+                            "draft": false
+                        });
+                        let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_static("\"etag-v91\""),
+                        );
+                        resp
+                    }
+                    _ => {
+                        let body = serde_json::json!({
+                            "tag_name": "v9.2.0-rc1",
+                            "html_url": "https://github.com/jrproq/LinDM/releases/tag/v9.2.0-rc1",
+                            "prerelease": true,
+                            "draft": false
+                        });
+                        (StatusCode::OK, axum::Json(body)).into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let temp = TempDir::new()?;
+    let mut cfg = test_server_config(&temp, 0);
+    cfg.update_api_url = Some(format!("http://{addr}/releases/latest"));
+    cfg.update_fallback_url = Some(format!("http://{addr}/fallback"));
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    // Capture stale Settings snapshot BEFORE update check (simulating open Settings modal).
+    let mut stale_settings: Settings = api.get("/api/v1/settings").send().await?.json().await?;
+    assert_eq!(stale_settings.general.last_update_check_ts, None);
+
+    // 1. Check updates -> caches v9.1.0 + ETag.
+    let first: lindm_core::UpdateCheckResponse = api
+        .get("/api/v1/updates/check?force=true")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(first.update_available);
+    assert_eq!(first.latest_version.as_deref(), Some("9.1.0"));
+
+    // 2. Save Settings with stale snapshot -> must preserve the 4 daemon-managed update cache fields.
+    stale_settings.general.max_connections = 6;
+    let saved: Settings = api
+        .put("/api/v1/settings")
+        .json(&stale_settings)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(saved.general.max_connections, 6);
+    assert!(
+        saved.general.last_update_check_ts.is_some(),
+        "PUT /settings must preserve last_update_check_ts"
+    );
+    assert_eq!(
+        saved.general.last_update_etag.as_deref(),
+        Some("\"etag-v91\""),
+        "PUT /settings must preserve last_update_etag"
+    );
+    assert_eq!(
+        saved.general.last_known_latest_version.as_deref(),
+        Some("9.1.0"),
+        "PUT /settings must preserve last_known_latest_version"
+    );
+    assert!(
+        saved.general.last_known_release_url.is_some(),
+        "PUT /settings must preserve last_known_release_url"
+    );
+
+    // 3. Upstream switches to prerelease -> force check must clear stale v9.1.0.
+    mode.store(1, Ordering::SeqCst);
+    let second: lindm_core::UpdateCheckResponse = api
+        .get("/api/v1/updates/check?force=true")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!second.update_available);
+    assert_eq!(second.latest_version, None);
+
+    // 4. Subsequent non-forced (cached) check must NOT resurrect v9.1.0.
+    let cached: lindm_core::UpdateCheckResponse = api
+        .get("/api/v1/updates/check")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(cached.from_cache);
+    assert!(
+        !cached.update_available && cached.latest_version.is_none(),
+        "stale cached version resurrected after prerelease response: {cached:?}"
+    );
+
+    daemon.shutdown().await?;
+    let _ = stop_tx.send(());
     Ok(())
 }

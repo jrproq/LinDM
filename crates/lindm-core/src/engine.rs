@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use reqwest::header::{CONTENT_RANGE, ETAG};
+use reqwest::header::{CONTENT_RANGE, ETAG, LAST_MODIFIED};
 use reqwest::{Client, Method, StatusCode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,9 @@ use crate::error::CoreError;
 use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
     build_http_client, exponential_backoff_with_jitter, is_rate_limit_status, probe_url,
-    retry_after_from_headers, same_origin, sanitize_filename, send_request_with_redirects,
-    suggested_filename_from_url, ProbeOptions, ProbeResult, RequestHopError,
+    probe_url_until, retry_after_from_headers, same_origin, sanitize_filename,
+    send_request_with_redirects, suggested_filename_from_url, ProbeOptions, ProbeResult,
+    RequestHopError,
 };
 use crate::throttle::BandwidthThrottle;
 use crate::{ensure_private_dir, retry_transient_fs, validate_download_url};
@@ -855,34 +856,83 @@ where
         .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartAbort {
+    #[default]
+    None,
+    Pause,
+    Cancel,
+}
+
+async fn wait_for_start_abort(abort_rx: &mut watch::Receiver<StartAbort>) {
+    if *abort_rx.borrow() != StartAbort::None {
+        return;
+    }
+    while abort_rx.changed().await.is_ok() {
+        if *abort_rx.borrow() != StartAbort::None {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadEngine {
     settings: Settings,
     client: Client,
     store: CheckpointStore,
     host_limiter: Arc<HostRateLimiter>,
+    global_throttle: BandwidthThrottle,
 }
 
 impl DownloadEngine {
     pub fn new(settings: Settings, db_path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let client = build_http_client(&settings)?;
         let store = CheckpointStore::open(db_path)?;
+        let global_throttle = BandwidthThrottle::new(settings.general.bandwidth_limit_kbps);
         Ok(Self {
             settings,
             client,
             store,
             host_limiter: Arc::new(HostRateLimiter::new()),
+            global_throttle,
         })
     }
 
     pub fn with_store(settings: Settings, store: CheckpointStore) -> Result<Self, CoreError> {
         let client = build_http_client(&settings)?;
+        let global_throttle = BandwidthThrottle::new(settings.general.bandwidth_limit_kbps);
         Ok(Self {
             settings,
             client,
             store,
             host_limiter: Arc::new(HostRateLimiter::new()),
+            global_throttle,
         })
+    }
+
+    /// Build a new engine with updated settings while keeping the shared store,
+    /// host rate limiter, and global bandwidth throttle intact for live updates.
+    pub fn with_settings(&self, settings: Settings) -> Result<Self, CoreError> {
+        let client = build_http_client(&settings)?;
+        Ok(Self {
+            settings,
+            client,
+            store: self.store.clone(),
+            host_limiter: Arc::clone(&self.host_limiter),
+            global_throttle: self.global_throttle.clone(),
+        })
+    }
+
+    pub fn set_bandwidth_limit_kbps(&self, limit_kbps: u64) {
+        self.global_throttle.set_limit_kbps(limit_kbps);
+    }
+
+    fn throttle_for(&self, override_limit_kbps: Option<u64>) -> BandwidthThrottle {
+        match override_limit_kbps {
+            Some(limit) => BandwidthThrottle::new(limit),
+            None => self.global_throttle.clone(),
+        }
     }
 
     pub fn store(&self) -> &CheckpointStore {
@@ -1027,11 +1077,70 @@ impl DownloadEngine {
             return Ok(None);
         }
         let record = self.persist_new_record(record, target_dir).await?;
-        let limit_kbps = spec
-            .bandwidth_limit_kbps
-            .unwrap_or(self.settings.general.bandwidth_limit_kbps);
+        let throttle = self.throttle_for(spec.bandwidth_limit_kbps);
 
-        Ok(Some(self.spawn_run(record, options, limit_kbps)))
+        Ok(Some(self.spawn_run(record, options, throttle)))
+    }
+
+    pub async fn start_download_with_abort(
+        &self,
+        spec: DownloadTaskSpec,
+        mut abort_rx: watch::Receiver<StartAbort>,
+    ) -> Result<
+        Option<(
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        )>,
+        CoreError,
+    > {
+        validate_download_url(&spec.url)?;
+        let expected_checksum = spec
+            .checksum
+            .as_deref()
+            .map(ExpectedChecksum::parse)
+            .transpose()?
+            .map(|c| c.to_canonical());
+
+        let options = ProbeOptions {
+            user_agent: spec.user_agent.clone(),
+            referer: spec.referer.clone(),
+            cookies: spec.cookies.clone(),
+            headers: spec.headers.clone(),
+        };
+        let Some(probe) = probe_url_until(
+            &spec.url,
+            &self.settings,
+            &options,
+            wait_for_start_abort(&mut abort_rx),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if *abort_rx.borrow() != StartAbort::None {
+            return Ok(None);
+        }
+        let (target_dir, record) = self.build_new_record(
+            &spec,
+            Some(&probe),
+            PersistedStatus::Downloading,
+            expected_checksum,
+        );
+        prepare_part_file_async(
+            self.settings.general.temp_dir.clone(),
+            target_dir.clone(),
+            record.part_path.clone(),
+            record.total_size,
+        )
+        .await?;
+        if *abort_rx.borrow() != StartAbort::None {
+            let _ = tokio::fs::remove_file(&record.part_path).await;
+            return Ok(None);
+        }
+        let record = self.persist_new_record(record, target_dir).await?;
+        let throttle = self.throttle_for(spec.bandwidth_limit_kbps);
+
+        Ok(Some(self.spawn_run(record, options, throttle)))
     }
 
     pub async fn enqueue_record(
@@ -1062,6 +1171,46 @@ impl DownloadEngine {
         )>,
         CoreError,
     > {
+        let (_tx, rx) = watch::channel(if is_cancelled() {
+            StartAbort::Cancel
+        } else {
+            StartAbort::None
+        });
+        let res = self
+            .start_persisted_with_abort_and_check(download_id, override_spec, rx, is_cancelled)
+            .await?;
+        Ok(res)
+    }
+
+    pub async fn start_persisted_with_abort(
+        &self,
+        download_id: &str,
+        override_spec: Option<DownloadTaskSpec>,
+        abort_rx: watch::Receiver<StartAbort>,
+    ) -> Result<
+        Option<(
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        )>,
+        CoreError,
+    > {
+        self.start_persisted_with_abort_and_check(download_id, override_spec, abort_rx, || false)
+            .await
+    }
+
+    async fn start_persisted_with_abort_and_check<F: Fn() -> bool + Send + Sync>(
+        &self,
+        download_id: &str,
+        override_spec: Option<DownloadTaskSpec>,
+        mut abort_rx: watch::Receiver<StartAbort>,
+        is_cancelled: F,
+    ) -> Result<
+        Option<(
+            DownloadHandle,
+            tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
+        )>,
+        CoreError,
+    > {
         let store_clone = self.store.clone();
         let id_owned = download_id.to_string();
         let mut record = run_blocking(move || store_clone.load_download(&id_owned)).await?;
@@ -1071,19 +1220,32 @@ impl DownloadEngine {
             || record.total_size.is_some()
         {
             return self
-                .resume_download_with_cancel(download_id, override_spec, is_cancelled)
+                .resume_download_with_abort(download_id, override_spec, abort_rx, is_cancelled)
                 .await;
         }
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
-        let limit_kbps = override_spec
-            .as_ref()
-            .and_then(|s| s.bandwidth_limit_kbps)
-            .unwrap_or(self.settings.general.bandwidth_limit_kbps);
+        let throttle =
+            self.throttle_for(override_spec.as_ref().and_then(|s| s.bandwidth_limit_kbps));
 
-        let probe = probe_url(&record.url, &self.settings, &options).await?;
-        if is_cancelled() {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+        let Some(probe) = probe_url_until(
+            &record.url,
+            &self.settings,
+            &options,
+            wait_for_start_abort(&mut abort_rx),
+        )
+        .await?
+        else {
+            if *abort_rx.borrow() == StartAbort::Cancel || is_cancelled() {
+                let _ = tokio::fs::remove_file(&record.part_path).await;
+            }
+            return Ok(None);
+        };
+        let abort_state = *abort_rx.borrow();
+        if abort_state != StartAbort::None || is_cancelled() {
+            if abort_state == StartAbort::Cancel || is_cancelled() {
+                let _ = tokio::fs::remove_file(&record.part_path).await;
+            }
             return Ok(None);
         }
         let mut target_dir = record
@@ -1109,8 +1271,11 @@ impl DownloadEngine {
             probe.content_length,
         )
         .await?;
-        if is_cancelled() {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+        let abort_state = *abort_rx.borrow();
+        if abort_state != StartAbort::None || is_cancelled() {
+            if abort_state == StartAbort::Cancel || is_cancelled() {
+                let _ = tokio::fs::remove_file(&record.part_path).await;
+            }
             return Ok(None);
         }
 
@@ -1137,7 +1302,7 @@ impl DownloadEngine {
             run_blocking(move || store_clone.save_download(&record_for_save)).await?;
         }
 
-        Ok(Some(self.spawn_run(record, options, limit_kbps)))
+        Ok(Some(self.spawn_run(record, options, throttle)))
     }
 
     pub async fn download(&self, spec: DownloadTaskSpec) -> Result<DownloadOutcome, CoreError> {
@@ -1147,10 +1312,11 @@ impl DownloadEngine {
             .map_err(|err| CoreError::WorkerJoin(err.to_string()))?
     }
 
-    async fn resume_download_with_cancel<F: Fn() -> bool + Send + Sync>(
+    async fn resume_download_with_abort<F: Fn() -> bool + Send + Sync>(
         &self,
         download_id: &str,
         override_spec: Option<DownloadTaskSpec>,
+        mut abort_rx: watch::Receiver<StartAbort>,
         is_cancelled: F,
     ) -> Result<
         Option<(
@@ -1164,11 +1330,8 @@ impl DownloadEngine {
         let mut record = run_blocking(move || store_clone.load_download(&id_owned)).await?;
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
-
-        let limit_kbps = override_spec
-            .as_ref()
-            .and_then(|s| s.bandwidth_limit_kbps)
-            .unwrap_or(self.settings.general.bandwidth_limit_kbps);
+        let throttle =
+            self.throttle_for(override_spec.as_ref().and_then(|s| s.bandwidth_limit_kbps));
 
         if record.status == PersistedStatus::Completed {
             let total = record
@@ -1189,7 +1352,7 @@ impl DownloadEngine {
                 download_id: download_id_arc,
                 cancel_tx,
                 progress_rx,
-                throttle: BandwidthThrottle::new(limit_kbps),
+                throttle,
             };
             let completed = CompletedDownload {
                 download_id: record.id,
@@ -1203,9 +1366,24 @@ impl DownloadEngine {
             return Ok(Some((handle, join)));
         }
 
-        let fresh_probe = probe_url(&record.url, &self.settings, &options).await?;
-        if is_cancelled() {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+        let Some(fresh_probe) = probe_url_until(
+            &record.url,
+            &self.settings,
+            &options,
+            wait_for_start_abort(&mut abort_rx),
+        )
+        .await?
+        else {
+            if *abort_rx.borrow() == StartAbort::Cancel || is_cancelled() {
+                let _ = tokio::fs::remove_file(&record.part_path).await;
+            }
+            return Ok(None);
+        };
+        let abort_state = *abort_rx.borrow();
+        if abort_state != StartAbort::None || is_cancelled() {
+            if abort_state == StartAbort::Cancel || is_cancelled() {
+                let _ = tokio::fs::remove_file(&record.part_path).await;
+            }
             return Ok(None);
         }
         validate_resume_probe(&record, &fresh_probe)?;
@@ -1217,7 +1395,7 @@ impl DownloadEngine {
             record.last_modified = fresh_probe.last_modified;
         }
 
-        if !record.accept_ranges {
+        if !record.accept_ranges || record.total_size.is_none() {
             let part_path = record.part_path.clone();
             let total_size = fresh_probe.content_length;
             run_blocking(move || {
@@ -1237,7 +1415,7 @@ impl DownloadEngine {
             record.total_size = fresh_probe.content_length;
             record.segments = build_initial_segments(
                 record.total_size,
-                false,
+                record.accept_ranges && fresh_probe.accept_ranges,
                 self.settings.general.max_connections,
                 self.settings.general.spawn_mode,
             );
@@ -1270,8 +1448,11 @@ impl DownloadEngine {
             .await?;
         }
 
-        if is_cancelled() {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+        let abort_state = *abort_rx.borrow();
+        if abort_state != StartAbort::None || is_cancelled() {
+            if abort_state == StartAbort::Cancel || is_cancelled() {
+                let _ = tokio::fs::remove_file(&record.part_path).await;
+            }
             return Ok(None);
         }
 
@@ -1281,12 +1462,13 @@ impl DownloadEngine {
         let record_for_save = record.clone();
         run_blocking(move || store_clone.save_download(&record_for_save)).await?;
 
-        Ok(Some(self.spawn_run(record, options, limit_kbps)))
+        Ok(Some(self.spawn_run(record, options, throttle)))
     }
 
     pub async fn resume(&self, download_id: &str) -> Result<DownloadOutcome, CoreError> {
+        let (_tx, rx) = watch::channel(StartAbort::None);
         let (_handle, join_handle) = self
-            .resume_download_with_cancel(download_id, None, || false)
+            .resume_download_with_abort(download_id, None, rx, || false)
             .await?
             .ok_or_else(|| CoreError::InvalidState("download cancelled".to_string()))?;
         join_handle
@@ -1298,7 +1480,7 @@ impl DownloadEngine {
         &self,
         record: PersistedDownload,
         options: ProbeOptions,
-        limit_kbps: u64,
+        throttle: BandwidthThrottle,
     ) -> (
         DownloadHandle,
         tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
@@ -1316,7 +1498,6 @@ impl DownloadEngine {
         );
         let download_id_arc = Arc::clone(&initial_progress.download_id);
         let (progress_tx, progress_rx) = watch::channel(initial_progress);
-        let throttle = BandwidthThrottle::new(limit_kbps);
 
         let handle = DownloadHandle {
             download_id: download_id_arc,
@@ -1473,7 +1654,7 @@ impl DownloadEngine {
 
     async fn execute_download(
         self,
-        record: PersistedDownload,
+        mut record: PersistedDownload,
         options: ProbeOptions,
         throttle: BandwidthThrottle,
         cancel_rx: watch::Receiver<bool>,
@@ -1509,16 +1690,46 @@ impl DownloadEngine {
         let shared_file = Arc::new(file);
 
         let result = if let Some(total_size) = record.total_size.filter(|_| record.accept_ranges) {
-            self.run_segmented(
-                &record,
-                total_size,
-                shared_file.clone(),
-                &options,
-                throttle,
-                cancel_rx.clone(),
-                &progress_tx,
-            )
-            .await
+            match self
+                .run_segmented(
+                    &record,
+                    total_size,
+                    shared_file.clone(),
+                    &options,
+                    throttle.clone(),
+                    cancel_rx.clone(),
+                    &progress_tx,
+                )
+                .await
+            {
+                Ok(RunResult::FallbackSingleStream) => {
+                    record.accept_ranges = false;
+                    record.segments = build_initial_segments(
+                        record.total_size,
+                        false,
+                        self.settings.general.max_connections,
+                        self.settings.general.spawn_mode,
+                    );
+                    let store_clone = self.store.clone();
+                    let record_for_save = record.clone();
+                    if let Err(err) =
+                        run_blocking(move || store_clone.save_download(&record_for_save)).await
+                    {
+                        Err((err, record.segments.clone()))
+                    } else {
+                        self.run_single_stream(
+                            &record,
+                            shared_file.clone(),
+                            &options,
+                            throttle,
+                            cancel_rx.clone(),
+                            &progress_tx,
+                        )
+                        .await
+                    }
+                }
+                other => other,
+            }
         } else {
             self.run_single_stream(
                 &record,
@@ -1558,6 +1769,14 @@ impl DownloadEngine {
                 self.persist_paused(&record, downloaded_bytes, segments, &progress_tx)
                     .await
             }
+            Ok(RunResult::FallbackSingleStream) => Err(self
+                .persist_failure(
+                    &record,
+                    record.segments.clone(),
+                    &progress_tx,
+                    CoreError::InvalidState("unexpected single-stream fallback state".to_string()),
+                )
+                .await),
             Err((err, segments)) => Err(self
                 .persist_failure(&record, segments, &progress_tx, err)
                 .await),
@@ -1647,12 +1866,14 @@ impl DownloadEngine {
             url: record.final_url.clone(),
             expected_total_size: Some(total_size),
             expected_etag: record.etag.clone(),
+            expected_last_modified: record.last_modified.clone(),
             if_range,
             file,
             coordinator: coordinator.clone(),
             host_gate: Arc::clone(&host_gate),
             throttle,
             stall_timeout: SEGMENT_STALL_TIMEOUT,
+            fallback_single_stream: AtomicBool::new(false),
         });
 
         let make_worker_ctx = || WorkerContext {
@@ -1700,6 +1921,13 @@ impl DownloadEngine {
 
         if let Some(err) = first_error {
             return Err((err, segments));
+        }
+
+        if worker_shared.fallback_single_stream.load(Ordering::Acquire)
+            && !*cancel_rx.borrow()
+            && coordinator.downloaded_bytes() == 0
+        {
+            return Ok(RunResult::FallbackSingleStream);
         }
 
         if *cancel_rx.borrow() && !coordinator.is_all_complete() {
@@ -2134,6 +2362,7 @@ enum RunResult {
         downloaded_bytes: u64,
         segments: Vec<SegmentSnapshot>,
     },
+    FallbackSingleStream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2821,12 +3050,14 @@ struct WorkerShared {
     url: String,
     expected_total_size: Option<u64>,
     expected_etag: Option<String>,
+    expected_last_modified: Option<String>,
     if_range: Option<String>,
     file: Arc<File>,
     coordinator: Arc<Coordinator>,
     host_gate: Arc<HostGate>,
     throttle: BandwidthThrottle,
     stall_timeout: Duration,
+    fallback_single_stream: AtomicBool,
 }
 
 struct WorkerContext {
@@ -2885,6 +3116,14 @@ fn spawn_segment_worker(
                     drop(permit);
                     return Ok(());
                 }
+                Ok(SegmentOutcome::FallbackSingleStream) => {
+                    ctx.shared
+                        .fallback_single_stream
+                        .store(true, Ordering::Release);
+                    let _ = abort_tx.send(true);
+                    drop(permit);
+                    return Ok(());
+                }
                 Err(err) => {
                     drop(permit);
                     return Err(err);
@@ -2897,11 +3136,13 @@ fn spawn_segment_worker(
 enum SegmentOutcome {
     Finished,
     Paused,
+    FallbackSingleStream,
     RateLimited { retry_after: Option<Duration> },
 }
 
 enum ChunkLoopStop {
     Completed,
+    RangeCapReached,
     Eof,
     StallTimeout,
     RetryableHttp(reqwest::Error),
@@ -2955,14 +3196,21 @@ async fn flush_segment_buf(
 }
 
 fn is_retryable_http_error(err: &reqwest::Error) -> bool {
-    if err.is_timeout() || err.is_connect() || err.is_body() {
+    if err.is_timeout() || err.is_connect() || err.is_body() || err.is_request() {
         return true;
     }
 
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
-        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
-            if req_err.is_timeout() || req_err.is_connect() || req_err.is_body() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            ) {
                 return true;
             }
         }
@@ -3057,18 +3305,47 @@ async fn download_segment_loop(
         }
 
         if status == StatusCode::OK {
-            let actual = resp
+            let actual_etag = resp
                 .headers()
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let actual_lm = resp
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let etag_changed = matches!(
+                (&ctx.shared.expected_etag, &actual_etag),
+                (Some(exp), Some(act)) if exp != act
+            );
+            let lm_changed = ctx.shared.expected_etag.is_none()
+                && matches!(
+                    (&ctx.shared.expected_last_modified, &actual_lm),
+                    (Some(exp), Some(act)) if exp != act
+                );
+            let size_changed = matches!(
+                (ctx.shared.expected_total_size, resp.content_length()),
+                (Some(exp), Some(act)) if exp != act
+            );
+            if !etag_changed
+                && !lm_changed
+                && !size_changed
+                && ctx.shared.coordinator.downloaded_bytes() == 0
+            {
+                return Ok(SegmentOutcome::FallbackSingleStream);
+            }
             return Err(CoreError::ValidatorMismatch {
                 expected: ctx
                     .shared
                     .if_range
                     .clone()
                     .unwrap_or_else(|| "206 Partial Content".to_string()),
-                actual,
+                actual: actual_etag.or(actual_lm),
             });
         }
 
@@ -3088,7 +3365,7 @@ async fn download_segment_loop(
                     "206 Partial Content response missing Content-Range header".to_string(),
                 )
             })?;
-        let (cr_start, _cr_end, cr_total) =
+        let (cr_start, cr_end, cr_total) =
             parse_content_range(content_range_raw).ok_or_else(|| {
                 CoreError::InvalidState(format!(
                     "malformed Content-Range header on 206 response: `{content_range_raw}`"
@@ -3099,6 +3376,9 @@ async fn download_segment_loop(
                 "Content-Range start {cr_start} does not match expected offset {written}"
             )));
         }
+        let range_end_exclusive = cr_end.checked_add(1).ok_or_else(|| {
+            CoreError::InvalidState(format!("Content-Range end overflow: {cr_end}"))
+        })?;
         if let (Some(expected_total), Some(actual_total)) =
             (ctx.shared.expected_total_size, cr_total)
         {
@@ -3124,11 +3404,27 @@ async fn download_segment_loop(
                     });
                 }
             }
+        } else if let Some(ref expected) = ctx.shared.expected_last_modified {
+            if let Some(actual) = resp
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if actual != expected {
+                    return Err(CoreError::ValidatorMismatch {
+                        expected: expected.clone(),
+                        actual: Some(actual.to_string()),
+                    });
+                }
+            }
         }
 
         let mut resp = resp;
         let mut buf_offset: Option<u64> = None;
-        let mut remaining = end.saturating_sub(written);
+        let mut seg_remaining = end.saturating_sub(written);
+        let mut resp_remaining = range_end_exclusive.saturating_sub(written);
 
         let stop = loop {
             if *ctx.cancel_rx.borrow() {
@@ -3136,8 +3432,11 @@ async fn download_segment_loop(
                 return Ok(SegmentOutcome::Paused);
             }
 
-            if remaining == 0 {
+            if seg_remaining == 0 {
                 break ChunkLoopStop::Completed;
+            }
+            if resp_remaining == 0 {
+                break ChunkLoopStop::RangeCapReached;
             }
 
             let chunk_opt = tokio::select! {
@@ -3170,7 +3469,8 @@ async fn download_segment_loop(
                 continue;
             }
 
-            let est_len = (chunk.len() as u64).min(remaining) as usize;
+            let capped_chunk_len = (chunk.len() as u64).min(resp_remaining) as usize;
+            let est_len = (capped_chunk_len as u64).min(seg_remaining) as usize;
             if !ctx
                 .shared
                 .throttle
@@ -3184,7 +3484,7 @@ async fn download_segment_loop(
             match ctx
                 .shared
                 .coordinator
-                .claim_chunk_write(segment_id, chunk.len())
+                .claim_chunk_write(segment_id, capped_chunk_len)
             {
                 ChunkPlan::Done => {
                     break ChunkLoopStop::Completed;
@@ -3194,7 +3494,8 @@ async fn download_segment_loop(
                     len,
                     remaining_after,
                 } => {
-                    remaining = remaining_after;
+                    seg_remaining = remaining_after;
+                    resp_remaining = resp_remaining.saturating_sub(len as u64);
                     if !write_buf.is_empty()
                         && (write_buf.len() + len > WRITE_BUFFER_BYTES
                             || buf_offset.map(|b| b + write_buf.len() as u64) != Some(offset))
@@ -3222,8 +3523,9 @@ async fn download_segment_loop(
                         }
                         write_buf.extend_from_slice(&chunk[..len]);
                         if (write_buf.len() >= WRITE_BUFFER_BYTES
-                            || remaining == 0
-                            || len < chunk.len())
+                            || seg_remaining == 0
+                            || resp_remaining == 0
+                            || len < capped_chunk_len)
                             && flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset)
                                 .await?
                         {
@@ -3241,6 +3543,7 @@ async fn download_segment_loop(
             return Ok(SegmentOutcome::Finished);
         }
 
+        let mut clean_range_cap = false;
         if let Some((now_written, now_end)) =
             ctx.shared.coordinator.current_segment_bounds(segment_id)
         {
@@ -3250,6 +3553,15 @@ async fn download_segment_loop(
             if now_written > start_written {
                 retries = 0;
             }
+            if matches!(stop, ChunkLoopStop::RangeCapReached | ChunkLoopStop::Eof)
+                && now_written == range_end_exclusive
+                && now_written < now_end
+            {
+                clean_range_cap = true;
+            }
+        }
+        if clean_range_cap {
+            continue;
         }
 
         match stop {
@@ -3274,7 +3586,7 @@ async fn download_segment_loop(
                     return Ok(SegmentOutcome::Paused);
                 }
             }
-            ChunkLoopStop::Eof => {
+            ChunkLoopStop::Eof | ChunkLoopStop::RangeCapReached => {
                 retries += 1;
                 if retries > MAX_SEGMENT_RETRIES {
                     return Err(CoreError::InvalidState(format!(
@@ -4567,12 +4879,14 @@ mod tests {
                 url,
                 expected_total_size: Some(total_size as u64),
                 expected_etag: Some("\"stall-v1\"".to_string()),
+                expected_last_modified: None,
                 if_range: Some("\"stall-v1\"".to_string()),
                 file,
                 coordinator: coord.clone(),
                 host_gate: Arc::new(HostGate::new(1)),
                 throttle: BandwidthThrottle::new(0),
                 stall_timeout: Duration::from_millis(150),
+                fallback_single_stream: AtomicBool::new(false),
             }),
             cancel_rx,
         };
