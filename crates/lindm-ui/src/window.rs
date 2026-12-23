@@ -22,7 +22,7 @@ use gtk4::{
     ToggleButton, Window, WindowGroup, INVALID_LIST_POSITION,
 };
 use lindm_client::{
-    apply_never_show_completion_dialog, clamp_table_column_width, clipboard_download_url,
+    apply_never_show_completion_dialog, clamp_metric_column_width, clipboard_download_url,
     completion_dialog_subtitle, count_label, detect_newly_started_ids, filter_view_ids,
     format_bandwidth, format_batch_status, format_bytes, format_eta_verbose, format_last_try,
     format_pairing_banner_label, format_progress_downloaded, format_progress_file_size,
@@ -35,8 +35,9 @@ use lindm_client::{
     should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
     DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
     PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
-    UiLayoutPrefs, UiTheme, MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS,
-    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL, TABLE_COLUMN_COUNT,
+    UiLayoutPrefs, UiTheme, FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS,
+    MIN_METRIC_COLUMN_WIDTHS, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL, TABLE_COLUMN_COUNT,
+    UI_LAYOUT_VERSION,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -827,16 +828,36 @@ impl UiController {
 
             let col = ColumnViewColumn::new(Some(sort_col.label()), Some(factory));
             col.set_sorter(Some(&sorter));
-            col.set_resizable(true);
-            if sort_col == SortColumn::FileName {
-                col.set_expand(true);
-                col.set_fixed_width(-1);
-            } else {
-                col.set_expand(false);
-                col.set_fixed_width(
-                    clamp_table_column_width(col_idx, saved_layout.column_widths[col_idx]).round()
-                        as i32,
-                );
+            match sort_col {
+                SortColumn::FileName => {
+                    col.set_expand(true);
+                    col.set_fixed_width(-1);
+                    col.set_resizable(true);
+                }
+                SortColumn::LastTry => {
+                    col.set_expand(false);
+                    col.set_resizable(false);
+                    let metric_idx = col_idx - 1;
+                    col.set_fixed_width(
+                        clamp_metric_column_width(
+                            metric_idx,
+                            saved_layout.metric_widths[metric_idx],
+                        )
+                        .round() as i32,
+                    );
+                }
+                _ => {
+                    col.set_expand(false);
+                    col.set_resizable(true);
+                    let metric_idx = col_idx - 1;
+                    col.set_fixed_width(
+                        clamp_metric_column_width(
+                            metric_idx,
+                            saved_layout.metric_widths[metric_idx],
+                        )
+                        .round() as i32,
+                    );
+                }
             }
             column_view.append_column(&col);
             col
@@ -1081,7 +1102,51 @@ impl UiController {
             });
         }
 
+        // Keep File Name flexible across window resizes and maximize toggles even after manual drags.
+        {
+            let file_name_col_max = self.columns[SortColumn::FileName.index()].downgrade();
+            self.window.connect_maximized_notify(move |_| {
+                if let Some(col) = file_name_col_max.upgrade() {
+                    if col.fixed_width() != -1 {
+                        col.set_fixed_width(-1);
+                    }
+                }
+            });
+            let file_name_col_w = self.columns[SortColumn::FileName.index()].downgrade();
+            self.window.connect_default_width_notify(move |_| {
+                if let Some(col) = file_name_col_w.upgrade() {
+                    if col.fixed_width() != -1 {
+                        col.set_fixed_width(-1);
+                    }
+                }
+            });
+            let file_name_col_realize = self.columns[SortColumn::FileName.index()].downgrade();
+            self.window.connect_realize(move |win| {
+                if let Some(surface) = win.surface() {
+                    let col_surf = file_name_col_realize.clone();
+                    surface.connect_width_notify(move |_| {
+                        if let Some(col) = col_surf.upgrade() {
+                            if col.fixed_width() != -1 {
+                                col.set_fixed_width(-1);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
         for (idx, col) in self.columns.iter().enumerate() {
+            if idx == SortColumn::FileName.index() {
+                let min_px = FILE_NAME_MIN_WIDTH.round() as i32;
+                col.connect_fixed_width_notify(move |c| {
+                    let raw = c.fixed_width();
+                    if raw >= 0 && raw < min_px {
+                        c.set_fixed_width(min_px);
+                    }
+                });
+                continue;
+            }
+            let metric_idx = idx - 1;
             let prefs = self.layout_prefs.clone();
             let save_slot = self.layout_save_source.clone();
             let cfg_dir = self.endpoint.config_dir.clone();
@@ -1094,7 +1159,7 @@ impl UiController {
                 if raw < 0 {
                     return;
                 }
-                let clamped = clamp_table_column_width(idx, raw as f32);
+                let clamped = clamp_metric_column_width(metric_idx, raw as f32);
                 let clamped_px = clamped.round() as i32;
                 if raw != clamped_px {
                     c.set_fixed_width(clamped_px);
@@ -1102,8 +1167,8 @@ impl UiController {
                 }
                 let changed = {
                     let mut p = prefs.borrow_mut();
-                    if (p.column_widths[idx] - clamped).abs() >= 1.0 {
-                        p.column_widths[idx] = clamped;
+                    if (p.metric_widths[metric_idx] - clamped).abs() >= 1.0 {
+                        p.metric_widths[metric_idx] = clamped;
                         true
                     } else {
                         false
@@ -3729,24 +3794,17 @@ fn create_column_cell_label(col: SortColumn) -> Label {
     match col {
         SortColumn::FileName => {
             label.set_xalign(0.0);
-            label.set_width_request(
-                MIN_TABLE_COLUMN_WIDTHS[SortColumn::FileName.index()].round() as i32,
-            );
+            label.set_width_request(FILE_NAME_MIN_WIDTH.round() as i32);
         }
-        SortColumn::Size => {
-            label.set_xalign(1.0);
-            label.add_css_class("lindm-numeric");
-        }
-        SortColumn::Status => {
-            label.set_xalign(0.0);
-            label.add_css_class("lindm-numeric");
-        }
-        SortColumn::Bandwidth | SortColumn::RemainingTime => {
-            label.set_xalign(1.0);
+        SortColumn::Size
+        | SortColumn::Status
+        | SortColumn::Bandwidth
+        | SortColumn::RemainingTime => {
+            label.set_xalign(0.5);
             label.add_css_class("lindm-numeric");
         }
         SortColumn::LastTry => {
-            label.set_xalign(1.0);
+            label.set_xalign(0.5);
             label.add_css_class("lindm-numeric");
             label.add_css_class("dim-label");
         }
@@ -4165,20 +4223,35 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
     );
     let ctrl = UiController::new(&app, endpoint.clone(), rt);
 
-    // 1) Verify ColumnView has 6 non-reorderable, resizable columns where File Name expands
-    //    and the 5 metric columns stay explicitly sized.
+    // 1) Verify ColumnView has 6 non-reorderable columns with separators, where File Name
+    //    expands, metric cols 1..=4 are resizable, and Last Try is non-resizable.
     assert!(!ctrl.column_view.is_reorderable());
+    assert!(ctrl.column_view.shows_column_separators());
     assert_eq!(ctrl.columns.len(), TABLE_COLUMN_COUNT);
     for (idx, col) in ctrl.columns.iter().enumerate() {
-        assert!(col.is_resizable(), "expected all columns to be resizable");
         if idx == SortColumn::FileName.index() {
+            assert!(col.is_resizable(), "File Name column must be resizable");
             assert!(col.expands(), "File Name column must expand to fill width");
             assert_eq!(
                 col.fixed_width(),
                 -1,
                 "File Name column must start with flexible width (-1)"
             );
+        } else if idx == SortColumn::LastTry.index() {
+            assert!(
+                !col.is_resizable(),
+                "Last Try column must not be resizable at the window right edge"
+            );
+            assert!(
+                !col.expands(),
+                "Last Try column must not expand past its fixed width"
+            );
+            assert!(
+                col.fixed_width() > 0,
+                "expected explicit positive fixed_width on Last Try"
+            );
         } else {
+            assert!(col.is_resizable(), "metric columns 1..=4 must be resizable");
             assert!(
                 !col.expands(),
                 "metric columns must not expand past their fixed widths"
@@ -4188,6 +4261,15 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
                 "expected explicit positive fixed_width on metric columns"
             );
         }
+    }
+
+    // Verify NDM-style cell alignment: File Name left-aligned, all 5 metric columns centered.
+    assert!((create_column_cell_label(SortColumn::FileName).xalign() - 0.0).abs() < f32::EPSILON);
+    for col in &SortColumn::ALL[1..] {
+        assert!(
+            (create_column_cell_label(*col).xalign() - 0.5).abs() < f32::EPSILON,
+            "expected {col:?} cell label to be center-aligned (xalign 0.5)"
+        );
     }
 
     let make_item =
@@ -4360,29 +4442,47 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
         Some("table")
     );
 
-    // 6) Enforce per-column min/max clamping on widget drags, then persist Size=180.
-    for (idx, col) in ctrl.columns.iter().enumerate() {
+    // 6) Enforce per-metric min/max clamping on widget drags, File Name reset on window resize,
+    //    and v2 persistence of only the 5 metric widths.
+    ctrl.columns[SortColumn::FileName.index()].set_fixed_width(0);
+    assert_eq!(
+        ctrl.columns[SortColumn::FileName.index()].fixed_width(),
+        FILE_NAME_MIN_WIDTH.round() as i32
+    );
+    ctrl.columns[SortColumn::FileName.index()].set_fixed_width(320);
+    ctrl.window.set_default_width(1440);
+    assert_eq!(
+        ctrl.columns[SortColumn::FileName.index()].fixed_width(),
+        -1,
+        "window width change must restore File Name flexible width (-1)"
+    );
+
+    for (metric_idx, col) in ctrl.columns[1..].iter().enumerate() {
         col.set_fixed_width(0);
         assert_eq!(
             col.fixed_width(),
-            MIN_TABLE_COLUMN_WIDTHS[idx].round() as i32
+            MIN_METRIC_COLUMN_WIDTHS[metric_idx].round() as i32
         );
         col.set_fixed_width(10_000);
         assert_eq!(
             col.fixed_width(),
-            MAX_TABLE_COLUMN_WIDTHS[idx].round() as i32
+            MAX_METRIC_COLUMN_WIDTHS[metric_idx].round() as i32
         );
     }
-    ctrl.columns[SortColumn::Size.index()].set_fixed_width(180);
+    ctrl.columns[SortColumn::Size.index()].set_fixed_width(150);
     if let Some(src) = ctrl.layout_save_source.borrow_mut().take() {
         src.remove();
         let snapshot = *ctrl.layout_prefs.borrow();
         save_ui_layout(&endpoint.config_dir, &snapshot)?;
     }
     let reloaded = load_ui_layout(&endpoint.config_dir);
-    assert!((reloaded.column_widths[SortColumn::Size.index()] - 180.0).abs() < 1.0);
+    assert_eq!(reloaded.version, UI_LAYOUT_VERSION);
+    assert!((reloaded.metric_widths[0] - 150.0).abs() < 1.0);
     assert_eq!(reloaded.sort_column, SortColumn::Bandwidth);
     assert_eq!(reloaded.sort_direction, SortDirection::Desc);
+    let raw_json =
+        std::fs::read_to_string(endpoint.config_dir.join(lindm_client::UI_LAYOUT_FILENAME))?;
+    assert!(!raw_json.contains("column_widths"));
 
     // 7) Progress window realized & unrealized close lifecycle.
     ctrl.open_or_focus_progress_window("b");

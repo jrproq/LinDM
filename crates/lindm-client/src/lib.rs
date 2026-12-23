@@ -89,41 +89,32 @@ pub fn save_ui_theme(config_dir: &Path, theme: UiTheme) -> std::io::Result<()> {
 }
 
 pub const UI_LAYOUT_FILENAME: &str = "ui-layout.json";
+pub const UI_LAYOUT_VERSION: u32 = 2;
 pub const TABLE_COLUMN_COUNT: usize = 6;
-pub const DEFAULT_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
-    [300.0, 92.0, 112.0, 104.0, 124.0, 148.0];
-pub const MIN_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
-    [200.0, 76.0, 92.0, 88.0, 108.0, 136.0];
-pub const MAX_TABLE_COLUMN_WIDTHS: [f32; TABLE_COLUMN_COUNT] =
-    [4096.0, 180.0, 200.0, 180.0, 180.0, 220.0];
+pub const METRIC_COLUMN_COUNT: usize = 5;
+pub const FILE_NAME_MIN_WIDTH: f32 = 200.0;
+pub const DEFAULT_METRIC_COLUMN_WIDTHS: [f32; METRIC_COLUMN_COUNT] =
+    [96.0, 118.0, 100.0, 118.0, 148.0];
+pub const MIN_METRIC_COLUMN_WIDTHS: [f32; METRIC_COLUMN_COUNT] = [76.0, 96.0, 82.0, 98.0, 136.0];
+pub const MAX_METRIC_COLUMN_WIDTHS: [f32; METRIC_COLUMN_COUNT] =
+    [160.0, 200.0, 160.0, 170.0, 200.0];
 
-pub fn clamp_table_column_width(col_idx: usize, width: f32) -> f32 {
-    if col_idx >= TABLE_COLUMN_COUNT {
+pub fn clamp_metric_column_width(metric_idx: usize, width: f32) -> f32 {
+    if metric_idx >= METRIC_COLUMN_COUNT {
         return 0.0;
     }
     if width.is_finite() {
         width.clamp(
-            MIN_TABLE_COLUMN_WIDTHS[col_idx],
-            MAX_TABLE_COLUMN_WIDTHS[col_idx],
+            MIN_METRIC_COLUMN_WIDTHS[metric_idx],
+            MAX_METRIC_COLUMN_WIDTHS[metric_idx],
         )
     } else {
-        DEFAULT_TABLE_COLUMN_WIDTHS[col_idx]
+        DEFAULT_METRIC_COLUMN_WIDTHS[metric_idx]
     }
 }
 
-pub fn initial_table_column_widths(
-    viewport_width: f32,
-    divider_width: f32,
-) -> [f32; TABLE_COLUMN_COUNT] {
-    let mut widths = DEFAULT_TABLE_COLUMN_WIDTHS;
-    if !viewport_width.is_finite() || !divider_width.is_finite() {
-        return widths;
-    }
-    let default_total: f32 = DEFAULT_TABLE_COLUMN_WIDTHS.iter().sum::<f32>()
-        + divider_width.max(0.0) * (TABLE_COLUMN_COUNT.saturating_sub(1) as f32);
-    let surplus = (viewport_width - default_total).max(0.0);
-    widths[0] = clamp_table_column_width(0, widths[0] + surplus);
-    widths
+fn default_metric_widths() -> [f32; METRIC_COLUMN_COUNT] {
+    DEFAULT_METRIC_COLUMN_WIDTHS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -198,17 +189,22 @@ impl SortDirection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct UiLayoutPrefs {
-    pub column_widths: [f32; TABLE_COLUMN_COUNT],
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default = "default_metric_widths")]
+    pub metric_widths: [f32; METRIC_COLUMN_COUNT],
+    #[serde(default)]
     pub sort_column: SortColumn,
+    #[serde(default)]
     pub sort_direction: SortDirection,
 }
 
 impl Default for UiLayoutPrefs {
     fn default() -> Self {
         Self {
-            column_widths: DEFAULT_TABLE_COLUMN_WIDTHS,
+            version: UI_LAYOUT_VERSION,
+            metric_widths: DEFAULT_METRIC_COLUMN_WIDTHS,
             sort_column: SortColumn::LastTry,
             sort_direction: SortDirection::Desc,
         }
@@ -217,8 +213,9 @@ impl Default for UiLayoutPrefs {
 
 impl UiLayoutPrefs {
     pub fn clamped(mut self) -> Self {
-        for (idx, width) in self.column_widths.iter_mut().enumerate() {
-            *width = clamp_table_column_width(idx, *width);
+        self.version = UI_LAYOUT_VERSION;
+        for (idx, width) in self.metric_widths.iter_mut().enumerate() {
+            *width = clamp_metric_column_width(idx, *width);
         }
         self
     }
@@ -228,6 +225,7 @@ pub fn load_ui_layout_opt(config_dir: &Path) -> Option<UiLayoutPrefs> {
     fs::read_to_string(config_dir.join(UI_LAYOUT_FILENAME))
         .ok()
         .and_then(|raw| serde_json::from_str::<UiLayoutPrefs>(&raw).ok())
+        .filter(|prefs| prefs.version == UI_LAYOUT_VERSION)
         .map(UiLayoutPrefs::clamped)
 }
 
@@ -1695,19 +1693,13 @@ pub fn last_try_timestamp(item: &DownloadItem) -> i64 {
 }
 
 pub fn format_table_size(view: &DownloadView) -> String {
-    if view.item.status == PersistedStatus::Completed {
-        return format_bytes(view.item.total_bytes.unwrap_or(view.item.downloaded_bytes));
-    }
     match view.item.total_bytes {
-        Some(total) if view.item.downloaded_bytes > 0 && view.item.downloaded_bytes < total => {
-            format!(
-                "{} / {}",
-                format_bytes(view.item.downloaded_bytes),
-                format_bytes(total)
-            )
-        }
         Some(total) => format_bytes(total),
-        None if view.item.downloaded_bytes > 0 => format_bytes(view.item.downloaded_bytes),
+        None if view.item.downloaded_bytes > 0
+            || view.item.status == PersistedStatus::Completed =>
+        {
+            format_bytes(view.item.downloaded_bytes)
+        }
         None => "-".to_string(),
     }
 }

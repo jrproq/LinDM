@@ -627,10 +627,35 @@ fn ndm_table_formatters_sorting_and_ui_theme_persistence_work() -> anyhow::Resul
         100,
         300,
     );
-    assert_eq!(format_table_size(&active), "268.0 MB / 4.00 GB");
+    assert_eq!(format_table_size(&active), "4.00 GB");
     assert_eq!(format_table_status(&active), "Downloading (6.5%)");
     assert_eq!(format_bandwidth(&active), "44.0 MB/s");
     assert_eq!(format_remaining_time(&active), "01:25");
+
+    let paused_gb = make(
+        "paused-gb",
+        PersistedStatus::Paused,
+        447_000_000,
+        Some(3_908_420_239), // ~3.64 GB
+        0,
+        None,
+        100,
+        260,
+    );
+    assert_eq!(format_table_size(&paused_gb), "3.64 GB");
+    assert_eq!(format_table_status(&paused_gb), "Paused (11%)");
+
+    let stream = make(
+        "stream",
+        PersistedStatus::Downloading,
+        7_759_462, // ~7.4 MB
+        None,
+        512 * 1024,
+        None,
+        100,
+        270,
+    );
+    assert_eq!(format_table_size(&stream), "7.4 MB");
 
     let active_long = make(
         "active-long",
@@ -998,10 +1023,11 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     use std::path::PathBuf;
 
     use lindm_client::{
-        clamp_table_column_width, format_last_try, format_last_try_with_offset,
-        format_timestamp_local, load_ui_layout, save_ui_layout, DownloadItem, SortColumn,
-        SortDirection, UiLayoutPrefs, DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTHS,
-        MIN_TABLE_COLUMN_WIDTHS, UI_LAYOUT_FILENAME,
+        clamp_metric_column_width, format_last_try, format_last_try_with_offset,
+        format_timestamp_local, load_ui_layout, load_ui_layout_opt, save_ui_layout, DownloadItem,
+        SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS,
+        FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT,
+        MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_FILENAME, UI_LAYOUT_VERSION,
     };
     use lindm_core::PersistedStatus;
 
@@ -1041,52 +1067,90 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
         "local timestamp '{local_ts}' and last_try '{local_try}' time-of-day must agree"
     );
 
-    // 2. UiLayoutPrefs defaults, roundtrip, malformed fallback, and clamping
+    // 2. UiLayoutPrefs v2 defaults, roundtrip, legacy v1 reset, malformed fallback, and clamping
     let dir = TempDir::new()?;
     let defaults = load_ui_layout(dir.path());
-    assert_eq!(defaults.column_widths, DEFAULT_TABLE_COLUMN_WIDTHS);
+    assert_eq!(defaults.version, UI_LAYOUT_VERSION);
+    assert_eq!(defaults.metric_widths, DEFAULT_METRIC_COLUMN_WIDTHS);
+    assert_eq!(
+        DEFAULT_METRIC_COLUMN_WIDTHS.iter().sum::<f32>(),
+        580.0,
+        "default metric column widths must sum to 580px"
+    );
+    assert_eq!(FILE_NAME_MIN_WIDTH, 200.0);
     assert_eq!(defaults.sort_column, SortColumn::LastTry);
     assert_eq!(defaults.sort_direction, SortDirection::Desc);
 
     let custom = UiLayoutPrefs {
-        column_widths: [240.0, 150.0, 180.0, 110.0, 120.0, 160.0],
+        version: UI_LAYOUT_VERSION,
+        metric_widths: [140.0, 150.0, 110.0, 120.0, 160.0],
         sort_column: SortColumn::FileName,
         sort_direction: SortDirection::Asc,
     };
     save_ui_layout(dir.path(), &custom)?;
     assert_eq!(load_ui_layout(dir.path()), custom);
 
-    // Out-of-range values in JSON are safely clamped to [MIN, MAX].
     let layout_path = dir.path().join(UI_LAYOUT_FILENAME);
+    let saved_raw = std::fs::read_to_string(&layout_path)?;
+    assert!(
+        saved_raw.contains("\"version\": 2"),
+        "saved ui-layout.json must write schema version 2"
+    );
+    assert!(
+        saved_raw.contains("\"metric_widths\""),
+        "saved ui-layout.json must persist only the 5 metric_widths"
+    );
+    assert!(
+        !saved_raw.contains("column_widths"),
+        "saved ui-layout.json must never store File Name width or legacy column_widths"
+    );
+
+    // Legacy v1 JSON without version (v0.4.8 / v0.4.9) resets cleanly to v2 defaults.
     std::fs::write(
         &layout_path,
-        r#"{"column_widths":[-20.0, 10.0, 9999.0, 0.0, 1200.0, 50.0],"sort_column":"size","sort_direction":"asc"}"#,
+        r#"{"column_widths":[240.0, 150.0, 180.0, 110.0, 120.0, 220.0],"sort_column":"size","sort_direction":"asc"}"#,
+    )?;
+    assert_eq!(load_ui_layout_opt(dir.path()), None);
+    assert_eq!(load_ui_layout(dir.path()), UiLayoutPrefs::default());
+
+    // Legacy JSON with explicit version 1 also resets cleanly to v2 defaults.
+    std::fs::write(
+        &layout_path,
+        r#"{"version":1,"metric_widths":[140.0, 150.0, 110.0, 120.0, 160.0],"sort_column":"size","sort_direction":"asc"}"#,
+    )?;
+    assert_eq!(load_ui_layout_opt(dir.path()), None);
+    assert_eq!(load_ui_layout(dir.path()), UiLayoutPrefs::default());
+
+    // Out-of-range values in v2 JSON are safely clamped to [MIN, MAX].
+    std::fs::write(
+        &layout_path,
+        r#"{"version":2,"metric_widths":[10.0, 9999.0, 0.0, 1200.0, 50.0],"sort_column":"size","sort_direction":"asc"}"#,
     )?;
     let clamped = load_ui_layout(dir.path());
-    assert_eq!(clamped.column_widths[0], MIN_TABLE_COLUMN_WIDTHS[0]);
-    assert_eq!(clamped.column_widths[1], MIN_TABLE_COLUMN_WIDTHS[1]);
-    assert_eq!(clamped.column_widths[2], MAX_TABLE_COLUMN_WIDTHS[2]);
-    assert_eq!(clamped.column_widths[3], MIN_TABLE_COLUMN_WIDTHS[3]);
-    assert_eq!(clamped.column_widths[4], MAX_TABLE_COLUMN_WIDTHS[4]);
-    assert_eq!(clamped.column_widths[5], MIN_TABLE_COLUMN_WIDTHS[5]);
+    assert_eq!(clamped.version, UI_LAYOUT_VERSION);
+    assert_eq!(clamped.metric_widths[0], MIN_METRIC_COLUMN_WIDTHS[0]);
+    assert_eq!(clamped.metric_widths[1], MAX_METRIC_COLUMN_WIDTHS[1]);
+    assert_eq!(clamped.metric_widths[2], MIN_METRIC_COLUMN_WIDTHS[2]);
+    assert_eq!(clamped.metric_widths[3], MAX_METRIC_COLUMN_WIDTHS[3]);
+    assert_eq!(clamped.metric_widths[4], MIN_METRIC_COLUMN_WIDTHS[4]);
     assert_eq!(clamped.sort_column, SortColumn::Size);
     assert_eq!(clamped.sort_direction, SortDirection::Asc);
 
-    // Every column has finite, ordered bounds and clamps extremes cleanly.
-    for idx in 0..DEFAULT_TABLE_COLUMN_WIDTHS.len() {
-        assert!(MIN_TABLE_COLUMN_WIDTHS[idx] <= DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
-        assert!(DEFAULT_TABLE_COLUMN_WIDTHS[idx] <= MAX_TABLE_COLUMN_WIDTHS[idx]);
+    // Every metric column has finite, ordered bounds and clamps extremes cleanly.
+    for idx in 0..METRIC_COLUMN_COUNT {
+        assert!(MIN_METRIC_COLUMN_WIDTHS[idx] <= DEFAULT_METRIC_COLUMN_WIDTHS[idx]);
+        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[idx] <= MAX_METRIC_COLUMN_WIDTHS[idx]);
         assert_eq!(
-            clamp_table_column_width(idx, -10_000.0),
-            MIN_TABLE_COLUMN_WIDTHS[idx]
+            clamp_metric_column_width(idx, -10_000.0),
+            MIN_METRIC_COLUMN_WIDTHS[idx]
         );
         assert_eq!(
-            clamp_table_column_width(idx, 10_000.0),
-            MAX_TABLE_COLUMN_WIDTHS[idx]
+            clamp_metric_column_width(idx, 10_000.0),
+            MAX_METRIC_COLUMN_WIDTHS[idx]
         );
         assert_eq!(
-            clamp_table_column_width(idx, f32::NAN),
-            DEFAULT_TABLE_COLUMN_WIDTHS[idx]
+            clamp_metric_column_width(idx, f32::NAN),
+            DEFAULT_METRIC_COLUMN_WIDTHS[idx]
         );
     }
 

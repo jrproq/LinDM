@@ -12,9 +12,10 @@ use lindm_client::{
 use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
 use lindm_ui_win::state::{
     AddUrlModalState, ConnectionState, PropertiesDraft, SelectionState, SettingsDraft, StatusToast,
-    TableColumnLayout, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
-    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_COLUMN_MINS, TABLE_HEADER_HEIGHT,
+    TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
+    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_HEADER_HEIGHT,
+    TABLE_METRIC_DEFAULTS, TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
 };
 use lindm_ui_win::theme::egui_theme::{apply_theme, sync_system_theme_if_needed};
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
@@ -1151,7 +1152,7 @@ fn simulate_pointer_drag<S>(harness: &mut Harness<'_, S>, from: egui::Pos2, to: 
 }
 
 #[test]
-fn table_column_drag_resizes_and_clamps_to_min_width() -> anyhow::Result<()> {
+fn table_column_drag_splits_neighbors_locks_viewport_and_persists_v2() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
     let size = egui::vec2(1040.0, 480.0);
     let mut model = DownloadTableModel::default();
@@ -1194,82 +1195,131 @@ fn table_column_drag_resizes_and_clamps_to_min_width() -> anyhow::Result<()> {
     );
     harness.run();
 
-    // Initial launch expands File Name to absorb surplus width above defaults.
-    let initial_name_w = harness.state().table_state.column_widths[0];
+    // Verify Last Try header extends flush to viewport right edge and has no trailing resize handle.
+    let last_try_bounds = harness
+        .get_by_label("Last Try")
+        .raw_bounds()
+        .expect("Last Try header bounds");
     assert!(
-        initial_name_w > 350.0,
-        "expected File Name to expand on initial launch, got {initial_name_w}"
+        (last_try_bounds.x1 - f64::from(size.x)).abs() <= 1.0,
+        "Last Try header must sit flush at viewport right edge ({}), got {:?}",
+        size.x,
+        last_try_bounds
     );
-    let initial_size_w = harness.state().table_state.column_widths[1];
+    assert!(
+        harness.query_by_label("Resize Last Try column").is_none(),
+        "Last Try must not have a trailing right-edge drag handle"
+    );
 
-    // Drag File Name divider far left to verify clamping to min width AND that shrinking sticks.
-    let layout0 = TableColumnLayout::from_widths(harness.state().table_state.column_widths);
-    let div0_x = layout0.divider_x(0);
+    let initial_size_w = harness.state().table_state.metric_widths[0];
+    let initial_status_w = harness.state().table_state.metric_widths[1];
     let header_y = TABLE_HEADER_HEIGHT * 0.5;
+
+    // 1) Drag divider 0 (File Name | Size) left by -40px: Size grows by +40px, File Name shrinks by -40px,
+    //    and total width stays pinned to viewport.
+    let layout0 = harness.state().table_state.layout(size.x);
+    let div0_x = layout0.divider_x(0);
     simulate_pointer_drag(
         &mut harness,
         egui::pos2(div0_x, header_y),
-        egui::pos2(div0_x - 500.0, header_y),
+        egui::pos2(div0_x - 40.0, header_y),
+    );
+    let widened_size = harness.state().table_state.metric_widths[0];
+    assert!(
+        (widened_size - (initial_size_w + 40.0)).abs() <= 1.5,
+        "expected Size width ~{}, got {widened_size}",
+        initial_size_w + 40.0
     );
     assert_eq!(
-        harness.state().table_state.column_widths[0],
-        TABLE_COLUMN_MINS[0],
-        "File Name must clamp to min width"
+        harness.state().table_state.metric_widths[1],
+        initial_status_w,
+        "dragging File Name | Size must not alter Status width"
     );
-    assert_eq!(
-        harness.state().table_state.column_widths[1],
-        initial_size_w,
-        "dragging File Name divider must not alter Size column"
-    );
-    assert!(!harness.state().table_state.auto_expand_filename);
+    let after_div0 = harness.state().table_state.layout(size.x);
+    assert!((after_div0.total_width() - size.x).abs() < 0.01);
+    assert!((after_div0.columns[5].right() - size.x).abs() < 0.01);
+    assert_eq!(load_ui_layout(dir.path()).metric_widths[0], widened_size);
 
-    // Extra frames must not snap File Name back after shrinking.
-    harness.run();
-    assert_eq!(
-        harness.state().table_state.column_widths[0],
-        TABLE_COLUMN_MINS[0]
-    );
-    assert_eq!(
-        load_ui_layout(dir.path()).column_widths[0],
-        TABLE_COLUMN_MINS[0]
-    );
-
-    // Drag Size | Status divider right by +44px, then far left to clamp to Size min width.
-    let layout1 = TableColumnLayout::from_widths(harness.state().table_state.column_widths);
-    let div1_x = layout1.divider_x(1);
+    // 2) Drag divider 1 (Size | Status) right by +20px: transfers width between Size and Status,
+    //    keeping File Name and Last Try right edge invariant.
+    let div1_x = after_div0.divider_x(1);
+    let sum_before =
+        harness.state().table_state.metric_widths[0] + harness.state().table_state.metric_widths[1];
     simulate_pointer_drag(
         &mut harness,
         egui::pos2(div1_x, header_y),
-        egui::pos2(div1_x + 44.0, header_y),
+        egui::pos2(div1_x + 20.0, header_y),
     );
-    let widened_size = harness.state().table_state.column_widths[1];
+    let size_after = harness.state().table_state.metric_widths[0];
+    let status_after = harness.state().table_state.metric_widths[1];
     assert!(
-        (widened_size - (initial_size_w + 44.0)).abs() <= 1.5,
-        "expected Size width ~{}, got {widened_size}",
-        initial_size_w + 44.0
+        ((size_after + status_after) - sum_before).abs() < 0.01,
+        "dragging Size | Status must conserve Size + Status width"
     );
-    assert_eq!(
-        load_ui_layout(dir.path()).column_widths[1],
-        widened_size,
-        "persisted ui-layout.json must match dragged Size width"
+    assert!(
+        size_after <= TABLE_METRIC_MAXS[0] && status_after >= TABLE_METRIC_MINS[1],
+        "neighbor drag must respect column bounds"
     );
+    let after_div1 = harness.state().table_state.layout(size.x);
+    assert!((after_div1.total_width() - size.x).abs() < 0.01);
+    assert!((after_div1.columns[5].right() - size.x).abs() < 0.01);
+    assert!((after_div1.columns[0].width - after_div0.columns[0].width).abs() < 0.01);
 
-    let layout2 = TableColumnLayout::from_widths(harness.state().table_state.column_widths);
-    let div1_x2 = layout2.divider_x(1);
-    simulate_pointer_drag(
-        &mut harness,
-        egui::pos2(div1_x2, header_y),
-        egui::pos2(div1_x2 - 300.0, header_y),
-    );
-    assert_eq!(
-        harness.state().table_state.column_widths[1],
-        TABLE_COLUMN_MINS[1],
-        "Size column must clamp to min width"
-    );
-    assert_eq!(
-        load_ui_layout(dir.path()).column_widths[1],
-        TABLE_COLUMN_MINS[1]
-    );
+    // 3) Reload persisted v2 prefs and verify maximizing 980 -> 1920 -> 2560 -> 980 fills 100% width.
+    let reloaded = load_ui_layout(dir.path());
+    assert_eq!(reloaded.metric_widths[0], size_after);
+    assert_eq!(reloaded.metric_widths[1], status_after);
+    for vp_w in [
+        MAIN_WINDOW_DEFAULT_WIDTH,
+        1920.0_f32,
+        2560.0,
+        MAIN_WINDOW_DEFAULT_WIDTH,
+    ] {
+        let mut vp_model = DownloadTableModel::default();
+        vp_model.upsert_item(sample_download("dl-vp", PersistedStatus::Downloading));
+        let mut vp_harness = Harness::builder()
+            .with_size(egui::vec2(vp_w, 480.0))
+            .build_state(
+                |ctx, st: &mut (DownloadTableModel, SelectionState, TableViewState)| {
+                    let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                    let visible: Vec<String> = st.0.iter().map(|v| v.item.id.clone()).collect();
+                    let _ = render_downloads_table(
+                        ctx,
+                        &st.0,
+                        &visible,
+                        &mut st.1,
+                        &mut st.2,
+                        &ConnectionState::Connected,
+                        &palette,
+                        true,
+                    );
+                },
+                (
+                    vp_model,
+                    SelectionState::default(),
+                    TableViewState::from_prefs(&reloaded),
+                ),
+            );
+        vp_harness.run();
+        let lt_bounds = vp_harness
+            .get_by_label("Last Try")
+            .raw_bounds()
+            .expect("Last Try bounds");
+        assert!(
+            (lt_bounds.x1 - f64::from(vp_w)).abs() <= 1.0,
+            "viewport {vp_w} left trailing dead space after reload: Last Try right={}",
+            lt_bounds.x1
+        );
+        let computed = vp_harness.state().2.layout(vp_w);
+        let sum: f32 = computed.columns.iter().map(|c| c.width).sum();
+        assert!((sum - vp_w).abs() < 0.01);
+    }
+
+    // Double-click reset restores adjacent defaults.
+    let mut reset_state = TableViewState::from_prefs(&reloaded);
+    assert!(reset_state.reset_divider(1));
+    assert_eq!(reset_state.metric_widths[0], TABLE_METRIC_DEFAULTS[0]);
+    assert_eq!(reset_state.metric_widths[1], TABLE_METRIC_DEFAULTS[1]);
     Ok(())
 }
 
@@ -1404,7 +1454,7 @@ fn size_and_status_cells_have_at_least_16px_visual_clearance() {
         harness.run();
 
         let size_rect = harness
-            .get_by_label("512.0 KB / 1.0 MB")
+            .get_by_label("1.0 MB")
             .raw_bounds()
             .expect("Size cell bounds");
         let status_rect = harness
@@ -1415,6 +1465,14 @@ fn size_and_status_cells_have_at_least_16px_visual_clearance() {
         assert!(
             clearance >= 16.0,
             "Size | Status clearance at width {viewport_w} is {clearance:.1}px, expected >= 16px (size={size_rect:?}, status={status_rect:?})"
+        );
+        // Verify metric cells are horizontally centered within their column spans.
+        let layout = harness.state().table_state.layout(viewport_w);
+        let size_span = layout.span(SortColumn::Size);
+        let size_center = (size_rect.x0 + size_rect.x1) * 0.5;
+        assert!(
+            (size_center - f64::from(size_span.x + size_span.width * 0.5)).abs() <= 1.5,
+            "Size cell must be center-aligned inside its column span"
         );
     }
 }

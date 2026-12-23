@@ -581,59 +581,55 @@ fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<
 }
 
 #[test]
-fn column_width_bounds_match_shared_clamping_parity() {
+fn column_width_bounds_match_shared_clamping_parity() -> anyhow::Result<()> {
     use lindm_client::{
-        clamp_table_column_width, initial_table_column_widths, SortColumn,
-        DEFAULT_TABLE_COLUMN_WIDTHS, MAX_TABLE_COLUMN_WIDTHS, MIN_TABLE_COLUMN_WIDTHS,
-        TABLE_COLUMN_COUNT,
+        clamp_metric_column_width, load_ui_layout, load_ui_layout_opt, save_ui_layout,
+        UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS, FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS,
+        METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_FILENAME, UI_LAYOUT_VERSION,
     };
 
-    for idx in 0..TABLE_COLUMN_COUNT {
-        assert!(MIN_TABLE_COLUMN_WIDTHS[idx] <= DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
-        assert!(DEFAULT_TABLE_COLUMN_WIDTHS[idx] <= MAX_TABLE_COLUMN_WIDTHS[idx]);
+    for idx in 0..METRIC_COLUMN_COUNT {
+        assert!(MIN_METRIC_COLUMN_WIDTHS[idx] <= DEFAULT_METRIC_COLUMN_WIDTHS[idx]);
+        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[idx] <= MAX_METRIC_COLUMN_WIDTHS[idx]);
         assert_eq!(
-            clamp_table_column_width(idx, -10_000.0),
-            MIN_TABLE_COLUMN_WIDTHS[idx]
+            clamp_metric_column_width(idx, -10_000.0),
+            MIN_METRIC_COLUMN_WIDTHS[idx]
         );
         assert_eq!(
-            clamp_table_column_width(idx, 10_000.0),
-            MAX_TABLE_COLUMN_WIDTHS[idx]
+            clamp_metric_column_width(idx, 10_000.0),
+            MAX_METRIC_COLUMN_WIDTHS[idx]
         );
     }
 
     // 1) All 6 columns fit inside the default unmaximized window without clipping.
-    let metric_defaults_sum: f32 = DEFAULT_TABLE_COLUMN_WIDTHS[1..].iter().sum();
+    let metric_defaults_sum: f32 = DEFAULT_METRIC_COLUMN_WIDTHS.iter().sum();
     let default_window_w = lindm_ui::window::MAIN_WINDOW_DEFAULT_WIDTH as f32;
+    assert_eq!(metric_defaults_sum, 580.0);
     assert!(
-        metric_defaults_sum + MIN_TABLE_COLUMN_WIDTHS[0] <= default_window_w,
-        "metric defaults ({metric_defaults_sum}) + File Name min ({}) exceed default window width ({default_window_w})",
-        MIN_TABLE_COLUMN_WIDTHS[0]
-    );
-    assert!(
-        metric_defaults_sum + DEFAULT_TABLE_COLUMN_WIDTHS[0] <= default_window_w,
-        "all column defaults exceed default window width ({default_window_w})"
+        metric_defaults_sum + FILE_NAME_MIN_WIDTH <= default_window_w,
+        "metric defaults ({metric_defaults_sum}) + File Name min ({FILE_NAME_MIN_WIDTH}) exceed default window width ({default_window_w})"
     );
 
-    // 2) Maximized viewports leave zero trailing dead space.
-    for viewport in [1920.0_f32, 2560.0_f32] {
-        let wide = initial_table_column_widths(viewport, 1.0);
-        let total = wide.iter().sum::<f32>() + (TABLE_COLUMN_COUNT - 1) as f32;
-        assert!(
-            (total - viewport).abs() < 0.01,
-            "viewport {viewport} left trailing dead space (total {total})"
-        );
-        for idx in 1..TABLE_COLUMN_COUNT {
-            assert_eq!(wide[idx], DEFAULT_TABLE_COLUMN_WIDTHS[idx]);
-        }
+    // 2) Last Try default width fits timestamp + sort arrow without truncation.
+    const {
+        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[4] >= 140.0);
     }
 
-    // 3) Last Try default width fits timestamp + sort arrow without truncation.
-    assert!(
-        DEFAULT_TABLE_COLUMN_WIDTHS[SortColumn::LastTry.index()] >= 140.0,
-        "Last Try default width must be >= 140px"
-    );
+    // 3) Legacy v1 ui-layout.json resets cleanly to v2 defaults; saving v2 only persists 5 metrics.
+    let dir = TempDir::new()?;
+    let layout_path = dir.path().join(UI_LAYOUT_FILENAME);
+    std::fs::write(
+        &layout_path,
+        r#"{"column_widths":[280.0,92.0,112.0,104.0,124.0,220.0],"sort_column":"last_try","sort_direction":"desc"}"#,
+    )?;
+    assert_eq!(load_ui_layout_opt(dir.path()), None);
+    assert_eq!(load_ui_layout(dir.path()), UiLayoutPrefs::default());
 
-    // 4) Extreme viewport still caps File Name at its upper bound.
-    let huge = initial_table_column_widths(10_000.0, 1.0);
-    assert_eq!(huge[0], MAX_TABLE_COLUMN_WIDTHS[0]);
+    let prefs = UiLayoutPrefs::default();
+    save_ui_layout(dir.path(), &prefs)?;
+    let raw = std::fs::read_to_string(&layout_path)?;
+    assert!(raw.contains(&format!("\"version\": {UI_LAYOUT_VERSION}")));
+    assert!(raw.contains("\"metric_widths\""));
+    assert!(!raw.contains("column_widths"));
+    Ok(())
 }

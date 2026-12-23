@@ -9,7 +9,7 @@ use eframe::egui;
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, detect_newly_started_ids,
     filter_view_ids, format_batch_status, format_progress_window_title, is_pausable_status,
-    is_resumable_status, load_ui_layout_opt, matches_search, non_empty_trimmed,
+    is_resumable_status, load_ui_layout, matches_search, non_empty_trimmed,
     persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
     save_ui_layout, should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest,
     DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView,
@@ -281,11 +281,10 @@ impl MainWindowApp {
         install_windows_fonts(&ctx);
         let theme_pref = load_theme_preference(&endpoint.config_dir);
         let (resolved_theme, palette) = apply_theme(&ctx, theme_pref);
-        let saved_layout = load_ui_layout_opt(&endpoint.config_dir);
-        let layout_prefs = saved_layout.unwrap_or_default();
+        let layout_prefs = load_ui_layout(&endpoint.config_dir);
         let mut model = DownloadTableModel::default();
         model.set_sort(layout_prefs.sort_column, layout_prefs.sort_direction);
-        let table_state = TableViewState::from_prefs(&layout_prefs, saved_layout.is_some());
+        let table_state = TableViewState::from_prefs(&layout_prefs);
 
         spawn_daemon_event_bridge(
             &rt,

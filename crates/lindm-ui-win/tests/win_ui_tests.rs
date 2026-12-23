@@ -3,7 +3,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use lindm_client::DownloadItem;
+use lindm_client::{
+    load_ui_layout, save_ui_layout, DownloadItem, SortColumn, SortDirection, FILE_NAME_MIN_WIDTH,
+    METRIC_COLUMN_COUNT,
+};
 use lindm_core::{PersistedStatus, ProxyMode, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
 use lindm_ui_win::cli::{parse_tray_args, parse_ui_args, StartupAction};
@@ -19,8 +22,8 @@ use lindm_ui_win::state::{
     ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
     TableColumnLayout, TableViewState, MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT,
     PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X,
-    TABLE_COLUMN_DEFAULTS, TABLE_COLUMN_MAXS, TABLE_COLUMN_MINS, TABLE_DIVIDER_W,
-    TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
+    TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS, TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
+    TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -536,100 +539,149 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
 }
 
 #[test]
-fn table_column_layout_supports_initial_expansion_clamping_and_excel_resize() {
+fn table_column_layout_viewport_locks_and_splits_neighbors() -> anyhow::Result<()> {
     assert_eq!(TABLE_ROW_HEIGHT, 30.0);
     assert_eq!(TABLE_HEADER_HEIGHT, 30.0);
     assert_eq!(TABLE_CELL_PAD_X, 10.0);
 
-    // Narrow viewport keeps default widths without crushing columns (horizontal scroll engages).
-    let narrow = TableColumnLayout::compute_initial(768.0);
-    assert_eq!(narrow.columns[0].x, 0.0);
-    for idx in 0..6 {
-        assert_eq!(narrow.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
-        if idx > 0 {
-            assert_eq!(
-                narrow.columns[idx].x,
-                narrow.columns[idx - 1].right() + TABLE_DIVIDER_W
-            );
-        }
-    }
-
-    // Default unmaximized window fits all 6 columns without clipping Last Try.
-    let metric_defaults_sum: f32 = TABLE_COLUMN_DEFAULTS[1..].iter().sum();
+    // Default unmaximized window fits all 6 columns with File Name absorbing remaining space.
+    let metric_defaults_sum: f32 = TABLE_METRIC_DEFAULTS.iter().sum();
+    assert_eq!(metric_defaults_sum, 580.0);
     assert!(
-        metric_defaults_sum + TABLE_COLUMN_MINS[0] <= MAIN_WINDOW_DEFAULT_WIDTH,
-        "metric defaults ({metric_defaults_sum}) + File Name min ({}) exceed default width ({MAIN_WINDOW_DEFAULT_WIDTH})",
-        TABLE_COLUMN_MINS[0]
+        metric_defaults_sum + FILE_NAME_MIN_WIDTH <= MAIN_WINDOW_DEFAULT_WIDTH,
+        "metric defaults ({metric_defaults_sum}) + File Name min ({FILE_NAME_MIN_WIDTH}) exceed default width ({MAIN_WINDOW_DEFAULT_WIDTH})"
     );
     assert!(
-        TABLE_COLUMN_DEFAULTS[lindm_client::SortColumn::LastTry.index()] >= 140.0,
+        TABLE_METRIC_DEFAULTS[4] >= 140.0,
         "Last Try default width must be >= 140px"
     );
-    let default_layout = TableColumnLayout::compute_initial(MAIN_WINDOW_DEFAULT_WIDTH);
-    assert!((default_layout.total_width() - MAIN_WINDOW_DEFAULT_WIDTH).abs() < 0.01);
 
-    // Mid-width and maximized viewports expand File Name flush with zero trailing dead space.
-    for viewport in [1280.0_f32, 1920.0_f32, 2560.0_f32] {
-        let wide = TableColumnLayout::compute_initial(viewport);
+    // Every viewport width (narrow, default, wide, maximized, ultra-wide) yields exact 100% fill.
+    for viewport in [
+        512.0_f32,
+        768.0,
+        MAIN_WINDOW_DEFAULT_WIDTH,
+        1280.0,
+        1920.0,
+        2560.0,
+    ] {
+        let layout = TableColumnLayout::compute(viewport, TABLE_METRIC_DEFAULTS);
+        let sum: f32 = layout.columns.iter().map(|c| c.width).sum();
         assert!(
-            (wide.total_width() - viewport).abs() < 0.01,
-            "viewport {viewport} left trailing dead space (total {})",
-            wide.total_width()
+            (sum - viewport).abs() < 0.01,
+            "viewport {viewport} sum(widths)={sum} != viewport"
         );
-        assert!(wide.columns[0].width > TABLE_COLUMN_DEFAULTS[0]);
+        assert!(
+            (layout.total_width() - viewport).abs() < 0.01,
+            "viewport {viewport} right edge={} != viewport",
+            layout.total_width()
+        );
+        assert_eq!(layout.columns[0].x, 0.0);
         for idx in 1..6 {
-            assert_eq!(wide.columns[idx].width, TABLE_COLUMN_DEFAULTS[idx]);
+            assert!(
+                (layout.columns[idx].x - layout.columns[idx - 1].right()).abs() < 0.01,
+                "columns must be contiguous without gaps"
+            );
+        }
+        if viewport >= FILE_NAME_MIN_WIDTH + metric_defaults_sum {
+            assert!((layout.columns[0].width - (viewport - metric_defaults_sum)).abs() < 0.01);
+            for m_idx in 0..METRIC_COLUMN_COUNT {
+                assert_eq!(
+                    layout.columns[m_idx + 1].width,
+                    TABLE_METRIC_DEFAULTS[m_idx]
+                );
+            }
+        } else if viewport >= FILE_NAME_MIN_WIDTH + TABLE_METRIC_MINS.iter().sum::<f32>() {
+            assert!((layout.columns[0].width - FILE_NAME_MIN_WIDTH).abs() < 0.01);
+            for m_idx in 0..METRIC_COLUMN_COUNT {
+                assert!(layout.columns[m_idx + 1].width >= TABLE_METRIC_MINS[m_idx] - 0.01);
+            }
         }
     }
 
-    // Extreme viewport still caps File Name at its per-column max width.
-    let huge = TableColumnLayout::compute_initial(10_000.0);
-    assert_eq!(huge.columns[0].width, TABLE_COLUMN_MAXS[0]);
+    // Clamping out-of-range metric widths respects per-column mins and maxs.
+    let clamped = TableColumnLayout::compute(1400.0, [5.0, 9999.0, -20.0, 1200.0, 0.0]);
+    assert_eq!(clamped.columns[1].width, TABLE_METRIC_MINS[0]);
+    assert_eq!(clamped.columns[2].width, TABLE_METRIC_MAXS[1]);
+    assert_eq!(clamped.columns[3].width, TABLE_METRIC_MINS[2]);
+    assert_eq!(clamped.columns[4].width, TABLE_METRIC_MAXS[3]);
+    assert_eq!(clamped.columns[5].width, TABLE_METRIC_MINS[4]);
+    assert!((clamped.total_width() - 1400.0).abs() < 0.01);
 
-    // Clamping out-of-range widths respects per-column mins and maxs.
-    let clamped = TableColumnLayout::from_widths([10.0, 5.0, 9999.0, -20.0, 1200.0, 0.0]);
-    assert_eq!(clamped.columns[0].width, TABLE_COLUMN_MINS[0]);
-    assert_eq!(clamped.columns[1].width, TABLE_COLUMN_MINS[1]);
-    assert_eq!(clamped.columns[2].width, TABLE_COLUMN_MAXS[2]);
-    assert_eq!(clamped.columns[3].width, TABLE_COLUMN_MINS[3]);
-    assert_eq!(clamped.columns[4].width, TABLE_COLUMN_MAXS[4]);
-    assert_eq!(clamped.columns[5].width, TABLE_COLUMN_MINS[5]);
-
-    // Excel/Explorer resize mutates only the dragged column and disables auto-expand.
-    let mut state = TableViewState::default();
-    assert!(state.auto_expand_filename);
-    state.column_widths = TableColumnLayout::initial_widths(1200.0);
-    let orig_name = state.column_widths[0];
-    let orig_size = state.column_widths[1];
-    assert!(state.resize_column(0, -400.0));
-    assert!(!state.auto_expand_filename);
-    assert_eq!(state.column_widths[0], orig_name - 400.0);
-    assert_eq!(state.column_widths[1], orig_size);
-    assert!(state.resize_column(0, -1000.0));
-    assert_eq!(state.column_widths[0], TABLE_COLUMN_MINS[0]);
-
-    // Extreme positive and negative drags clamp strictly to [min, max] for every column,
-    // and double-click reset restores each column to its default width.
-    for col_idx in 0..TABLE_COLUMN_DEFAULTS.len() {
-        let mut drag_state = TableViewState::default();
-        drag_state.resize_column(col_idx, 10_000.0);
-        assert_eq!(
-            drag_state.column_widths[col_idx],
-            TABLE_COLUMN_MAXS[col_idx]
-        );
-
-        drag_state.resize_column(col_idx, -10_000.0);
-        assert_eq!(
-            drag_state.column_widths[col_idx],
-            TABLE_COLUMN_MINS[col_idx]
-        );
-
-        drag_state.reset_column_width(col_idx);
-        assert_eq!(
-            drag_state.column_widths[col_idx],
-            TABLE_COLUMN_DEFAULTS[col_idx]
-        );
+    // Dragging any of the 5 internal dividers keeps sum(widths) == viewport_width invariant
+    // and never moves the right edge of Last Try.
+    let viewport = 1280.0_f32;
+    for div_idx in 0..METRIC_COLUMN_COUNT {
+        let mut state = TableViewState::default();
+        for delta in [32.0_f32, -48.0, 10_000.0, -10_000.0] {
+            let before = state.layout(viewport);
+            let _ = state.drag_divider(div_idx, delta, viewport);
+            let after = state.layout(viewport);
+            let sum: f32 = after.columns.iter().map(|c| c.width).sum();
+            assert!(
+                (sum - viewport).abs() < 0.01,
+                "divider {div_idx} drag {delta} broke sum(widths)={sum}"
+            );
+            assert!(
+                (after.columns[5].right() - viewport).abs() < 0.01,
+                "divider {div_idx} drag {delta} moved Last Try right edge to {}",
+                after.columns[5].right()
+            );
+            assert!(
+                after.columns[0].width >= FILE_NAME_MIN_WIDTH - 0.01,
+                "divider {div_idx} drag {delta} crushed File Name below min"
+            );
+            if div_idx > 0 {
+                // Neighbor split between two metric columns leaves File Name and total metric sum invariant.
+                assert!(
+                    (after.columns[0].width - before.columns[0].width).abs() < 0.01,
+                    "internal metric divider {div_idx} must not alter File Name width"
+                );
+            }
+            for m_idx in 0..METRIC_COLUMN_COUNT {
+                assert!(
+                    state.metric_widths[m_idx] >= TABLE_METRIC_MINS[m_idx] - 0.01
+                        && state.metric_widths[m_idx] <= TABLE_METRIC_MAXS[m_idx] + 0.01
+                );
+            }
+        }
+        assert!(state.reset_divider(div_idx));
+        if div_idx == 0 {
+            assert_eq!(state.metric_widths[0], TABLE_METRIC_DEFAULTS[0]);
+        } else {
+            assert_eq!(
+                state.metric_widths[div_idx - 1],
+                TABLE_METRIC_DEFAULTS[div_idx - 1]
+            );
+            assert_eq!(state.metric_widths[div_idx], TABLE_METRIC_DEFAULTS[div_idx]);
+        }
     }
+
+    // Maximizing 980 -> 1920 -> 2560 -> 980 ALWAYS fills 100% EVEN AFTER dragging and reloading ui-layout.json.
+    let dir = TempDir::new()?;
+    let mut dragged = TableViewState::default();
+    assert!(dragged.drag_divider(0, -30.0, MAIN_WINDOW_DEFAULT_WIDTH));
+    assert!(dragged.drag_divider(2, 24.0, MAIN_WINDOW_DEFAULT_WIDTH));
+    let prefs = dragged.to_prefs(SortColumn::Size, SortDirection::Asc);
+    save_ui_layout(dir.path(), &prefs)?;
+
+    let reloaded_prefs = load_ui_layout(dir.path());
+    let reloaded = TableViewState::from_prefs(&reloaded_prefs);
+    for viewport in [
+        MAIN_WINDOW_DEFAULT_WIDTH,
+        1920.0_f32,
+        2560.0,
+        MAIN_WINDOW_DEFAULT_WIDTH,
+    ] {
+        let layout = reloaded.layout(viewport);
+        let sum: f32 = layout.columns.iter().map(|c| c.width).sum();
+        assert!(
+            (sum - viewport).abs() < 0.01,
+            "reloaded layout at {viewport}px left dead space (sum={sum})"
+        );
+        assert!((layout.columns[5].right() - viewport).abs() < 0.01);
+    }
+    Ok(())
 }
 
 #[test]
