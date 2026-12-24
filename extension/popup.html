@@ -22,7 +22,7 @@
         <button id="pair-btn" class="btn btn-primary btn-block" type="button">
           Connect to LinDM
         </button>
-        <div id="pair-pending" class="pair-pending hidden" role="status" aria-live="polite">
+        <div id="pair-pending" class="pair-pending hidden" role="status" aria-live="polite" tabindex="-1">
           <p class="pair-hint">Approve this code in the LinDM window:</p>
           <p id="pair-code" class="pair-code mono">000000</p>
           <p id="pair-status-note" class="pair-sub">Waiting for approval...</p>
@@ -96,6 +96,7 @@
         </p>
         <ul id="media-list" class="media-list hidden"></ul>
       </section>
+      <span id="action-status" class="sr-only" role="status" aria-live="polite"></span>
     </main>
 
     <footer class="popup-footer">

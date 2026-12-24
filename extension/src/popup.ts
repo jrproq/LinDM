@@ -68,11 +68,35 @@ function progressPercent(item: DownloadItemResponse): number | null {
   return Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)));
 }
 
+function setTextIfChanged(target: HTMLElement, next: string): void {
+  if (target.textContent !== next) {
+    target.textContent = next;
+  }
+}
+
+function isDescendantOf(root: Node, target: Element | null): boolean {
+  if (!target) {
+    return false;
+  }
+  if (typeof root.contains === "function") {
+    return root.contains(target);
+  }
+  let cur: Node | null = target;
+  while (cur) {
+    if (cur === root) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 function setErrorBanner(errorBannerEl: HTMLElement, message: string | null): void {
   if (message) {
-    errorBannerEl.textContent = message;
+    setTextIfChanged(errorBannerEl, message);
     errorBannerEl.classList.remove("hidden");
   } else {
+    setTextIfChanged(errorBannerEl, "");
     errorBannerEl.classList.add("hidden");
   }
 }
@@ -123,12 +147,25 @@ interface MediaRowRefs {
 }
 
 function syncListOrder(listEl: HTMLUListElement, orderedNodes: readonly HTMLLIElement[]): void {
+  const active = document.activeElement;
+  const activeInsideList = isDescendantOf(listEl, active) ? active : null;
+  let moved = false;
   orderedNodes.forEach((node, idx) => {
     const currentAtIdx = listEl.children[idx] ?? null;
     if (currentAtIdx !== node) {
       listEl.insertBefore(node, currentAtIdx);
+      moved = true;
     }
   });
+  if (
+    moved &&
+    activeInsideList &&
+    isDescendantOf(listEl, activeInsideList) &&
+    document.activeElement !== activeInsideList &&
+    typeof (activeInsideList as HTMLElement).focus === "function"
+  ) {
+    (activeInsideList as HTMLElement).focus();
+  }
 }
 
 function renderActiveDownloads(
@@ -201,8 +238,11 @@ function renderActiveDownloads(
         inFlight: false,
       };
       actionBtn.addEventListener("click", async () => {
+        if (createdRow.inFlight) {
+          return;
+        }
         createdRow.inFlight = true;
-        actionBtn.disabled = true;
+        actionBtn.setAttribute("aria-disabled", "true");
         onTransientError(null);
         try {
           const res = await sendExtensionMessage<ExtensionMessageResponse>({
@@ -219,7 +259,7 @@ function renderActiveDownloads(
           onTransientError(err instanceof Error ? err.message : "Download control failed.");
         } finally {
           createdRow.inFlight = false;
-          actionBtn.disabled = false;
+          actionBtn.removeAttribute("aria-disabled");
         }
       });
 
@@ -240,6 +280,7 @@ function renderActiveDownloads(
     }
     row.actionBtn.setAttribute("aria-label", `${btnLabel} ${displayName}`);
     if (!row.inFlight) {
+      row.actionBtn.removeAttribute("aria-disabled");
       row.actionBtn.disabled = false;
     }
 
@@ -267,6 +308,7 @@ function renderMediaList(
   getActiveTab: () => ActiveTabInfo,
   canSend: boolean,
   onTransientError: (message: string | null) => void,
+  onStatusMessage: (message: string) => void,
   onRefresh: () => void
 ): void {
   countEl.textContent = `${media.length} ${media.length === 1 ? "link" : "links"}`;
@@ -317,10 +359,14 @@ function renderMediaList(
         sent: false,
       };
       actionBtn.addEventListener("click", async () => {
+        if (createdRow.sending || createdRow.sent || actionBtn.disabled) {
+          return;
+        }
         onTransientError(null);
         createdRow.sending = true;
-        actionBtn.disabled = true;
+        actionBtn.setAttribute("aria-disabled", "true");
         actionBtn.textContent = "Sending to LinDM...";
+        actionBtn.setAttribute("aria-label", `Sending ${createdRow.item.filename} to LinDM`);
 
         const activeTab = getActiveTab();
         try {
@@ -335,21 +381,28 @@ function renderMediaList(
           });
           if ("ok" in res && res.ok) {
             createdRow.sent = true;
+            actionBtn.classList.add("btn-sent");
             actionBtn.textContent = "Sent to LinDM";
+            actionBtn.setAttribute("aria-label", `Sent ${createdRow.item.filename} to LinDM`);
+            actionBtn.removeAttribute("aria-disabled");
+            actionBtn.disabled = true;
+            onStatusMessage(`Sent ${createdRow.item.filename} to LinDM`);
             onRefresh();
           } else {
             onTransientError(
               "error" in res ? res.error : "Could not send download to LinDM."
             );
             actionBtn.textContent = "Download with LinDM";
-            actionBtn.disabled = false;
+            actionBtn.setAttribute("aria-label", `Download ${createdRow.item.filename}`);
+            actionBtn.removeAttribute("aria-disabled");
           }
         } catch (err) {
           onTransientError(
             err instanceof Error ? err.message : "Extension stopped responding. Try again."
           );
           actionBtn.textContent = "Download with LinDM";
-          actionBtn.disabled = false;
+          actionBtn.setAttribute("aria-label", `Download ${createdRow.item.filename}`);
+          actionBtn.removeAttribute("aria-disabled");
         } finally {
           createdRow.sending = false;
         }
@@ -367,17 +420,26 @@ function renderMediaList(
     row.kindEl.textContent = item.kind.toUpperCase();
     row.sizeEl.textContent = formatBytes(item.sizeBytes);
     row.mimeEl.textContent = item.mimeType;
-    row.actionBtn.setAttribute("aria-label", `Download ${item.filename}`);
     if (canSend) {
       row.actionBtn.removeAttribute("aria-describedby");
     } else {
       row.actionBtn.setAttribute("aria-describedby", "media-connect-note");
     }
-    if (!row.sending && !row.sent) {
-      row.actionBtn.textContent = "Download with LinDM";
-      row.actionBtn.disabled = !canSend;
-    } else {
+    if (row.sent) {
+      row.actionBtn.classList.add("btn-sent");
+      row.actionBtn.textContent = "Sent to LinDM";
+      row.actionBtn.setAttribute("aria-label", `Sent ${item.filename} to LinDM`);
+      row.actionBtn.removeAttribute("aria-disabled");
       row.actionBtn.disabled = true;
+    } else if (row.sending) {
+      row.actionBtn.setAttribute("aria-label", `Sending ${item.filename} to LinDM`);
+      row.actionBtn.setAttribute("aria-disabled", "true");
+    } else {
+      row.actionBtn.classList.remove("btn-sent");
+      row.actionBtn.textContent = "Download with LinDM";
+      row.actionBtn.setAttribute("aria-label", `Download ${item.filename}`);
+      row.actionBtn.removeAttribute("aria-disabled");
+      row.actionBtn.disabled = !canSend;
     }
 
     orderedNodes.push(row.li);
@@ -464,14 +526,19 @@ export async function initPopup(): Promise<void> {
     filterSummaryEl,
   } = dom;
   const updateNoticeEl = document.getElementById("desktop-update-notice");
+  const actionStatusEl = document.getElementById("action-status");
 
   let currentTab: ActiveTabInfo = {};
   let pairPollTimer: ReturnType<typeof setTimeout> | null = null;
   let pairPollCode: string | null = null;
   let pairPollInFlight = false;
+  let pairStarting = false;
   let downloadsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let stateLoadInFlight = false;
+  let activeLoads = 0;
+  let activeSpinnerLoads = 0;
   let stateLoadSeq = 0;
+  let toggleInFlight = false;
+  let lastHadActiveTransfers = false;
   let unloaded = false;
   let transientError: string | null = null;
   const downloadRows = new Map<string, DownloadRowRefs>();
@@ -480,6 +547,12 @@ export async function initPopup(): Promise<void> {
   const setTransientError = (message: string | null): void => {
     transientError = message;
     setErrorBanner(errorBannerEl, message);
+  };
+
+  const announceStatus = (message: string): void => {
+    if (actionStatusEl) {
+      setTextIfChanged(actionStatusEl, message);
+    }
   };
 
   const stopPairingPoll = (): void => {
@@ -507,7 +580,7 @@ export async function initPopup(): Promise<void> {
     }, 1000);
   };
 
-  window.addEventListener("unload", () => {
+  window.addEventListener("pagehide", () => {
     unloaded = true;
     stopPairingPoll();
     stopDownloadsRefresh();
@@ -524,11 +597,16 @@ export async function initPopup(): Promise<void> {
   };
 
   const resetPairPanel = (errorMessage?: string): void => {
+    const restoreFocusToPairBtn = isDescendantOf(pairPendingEl, document.activeElement);
     stopPairingPoll();
     pairBtn.classList.remove("hidden");
+    pairBtn.removeAttribute("aria-disabled");
     pairBtn.disabled = false;
     pairBtn.textContent = "Connect to LinDM";
     pairPendingEl.classList.add("hidden");
+    if (restoreFocusToPairBtn && typeof pairBtn.focus === "function") {
+      pairBtn.focus();
+    }
     if (errorMessage) {
       setTransientError(errorMessage);
     }
@@ -545,7 +623,7 @@ export async function initPopup(): Promise<void> {
         return;
       }
       if (!res.ok) {
-        pairStatusNoteEl.textContent = "Waiting for approval... (retrying)";
+        setTextIfChanged(pairStatusNoteEl, "Waiting for approval... (retrying)");
         scheduleNextPairPoll(code);
         return;
       }
@@ -557,12 +635,12 @@ export async function initPopup(): Promise<void> {
       } else if (res.status === "expired") {
         resetPairPanel("Code expired. Click Connect to LinDM to try again.");
       } else {
-        pairStatusNoteEl.textContent = "Waiting for approval...";
+        setTextIfChanged(pairStatusNoteEl, "Waiting for approval...");
         scheduleNextPairPoll(code);
       }
     } catch {
       if (pairPollCode === code) {
-        pairStatusNoteEl.textContent = "Waiting for approval... (retrying)";
+        setTextIfChanged(pairStatusNoteEl, "Waiting for approval... (retrying)");
         scheduleNextPairPoll(code);
       }
     } finally {
@@ -570,12 +648,17 @@ export async function initPopup(): Promise<void> {
     }
   };
 
-  const startPairingPoll = (code: string): void => {
+  const startPairingPoll = (code: string, focusPending = false): void => {
+    const shouldFocusPending = focusPending || document.activeElement === pairBtn;
     pairPanelEl.classList.remove("hidden");
     pairBtn.classList.add("hidden");
+    pairBtn.removeAttribute("aria-disabled");
     pairPendingEl.classList.remove("hidden");
-    pairCodeEl.textContent = code;
-    pairStatusNoteEl.textContent = "Waiting for approval...";
+    setTextIfChanged(pairCodeEl, code);
+    setTextIfChanged(pairStatusNoteEl, "Waiting for approval...");
+    if (shouldFocusPending && typeof pairPendingEl.focus === "function") {
+      pairPendingEl.focus();
+    }
 
     if (pairPollCode === code && (pairPollTimer !== null || pairPollInFlight)) {
       return;
@@ -591,19 +674,23 @@ export async function initPopup(): Promise<void> {
 
     if (!reachable) {
       statusEl.dataset["state"] = "offline";
-      statusEl.textContent = "LinDM Offline";
+      setTextIfChanged(statusEl, "LinDM Offline");
     } else if (!connected) {
       statusEl.dataset["state"] = "pair_needed";
-      statusEl.textContent = "Not Connected";
+      setTextIfChanged(statusEl, "Not Connected");
     } else {
       statusEl.dataset["state"] = "connected";
-      statusEl.textContent = "Connected";
+      setTextIfChanged(statusEl, "Connected");
     }
 
     toggleEl.checked = snapshot.settings.enabled;
     toggleEl.disabled = false;
+    if (!toggleInFlight) {
+      toggleEl.removeAttribute("aria-disabled");
+    }
     handoffCountEl.textContent = String(snapshot.session.activeHandoffs.length);
-    filterSummaryEl.textContent = `${snapshot.settings.extensions.length} file types`;
+    const extCount = snapshot.settings.extensions.length;
+    filterSummaryEl.textContent = `${extCount} ${extCount === 1 ? "file type" : "file types"}`;
     offlinePanelEl.classList.toggle("hidden", reachable);
 
     const extensionVersion = getExtensionApi()?.runtime?.getManifest?.()?.version ?? null;
@@ -640,12 +727,14 @@ export async function initPopup(): Promise<void> {
       const hasActiveTransfers = snapshot.downloads.some(
         (d) => d.status === "downloading" || d.status === "queued"
       );
+      lastHadActiveTransfers = hasActiveTransfers;
       if (hasActiveTransfers) {
         scheduleDownloadsRefresh();
       } else {
         stopDownloadsRefresh();
       }
     } else {
+      lastHadActiveTransfers = false;
       stopDownloadsRefresh();
       downloadsPanelEl.classList.add("hidden");
       downloadsListEl.replaceChildren();
@@ -657,6 +746,7 @@ export async function initPopup(): Promise<void> {
 
     mediaLoadingEl.classList.add("hidden");
     mediaErrorEl.classList.add("hidden");
+    setTextIfChanged(mediaErrorEl, "");
     renderMediaList(
       mediaListEl,
       mediaEmptyEl,
@@ -667,6 +757,7 @@ export async function initPopup(): Promise<void> {
       () => currentTab,
       connected,
       setTransientError,
+      announceStatus,
       () => {
         void loadState(false);
       }
@@ -674,22 +765,26 @@ export async function initPopup(): Promise<void> {
   };
 
   const loadState = async (showSpinner = true): Promise<void> => {
-    if (stateLoadInFlight && !showSpinner) {
+    if (activeLoads > 0 && !showSpinner) {
       return;
     }
     const seq = ++stateLoadSeq;
-    stateLoadInFlight = true;
+    activeLoads += 1;
     stopDownloadsRefresh();
     if (showSpinner) {
+      activeSpinnerLoads += 1;
       setTransientError(null);
-      refreshBtn.disabled = true;
+      refreshBtn.setAttribute("aria-disabled", "true");
       statusEl.dataset["state"] = "checking";
-      statusEl.textContent = "Checking...";
-      mediaLoadingEl.classList.remove("hidden");
-      mediaEmptyEl.classList.add("hidden");
+      setTextIfChanged(statusEl, "Checking...");
+      if (mediaRows.size === 0) {
+        mediaLoadingEl.classList.remove("hidden");
+        mediaEmptyEl.classList.add("hidden");
+        mediaConnectNoteEl.classList.add("hidden");
+        mediaListEl.classList.add("hidden");
+      }
       mediaErrorEl.classList.add("hidden");
-      mediaConnectNoteEl.classList.add("hidden");
-      mediaListEl.classList.add("hidden");
+      setTextIfChanged(mediaErrorEl, "");
     }
 
     try {
@@ -706,11 +801,12 @@ export async function initPopup(): Promise<void> {
       if (seq !== stateLoadSeq) {
         return;
       }
+      lastHadActiveTransfers = false;
       stopPairingPoll();
       stopDownloadsRefresh();
       setTransientError(null);
       statusEl.dataset["state"] = "offline";
-      statusEl.textContent = "LinDM Offline";
+      setTextIfChanged(statusEl, "LinDM Offline");
       pairPanelEl.classList.add("hidden");
       offlinePanelEl.classList.remove("hidden");
       downloadsPanelEl.classList.add("hidden");
@@ -724,44 +820,59 @@ export async function initPopup(): Promise<void> {
       mediaRows.clear();
       mediaEmptyEl.classList.add("hidden");
       mediaCountEl.textContent = "0 links";
-      mediaErrorEl.textContent =
-        err instanceof Error ? err.message : "Could not load extension state.";
+      setTextIfChanged(
+        mediaErrorEl,
+        err instanceof Error ? err.message : "Could not load extension state."
+      );
       mediaErrorEl.classList.remove("hidden");
     } finally {
-      if (seq === stateLoadSeq) {
-        stateLoadInFlight = false;
-        if (showSpinner) {
-          refreshBtn.disabled = false;
+      activeLoads = Math.max(0, activeLoads - 1);
+      if (showSpinner) {
+        activeSpinnerLoads = Math.max(0, activeSpinnerLoads - 1);
+        if (activeSpinnerLoads === 0) {
+          refreshBtn.removeAttribute("aria-disabled");
         }
       }
     }
   };
 
   pairBtn.addEventListener("click", async () => {
+    if (pairStarting) {
+      return;
+    }
+    pairStarting = true;
     setTransientError(null);
-    pairBtn.disabled = true;
+    pairBtn.setAttribute("aria-disabled", "true");
     pairBtn.textContent = "Connecting...";
 
     try {
       const res = await sendExtensionMessage<PairingPollOutcome>({ kind: "start_pairing" });
       if (res.ok && res.status === "pending") {
         pairBtn.textContent = "Connect to LinDM";
-        startPairingPoll(res.code);
+        startPairingPoll(res.code, true);
       } else if (res.ok && res.status === "approved") {
         pairBtn.textContent = "Connect to LinDM";
+        pairBtn.removeAttribute("aria-disabled");
         await loadState(true);
       } else {
         resetPairPanel("error" in res ? res.error : "Could not connect to LinDM.");
       }
     } catch (err) {
       resetPairPanel(err instanceof Error ? err.message : "Could not connect to LinDM.");
+    } finally {
+      pairStarting = false;
     }
   });
 
   toggleEl.addEventListener("change", async () => {
+    if (toggleInFlight) {
+      toggleEl.checked = !toggleEl.checked;
+      return;
+    }
     const desired = toggleEl.checked;
     const seq = ++stateLoadSeq;
-    toggleEl.disabled = true;
+    toggleInFlight = true;
+    toggleEl.setAttribute("aria-disabled", "true");
     setTransientError(null);
     try {
       const snapshot = unwrapMessageResponse<PopupStateSnapshot>(
@@ -780,12 +891,19 @@ export async function initPopup(): Promise<void> {
       setTransientError(
         err instanceof Error ? err.message : "Could not update download setting."
       );
+      if (lastHadActiveTransfers) {
+        scheduleDownloadsRefresh();
+      }
     } finally {
-      toggleEl.disabled = false;
+      toggleInFlight = false;
+      toggleEl.removeAttribute("aria-disabled");
     }
   });
 
   refreshBtn.addEventListener("click", () => {
+    if (activeSpinnerLoads > 0) {
+      return;
+    }
     void loadState(true);
   });
 

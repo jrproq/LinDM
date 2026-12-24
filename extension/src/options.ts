@@ -25,7 +25,7 @@ function formatThresholdPreview(kb: number | null): string {
     return "Invalid";
   }
   if (kb === 0) {
-    return "0 KB (all sizes)";
+    return "0 KB";
   }
   if (kb >= 1024 * 1024) {
     return `${(kb / (1024 * 1024)).toFixed(2)} GB`;
@@ -97,14 +97,32 @@ export async function initOptions(): Promise<void> {
     saveStatus,
   } = dom;
 
+  const minSizePrefix = document.getElementById("min-size-prefix");
+  const minSizeSuffix = document.getElementById("min-size-suffix");
+
   let tokenDirty = false;
+  let testInFlight = false;
+  let saveInFlight = false;
 
   const updatePreviews = (): void => {
     const portNum = Number(portInput.value);
     portPreview.textContent = isValidPort(portNum)
       ? `http://127.0.0.1:${portNum}`
       : "Invalid port (enter 1 to 65535)";
-    minSizePreview.textContent = formatThresholdPreview(parseMinSizeKb(minSizeInput.value));
+    const parsedKb = parseMinSizeKb(minSizeInput.value);
+    minSizePreview.textContent = formatThresholdPreview(parsedKb);
+    if (minSizePrefix && minSizeSuffix) {
+      if (parsedKb === null) {
+        minSizePrefix.textContent = "Threshold: ";
+        minSizeSuffix.textContent = ". Enter 0 or a positive whole number in KB.";
+      } else if (parsedKb === 0) {
+        minSizePrefix.textContent = "Catching all file sizes (";
+        minSizeSuffix.textContent = " minimum).";
+      } else {
+        minSizePrefix.textContent = "Downloads smaller than ";
+        minSizeSuffix.textContent = " stay in the browser. Set 0 to catch all sizes.";
+      }
+    }
   };
 
   try {
@@ -132,6 +150,9 @@ export async function initOptions(): Promise<void> {
   portInput.addEventListener("input", () => {
     portInput.removeAttribute("aria-invalid");
     portError.classList.add("hidden");
+    testStatus.classList.add("hidden");
+    testStatus.dataset["tone"] = "";
+    testStatus.textContent = "";
     updatePreviews();
   });
 
@@ -158,6 +179,9 @@ export async function initOptions(): Promise<void> {
   });
 
   testBtn.addEventListener("click", async () => {
+    if (testInFlight) {
+      return;
+    }
     const portNum = Number(portInput.value);
     if (!isValidPort(portNum)) {
       portInput.setAttribute("aria-invalid", "true");
@@ -168,24 +192,32 @@ export async function initOptions(): Promise<void> {
     }
     portInput.removeAttribute("aria-invalid");
 
-    testBtn.disabled = true;
+    testInFlight = true;
+    testBtn.setAttribute("aria-disabled", "true");
     testStatus.classList.remove("hidden");
     testStatus.dataset["tone"] = "";
     testStatus.textContent = `Checking 127.0.0.1:${portNum}...`;
 
-    const health = await pingDaemonHealth((input, init) => fetch(input, init), portNum, 500);
-    if (health.ok) {
-      testStatus.dataset["tone"] = "ok";
-      testStatus.textContent = `Connected to LinDM${health.version ? ` v${health.version}` : ""}.`;
-    } else {
-      testStatus.dataset["tone"] = "error";
-      testStatus.textContent = `Could not reach LinDM on port ${portNum}.`;
+    try {
+      const health = await pingDaemonHealth((input, init) => fetch(input, init), portNum, 500);
+      if (health.ok) {
+        testStatus.dataset["tone"] = "ok";
+        testStatus.textContent = `Connected to LinDM${health.version ? ` v${health.version}` : ""}.`;
+      } else {
+        testStatus.dataset["tone"] = "error";
+        testStatus.textContent = `Could not reach LinDM on port ${portNum}.`;
+      }
+    } finally {
+      testInFlight = false;
+      testBtn.removeAttribute("aria-disabled");
     }
-    testBtn.disabled = false;
   });
 
   formEl.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (saveInFlight) {
+      return;
+    }
     portInput.removeAttribute("aria-invalid");
     minSizeInput.removeAttribute("aria-invalid");
     portError.classList.add("hidden");
@@ -225,7 +257,8 @@ export async function initOptions(): Promise<void> {
       ...(tokenDirty ? { authToken: tokenInput.value.trim() } : {}),
     };
 
-    saveBtn.disabled = true;
+    saveInFlight = true;
+    saveBtn.setAttribute("aria-disabled", "true");
     saveStatus.dataset["tone"] = "";
     saveStatus.textContent = "Saving...";
 
@@ -240,13 +273,15 @@ export async function initOptions(): Promise<void> {
       minSizeInput.value = String(Math.floor(saved.minSizeBytes / 1024));
       updatePreviews();
       saveStatus.dataset["tone"] = "ok";
-      saveStatus.textContent = `Saved (${saved.extensions.length} file types active).`;
+      const extCount = saved.extensions.length;
+      saveStatus.textContent = `Saved (${extCount} ${extCount === 1 ? "file type" : "file types"} active).`;
     } catch (err) {
       saveStatus.dataset["tone"] = "error";
       saveStatus.textContent =
         err instanceof Error ? err.message : "Could not save settings.";
     } finally {
-      saveBtn.disabled = false;
+      saveInFlight = false;
+      saveBtn.removeAttribute("aria-disabled");
     }
   });
 }

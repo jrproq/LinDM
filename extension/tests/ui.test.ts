@@ -74,12 +74,13 @@ class StubElement {
   readonly tagName: string;
   id = "";
   className = "";
-  textContent = "";
+  private _textContent = "";
+  textContentWrites = 0;
   title = "";
   type = "";
   value = "";
   checked = false;
-  disabled = false;
+  private _disabled = false;
   readonly dataset: Record<string, string> = {};
   readonly style: Record<string, string> = {};
   readonly classList = new StubClassList();
@@ -93,6 +94,26 @@ class StubElement {
     this.tagName = tagName.toUpperCase();
     this.ownerDoc = ownerDoc;
     this.id = id;
+  }
+
+  get textContent(): string {
+    return this._textContent;
+  }
+
+  set textContent(value: string) {
+    this.textContentWrites += 1;
+    this._textContent = String(value);
+  }
+
+  get disabled(): boolean {
+    return this._disabled;
+  }
+
+  set disabled(value: boolean) {
+    this._disabled = Boolean(value);
+    if (this._disabled && this.ownerDoc.activeElement === this) {
+      this.ownerDoc.activeElement = null;
+    }
   }
 
   setAttribute(name: string, value: string): void {
@@ -251,6 +272,7 @@ function withDomEnv(
   g["browser"] = browserApi;
   g["chrome"] = undefined;
   return fn().finally(() => {
+    win.trigger("pagehide");
     win.trigger("unload");
     g["document"] = prevDoc;
     g["window"] = prevWin;
@@ -333,7 +355,10 @@ describe("Options page stability and accessibility", () => {
       "extensions",
       "reset-extensions-btn",
       "min-size-kb",
+      "min-size-help",
+      "min-size-prefix",
       "min-size-preview",
+      "min-size-suffix",
       "min-size-error",
       "save-btn",
       "save-status",
@@ -420,10 +445,17 @@ describe("Options page stability and accessibility", () => {
         minSizeInput.value = badKb;
         await minSizeInput.dispatch("input");
         assert.equal(doc.getElementById("min-size-preview")!.textContent, "Invalid");
+        assert.equal(doc.getElementById("min-size-prefix")!.textContent, "Threshold: ");
         await doc.getElementById("options-form")!.dispatch("submit");
         assert.equal(minSizeInput.getAttribute("aria-invalid"), "true", `expected invalid for "${badKb}"`);
         assert.equal((await loadSettings(rt.storage)).minSizeBytes, 512 * 1024);
       }
+
+      minSizeInput.value = "0";
+      await minSizeInput.dispatch("input");
+      assert.equal(doc.getElementById("min-size-prefix")!.textContent, "Catching all file sizes (");
+      assert.equal(doc.getElementById("min-size-preview")!.textContent, "0 KB");
+      assert.equal(doc.getElementById("min-size-suffix")!.textContent, " minimum).");
 
       minSizeInput.value = "512";
       await minSizeInput.dispatch("input");
@@ -469,6 +501,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       "handoff-count",
       "filter-summary",
       "desktop-update-notice",
+      "action-status",
     ]) {
       doc.register(id);
     }
@@ -581,6 +614,9 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(mediaBtn.title, "");
       await mediaBtn.dispatch("click");
       assert.equal(mediaBtn.textContent, "Sent to LinDM");
+      assert.equal(mediaBtn.classList.contains("btn-sent"), true);
+      assert.equal(mediaBtn.getAttribute("aria-label"), "Sent clip.mp4 to LinDM");
+      assert.equal(doc.getElementById("action-status")!.textContent, "Sent clip.mp4 to LinDM");
 
       // Focus the pause button and trigger a transient control error
       pauseBtn.focus();
@@ -603,6 +639,8 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
 
       // "Sent to LinDM" state and transient error banner must survive background refresh!
       assert.equal(mediaBtn.textContent, "Sent to LinDM");
+      assert.equal(mediaBtn.classList.contains("btn-sent"), true);
+      assert.equal(mediaBtn.getAttribute("aria-label"), "Sent clip.mp4 to LinDM");
       assert.equal(mediaBtn.disabled, true);
       assert.equal(errorBanner.textContent, "Temporary pause error");
       assert.equal(errorBanner.classList.contains("hidden"), false);
@@ -780,6 +818,415 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       // F-01: queued downloads keep background polling alive.
       await new Promise((resolve) => setTimeout(resolve, 1100));
       assert.ok(stateLoads >= 3, `expected queued download polling to refresh state, got ${stateLoads}`);
+    });
+  });
+
+  test("toggle_during_in_flight_load_never_deadlocks_polling_or_refresh", async () => {
+    let stateLoads = 0;
+    let enabled = true;
+    let releaseBlockedLoad: (() => void) | null = null;
+    const makeSnapshot = () => ({
+      settings: {
+        enabled,
+        daemonPort: 47291,
+        authToken: "tok",
+        extensions: ["zip"],
+        minSizeBytes: 1024,
+      },
+      session: {
+        daemonReachable: true,
+        daemonVersion: "0.5.1",
+        lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
+        lastError: null,
+        activeHandoffs: [],
+        pendingPairing: null,
+      },
+      tabId: 11,
+      media: [],
+      downloads: [
+        {
+          id: "dl-1",
+          url: "https://cdn.example/big.iso",
+          filename: "big.iso",
+          status: "downloading",
+          downloaded_bytes: 50,
+          total_bytes: 100,
+          speed_bps: 1024,
+        },
+      ],
+      authValid: true,
+    });
+
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: { query: async () => [{ id: 11, url: "https://example.com" }] },
+      runtime: {
+        getManifest: () => ({ version: "0.5.1" }),
+        sendMessage: async (msg: ExtensionMessage) => {
+          if (msg.kind === "get_popup_state") {
+            stateLoads += 1;
+            if (stateLoads === 2) {
+              await new Promise<void>((resolve) => {
+                releaseBlockedLoad = resolve;
+              });
+            }
+            return makeSnapshot();
+          }
+          if (msg.kind === "set_enabled") {
+            enabled = msg.enabled;
+            return makeSnapshot();
+          }
+          return { ok: false, error: "unexpected" };
+        },
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+      assert.equal(stateLoads, 1);
+      assert.equal(doc.getElementById("filter-summary")!.textContent, "1 file type");
+
+      const refreshBtn = doc.getElementById("refresh-btn")!;
+      const toggleEl = doc.getElementById("toggle-enabled")!;
+
+      // Start an explicit Refresh load that stays in flight
+      void refreshBtn.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(stateLoads, 2);
+      assert.ok(
+        refreshBtn.disabled || refreshBtn.getAttribute("aria-disabled") === "true",
+        "refresh button should indicate busy while load is in flight"
+      );
+
+      // Toggle "Catch browser downloads" mid-load, incrementing stateLoadSeq
+      toggleEl.checked = false;
+      await toggleEl.dispatch("change");
+
+      // Now let the earlier in-flight refresh load finish
+      releaseBlockedLoad?.();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Refresh must be re-enabled and 1s polling must NOT be deadlocked
+      assert.equal(refreshBtn.disabled, false);
+      assert.equal(refreshBtn.getAttribute("aria-disabled"), null);
+
+      await new Promise((resolve) => setTimeout(resolve, 1150));
+      assert.ok(stateLoads >= 3, `expected 1s polling to continue after mid-load toggle, got ${stateLoads}`);
+    });
+  });
+
+  test("syncListOrder_and_async_buttons_preserve_keyboard_focus", async () => {
+    let reversed = false;
+    let paired = true;
+    let releaseControl: (() => void) | null = null;
+    let releaseRefresh: (() => void) | null = null;
+    let loadCount = 0;
+
+    const dl1 = {
+      id: "dl-1",
+      url: "https://cdn.example/one.zip",
+      filename: "one.zip",
+      status: "downloading",
+      downloaded_bytes: 20,
+      total_bytes: 100,
+      speed_bps: 100,
+    };
+    const dl2 = {
+      id: "dl-2",
+      url: "https://cdn.example/two.zip",
+      filename: "two.zip",
+      status: "downloading",
+      downloaded_bytes: 40,
+      total_bytes: 100,
+      speed_bps: 200,
+    };
+
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: { query: async () => [{ id: 12, url: "https://example.com" }] },
+      runtime: {
+        getManifest: () => ({ version: "0.5.1" }),
+        sendMessage: async (msg: ExtensionMessage) => {
+          if (msg.kind === "get_popup_state") {
+            loadCount += 1;
+            if (loadCount === 3) {
+              await new Promise<void>((resolve) => {
+                releaseRefresh = resolve;
+              });
+            }
+            return {
+              settings: {
+                enabled: true,
+                daemonPort: 47291,
+                authToken: paired ? "tok" : "",
+                extensions: ["zip", "mp4"],
+                minSizeBytes: 1024,
+              },
+              session: {
+                daemonReachable: true,
+                daemonVersion: "0.5.1",
+                lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
+                lastError: null,
+                activeHandoffs: [],
+                pendingPairing: null,
+              },
+              tabId: 12,
+              media: [
+                {
+                  url: "https://cdn.example/clip.mp4",
+                  mimeType: "video/mp4",
+                  kind: "video",
+                  filename: "clip.mp4",
+                  sizeBytes: 2048,
+                  detectedAtIso: "2026-12-24T00:00:00.000Z",
+                },
+              ],
+              downloads: paired ? (reversed ? [dl2, dl1] : [dl1, dl2]) : [],
+              authValid: paired,
+            };
+          }
+          if (msg.kind === "control_download") {
+            await new Promise<void>((resolve) => {
+              releaseControl = resolve;
+            });
+            return { ok: true };
+          }
+          if (msg.kind === "set_enabled") {
+            return {
+              settings: {
+                enabled: msg.enabled,
+                daemonPort: 47291,
+                authToken: "tok",
+                extensions: ["zip", "mp4"],
+                minSizeBytes: 1024,
+              },
+              session: {
+                daemonReachable: true,
+                daemonVersion: "0.5.1",
+                lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
+                lastError: null,
+                activeHandoffs: [],
+                pendingPairing: null,
+              },
+              tabId: 12,
+              media: [],
+              downloads: [],
+              authValid: true,
+            };
+          }
+          if (msg.kind === "start_pairing") {
+            return { ok: true, status: "pending", code: "654321" };
+          }
+          if (msg.kind === "poll_pairing") {
+            return { ok: true, status: "pending" };
+          }
+          return { ok: false, error: "unexpected" };
+        },
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+
+      const dlList = doc.getElementById("downloads-list")!;
+      const mediaList = doc.getElementById("media-list")!;
+      const row2 = dlList.children[1]!;
+      const pauseBtn2 = row2.findAll((el) => el.tagName === "BUTTON")[0]!;
+
+      // Async pause/resume button keeps focus in flight and across syncListOrder reorder
+      pauseBtn2.focus();
+      const clickPromise = pauseBtn2.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(doc.activeElement, pauseBtn2, "in-flight pause button must not drop focus");
+      reversed = true;
+      releaseControl?.();
+      await clickPromise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(dlList.children[0], row2, "dl-2 should reorder to top");
+      assert.equal(doc.activeElement, pauseBtn2, "syncListOrder must preserve keyboard focus on moved row");
+
+      // Refresh button keeps focus in flight and does not hide existing media list
+      const refreshBtn = doc.getElementById("refresh-btn")!;
+      refreshBtn.focus();
+      void refreshBtn.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(doc.activeElement, refreshBtn, "refresh button must not drop focus while loading");
+      assert.equal(mediaList.classList.contains("hidden"), false, "refresh must not flash-hide existing media list");
+      releaseRefresh?.();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(doc.activeElement, refreshBtn);
+
+      // Toggle checkbox keeps focus
+      const toggleEl = doc.getElementById("toggle-enabled")!;
+      toggleEl.focus();
+      toggleEl.checked = false;
+      await toggleEl.dispatch("change");
+      assert.equal(doc.activeElement, toggleEl, "toggle checkbox must keep focus after async update");
+
+      // Hiding #pair-btn moves focus to #pair-pending
+      paired = false;
+      await refreshBtn.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const pairBtn = doc.getElementById("pair-btn")!;
+      const pairPending = doc.getElementById("pair-pending")!;
+      pairBtn.focus();
+      await pairBtn.dispatch("click");
+      assert.equal(pairBtn.classList.contains("hidden"), true);
+      assert.equal(doc.activeElement, pairPending, "hiding #pair-btn must focus #pair-pending");
+    });
+
+    // Options page async buttons (Test connection & Save settings) also preserve focus
+    const rt = await createTestContext({
+      install: true,
+      settings: { enabled: true, authToken: "tok", minSizeBytes: 1024 * 1024 },
+    });
+    const optDoc = new StubDocument();
+    for (const id of [
+      "options-loading",
+      "options-error",
+      "options-form",
+      "daemon-port",
+      "endpoint-preview",
+      "daemon-port-error",
+      "test-daemon-btn",
+      "daemon-test-status",
+      "auth-token",
+      "toggle-token-btn",
+      "extensions",
+      "reset-extensions-btn",
+      "min-size-kb",
+      "min-size-help",
+      "min-size-prefix",
+      "min-size-preview",
+      "min-size-suffix",
+      "min-size-error",
+      "save-btn",
+      "save-status",
+    ]) {
+      optDoc.register(id);
+    }
+    const optWin = new StubWindow();
+    const optBrowserApi = {
+      runtime: {
+        sendMessage: (msg: ExtensionMessage) => handleExtensionMessage(rt.deps, msg),
+      },
+    };
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () => jsonResponse({ status: "ok", version: "0.5.1" })) as typeof fetch;
+    try {
+      await withDomEnv(optDoc, optWin, optBrowserApi, async () => {
+        await initOptions();
+        const testBtn = optDoc.getElementById("test-daemon-btn")!;
+        testBtn.focus();
+        await testBtn.dispatch("click");
+        assert.equal(optDoc.activeElement, testBtn, "test connection button must preserve focus");
+
+        // Editing port clears stale test connection status
+        const portInput = optDoc.getElementById("daemon-port")!;
+        portInput.value = "47292";
+        await portInput.dispatch("input");
+        assert.equal(optDoc.getElementById("daemon-test-status")!.classList.contains("hidden"), true);
+        assert.equal(optDoc.getElementById("daemon-test-status")!.textContent, "");
+
+        const saveBtn = optDoc.getElementById("save-btn")!;
+        saveBtn.focus();
+        await optDoc.getElementById("options-form")!.dispatch("submit");
+        assert.equal(optDoc.activeElement, saveBtn, "save button must preserve focus");
+      });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  test("live_regions_do_not_rewrite_identical_text_on_1s_poll", async () => {
+    let lastError: string | null = null;
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: { query: async () => [{ id: 13, url: "https://example.com" }] },
+      runtime: {
+        getManifest: () => ({ version: "0.5.1" }),
+        sendMessage: async (msg: ExtensionMessage) => {
+          if (msg.kind === "get_popup_state") {
+            return {
+              settings: {
+                enabled: true,
+                daemonPort: 47291,
+                authToken: "tok",
+                extensions: ["zip", "mp4"],
+                minSizeBytes: 1024,
+              },
+              session: {
+                daemonReachable: true,
+                daemonVersion: "0.5.1",
+                lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
+                lastError,
+                activeHandoffs: [],
+                pendingPairing: null,
+              },
+              tabId: 13,
+              media: [],
+              downloads: [
+                {
+                  id: "dl-1",
+                  url: "https://cdn.example/file.bin",
+                  filename: "file.bin",
+                  status: "downloading",
+                  downloaded_bytes: 50,
+                  total_bytes: 100,
+                  speed_bps: 1024,
+                },
+              ],
+              authValid: true,
+            };
+          }
+          return { ok: false, error: "unexpected" };
+        },
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+
+      const statusEl = doc.getElementById("daemon-status")!;
+      const errorBanner = doc.getElementById("error-banner")!;
+      const mediaError = doc.getElementById("media-error")!;
+
+      const statusWritesAfterInit = statusEl.textContentWrites;
+      const errorWritesAfterInit = errorBanner.textContentWrites;
+      const mediaErrorWritesAfterInit = mediaError.textContentWrites;
+
+      // Let 1s poll tick with identical status and no errors
+      await new Promise((resolve) => setTimeout(resolve, 1150));
+
+      assert.equal(
+        statusEl.textContentWrites,
+        statusWritesAfterInit,
+        "daemon-status live region must not rewrite identical text on 1s poll"
+      );
+      assert.equal(
+        errorBanner.textContentWrites,
+        errorWritesAfterInit,
+        "error-banner live region must not rewrite identical text on 1s poll"
+      );
+      assert.equal(
+        mediaError.textContentWrites,
+        mediaErrorWritesAfterInit,
+        "media-error live region must not rewrite identical text on 1s poll"
+      );
+
+      // Show an error on one poll, then clear it on the next -> errorBanner.textContent must be cleared to ""
+      lastError = "Daemon returned 503";
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      assert.equal(errorBanner.textContent, "Daemon returned 503");
+      assert.equal(errorBanner.classList.contains("hidden"), false);
+
+      lastError = null;
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      assert.equal(errorBanner.classList.contains("hidden"), true);
+      assert.equal(errorBanner.textContent, "", "error-banner textContent must be cleared on hide");
     });
   });
 });
