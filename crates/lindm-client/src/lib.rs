@@ -98,6 +98,12 @@ pub const DEFAULT_METRIC_COLUMN_WIDTHS: [f32; METRIC_COLUMN_COUNT] =
 pub const MIN_METRIC_COLUMN_WIDTHS: [f32; METRIC_COLUMN_COUNT] = [76.0, 96.0, 82.0, 98.0, 136.0];
 pub const MAX_METRIC_COLUMN_WIDTHS: [f32; METRIC_COLUMN_COUNT] =
     [160.0, 200.0, 160.0, 170.0, 200.0];
+pub const TABLE_TOTAL_MIN_WIDTH: f32 = FILE_NAME_MIN_WIDTH
+    + MIN_METRIC_COLUMN_WIDTHS[0]
+    + MIN_METRIC_COLUMN_WIDTHS[1]
+    + MIN_METRIC_COLUMN_WIDTHS[2]
+    + MIN_METRIC_COLUMN_WIDTHS[3]
+    + MIN_METRIC_COLUMN_WIDTHS[4];
 
 pub fn clamp_metric_column_width(metric_idx: usize, width: f32) -> f32 {
     if metric_idx >= METRIC_COLUMN_COUNT {
@@ -110,6 +116,219 @@ pub fn clamp_metric_column_width(metric_idx: usize, width: f32) -> f32 {
         )
     } else {
         DEFAULT_METRIC_COLUMN_WIDTHS[metric_idx]
+    }
+}
+
+pub fn metric_widths_changed(
+    before: [f32; METRIC_COLUMN_COUNT],
+    after: [f32; METRIC_COLUMN_COUNT],
+) -> bool {
+    before
+        .into_iter()
+        .zip(after)
+        .any(|(a, b)| (a - b).abs() > f32::EPSILON)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnSpan {
+    pub x: f32,
+    pub width: f32,
+}
+
+impl ColumnSpan {
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableColumnLayout {
+    pub columns: [ColumnSpan; TABLE_COLUMN_COUNT],
+}
+
+impl TableColumnLayout {
+    pub fn dividers_resizable(viewport_width: f32) -> bool {
+        viewport_width.is_finite() && viewport_width > TABLE_TOTAL_MIN_WIDTH
+    }
+
+    pub fn compute(available_width: f32, metric_widths: [f32; METRIC_COLUMN_COUNT]) -> Self {
+        let mut clamped_metrics = [0.0_f32; METRIC_COLUMN_COUNT];
+        for (idx, raw) in metric_widths.into_iter().enumerate() {
+            clamped_metrics[idx] = clamp_metric_column_width(idx, raw);
+        }
+        let metric_sum: f32 = clamped_metrics.iter().sum();
+        let min_metrics_sum: f32 = MIN_METRIC_COLUMN_WIDTHS.iter().sum();
+
+        let viewport_w = if available_width.is_finite() {
+            available_width.max(0.0)
+        } else {
+            FILE_NAME_MIN_WIDTH + DEFAULT_METRIC_COLUMN_WIDTHS.iter().sum::<f32>()
+        };
+
+        let mut widths = [0.0_f32; TABLE_COLUMN_COUNT];
+        if viewport_w >= FILE_NAME_MIN_WIDTH + metric_sum {
+            for (idx, w) in clamped_metrics.into_iter().enumerate() {
+                widths[idx + 1] = w;
+            }
+            widths[0] = viewport_w - metric_sum;
+        } else if viewport_w >= TABLE_TOTAL_MIN_WIDTH {
+            let slack = metric_sum - min_metrics_sum;
+            let target_excess = viewport_w - TABLE_TOTAL_MIN_WIDTH;
+            let ratio = if slack > 0.0 {
+                (target_excess / slack).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            for idx in 0..METRIC_COLUMN_COUNT {
+                widths[idx + 1] = MIN_METRIC_COLUMN_WIDTHS[idx]
+                    + (clamped_metrics[idx] - MIN_METRIC_COLUMN_WIDTHS[idx]) * ratio;
+            }
+            let scaled_metrics: f32 = widths[1..].iter().sum();
+            widths[0] = (viewport_w - scaled_metrics).max(0.0);
+        } else {
+            let scale = (viewport_w / TABLE_TOTAL_MIN_WIDTH).max(0.0);
+            for idx in 0..METRIC_COLUMN_COUNT {
+                widths[idx + 1] = MIN_METRIC_COLUMN_WIDTHS[idx] * scale;
+            }
+            let scaled_metrics: f32 = widths[1..].iter().sum();
+            widths[0] = (viewport_w - scaled_metrics).max(0.0);
+        }
+
+        let mut columns = [ColumnSpan { x: 0.0, width: 0.0 }; TABLE_COLUMN_COUNT];
+        let mut cursor_x = 0.0_f32;
+        for (idx, width) in widths.into_iter().enumerate() {
+            columns[idx] = ColumnSpan { x: cursor_x, width };
+            cursor_x += width;
+        }
+        Self { columns }
+    }
+
+    pub fn span(self, col: SortColumn) -> ColumnSpan {
+        self.columns[col.index()]
+    }
+
+    pub fn divider_x(self, divider_idx: usize) -> f32 {
+        if divider_idx >= METRIC_COLUMN_COUNT {
+            return 0.0;
+        }
+        self.columns[divider_idx].right()
+    }
+
+    pub fn total_width(self) -> f32 {
+        self.columns[TABLE_COLUMN_COUNT - 1].right()
+    }
+
+    pub fn hit_test_divider(self, x: f32, half_hit: f32) -> Option<usize> {
+        if !x.is_finite() || !half_hit.is_finite() || half_hit <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for idx in 0..METRIC_COLUMN_COUNT {
+            let dist = (x - self.divider_x(idx)).abs();
+            if dist <= half_hit && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((idx, dist));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    pub fn rounded_widths(self, available_width: i32) -> [i32; TABLE_COLUMN_COUNT] {
+        if available_width <= 0 {
+            return [0; TABLE_COLUMN_COUNT];
+        }
+        let mut widths = [0_i32; TABLE_COLUMN_COUNT];
+        let mut metric_sum = 0_i32;
+        for idx in 0..METRIC_COLUMN_COUNT {
+            let w = (self.columns[idx + 1].width.round() as i32).max(0);
+            let capped = w.min(available_width.saturating_sub(metric_sum));
+            widths[idx + 1] = capped;
+            metric_sum = metric_sum.saturating_add(capped);
+        }
+        widths[0] = available_width.saturating_sub(metric_sum);
+        widths
+    }
+}
+
+pub fn drag_divider_from_anchor(
+    anchor_metrics: [f32; METRIC_COLUMN_COUNT],
+    divider_idx: usize,
+    total_delta_x: f32,
+    viewport_width: f32,
+) -> Option<[f32; METRIC_COLUMN_COUNT]> {
+    if divider_idx >= METRIC_COLUMN_COUNT
+        || !total_delta_x.is_finite()
+        || !TableColumnLayout::dividers_resizable(viewport_width)
+    {
+        return None;
+    }
+
+    let mut clamped_anchor = [0.0_f32; METRIC_COLUMN_COUNT];
+    let mut clamped_sum = 0.0_f32;
+    for (idx, raw) in anchor_metrics.into_iter().enumerate() {
+        let clamped = clamp_metric_column_width(idx, raw);
+        clamped_anchor[idx] = clamped;
+        clamped_sum += clamped;
+    }
+
+    if total_delta_x.abs() <= f32::EPSILON {
+        return Some(clamped_anchor);
+    }
+
+    let mut next_widths = clamped_anchor;
+    if viewport_width < FILE_NAME_MIN_WIDTH + clamped_sum {
+        let rendered = TableColumnLayout::compute(viewport_width, clamped_anchor);
+        for idx in 0..METRIC_COLUMN_COUNT {
+            next_widths[idx] = clamp_metric_column_width(idx, rendered.columns[idx + 1].width);
+        }
+    }
+
+    if divider_idx == 0 {
+        let old_size = next_widths[0];
+        let other_metrics: f32 = next_widths[1..].iter().sum();
+        let room_cap = (viewport_width - FILE_NAME_MIN_WIDTH - other_metrics).max(old_size);
+        let upper = MAX_METRIC_COLUMN_WIDTHS[0].min(room_cap);
+        let next_size = (old_size - total_delta_x).clamp(MIN_METRIC_COLUMN_WIDTHS[0], upper);
+        if (next_size - old_size).abs() > f32::EPSILON {
+            next_widths[0] = next_size;
+            Some(next_widths)
+        } else {
+            Some(clamped_anchor)
+        }
+    } else {
+        let left = divider_idx - 1;
+        let right = divider_idx;
+        let old_left = next_widths[left];
+        let old_right = next_widths[right];
+        let max_pos = (MAX_METRIC_COLUMN_WIDTHS[left] - old_left)
+            .min(old_right - MIN_METRIC_COLUMN_WIDTHS[right])
+            .max(0.0);
+        let max_neg = (old_left - MIN_METRIC_COLUMN_WIDTHS[left])
+            .min(MAX_METRIC_COLUMN_WIDTHS[right] - old_right)
+            .max(0.0);
+        let applied = total_delta_x.clamp(-max_neg, max_pos);
+        if applied.abs() > f32::EPSILON {
+            next_widths[left] = old_left + applied;
+            next_widths[right] = old_right - applied;
+            Some(next_widths)
+        } else {
+            Some(clamped_anchor)
+        }
+    }
+}
+
+pub fn reset_divider_metrics(
+    metric_widths: &mut [f32; METRIC_COLUMN_COUNT],
+    divider_idx: usize,
+) -> bool {
+    if divider_idx == 0 {
+        metric_widths[0] = DEFAULT_METRIC_COLUMN_WIDTHS[0];
+        true
+    } else if divider_idx < METRIC_COLUMN_COUNT {
+        metric_widths[divider_idx - 1] = DEFAULT_METRIC_COLUMN_WIDTHS[divider_idx - 1];
+        metric_widths[divider_idx] = DEFAULT_METRIC_COLUMN_WIDTHS[divider_idx];
+        true
+    } else {
+        false
     }
 }
 
@@ -2219,5 +2438,59 @@ mod tests {
             vec!["dl-1", "dl-2"],
             "speed-only progress ticks must not jump rows"
         );
+    }
+
+    #[test]
+    fn anchored_divider_drag_prevents_overshoot_rebound_and_handles_narrow_viewports() {
+        // Overshoot past Size max (160) with roomy Status (180), then reverse slightly: must stay clamped.
+        let anchor = [96.0, 180.0, 100.0, 118.0, 148.0];
+        let at_overshoot = drag_divider_from_anchor(anchor, 1, 200.0, 1040.0)
+            .expect("overshoot drag should return clamped widths");
+        assert_eq!(at_overshoot[0], MAX_METRIC_COLUMN_WIDTHS[0]);
+        assert_eq!(at_overshoot[1], 116.0);
+
+        let after_small_reverse = drag_divider_from_anchor(anchor, 1, 190.0, 1040.0)
+            .expect("reversed overshoot should stay clamped");
+        assert_eq!(after_small_reverse[0], MAX_METRIC_COLUMN_WIDTHS[0]);
+        assert_eq!(after_small_reverse[1], 116.0);
+
+        // Once cursor returns within the clamp range (+30px), divider follows smoothly.
+        let after_return = drag_divider_from_anchor(anchor, 1, 30.0, 1040.0)
+            .expect("in-range drag should apply delta");
+        assert_eq!(after_return[0], 126.0);
+        assert_eq!(after_return[1], 150.0);
+
+        // Zero-delta returns anchor unchanged.
+        let zero = drag_divider_from_anchor(anchor, 1, 0.0, 1040.0).expect("zero delta");
+        assert!(!metric_widths_changed(anchor, zero));
+
+        // Narrow viewport (< TABLE_TOTAL_MIN_WIDTH = 688, e.g. 768px @ 150% zoom = 512pt) is non-resizable.
+        assert!(!TableColumnLayout::dividers_resizable(512.0));
+        assert!(!TableColumnLayout::dividers_resizable(TABLE_TOTAL_MIN_WIDTH));
+        assert!(TableColumnLayout::dividers_resizable(768.0));
+        assert_eq!(drag_divider_from_anchor(anchor, 1, 20.0, 512.0), None);
+        assert_eq!(
+            drag_divider_from_anchor(anchor, 1, 20.0, TABLE_TOTAL_MIN_WIDTH),
+            None
+        );
+
+        // Rounded integer widths always sum to exact viewport width with remainder in File Name.
+        for avail in [512, 688, 768, 780, 980, 1366, 1920] {
+            let layout = TableColumnLayout::compute(avail as f32, anchor);
+            let rounded = layout.rounded_widths(avail);
+            let sum: i32 = rounded.iter().sum();
+            assert_eq!(sum, avail, "rounded_widths({avail}) drifted: {rounded:?}");
+            assert!(rounded.iter().all(|&w| w > 0));
+        }
+
+        // Hit testing selects the divider within +/-4px and ignores clicks away from dividers.
+        let layout = TableColumnLayout::compute(980.0, DEFAULT_METRIC_COLUMN_WIDTHS);
+        for idx in 0..METRIC_COLUMN_COUNT {
+            let dx = layout.divider_x(idx);
+            assert_eq!(layout.hit_test_divider(dx, 4.0), Some(idx));
+            assert_eq!(layout.hit_test_divider(dx - 3.9, 4.0), Some(idx));
+            assert_eq!(layout.hit_test_divider(dx + 3.9, 4.0), Some(idx));
+        }
+        assert_eq!(layout.hit_test_divider(200.0, 4.0), None);
     }
 }

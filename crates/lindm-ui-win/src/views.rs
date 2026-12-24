@@ -1958,83 +1958,138 @@ pub fn render_downloads_table(
             let origin_x = header_rect.left();
             let active_sort_col = model.sort_column();
             let active_sort_dir = model.sort_direction();
-            let half_hit = TABLE_DIVIDER_HIT_W * 0.5;
+            let dividers_resizable =
+                lindm_client::TableColumnLayout::dividers_resizable(usable_viewport_w);
+            let half_hit = if dividers_resizable {
+                TABLE_DIVIDER_HIT_W * 0.5
+            } else {
+                0.0
+            };
             let mut auto_fit_all = false;
             let mut reset_widths = false;
             let mut divider_hovered = [false; METRIC_COLUMN_COUNT];
             let mut divider_hovered_or_dragged = false;
 
             // 1. Five internal column splitters (no handle on the right edge of Last Try).
-            for (div_idx, hovered_slot) in divider_hovered.iter_mut().enumerate() {
-                let sep_x = origin_x + initial_layout.divider_x(div_idx);
-                let raw_hit = egui::Rect::from_center_size(
-                    egui::pos2(sep_x, header_rect.center().y),
-                    egui::vec2(TABLE_DIVIDER_HIT_W, TABLE_HEADER_HEIGHT),
-                );
-                let div_id = ui.id().with(("table_col_divider", div_idx));
-                let hit_rect = raw_hit.intersect(header_clip);
-                let is_drag_active = table_state.dragging_divider == Some(div_idx)
-                    || ctx.dragged_id() == Some(div_id)
-                    || ctx.drag_stopped_id() == Some(div_id);
-                if hit_rect.width() <= 0.5 && !is_drag_active {
-                    continue;
-                }
-                let interact_rect = if hit_rect.width() > 0.5 {
-                    hit_rect
-                } else {
-                    raw_hit
-                };
-                // Pointer click-and-drag without Focusable so Tab does not land on invisible resize handles.
-                let div_resp = ui.interact(
-                    interact_rect,
-                    div_id,
-                    egui::Sense::CLICK | egui::Sense::DRAG,
-                );
-                let left_label = SortColumn::ALL[div_idx].label();
-                let right_label = SortColumn::ALL[div_idx + 1].label();
-                div_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Other,
-                        true,
-                        format!("Resize {left_label} and {right_label} columns"),
-                    )
-                });
-
-                let active = div_resp.dragged();
-                let hovered = div_resp.hovered();
-                *hovered_slot = hovered;
-                if hovered || active {
-                    divider_hovered_or_dragged = true;
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-
-                if active {
-                    let delta_x = div_resp.drag_delta().x;
-                    if delta_x.abs() > 0.0 {
-                        table_state.drag_divider(div_idx, delta_x, usable_viewport_w);
+            if dividers_resizable {
+                for (div_idx, hovered_slot) in divider_hovered.iter_mut().enumerate() {
+                    let sep_x = origin_x + initial_layout.divider_x(div_idx);
+                    let raw_hit = egui::Rect::from_center_size(
+                        egui::pos2(sep_x, header_rect.center().y),
+                        egui::vec2(TABLE_DIVIDER_HIT_W, TABLE_HEADER_HEIGHT),
+                    );
+                    let div_id = ui.id().with(("table_col_divider", div_idx));
+                    let hit_rect = raw_hit.intersect(header_clip);
+                    let is_drag_active = table_state.dragging_divider() == Some(div_idx)
+                        || ctx.dragged_id() == Some(div_id)
+                        || ctx.drag_stopped_id() == Some(div_id);
+                    if hit_rect.width() <= 0.5 && !is_drag_active {
+                        continue;
                     }
-                    table_state.dragging_divider = Some(div_idx);
+                    let interact_rect = if hit_rect.width() > 0.5 {
+                        hit_rect
+                    } else {
+                        raw_hit
+                    };
+                    // Pointer click-and-drag without Focusable so Tab does not land on invisible resize handles.
+                    let div_resp = ui.interact(
+                        interact_rect,
+                        div_id,
+                        egui::Sense::CLICK | egui::Sense::DRAG,
+                    );
+                    let left_label = SortColumn::ALL[div_idx].label();
+                    let right_label = SortColumn::ALL[div_idx + 1].label();
+                    div_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Other,
+                            true,
+                            format!("Resize {left_label} and {right_label} columns"),
+                        )
+                    });
+
+                    let active = div_resp.dragged();
+                    let hovered = div_resp.hovered();
+                    *hovered_slot = hovered;
+                    if hovered || active {
+                        divider_hovered_or_dragged = true;
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+
+                    if div_resp.drag_started() {
+                        let start_x = ctx
+                            .input(|i| {
+                                i.pointer.press_origin().or_else(|| i.pointer.interact_pos())
+                            })
+                            .map_or(sep_x, |p| p.x);
+                        table_state.drag_anchor =
+                            Some((div_idx, start_x, table_state.metric_widths));
+                    }
+                    if active {
+                        let (start_x, anchor_widths) = match table_state.drag_anchor {
+                            Some((idx, sx, widths)) if idx == div_idx => (sx, widths),
+                            _ => {
+                                let sx = ctx
+                                    .input(|i| {
+                                        i.pointer
+                                            .press_origin()
+                                            .or_else(|| i.pointer.interact_pos())
+                                    })
+                                    .map_or(sep_x, |p| p.x);
+                                let widths = table_state.metric_widths;
+                                table_state.drag_anchor = Some((div_idx, sx, widths));
+                                (sx, widths)
+                            }
+                        };
+                        if let Some(pointer_x) = div_resp
+                            .interact_pointer_pos()
+                            .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                            .map(|p| p.x)
+                        {
+                            let total_delta_x = pointer_x - start_x;
+                            if let Some(next_widths) = lindm_client::drag_divider_from_anchor(
+                                anchor_widths,
+                                div_idx,
+                                total_delta_x,
+                                usable_viewport_w,
+                            ) {
+                                table_state.metric_widths = next_widths;
+                            }
+                        }
+                    }
+                    if div_resp.drag_stopped() {
+                        if let Some((idx, _, anchor_widths)) = table_state.drag_anchor.take() {
+                            if idx == div_idx
+                                && lindm_client::metric_widths_changed(
+                                    anchor_widths,
+                                    table_state.metric_widths,
+                                )
+                            {
+                                actions.layout_changed = true;
+                            }
+                        }
+                    }
+                    if div_resp.double_clicked() {
+                        let before = table_state.metric_widths;
+                        table_state.reset_divider(div_idx);
+                        if lindm_client::metric_widths_changed(before, table_state.metric_widths) {
+                            actions.layout_changed = true;
+                        }
+                    }
                 }
-                if div_resp.drag_stopped() {
-                    table_state.dragging_divider = None;
-                    actions.layout_changed = true;
-                }
-                if div_resp.double_clicked() {
-                    table_state.reset_divider(div_idx);
-                    actions.layout_changed = true;
-                }
+            } else {
+                table_state.drag_anchor = None;
             }
 
             if !ctx.input(|i| i.pointer.any_down()) {
-                table_state.dragging_divider = None;
+                table_state.drag_anchor = None;
             }
 
             // 2. Clickable column headers (inset from internal divider hit-zones).
-            let layout = table_state.layout(usable_viewport_w);
-            let header_painter = ui.painter_at(header_clip);
+            let mut header_states = [(false, false, false); TABLE_COLUMN_COUNT];
+            let post_drag_layout = table_state.layout(usable_viewport_w);
             for col in SortColumn::ALL {
                 let col_idx = col.index();
-                let span = layout.columns[col_idx];
+                let span = post_drag_layout.columns[col_idx];
                 let col_rect = egui::Rect::from_min_size(
                     egui::pos2(origin_x + span.x, header_rect.top()),
                     egui::vec2(span.width, header_rect.height()),
@@ -2052,18 +2107,16 @@ pub fn render_downloads_table(
                 )
                 .intersect(header_clip);
 
-                let mut hovered = false;
-                let mut active = false;
-                let mut focused = false;
                 if click_rect.width() > 1.0 {
                     let header_id = ui.id().with(("table_col_header", col_idx));
                     let header_resp = ui.interact(click_rect, header_id, egui::Sense::click());
                     header_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, col.label())
                     });
-                    hovered = header_resp.hovered() && !divider_hovered_or_dragged;
-                    active = header_resp.is_pointer_button_down_on();
-                    focused = header_resp.has_focus();
+                    let hovered = header_resp.hovered() && !divider_hovered_or_dragged;
+                    let active = header_resp.is_pointer_button_down_on();
+                    let focused = header_resp.has_focus();
+                    header_states[col_idx] = (hovered, active, focused);
                     if hovered {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -2081,6 +2134,43 @@ pub fn render_downloads_table(
                         }
                     });
                 }
+            }
+
+            if auto_fit_all {
+                let before = table_state.metric_widths;
+                for metric_idx in 0..METRIC_COLUMN_COUNT {
+                    let fit_w = measure_metric_autofit_width(
+                        ui,
+                        metric_idx,
+                        model,
+                        visible_ids,
+                        &table_state.visible_row_range,
+                    );
+                    table_state.set_metric_width(metric_idx, fit_w);
+                }
+                if lindm_client::metric_widths_changed(before, table_state.metric_widths) {
+                    actions.layout_changed = true;
+                }
+                ctx.request_repaint();
+            } else if reset_widths {
+                let before = table_state.metric_widths;
+                table_state.reset_widths();
+                if lindm_client::metric_widths_changed(before, table_state.metric_widths) {
+                    actions.layout_changed = true;
+                }
+                ctx.request_repaint();
+            }
+
+            let final_layout = table_state.layout(usable_viewport_w);
+            let header_painter = ui.painter_at(header_clip);
+            for col in SortColumn::ALL {
+                let col_idx = col.index();
+                let span = final_layout.columns[col_idx];
+                let col_rect = egui::Rect::from_min_size(
+                    egui::pos2(origin_x + span.x, header_rect.top()),
+                    egui::vec2(span.width, header_rect.height()),
+                );
+                let (hovered, active, focused) = header_states[col_idx];
 
                 if col_rect.intersects(header_clip) {
                     if active {
@@ -2120,12 +2210,12 @@ pub fn render_downloads_table(
 
             // Paint the 5 internal header dividers on top of header fills.
             for (div_idx, &is_hovered) in divider_hovered.iter().enumerate() {
-                let sep_x = origin_x + layout.divider_x(div_idx);
+                let sep_x = origin_x + final_layout.divider_x(div_idx);
                 if sep_x < header_clip.left() - 2.0 || sep_x > header_clip.right() + 2.0 {
                     continue;
                 }
-                let is_dragging = table_state.dragging_divider == Some(div_idx);
-                let stroke = if is_dragging || is_hovered {
+                let is_dragging = table_state.dragging_divider() == Some(div_idx);
+                let stroke = if dividers_resizable && (is_dragging || is_hovered) {
                     egui::Stroke::new(2.0_f32, palette.accent_link.to_color32())
                 } else {
                     egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32())
@@ -2139,26 +2229,6 @@ pub fn render_downloads_table(
                 );
             }
 
-            if auto_fit_all {
-                for metric_idx in 0..METRIC_COLUMN_COUNT {
-                    let fit_w = measure_metric_autofit_width(
-                        ui,
-                        metric_idx,
-                        model,
-                        visible_ids,
-                        &table_state.visible_row_range,
-                    );
-                    table_state.set_metric_width(metric_idx, fit_w);
-                }
-                actions.layout_changed = true;
-                ctx.request_repaint();
-            } else if reset_widths {
-                table_state.reset_widths();
-                actions.layout_changed = true;
-                ctx.request_repaint();
-            }
-
-            let final_layout = table_state.layout(usable_viewport_w);
             let row_w = final_layout.total_width();
             let mut rendered_range = 0..0;
 
@@ -2461,7 +2531,7 @@ pub fn render_downloads_table(
             for div_idx in 0..METRIC_COLUMN_COUNT {
                 let sep_x = header_rect.left() + final_layout.divider_x(div_idx);
                 if sep_x >= body_rect.left() && sep_x <= body_rect.right() {
-                    let color = if table_state.dragging_divider == Some(div_idx) {
+                    let color = if table_state.dragging_divider() == Some(div_idx) {
                         palette.accent_link.to_color32()
                     } else {
                         palette.border_subtle.to_color32()

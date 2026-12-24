@@ -14,30 +14,31 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, BitsetIter, Box as GtkBox, Button, CallbackAction,
     CheckButton, ColumnView, ColumnViewColumn, ColumnViewSorter, CssProvider, CustomFilter,
-    CustomSorter, DrawingArea, Entry, EventControllerKey, FilterChange, FilterListModel,
-    GestureClick, Grid, HeaderBar, Label, ListItem, MultiSelection, Orientation, PolicyType,
-    PopoverMenu, ProgressBar, PropagationPhase, Revealer, RevealerTransitionType, ScrolledWindow,
-    SearchEntry, Separator, Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger,
-    SignalListItemFactory, SortListModel, SortType, SorterChange, Stack, StringObject,
-    ToggleButton, Window, WindowGroup, INVALID_LIST_POSITION,
+    CustomSorter, DrawingArea, Entry, EventControllerKey, EventControllerMotion,
+    EventSequenceState, FilterChange, FilterListModel, GestureClick, GestureDrag, Grid, HeaderBar,
+    Label, ListItem, MultiSelection, Orientation, PolicyType, PopoverMenu, ProgressBar,
+    PropagationPhase, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry, Separator,
+    Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SignalListItemFactory,
+    SortListModel, SortType, SorterChange, Stack, StringObject, ToggleButton, Window, WindowGroup,
+    INVALID_LIST_POSITION,
 };
 use lindm_client::{
     apply_never_show_completion_dialog, clamp_metric_column_width, clipboard_download_url,
-    completion_dialog_subtitle, count_label, detect_newly_started_ids, filter_view_ids,
-    format_bandwidth, format_batch_status, format_bytes, format_eta_verbose, format_last_try,
-    format_pairing_banner_label, format_progress_downloaded, format_progress_file_size,
-    format_progress_status, format_progress_window_title, format_properties_file_size,
-    format_properties_status, format_remaining_time, format_speed_precise, format_table_size,
-    format_table_status, format_timestamp_local, is_pausable_status, is_resumable_status,
-    last_try_timestamp, load_ui_layout, load_ui_theme, matches_search, non_empty_trimmed,
-    parent_folder, persist_disable_completion_dialog, redownload_request,
+    completion_dialog_subtitle, count_label, detect_newly_started_ids, drag_divider_from_anchor,
+    filter_view_ids, format_bandwidth, format_batch_status, format_bytes, format_eta_verbose,
+    format_last_try, format_pairing_banner_label, format_progress_downloaded,
+    format_progress_file_size, format_progress_status, format_progress_window_title,
+    format_properties_file_size, format_properties_status, format_remaining_time,
+    format_speed_precise, format_table_size, format_table_status, format_timestamp_local,
+    is_pausable_status, is_resumable_status, last_try_timestamp, load_ui_layout, load_ui_theme,
+    matches_search, metric_widths_changed, non_empty_trimmed, parent_folder,
+    persist_disable_completion_dialog, redownload_request, reset_divider_metrics,
     sanitize_disconnect_message, save_ui_layout, segment_bar_slices, segment_fraction,
     should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
     DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
     PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
-    UiLayoutPrefs, UiTheme, FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS,
-    MIN_METRIC_COLUMN_WIDTHS, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL, TABLE_COLUMN_COUNT,
-    UI_LAYOUT_VERSION,
+    TableColumnLayout, UiLayoutPrefs, UiTheme, DEFAULT_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL, TABLE_COLUMN_COUNT, UI_LAYOUT_VERSION,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -479,6 +480,7 @@ struct UiController {
     custom_filter: CustomFilter,
     filter_model: FilterListModel,
     selection_model: MultiSelection,
+    table_scroller: ScrolledWindow,
     column_view: ColumnView,
     columns: [ColumnViewColumn; TABLE_COLUMN_COUNT],
     table_stack: Stack,
@@ -723,6 +725,12 @@ impl UiController {
         let selection_model = MultiSelection::new(Some(sort_model));
         column_view.set_model(Some(&selection_model));
 
+        let initial_col_widths = TableColumnLayout::compute(
+            MAIN_WINDOW_DEFAULT_WIDTH as f32,
+            saved_layout.metric_widths,
+        )
+        .rounded_widths(MAIN_WINDOW_DEFAULT_WIDTH);
+
         let columns: [ColumnViewColumn; TABLE_COLUMN_COUNT] = SortColumn::ALL.map(|sort_col| {
             let col_idx = sort_col.index();
             let factory = SignalListItemFactory::new();
@@ -846,37 +854,9 @@ impl UiController {
 
             let col = ColumnViewColumn::new(Some(sort_col.label()), Some(factory));
             col.set_sorter(Some(&sorter));
-            match sort_col {
-                SortColumn::FileName => {
-                    col.set_expand(true);
-                    col.set_fixed_width(-1);
-                    col.set_resizable(true);
-                }
-                SortColumn::LastTry => {
-                    col.set_expand(false);
-                    col.set_resizable(false);
-                    let metric_idx = col_idx - 1;
-                    col.set_fixed_width(
-                        clamp_metric_column_width(
-                            metric_idx,
-                            saved_layout.metric_widths[metric_idx],
-                        )
-                        .round() as i32,
-                    );
-                }
-                _ => {
-                    col.set_expand(false);
-                    col.set_resizable(true);
-                    let metric_idx = col_idx - 1;
-                    col.set_fixed_width(
-                        clamp_metric_column_width(
-                            metric_idx,
-                            saved_layout.metric_widths[metric_idx],
-                        )
-                        .round() as i32,
-                    );
-                }
-            }
+            col.set_expand(false);
+            col.set_resizable(false);
+            col.set_fixed_width(initial_col_widths[col_idx]);
             column_view.append_column(&col);
             col
         });
@@ -894,7 +874,7 @@ impl UiController {
         let table_scroller = ScrolledWindow::builder()
             .vexpand(true)
             .hexpand(true)
-            .hscrollbar_policy(PolicyType::Automatic)
+            .hscrollbar_policy(PolicyType::Never)
             .child(&column_view)
             .build();
 
@@ -1021,6 +1001,7 @@ impl UiController {
             custom_filter,
             filter_model,
             selection_model,
+            table_scroller,
             column_view,
             columns,
             table_stack,
@@ -1120,83 +1101,7 @@ impl UiController {
             });
         }
 
-        // Keep File Name flexible across window resizes and maximize toggles even after manual drags.
-        {
-            let file_name_col_max = self.columns[SortColumn::FileName.index()].downgrade();
-            self.window.connect_maximized_notify(move |_| {
-                if let Some(col) = file_name_col_max.upgrade() {
-                    if col.fixed_width() != -1 {
-                        col.set_fixed_width(-1);
-                    }
-                }
-            });
-            let file_name_col_w = self.columns[SortColumn::FileName.index()].downgrade();
-            self.window.connect_default_width_notify(move |_| {
-                if let Some(col) = file_name_col_w.upgrade() {
-                    if col.fixed_width() != -1 {
-                        col.set_fixed_width(-1);
-                    }
-                }
-            });
-            let file_name_col_realize = self.columns[SortColumn::FileName.index()].downgrade();
-            self.window.connect_realize(move |win| {
-                if let Some(surface) = win.surface() {
-                    let col_surf = file_name_col_realize.clone();
-                    surface.connect_width_notify(move |_| {
-                        if let Some(col) = col_surf.upgrade() {
-                            if col.fixed_width() != -1 {
-                                col.set_fixed_width(-1);
-                            }
-                        }
-                    });
-                }
-            });
-        }
-
-        for (idx, col) in self.columns.iter().enumerate() {
-            if idx == SortColumn::FileName.index() {
-                let min_px = FILE_NAME_MIN_WIDTH.round() as i32;
-                col.connect_fixed_width_notify(move |c| {
-                    let raw = c.fixed_width();
-                    if raw >= 0 && raw < min_px {
-                        c.set_fixed_width(min_px);
-                    }
-                });
-                continue;
-            }
-            let metric_idx = idx - 1;
-            let prefs = self.layout_prefs.clone();
-            let save_slot = self.layout_save_source.clone();
-            let cfg_dir = self.endpoint.config_dir.clone();
-            let suppress = self.suppress_sort_save.clone();
-            col.connect_fixed_width_notify(move |c| {
-                if suppress.get() {
-                    return;
-                }
-                let raw = c.fixed_width();
-                if raw < 0 {
-                    return;
-                }
-                let clamped = clamp_metric_column_width(metric_idx, raw as f32);
-                let clamped_px = clamped.round() as i32;
-                if raw != clamped_px {
-                    c.set_fixed_width(clamped_px);
-                    return;
-                }
-                let changed = {
-                    let mut p = prefs.borrow_mut();
-                    if (p.metric_widths[metric_idx] - clamped).abs() >= 1.0 {
-                        p.metric_widths[metric_idx] = clamped;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    schedule_layout_save(cfg_dir.clone(), prefs.clone(), save_slot.clone());
-                }
-            });
-        }
+        self.wire_column_resizing();
 
         if let Some(cv_sorter) = self.column_view.sorter().and_downcast::<ColumnViewSorter>() {
             let ctrl = self.clone();
@@ -1372,6 +1277,438 @@ impl UiController {
 
         self.wire_context_menu();
         self.wire_shortcuts();
+    }
+
+    fn table_available_width(&self) -> i32 {
+        let page = self.table_scroller.hadjustment().page_size().round() as i32;
+        if page > 0 {
+            return page;
+        }
+        let cv_w = self.column_view.width();
+        if cv_w > 0 {
+            return cv_w;
+        }
+        let win_w = self.window.width();
+        if win_w > 0 {
+            return win_w;
+        }
+        self.window.default_width().max(MAIN_WINDOW_DEFAULT_WIDTH)
+    }
+
+    fn apply_column_widths(&self, avail_w: i32) {
+        if avail_w <= 0 {
+            return;
+        }
+        let metric_widths = self.layout_prefs.borrow().metric_widths;
+        let widths =
+            TableColumnLayout::compute(avail_w as f32, metric_widths).rounded_widths(avail_w);
+        for (col, &target_w) in self.columns.iter().zip(widths.iter()) {
+            if col.fixed_width() != target_w {
+                col.set_fixed_width(target_w);
+            }
+        }
+    }
+
+    fn header_height(&self) -> f64 {
+        self.column_view
+            .first_child()
+            .map(|h| h.height())
+            .filter(|&h| h > 0)
+            .unwrap_or(32) as f64
+    }
+
+    fn divider_hit_at(&self, x: f64, y: f64) -> Option<usize> {
+        if y < 0.0 || y > self.header_height() {
+            return None;
+        }
+        let avail_w = self.table_available_width();
+        if !TableColumnLayout::dividers_resizable(avail_w as f32) {
+            return None;
+        }
+        let mut acc = 0.0_f64;
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, col) in self.columns[..METRIC_COLUMN_COUNT].iter().enumerate() {
+            acc += f64::from(col.fixed_width().max(0));
+            let dist = (x - acc).abs();
+            if dist <= 4.0 && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((idx, dist));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    fn apply_anchored_divider_drag(
+        &self,
+        anchor_metrics: [f32; METRIC_COLUMN_COUNT],
+        divider_idx: usize,
+        total_delta_x: f32,
+    ) -> bool {
+        let avail_w = self.table_available_width();
+        let Some(next) =
+            drag_divider_from_anchor(anchor_metrics, divider_idx, total_delta_x, avail_w as f32)
+        else {
+            return false;
+        };
+        let current = self.layout_prefs.borrow().metric_widths;
+        let changed = metric_widths_changed(current, next);
+        if changed {
+            self.layout_prefs.borrow_mut().metric_widths = next;
+        }
+        self.apply_column_widths(avail_w);
+        changed
+    }
+
+    fn reset_column_divider(&self, divider_idx: usize) {
+        let changed = {
+            let mut prefs = self.layout_prefs.borrow_mut();
+            let before = prefs.metric_widths;
+            reset_divider_metrics(&mut prefs.metric_widths, divider_idx);
+            metric_widths_changed(before, prefs.metric_widths)
+        };
+        if changed {
+            self.apply_column_widths(self.table_available_width());
+            schedule_layout_save(
+                self.endpoint.config_dir.clone(),
+                self.layout_prefs.clone(),
+                self.layout_save_source.clone(),
+            );
+        }
+    }
+
+    fn reset_all_column_widths(&self) {
+        let changed = {
+            let mut prefs = self.layout_prefs.borrow_mut();
+            let before = prefs.metric_widths;
+            prefs.metric_widths = DEFAULT_METRIC_COLUMN_WIDTHS;
+            metric_widths_changed(before, prefs.metric_widths)
+        };
+        if changed {
+            self.apply_column_widths(self.table_available_width());
+            schedule_layout_save(
+                self.endpoint.config_dir.clone(),
+                self.layout_prefs.clone(),
+                self.layout_save_source.clone(),
+            );
+        }
+    }
+
+    fn auto_fit_all_columns(&self) {
+        let mut next = self.layout_prefs.borrow().metric_widths;
+        let before = next;
+        let visible_count = self.selection_model.n_items().min(64);
+        let model = self.model.borrow();
+        let pango_layout = self.column_view.create_pango_layout(None);
+        for metric_idx in 0..METRIC_COLUMN_COUNT {
+            let col = SortColumn::ALL[metric_idx + 1];
+            pango_layout.set_text(col.label());
+            let mut max_w = (pango_layout.pixel_size().0 as f32).max(0.0) + 14.0;
+            for row_idx in 0..visible_count {
+                let Some(so) = self
+                    .selection_model
+                    .item(row_idx)
+                    .and_downcast::<StringObject>()
+                else {
+                    continue;
+                };
+                let Some(view) = model.get(so.string().as_str()) else {
+                    continue;
+                };
+                let text = match col {
+                    SortColumn::FileName => view.item.filename.clone(),
+                    SortColumn::Size => format_table_size(view),
+                    SortColumn::Status => format_table_status(view),
+                    SortColumn::Bandwidth => format_bandwidth(view),
+                    SortColumn::RemainingTime => format_remaining_time(view),
+                    SortColumn::LastTry => format_last_try(last_try_timestamp(&view.item)),
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                pango_layout.set_text(&text);
+                max_w = max_w.max((pango_layout.pixel_size().0 as f32).max(0.0));
+            }
+            next[metric_idx] = clamp_metric_column_width(metric_idx, max_w + 24.0);
+        }
+        drop(model);
+        if metric_widths_changed(before, next) {
+            self.layout_prefs.borrow_mut().metric_widths = next;
+            self.apply_column_widths(self.table_available_width());
+            schedule_layout_save(
+                self.endpoint.config_dir.clone(),
+                self.layout_prefs.clone(),
+                self.layout_save_source.clone(),
+            );
+        }
+    }
+
+    fn wire_column_resizing(self: &Rc<Self>) {
+        // Keep column widths locked to the live table viewport on resize and scrollbar changes.
+        let schedule_sync = |ctrl_weak: std::rc::Weak<Self>, pending: Rc<Cell<bool>>| {
+            if pending.replace(true) {
+                return;
+            }
+            glib::idle_add_local_once(move || {
+                pending.set(false);
+                if let Some(ctrl) = ctrl_weak.upgrade() {
+                    ctrl.apply_column_widths(ctrl.table_available_width());
+                }
+            });
+        };
+        let sync_pending = Rc::new(Cell::new(false));
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let pending = sync_pending.clone();
+            self.table_scroller
+                .hadjustment()
+                .connect_page_size_notify(move |adj| {
+                    let page = adj.page_size().round() as i32;
+                    if page > 0 {
+                        schedule_sync(ctrl_w.clone(), pending.clone());
+                    }
+                });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let pending = sync_pending.clone();
+            self.table_scroller
+                .vscrollbar()
+                .connect_visible_notify(move |_| {
+                    schedule_sync(ctrl_w.clone(), pending.clone());
+                });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            self.window.connect_default_width_notify(move |win| {
+                if let Some(ctrl) = ctrl_w.upgrade() {
+                    let target_w = win.default_width();
+                    if target_w > 0 {
+                        ctrl.apply_column_widths(target_w);
+                    }
+                }
+            });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let pending = sync_pending.clone();
+            self.window.connect_maximized_notify(move |_| {
+                schedule_sync(ctrl_w.clone(), pending.clone());
+            });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let pending = sync_pending.clone();
+            self.window.connect_realize(move |win| {
+                if let Some(surface) = win.surface() {
+                    let cw = ctrl_w.clone();
+                    let p = pending.clone();
+                    surface.connect_width_notify(move |surf| {
+                        let surf_w = surf.width();
+                        if surf_w > 0 {
+                            if let Some(ctrl) = cw.upgrade() {
+                                ctrl.apply_column_widths(surf_w);
+                            }
+                        }
+                        schedule_sync(cw.clone(), p.clone());
+                    });
+                }
+            });
+        }
+
+        // Header right-click menu ("Auto-Fit All Columns" / "Reset Column Widths").
+        let header_group = gio::SimpleActionGroup::new();
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let act_fit = gio::SimpleAction::new("autofit", None);
+            act_fit.connect_activate(move |_, _| {
+                if let Some(ctrl) = ctrl_w.upgrade() {
+                    ctrl.auto_fit_all_columns();
+                }
+            });
+            header_group.add_action(&act_fit);
+
+            let ctrl_w = Rc::downgrade(self);
+            let act_reset = gio::SimpleAction::new("reset", None);
+            act_reset.connect_activate(move |_, _| {
+                if let Some(ctrl) = ctrl_w.upgrade() {
+                    ctrl.reset_all_column_widths();
+                }
+            });
+            header_group.add_action(&act_reset);
+        }
+        self.column_view
+            .insert_action_group("col", Some(&header_group));
+        let header_menu = gio::Menu::new();
+        header_menu.append(Some("Auto-Fit All Columns"), Some("col.autofit"));
+        header_menu.append(Some("Reset Column Widths"), Some("col.reset"));
+        let header_popover = PopoverMenu::from_model(Some(&header_menu));
+        header_popover.set_parent(&self.column_view);
+        header_popover.set_has_arrow(false);
+        header_popover.set_halign(Align::Start);
+        let hp_destroy = header_popover.clone();
+        self.column_view
+            .connect_destroy(move |_| hp_destroy.unparent());
+
+        // Stationary Capture-phase controllers on column_view so moving dividers never shift the drag origin.
+        let drag_anchor: Rc<RefCell<Option<(usize, [f32; METRIC_COLUMN_COUNT])>>> =
+            Rc::new(RefCell::new(None));
+        let cursor_is_resize = Rc::new(Cell::new(false));
+
+        let motion = EventControllerMotion::new();
+        motion.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            let cursor_flag = cursor_is_resize.clone();
+            motion.connect_motion(move |_, x, y| {
+                let Some(ctrl) = ctrl_w.upgrade() else {
+                    return;
+                };
+                let want_resize =
+                    anchor.borrow().is_some() || ctrl.divider_hit_at(x, y).is_some();
+                if want_resize != cursor_flag.get() {
+                    cursor_flag.set(want_resize);
+                    ctrl.column_view
+                        .set_cursor_from_name(want_resize.then_some("col-resize"));
+                }
+            });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            let cursor_flag = cursor_is_resize.clone();
+            motion.connect_leave(move |_| {
+                if anchor.borrow().is_none() && cursor_flag.replace(false) {
+                    if let Some(ctrl) = ctrl_w.upgrade() {
+                        ctrl.column_view.set_cursor_from_name(None);
+                    }
+                }
+            });
+        }
+        self.column_view.add_controller(motion);
+
+        let drag = GestureDrag::new();
+        drag.set_button(1);
+        drag.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            let cursor_flag = cursor_is_resize.clone();
+            drag.connect_drag_begin(move |gesture, start_x, start_y| {
+                let Some(ctrl) = ctrl_w.upgrade() else {
+                    return;
+                };
+                if let Some(div_idx) = ctrl.divider_hit_at(start_x, start_y) {
+                    let snapshot = ctrl.layout_prefs.borrow().metric_widths;
+                    *anchor.borrow_mut() = Some((div_idx, snapshot));
+                    if !cursor_flag.replace(true) {
+                        ctrl.column_view.set_cursor_from_name(Some("col-resize"));
+                    }
+                    gesture.set_state(EventSequenceState::Claimed);
+                } else {
+                    *anchor.borrow_mut() = None;
+                    gesture.set_state(EventSequenceState::Denied);
+                }
+            });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            drag.connect_drag_update(move |_, offset_x, _| {
+                let Some((div_idx, anchor_metrics)) = *anchor.borrow() else {
+                    return;
+                };
+                if let Some(ctrl) = ctrl_w.upgrade() {
+                    ctrl.apply_anchored_divider_drag(anchor_metrics, div_idx, offset_x as f32);
+                }
+            });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            let cursor_flag = cursor_is_resize.clone();
+            drag.connect_drag_end(move |_, _, _| {
+                let Some((_, anchor_metrics)) = anchor.borrow_mut().take() else {
+                    return;
+                };
+                if let Some(ctrl) = ctrl_w.upgrade() {
+                    if cursor_flag.replace(false) {
+                        ctrl.column_view.set_cursor_from_name(None);
+                    }
+                    let current = ctrl.layout_prefs.borrow().metric_widths;
+                    if metric_widths_changed(anchor_metrics, current) {
+                        schedule_layout_save(
+                            ctrl.endpoint.config_dir.clone(),
+                            ctrl.layout_prefs.clone(),
+                            ctrl.layout_save_source.clone(),
+                        );
+                    }
+                }
+            });
+        }
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            let cursor_flag = cursor_is_resize.clone();
+            drag.connect_cancel(move |_, _| {
+                *anchor.borrow_mut() = None;
+                if cursor_flag.replace(false) {
+                    if let Some(ctrl) = ctrl_w.upgrade() {
+                        ctrl.column_view.set_cursor_from_name(None);
+                    }
+                }
+            });
+        }
+
+        let dbl_click = GestureClick::new();
+        dbl_click.set_button(1);
+        dbl_click.set_propagation_phase(PropagationPhase::Capture);
+        dbl_click.group_with(&drag);
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let anchor = drag_anchor.clone();
+            dbl_click.connect_pressed(move |gesture, n_press, x, y| {
+                if n_press != 2 {
+                    return;
+                }
+                let Some(ctrl) = ctrl_w.upgrade() else {
+                    return;
+                };
+                if let Some(div_idx) = ctrl.divider_hit_at(x, y) {
+                    *anchor.borrow_mut() = None;
+                    gesture.set_state(EventSequenceState::Claimed);
+                    ctrl.reset_column_divider(div_idx);
+                }
+            });
+        }
+
+        let right_click = GestureClick::new();
+        right_click.set_button(3);
+        right_click.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let ctrl_w = Rc::downgrade(self);
+            let popover = header_popover.clone();
+            right_click.connect_pressed(move |gesture, _, x, y| {
+                let Some(ctrl) = ctrl_w.upgrade() else {
+                    return;
+                };
+                if y >= 0.0 && y <= ctrl.header_height() {
+                    gesture.set_state(EventSequenceState::Claimed);
+                    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+                        x.round() as i32,
+                        y.round() as i32,
+                        1,
+                        1,
+                    )));
+                    popover.popup();
+                } else {
+                    gesture.set_state(EventSequenceState::Denied);
+                }
+            });
+        }
+
+        self.column_view.add_controller(drag);
+        self.column_view.add_controller(dbl_click);
+        self.column_view.add_controller(right_click);
     }
 
     fn wire_context_menu(self: &Rc<Self>) {
@@ -3951,7 +4288,6 @@ fn create_column_cell_label(col: SortColumn) -> Label {
     match col {
         SortColumn::FileName => {
             label.set_xalign(0.0);
-            label.set_width_request(FILE_NAME_MIN_WIDTH.round() as i32);
         }
         SortColumn::Size
         | SortColumn::Status
@@ -4387,45 +4723,27 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
     );
     let ctrl = UiController::new(&app, endpoint.clone(), rt);
 
-    // 1) Verify ColumnView has 6 non-reorderable columns with separators, where File Name
-    //    expands, metric cols 1..=4 are resizable, and Last Try is non-resizable.
+    // 1) Verify ColumnView has 6 non-reorderable, fixed-width columns with PolicyType::Never.
     assert!(!ctrl.column_view.is_reorderable());
     assert!(ctrl.column_view.shows_column_separators());
+    assert_eq!(ctrl.table_scroller.hscrollbar_policy(), PolicyType::Never);
     assert_eq!(ctrl.columns.len(), TABLE_COLUMN_COUNT);
-    for (idx, col) in ctrl.columns.iter().enumerate() {
-        if idx == SortColumn::FileName.index() {
-            assert!(col.is_resizable(), "File Name column must be resizable");
-            assert!(col.expands(), "File Name column must expand to fill width");
-            assert_eq!(
-                col.fixed_width(),
-                -1,
-                "File Name column must start with flexible width (-1)"
-            );
-        } else if idx == SortColumn::LastTry.index() {
-            assert!(
-                !col.is_resizable(),
-                "Last Try column must not be resizable at the window right edge"
-            );
-            assert!(
-                !col.expands(),
-                "Last Try column must not expand past its fixed width"
-            );
-            assert!(
-                col.fixed_width() > 0,
-                "expected explicit positive fixed_width on Last Try"
-            );
-        } else {
-            assert!(col.is_resizable(), "metric columns 1..=4 must be resizable");
-            assert!(
-                !col.expands(),
-                "metric columns must not expand past their fixed widths"
-            );
-            assert!(
-                col.fixed_width() > 0,
-                "expected explicit positive fixed_width on metric columns"
-            );
-        }
+    for col in &ctrl.columns {
+        assert!(
+            !col.is_resizable(),
+            "native GTK ColumnViewColumn resizing must be disabled in favor of stationary Capture-phase dragging"
+        );
+        assert!(
+            !col.expands(),
+            "all 6 columns must use explicit fixed widths without native GTK expand"
+        );
+        assert!(
+            col.fixed_width() > 0,
+            "expected explicit positive fixed_width on all 6 columns"
+        );
     }
+    let initial_sum: i32 = ctrl.columns.iter().map(ColumnViewColumn::fixed_width).sum();
+    assert_eq!(initial_sum, MAIN_WINDOW_DEFAULT_WIDTH);
 
     // Verify NDM-style cell alignment: File Name left-aligned, all 5 metric columns centered.
     assert!((create_column_cell_label(SortColumn::FileName).xalign() - 0.0).abs() < f32::EPSILON);
@@ -4606,34 +4924,25 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
         Some("table")
     );
 
-    // 6) Enforce per-metric min/max clamping on widget drags, File Name reset on window resize,
-    //    and v2 persistence of only the 5 metric widths.
-    ctrl.columns[SortColumn::FileName.index()].set_fixed_width(0);
+    // 6) Verify anchored divider drag clamping, window resize width lock, and v2 persistence.
+    let anchor = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor, 0, -54.0));
+    let expected_size = (DEFAULT_METRIC_COLUMN_WIDTHS[0] + 54.0).round() as i32;
     assert_eq!(
-        ctrl.columns[SortColumn::FileName.index()].fixed_width(),
-        FILE_NAME_MIN_WIDTH.round() as i32
+        ctrl.columns[SortColumn::Size.index()].fixed_width(),
+        expected_size
     );
-    ctrl.columns[SortColumn::FileName.index()].set_fixed_width(320);
     ctrl.window.set_default_width(1440);
+    let resized_sum: i32 = ctrl.columns.iter().map(ColumnViewColumn::fixed_width).sum();
     assert_eq!(
-        ctrl.columns[SortColumn::FileName.index()].fixed_width(),
-        -1,
-        "window width change must restore File Name flexible width (-1)"
+        resized_sum, 1440,
+        "window width change must redistribute exact width into File Name"
     );
-
-    for (metric_idx, col) in ctrl.columns[1..].iter().enumerate() {
-        col.set_fixed_width(0);
-        assert_eq!(
-            col.fixed_width(),
-            MIN_METRIC_COLUMN_WIDTHS[metric_idx].round() as i32
-        );
-        col.set_fixed_width(10_000);
-        assert_eq!(
-            col.fixed_width(),
-            MAX_METRIC_COLUMN_WIDTHS[metric_idx].round() as i32
-        );
-    }
-    ctrl.columns[SortColumn::Size.index()].set_fixed_width(150);
+    schedule_layout_save(
+        endpoint.config_dir.clone(),
+        ctrl.layout_prefs.clone(),
+        ctrl.layout_save_source.clone(),
+    );
     if let Some(src) = ctrl.layout_save_source.borrow_mut().take() {
         src.remove();
         let snapshot = *ctrl.layout_prefs.borrow();
@@ -4675,6 +4984,243 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
         ctx.iteration(false);
     }
     assert!(!unrealized_win.is_visible());
+    ctrl.window.destroy();
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn exercise_column_view_live_neighbor_drag_geometry(
+    endpoint: DaemonEndpoint,
+) -> anyhow::Result<()> {
+    let app = Application::builder()
+        .flags(ApplicationFlags::NON_UNIQUE)
+        .build();
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let ctrl = UiController::new(&app, endpoint, rt);
+
+    let make_item = |id: &str, name: &str| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://example.com/{name}"),
+        referer: None,
+        filename: name.to_string(),
+        dest_path: PathBuf::from(format!("/tmp/{name}")),
+        temp_path: None,
+        category: None,
+        resumable: true,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_100,
+        status: PersistedStatus::Downloading,
+        downloaded_bytes: 512 * 1024,
+        total_bytes: Some(1024 * 1024),
+        speed_bps: 65_536,
+        active_workers: 2,
+        segments: Vec::new(),
+        last_error: None,
+        file_missing: false,
+    };
+
+    ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(vec![
+        make_item("a", "ubuntu-24.04-desktop-amd64.iso"),
+        make_item("b", "rust-1.85.0-x86_64-unknown-linux-gnu.tar.xz"),
+    ]));
+    ctrl.window.present();
+
+    let pump_until = |timeout_ms: u64, pred: &dyn Fn() -> bool| {
+        let ctx = glib::MainContext::default();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(timeout_ms) {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            if pred() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+    };
+
+    let read_header_bounds = |c: &UiController| -> anyhow::Result<(f32, Vec<(f32, f32)>)> {
+        let header = c
+            .column_view
+            .first_child()
+            .ok_or_else(|| anyhow::anyhow!("ColumnView missing header child"))?;
+        let header_w = header.width() as f32;
+        let mut bounds = Vec::with_capacity(TABLE_COLUMN_COUNT);
+        let mut child = header.first_child();
+        while let Some(w) = child {
+            if let Some(rect) = w.compute_bounds(&header) {
+                bounds.push((rect.x(), rect.width()));
+            }
+            child = w.next_sibling();
+        }
+        Ok((header_w, bounds))
+    };
+
+    pump_until(500, &|| {
+        ctrl.column_view
+            .first_child()
+            .is_some_and(|h| h.width() == MAIN_WINDOW_DEFAULT_WIDTH)
+            && ctrl.table_scroller.hadjustment().page_size().round() as i32
+                == MAIN_WINDOW_DEFAULT_WIDTH
+    });
+    // One extra frame-clock settle pass for ColumnView header children.
+    std::thread::sleep(Duration::from_millis(40));
+    pump_until(120, &|| {
+        read_header_bounds(&ctrl)
+            .is_ok_and(|(hw, bs)| hw > 0.0 && bs.len() == TABLE_COLUMN_COUNT && bs[5].1 > 0.0)
+    });
+
+    let assert_header_invariants = |c: &UiController, label: &str| -> anyhow::Result<(f32, Vec<(f32, f32)>)> {
+        let (hw, bs) = read_header_bounds(c)?;
+        anyhow::ensure!(
+            bs.len() == TABLE_COLUMN_COUNT,
+            "{label}: expected {TABLE_COLUMN_COUNT} header cells, got {}",
+            bs.len()
+        );
+        let sum: f32 = bs.iter().map(|(_, w)| *w).sum();
+        anyhow::ensure!(
+            (sum - hw).abs() <= 1.0,
+            "{label}: sum(header widths)={sum} != header.width()={hw} ({bs:?})"
+        );
+        let last_right = bs[5].0 + bs[5].1;
+        anyhow::ensure!(
+            (last_right - hw).abs() <= 1.0,
+            "{label}: Last Try right edge {last_right} != header.width() {hw}"
+        );
+        let hadj_upper = c.table_scroller.hadjustment().upper();
+        anyhow::ensure!(
+            hadj_upper <= f64::from(hw) + 1.0,
+            "{label}: horizontal overflow hadj.upper={hadj_upper} > header.width()={hw}"
+        );
+        Ok((hw, bs))
+    };
+
+    let (hw0, initial_bounds) = assert_header_invariants(&ctrl, "initial 980px")?;
+    assert_eq!(hw0.round() as i32, MAIN_WINDOW_DEFAULT_WIDTH);
+
+    // Hit test verifies all 5 divider boundaries and rejects clicks in column centers (native sorting).
+    let header_mid_y = ctrl.header_height() * 0.5;
+    for div_idx in 0..METRIC_COLUMN_COUNT {
+        let div_x = f64::from(initial_bounds[div_idx].0 + initial_bounds[div_idx].1);
+        assert_eq!(
+            ctrl.divider_hit_at(div_x, header_mid_y),
+            Some(div_idx),
+            "expected divider {div_idx} hit at x={div_x}"
+        );
+    }
+    assert_eq!(
+        ctrl.divider_hit_at(f64::from(initial_bounds[0].1 * 0.5), header_mid_y),
+        None,
+        "click in middle of File Name header must pass through to native sort"
+    );
+    assert_eq!(
+        ctrl.divider_hit_at(f64::from(initial_bounds[0].1), ctrl.header_height() + 12.0),
+        None,
+        "pointer below header must not trigger divider hit"
+    );
+
+    let settle = |c: &UiController, expected_col0: i32| {
+        pump_until(200, &|| {
+            read_header_bounds(c).is_ok_and(|(_, bs)| {
+                bs.len() == TABLE_COLUMN_COUNT && (bs[0].1.round() as i32 - expected_col0).abs() <= 1
+            })
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        pump_until(80, &|| true);
+    };
+
+    // 1) Divider 0 (File Name | Size): drag LEFT -40px -> File Name shrinks -40, Size grows +40.
+    let anchor0 = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor0, 0, -40.0));
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_left) = assert_header_invariants(&ctrl, "divider 0 left -40px")?;
+    assert!(((b_left[0].1 - initial_bounds[0].1) + 40.0).abs() <= 1.0);
+    assert!(((b_left[1].1 - initial_bounds[1].1) - 40.0).abs() <= 1.0);
+    for col in 2..TABLE_COLUMN_COUNT {
+        assert!((b_left[col].1 - initial_bounds[col].1).abs() <= 1.0);
+    }
+
+    // 2) Divider 0 (File Name | Size): drag RIGHT +20px from anchor0 -> File Name grows +20, Size shrinks -20.
+    assert!(ctrl.apply_anchored_divider_drag(anchor0, 0, 20.0));
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_right) = assert_header_invariants(&ctrl, "divider 0 right +20px")?;
+    assert!(((b_right[0].1 - initial_bounds[0].1) - 20.0).abs() <= 1.0);
+    assert!(((b_right[1].1 - initial_bounds[1].1) + 20.0).abs() <= 1.0);
+
+    // Reset back to defaults before testing metric dividers 1..=4.
+    ctrl.reset_all_column_widths();
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_reset) = assert_header_invariants(&ctrl, "after reset")?;
+
+    // 3) Divider 1 (Size | Status): drag RIGHT +20px leaves File Name unchanged.
+    let anchor1 = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor1, 1, 20.0));
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_div1) = assert_header_invariants(&ctrl, "divider 1 right +20px")?;
+    assert!(
+        (b_div1[0].1 - b_reset[0].1).abs() <= 1.0,
+        "Size | Status drag must leave File Name unchanged"
+    );
+    assert!(((b_div1[1].1 - b_reset[1].1) - 20.0).abs() <= 1.0);
+    assert!(((b_div1[2].1 - b_reset[2].1) + 20.0).abs() <= 1.0);
+
+    // 4) Divider 2 (Status | Bandwidth): drag LEFT -15px leaves File Name unchanged.
+    let anchor2 = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor2, 2, -15.0));
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_div2) = assert_header_invariants(&ctrl, "divider 2 left -15px")?;
+    assert!((b_div2[0].1 - b_div1[0].1).abs() <= 1.0);
+    assert!(((b_div2[2].1 - b_div1[2].1) + 15.0).abs() <= 1.0);
+    assert!(((b_div2[3].1 - b_div1[3].1) - 15.0).abs() <= 1.0);
+
+    // 5) Divider 3 (Bandwidth | Remaining Time): drag RIGHT +15px leaves File Name unchanged.
+    let anchor3 = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor3, 3, 15.0));
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_div3) = assert_header_invariants(&ctrl, "divider 3 right +15px")?;
+    assert!((b_div3[0].1 - b_div2[0].1).abs() <= 1.0);
+    assert!(((b_div3[3].1 - b_div2[3].1) - 15.0).abs() <= 1.0);
+    assert!(((b_div3[4].1 - b_div2[4].1) + 15.0).abs() <= 1.0);
+
+    // 6) Divider 4 (Remaining Time | Last Try): drag LEFT -15px grows Last Try and shrinks Remaining Time.
+    ctrl.reset_all_column_widths();
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_before4) = assert_header_invariants(&ctrl, "before divider 4")?;
+    let anchor4 = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor4, 4, -15.0));
+    settle(&ctrl, ctrl.columns[0].fixed_width());
+    let (_, b_div4) = assert_header_invariants(&ctrl, "divider 4 left -15px")?;
+    assert!((b_div4[0].1 - b_before4[0].1).abs() <= 1.0);
+    assert!(((b_div4[4].1 - b_before4[4].1) + 15.0).abs() <= 1.0);
+    assert!(((b_div4[5].1 - b_before4[5].1) - 15.0).abs() <= 1.0);
+
+    // 7) Resize parity: 980 -> 780 -> 1920 -> 980 with zero overflow and exact width sum.
+    for target_w in [980, 780, 1920, 980] {
+        ctrl.window.set_default_size(target_w, 560);
+        ctrl.window.queue_resize();
+        pump_until(500, &|| {
+            ctrl.column_view
+                .first_child()
+                .is_some_and(|h| h.width() == target_w)
+                && ctrl.columns.iter().map(ColumnViewColumn::fixed_width).sum::<i32>() == target_w
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        pump_until(100, &|| true);
+        let (hw, _) = assert_header_invariants(&ctrl, &format!("resize {target_w}px"))?;
+        assert_eq!(
+            hw.round() as i32,
+            target_w,
+            "window resize to {target_w}px did not allocate header width {target_w}px (got {hw})"
+        );
+    }
+
     ctrl.window.destroy();
     Ok(())
 }

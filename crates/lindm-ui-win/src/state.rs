@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    clamp_metric_column_width, matches_search, sanitize_disconnect_message, DownloadItem,
-    DownloadTableModel, DownloadView, SortColumn, SortDirection, UiLayoutPrefs,
-    DEFAULT_METRIC_COLUMN_WIDTHS, FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS,
-    METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, TABLE_COLUMN_COUNT, UI_LAYOUT_VERSION,
+    clamp_metric_column_width, drag_divider_from_anchor, matches_search, metric_widths_changed,
+    reset_divider_metrics, sanitize_disconnect_message, DownloadItem, DownloadTableModel,
+    DownloadView, SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS,
+    MAX_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
 };
+pub use lindm_client::{ColumnSpan, TableColumnLayout};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS,
@@ -175,97 +176,10 @@ pub const TABLE_METRIC_DEFAULTS: [f32; METRIC_COLUMN_COUNT] = DEFAULT_METRIC_COL
 pub const TABLE_METRIC_MINS: [f32; METRIC_COLUMN_COUNT] = MIN_METRIC_COLUMN_WIDTHS;
 pub const TABLE_METRIC_MAXS: [f32; METRIC_COLUMN_COUNT] = MAX_METRIC_COLUMN_WIDTHS;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ColumnSpan {
-    pub x: f32,
-    pub width: f32,
-}
-
-impl ColumnSpan {
-    pub fn right(self) -> f32 {
-        self.x + self.width
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TableColumnLayout {
-    pub columns: [ColumnSpan; TABLE_COLUMN_COUNT],
-}
-
-impl TableColumnLayout {
-    pub fn compute(available_width: f32, metric_widths: [f32; METRIC_COLUMN_COUNT]) -> Self {
-        let mut clamped_metrics = [0.0_f32; METRIC_COLUMN_COUNT];
-        for (idx, raw) in metric_widths.into_iter().enumerate() {
-            clamped_metrics[idx] = clamp_metric_column_width(idx, raw);
-        }
-        let metric_sum: f32 = clamped_metrics.iter().sum();
-        let min_metrics_sum: f32 = MIN_METRIC_COLUMN_WIDTHS.iter().sum();
-        let total_mins = FILE_NAME_MIN_WIDTH + min_metrics_sum;
-
-        let viewport_w = if available_width.is_finite() {
-            available_width.max(0.0)
-        } else {
-            FILE_NAME_MIN_WIDTH + DEFAULT_METRIC_COLUMN_WIDTHS.iter().sum::<f32>()
-        };
-
-        let mut widths = [0.0_f32; TABLE_COLUMN_COUNT];
-        if viewport_w >= FILE_NAME_MIN_WIDTH + metric_sum {
-            for (idx, w) in clamped_metrics.into_iter().enumerate() {
-                widths[idx + 1] = w;
-            }
-            widths[0] = viewport_w - metric_sum;
-        } else if viewport_w >= total_mins {
-            let slack = metric_sum - min_metrics_sum;
-            let target_excess = viewport_w - total_mins;
-            let ratio = if slack > 0.0 {
-                (target_excess / slack).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            for idx in 0..METRIC_COLUMN_COUNT {
-                widths[idx + 1] = MIN_METRIC_COLUMN_WIDTHS[idx]
-                    + (clamped_metrics[idx] - MIN_METRIC_COLUMN_WIDTHS[idx]) * ratio;
-            }
-            let scaled_metrics: f32 = widths[1..].iter().sum();
-            widths[0] = (viewport_w - scaled_metrics).max(0.0);
-        } else {
-            let scale = (viewport_w / total_mins).max(0.0);
-            for idx in 0..METRIC_COLUMN_COUNT {
-                widths[idx + 1] = MIN_METRIC_COLUMN_WIDTHS[idx] * scale;
-            }
-            let scaled_metrics: f32 = widths[1..].iter().sum();
-            widths[0] = (viewport_w - scaled_metrics).max(0.0);
-        }
-
-        let mut columns = [ColumnSpan { x: 0.0, width: 0.0 }; TABLE_COLUMN_COUNT];
-        let mut cursor_x = 0.0_f32;
-        for (idx, width) in widths.into_iter().enumerate() {
-            columns[idx] = ColumnSpan { x: cursor_x, width };
-            cursor_x += width;
-        }
-        Self { columns }
-    }
-
-    pub fn span(self, col: SortColumn) -> ColumnSpan {
-        self.columns[col.index()]
-    }
-
-    pub fn divider_x(self, divider_idx: usize) -> f32 {
-        if divider_idx >= METRIC_COLUMN_COUNT {
-            return 0.0;
-        }
-        self.columns[divider_idx].right()
-    }
-
-    pub fn total_width(self) -> f32 {
-        self.columns[TABLE_COLUMN_COUNT - 1].right()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableViewState {
     pub metric_widths: [f32; METRIC_COLUMN_COUNT],
-    pub dragging_divider: Option<usize>,
+    pub drag_anchor: Option<(usize, f32, [f32; METRIC_COLUMN_COUNT])>,
     pub visible_row_range: std::ops::Range<usize>,
 }
 
@@ -273,7 +187,7 @@ impl Default for TableViewState {
     fn default() -> Self {
         Self {
             metric_widths: TABLE_METRIC_DEFAULTS,
-            dragging_divider: None,
+            drag_anchor: None,
             visible_row_range: 0..0,
         }
     }
@@ -284,9 +198,13 @@ impl TableViewState {
         let clamped = prefs.clamped();
         Self {
             metric_widths: clamped.metric_widths,
-            dragging_divider: None,
+            drag_anchor: None,
             visible_row_range: 0..0,
         }
+    }
+
+    pub fn dragging_divider(&self) -> Option<usize> {
+        self.drag_anchor.map(|(idx, _, _)| idx)
     }
 
     pub fn layout(&self, available_width: f32) -> TableColumnLayout {
@@ -294,63 +212,14 @@ impl TableViewState {
     }
 
     pub fn drag_divider(&mut self, divider_idx: usize, delta_x: f32, viewport_width: f32) -> bool {
-        if !delta_x.is_finite() || delta_x == 0.0 || !viewport_width.is_finite() {
+        let Some(next) =
+            drag_divider_from_anchor(self.metric_widths, divider_idx, delta_x, viewport_width)
+        else {
             return false;
-        }
-        let mut next_widths = self.metric_widths;
-        let mut clamped_sum = 0.0_f32;
-        for (idx, w) in next_widths.iter_mut().enumerate() {
-            *w = clamp_metric_column_width(idx, *w);
-            clamped_sum += *w;
-        }
-        if viewport_width < FILE_NAME_MIN_WIDTH + clamped_sum {
-            let rendered = TableColumnLayout::compute(viewport_width, next_widths);
-            for idx in 0..METRIC_COLUMN_COUNT {
-                next_widths[idx] = clamp_metric_column_width(idx, rendered.columns[idx + 1].width);
-            }
-        }
-
-        let changed = if divider_idx == 0 {
-            let old_size = next_widths[0];
-            let other_metrics: f32 = next_widths[1..].iter().sum();
-            let next_size = if delta_x > 0.0 {
-                (old_size - delta_x).max(MIN_METRIC_COLUMN_WIDTHS[0])
-            } else {
-                let room_cap = (viewport_width - FILE_NAME_MIN_WIDTH - other_metrics).max(old_size);
-                let upper = MAX_METRIC_COLUMN_WIDTHS[0].min(room_cap);
-                (old_size - delta_x).min(upper)
-            };
-            if (next_size - old_size).abs() > f32::EPSILON {
-                next_widths[0] = next_size;
-                true
-            } else {
-                false
-            }
-        } else if divider_idx < METRIC_COLUMN_COUNT {
-            let left = divider_idx - 1;
-            let right = divider_idx;
-            let old_left = next_widths[left];
-            let old_right = next_widths[right];
-            let max_pos = (MAX_METRIC_COLUMN_WIDTHS[left] - old_left)
-                .min(old_right - MIN_METRIC_COLUMN_WIDTHS[right])
-                .max(0.0);
-            let max_neg = (old_left - MIN_METRIC_COLUMN_WIDTHS[left])
-                .min(MAX_METRIC_COLUMN_WIDTHS[right] - old_right)
-                .max(0.0);
-            let applied = delta_x.clamp(-max_neg, max_pos);
-            if applied.abs() > f32::EPSILON {
-                next_widths[left] = old_left + applied;
-                next_widths[right] = old_right - applied;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
         };
-
+        let changed = metric_widths_changed(self.metric_widths, next);
         if changed {
-            self.metric_widths = next_widths;
+            self.metric_widths = next;
         }
         changed
     }
@@ -365,16 +234,7 @@ impl TableViewState {
     }
 
     pub fn reset_divider(&mut self, divider_idx: usize) -> bool {
-        if divider_idx == 0 {
-            self.metric_widths[0] = TABLE_METRIC_DEFAULTS[0];
-            true
-        } else if divider_idx < METRIC_COLUMN_COUNT {
-            self.metric_widths[divider_idx - 1] = TABLE_METRIC_DEFAULTS[divider_idx - 1];
-            self.metric_widths[divider_idx] = TABLE_METRIC_DEFAULTS[divider_idx];
-            true
-        } else {
-            false
-        }
+        reset_divider_metrics(&mut self.metric_widths, divider_idx)
     }
 
     pub fn reset_widths(&mut self) {

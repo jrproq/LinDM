@@ -426,6 +426,7 @@ pub mod egui_theme {
         style.spacing.window_margin = Margin::same(12);
         style.spacing.menu_margin = Margin::same(4);
         style.spacing.indent = 16.0;
+        style.spacing.scroll.floating = false;
         style.interaction.selectable_labels = false;
         ctx.set_style(style);
 

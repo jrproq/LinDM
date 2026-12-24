@@ -1888,3 +1888,343 @@ fn quit_modal_zero_active_and_multi_select_context_and_standalone_close_guard() 
         .query_by_label("All active downloads have finished. Quit LinDM now?")
         .is_some());
 }
+
+#[test]
+fn divider_overshoot_drag_does_not_rebound_until_cursor_returns() {
+    let size = egui::vec2(1040.0, 480.0);
+    let mut model = DownloadTableModel::default();
+    model.upsert_item(sample_download("dl-overshoot", PersistedStatus::Downloading));
+
+    let mut table_state = TableViewState::default();
+    // Give Status extra room so Size can hit MAX_METRIC_COLUMN_WIDTHS[0] (160.0) cleanly.
+    table_state.metric_widths[1] = 180.0;
+
+    struct State {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+        layout_changes: usize,
+    }
+    let state = State {
+        model,
+        selection: SelectionState::default(),
+        table_state,
+        layout_changes: 0,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            if actions.layout_changed {
+                st.layout_changes += 1;
+            }
+        },
+        state,
+    );
+    harness.run();
+
+    let header_y = TABLE_HEADER_HEIGHT * 0.5;
+    let div1_x = harness.state().table_state.layout(size.x).divider_x(1);
+    let start = egui::pos2(div1_x, header_y);
+
+    // Hover and press on Size | Status divider.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(start));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+
+    // Drag +200px right (far past Size max of 160px -> +64px clamp, +136px overshoot).
+    let overshoot = egui::pos2(div1_x + 200.0, header_y);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(overshoot));
+    harness.step();
+    assert!(
+        (harness.state().table_state.metric_widths[0] - TABLE_METRIC_MAXS[0]).abs() < 0.01,
+        "expected Size clamped at {}, got {}",
+        TABLE_METRIC_MAXS[0],
+        harness.state().table_state.metric_widths[0]
+    );
+
+    // Reverse by -10px while still +126px past the clamped divider: must NOT rebound early.
+    let small_reverse = egui::pos2(div1_x + 190.0, header_y);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(small_reverse));
+    harness.step();
+    assert!(
+        (harness.state().table_state.metric_widths[0] - TABLE_METRIC_MAXS[0]).abs() < 0.01,
+        "overshoot reversal rebounded early: Size dropped to {}",
+        harness.state().table_state.metric_widths[0]
+    );
+
+    // Return cursor inside the valid drag range (+20px from start): divider resumes smoothly.
+    let returned = egui::pos2(div1_x + 20.0, header_y);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(returned));
+    harness.step();
+    assert!(
+        (harness.state().table_state.metric_widths[0] - (TABLE_METRIC_DEFAULTS[0] + 20.0)).abs()
+            < 0.5,
+        "expected Size ~{}, got {}",
+        TABLE_METRIC_DEFAULTS[0] + 20.0,
+        harness.state().table_state.metric_widths[0]
+    );
+
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: returned,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    assert_eq!(harness.state().layout_changes, 1);
+}
+
+#[test]
+fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
+    // 1) Zero-delta click & release on a divider must NOT mark layout_changed.
+    let size = egui::vec2(1040.0, 480.0);
+    let mut model = DownloadTableModel::default();
+    model.upsert_item(sample_download("dl-zero", PersistedStatus::Downloading));
+
+    struct ZeroState {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+        layout_changes: usize,
+    }
+    let mut zero_harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut ZeroState| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            if actions.layout_changed {
+                st.layout_changes += 1;
+            }
+        },
+        ZeroState {
+            model,
+            selection: SelectionState::default(),
+            table_state: TableViewState::default(),
+            layout_changes: 0,
+        },
+    );
+    zero_harness.run();
+    let header_y = TABLE_HEADER_HEIGHT * 0.5;
+    let div1_x = zero_harness.state().table_state.layout(size.x).divider_x(1);
+    let pos = egui::pos2(div1_x, header_y);
+    simulate_pointer_drag(&mut zero_harness, pos, pos);
+    assert_eq!(
+        zero_harness.state().layout_changes,
+        0,
+        "zero-delta divider click/release must not trigger layout_changed disk write"
+    );
+    // Drag away and back to the exact start position before releasing: net change is 0.
+    zero_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    zero_harness.step();
+    zero_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+    zero_harness.step();
+    zero_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            div1_x + 12.0,
+            header_y,
+        )));
+    zero_harness.step();
+    zero_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
+    zero_harness.step();
+    zero_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    zero_harness.run();
+    assert_eq!(
+        zero_harness.state().layout_changes,
+        0,
+        "returning to start position before drag release must not trigger layout_changed"
+    );
+
+    // 2) At 768x440 with 150% zoom (512pt usable width < 688pt min), dividers must not
+    //    masquerade as active resize handles or mutate widths.
+    let narrow_size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut narrow_model = DownloadTableModel::default();
+    narrow_model.upsert_item(sample_download("dl-zoom", PersistedStatus::Downloading));
+
+    struct ZoomState {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+        layout_changes: usize,
+        last_cursor: egui::CursorIcon,
+    }
+    let mut zoom_harness = Harness::builder().with_size(narrow_size).build_state(
+        |ctx, st: &mut ZoomState| {
+            ctx.set_zoom_factor(1.5);
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            st.last_cursor = ctx.output(|o| o.cursor_icon);
+            if actions.layout_changed {
+                st.layout_changes += 1;
+            }
+        },
+        ZoomState {
+            model: narrow_model,
+            selection: SelectionState::default(),
+            table_state: TableViewState::default(),
+            layout_changes: 0,
+            last_cursor: egui::CursorIcon::Default,
+        },
+    );
+    zoom_harness.run();
+
+    let zoomed_w = MAIN_WINDOW_MIN_WIDTH / 1.5;
+    let z_div1_x = zoom_harness
+        .state()
+        .table_state
+        .layout(zoomed_w)
+        .divider_x(1);
+    let z_start = egui::pos2(z_div1_x, header_y);
+    zoom_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(z_start));
+    zoom_harness.step();
+    assert_ne!(
+        zoom_harness.state().last_cursor,
+        egui::CursorIcon::ResizeHorizontal,
+        "non-resizable narrow viewport (512pt @ 150% zoom) must not show ResizeHorizontal cursor"
+    );
+
+    let widths_before = zoom_harness.state().table_state.metric_widths;
+    simulate_pointer_drag(&mut zoom_harness, z_start, egui::pos2(z_div1_x + 30.0, header_y));
+    assert_eq!(zoom_harness.state().table_state.metric_widths, widths_before);
+    assert_eq!(zoom_harness.state().layout_changes, 0);
+}
+
+#[test]
+fn table_25_rows_reserves_non_floating_scrollbar_width() {
+    let size = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut model = DownloadTableModel::default();
+    let mut visible_ids = Vec::with_capacity(25);
+    for idx in 0..25 {
+        let id = format!("dl-scroll-{idx:02}");
+        visible_ids.push(id.clone());
+        model.upsert_item(sample_download(&id, PersistedStatus::Completed));
+    }
+
+    struct State {
+        model: DownloadTableModel,
+        visible_ids: Vec<String>,
+        selection: SelectionState,
+        table_state: TableViewState,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_downloads_table(
+                ctx,
+                &st.model,
+                &st.visible_ids,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+        },
+        State {
+            model,
+            visible_ids,
+            selection: SelectionState::default(),
+            table_state: TableViewState::default(),
+        },
+    );
+    harness.run();
+
+    let scroll_style = harness.ctx.style().spacing.scroll;
+    assert!(
+        !scroll_style.floating,
+        "apply_theme must set style.spacing.scroll.floating = false so scrollbar does not overlap Last Try"
+    );
+    let reserve = scroll_style.bar_width
+        + scroll_style.bar_inner_margin
+        + scroll_style.bar_outer_margin;
+    assert!(
+        reserve > 0.0,
+        "non-floating scrollbar must reserve positive horizontal width"
+    );
+
+    let last_try_header = harness
+        .get_by_label("Last Try")
+        .raw_bounds()
+        .expect("Last Try header bounds");
+    let expected_right = f64::from(size.x - reserve);
+    assert!(
+        last_try_header.x1 <= expected_right + 1.0,
+        "Last Try right edge {:.1} overlapped vertical scrollbar track (expected <= {:.1})",
+        last_try_header.x1,
+        expected_right
+    );
+}

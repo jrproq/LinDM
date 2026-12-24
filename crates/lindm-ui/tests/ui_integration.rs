@@ -582,6 +582,19 @@ fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<
 }
 
 #[test]
+fn column_view_live_neighbor_drag_geometry_across_all_5_dividers() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let endpoint = DaemonEndpoint {
+        port: 1,
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+    run_on_gtk_thread(move || {
+        lindm_ui::window::exercise_column_view_live_neighbor_drag_geometry(endpoint)
+    })
+}
+
+#[test]
 fn column_width_bounds_match_shared_clamping_parity() -> anyhow::Result<()> {
     use lindm_client::{
         clamp_metric_column_width, load_ui_layout, load_ui_layout_opt, save_ui_layout,
