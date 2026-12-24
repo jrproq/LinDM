@@ -542,7 +542,7 @@ describe("Pairing, context menu, and active downloads", () => {
       storage,
       install: true,
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.1" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-fail", code: "111222" }),
         "GET /api/v1/pair/status/req-fail": jsonResponse({
           status: "approved",
@@ -1124,7 +1124,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       settings: { authToken: "paired-token" },
       fetchHandler: async () => {
         await healthGate;
-        return jsonResponse({ status: "ok", version: "0.5.0" });
+        return jsonResponse({ status: "ok", version: "0.5.1" });
       },
     });
 
@@ -1167,7 +1167,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       install: true,
       nowMs: () => now,
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.1" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-deny", code: "112233" }),
         "GET /api/v1/pair/status/req-deny": jsonResponse({ status: "denied" }),
       },
@@ -1212,7 +1212,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       install: true,
       settings: { authToken: "stale-token", extensions: ["iso"], minSizeBytes: 0 },
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.1" }),
         "POST /api/v1/downloads": jsonResponse({ error: "unauthorized" }, 401),
       },
       sendNativeMessage: async () => ({ ok: true, token: "rotated-token" }),
@@ -1274,7 +1274,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       settings: { authToken: "" },
       cookies: { [targetUrl]: [{ name: "sid", value: "must-not-leak" }] },
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.1" }),
       },
     });
 

@@ -23,7 +23,7 @@ import { DEFAULT_SETTINGS } from "../src/storage.js";
 import { createTestContext, jsonResponse, type RouteValue } from "./helpers.js";
 
 const HEALTHY_DAEMON_ROUTES: Record<string, RouteValue> = {
-  "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+  "GET /health": jsonResponse({ status: "ok", version: "0.5.1" }),
   "POST /api/v1/downloads": jsonResponse(
     { id: "dl-1", url: "https://example.com/file.exe", filename: "file.exe", status: "queued" },
     201
@@ -276,7 +276,7 @@ describe("Content-Disposition and header download detection", () => {
     const rejectHarness = await createTestContext({
       settings: { authToken: "test-token" },
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.5.0" }),
+        "GET /health": jsonResponse({ status: "ok", version: "0.5.1" }),
         "POST /api/v1/downloads": jsonResponse({ error: "disk full" }, 500),
       },
     });

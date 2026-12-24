@@ -167,7 +167,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                     |ctx, st: &mut State| {
                         let (_resolved, palette) = apply_theme(ctx, st.theme);
                         let _ = render_pairing_banner(ctx, &st.pairing, true, false, &palette);
-                        let _ = render_update_banner(ctx, "0.5.0", &palette);
+                        let _ = render_update_banner(ctx, "0.5.1", &palette);
                         render_status_bar(
                             ctx,
                             "",
@@ -189,7 +189,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                             picking_folder: false,
                             error: Some("Download folder must be an absolute path."),
                             token_copy_feedback: None,
-                            daemon_version: Some("0.5.0"),
+                            daemon_version: Some("0.5.1"),
                             connected: true,
                             update_checking: false,
                             can_check_updates: true,
@@ -501,7 +501,7 @@ fn settings_tabs_have_non_zero_padding_and_clearance() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.5.0"),
+                daemon_version: Some("0.5.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -561,7 +561,7 @@ fn settings_about_is_read_only_and_general_has_update_checkbox_and_browse_button
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.5.0"),
+                daemon_version: Some("0.5.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -637,7 +637,7 @@ fn settings_passwords_bounded_to_720px_at_1920x1080() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.5.0"),
+                daemon_version: Some("0.5.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -1629,7 +1629,7 @@ fn settings_combobox_escape_dismisses_popup_without_closing_settings() {
                     picking_folder: false,
                     error: None,
                     token_copy_feedback: None,
-                    daemon_version: Some("0.5.0"),
+                    daemon_version: Some("0.5.1"),
                     connected: true,
                     update_checking: false,
                     can_check_updates: true,
@@ -1677,7 +1677,7 @@ fn settings_combobox_escape_dismisses_popup_without_closing_settings() {
 #[test]
 fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check() {
     let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
-    let mut daemon_version = Some("0.5.0".to_string());
+    let mut daemon_version = Some("0.5.1".to_string());
     let mut settings_loading = true;
     let mut connection_state = ConnectionState::Connected;
 
@@ -1742,7 +1742,7 @@ fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check()
 
     assert!(harness.query_by_label("Unavailable").is_some());
     assert!(harness.query_by_label("Refreshing...").is_none());
-    assert!(harness.query_by_label("v0.5.0").is_some()); // App version stays shown
+    assert!(harness.query_by_label("v0.5.1").is_some()); // App version stays shown
     harness.get_by_label("Check Now").click();
     harness.run();
     assert!(
@@ -1778,7 +1778,7 @@ fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long
                 picking_folder: false,
                 error: Some(err_copy.as_str()),
                 token_copy_feedback: None,
-                daemon_version: Some("0.5.0"),
+                daemon_version: Some("0.5.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
