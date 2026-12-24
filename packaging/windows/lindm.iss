@@ -22,6 +22,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayName=LinDM
 UninstallDisplayIcon={app}\lindm-ui-win.exe
+SetupIconFile=lindm.ico
 LicenseFile=..\..\LICENSE
 OutputDir=..\..\dist\windows
 OutputBaseFilename=LinDM-Setup-{#AppVersion}-x64

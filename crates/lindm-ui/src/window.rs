@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -49,7 +49,8 @@ use crate::tray::{
     TrayCommand,
 };
 
-const APP_ID: &str = "io.github.lindm.ui";
+pub const APP_ID: &str = "io.github.lindm.ui";
+pub const APP_ICON_NAME: &str = "lindm";
 pub const MAIN_WINDOW_DEFAULT_WIDTH: i32 = 980;
 const LINUX_UPDATE_COMMAND: &str =
     "curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash";
@@ -327,6 +328,37 @@ pub(crate) fn apply_gtk_theme(theme: UiTheme) {
     }
 }
 
+pub fn configure_app_icon() {
+    Window::set_default_icon_name(APP_ICON_NAME);
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let theme = gtk4::IconTheme::for_display(&display);
+    if !theme.has_icon(APP_ICON_NAME) {
+        if let Some(icon_dir) = dev_icon_search_path() {
+            theme.add_search_path(&icon_dir);
+        }
+    }
+}
+
+fn dev_icon_search_path() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let manifest_icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/icons");
+    candidates.push(manifest_icons);
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("packaging/icons"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            candidates.push(ancestor.join("packaging/icons"));
+        }
+    }
+    candidates.into_iter().find(|dir| {
+        dir.join("hicolor/48x48/apps/lindm.png").is_file()
+            || dir.join("hicolor/scalable/apps/lindm.svg").is_file()
+    })
+}
+
 pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -335,6 +367,7 @@ pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32>
             .build()?,
     );
 
+    glib::set_prgname(Some(APP_ID));
     let flags = if non_unique {
         ApplicationFlags::NON_UNIQUE
     } else {
@@ -356,6 +389,7 @@ pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32>
         }
 
         install_css();
+        configure_app_icon();
         apply_gtk_theme(load_ui_theme(&endpoint.config_dir));
         let controller = UiController::new(gtk_app, endpoint.clone(), rt_activate.clone());
         controller.start_backend();
@@ -871,10 +905,12 @@ impl UiController {
         );
         suppress_sort_save.set(false);
 
+        // PolicyType::External hides the horizontal scrollbar without locking GtkWindow's
+        // minimum width to sum(col.fixed_width), so shrinking and unmaximizing work freely.
         let table_scroller = ScrolledWindow::builder()
             .vexpand(true)
             .hexpand(true)
-            .hscrollbar_policy(PolicyType::Never)
+            .hscrollbar_policy(PolicyType::External)
             .child(&column_view)
             .build();
 
@@ -1398,7 +1434,7 @@ impl UiController {
         let visible_count = self.selection_model.n_items().min(64);
         let model = self.model.borrow();
         let pango_layout = self.column_view.create_pango_layout(None);
-        for metric_idx in 0..METRIC_COLUMN_COUNT {
+        for (metric_idx, width_slot) in next.iter_mut().enumerate() {
             let col = SortColumn::ALL[metric_idx + 1];
             pango_layout.set_text(col.label());
             let mut max_w = (pango_layout.pixel_size().0 as f32).max(0.0) + 14.0;
@@ -1427,7 +1463,7 @@ impl UiController {
                 pango_layout.set_text(&text);
                 max_w = max_w.max((pango_layout.pixel_size().0 as f32).max(0.0));
             }
-            next[metric_idx] = clamp_metric_column_width(metric_idx, max_w + 24.0);
+            *width_slot = clamp_metric_column_width(metric_idx, max_w + 24.0);
         }
         drop(model);
         if metric_widths_changed(before, next) {
@@ -1478,17 +1514,6 @@ impl UiController {
         }
         {
             let ctrl_w = Rc::downgrade(self);
-            self.window.connect_default_width_notify(move |win| {
-                if let Some(ctrl) = ctrl_w.upgrade() {
-                    let target_w = win.default_width();
-                    if target_w > 0 {
-                        ctrl.apply_column_widths(target_w);
-                    }
-                }
-            });
-        }
-        {
-            let ctrl_w = Rc::downgrade(self);
             let pending = sync_pending.clone();
             self.window.connect_maximized_notify(move |_| {
                 schedule_sync(ctrl_w.clone(), pending.clone());
@@ -1501,13 +1526,7 @@ impl UiController {
                 if let Some(surface) = win.surface() {
                     let cw = ctrl_w.clone();
                     let p = pending.clone();
-                    surface.connect_width_notify(move |surf| {
-                        let surf_w = surf.width();
-                        if surf_w > 0 {
-                            if let Some(ctrl) = cw.upgrade() {
-                                ctrl.apply_column_widths(surf_w);
-                            }
-                        }
+                    surface.connect_width_notify(move |_| {
                         schedule_sync(cw.clone(), p.clone());
                     });
                 }
@@ -1549,8 +1568,8 @@ impl UiController {
             .connect_destroy(move |_| hp_destroy.unparent());
 
         // Stationary Capture-phase controllers on column_view so moving dividers never shift the drag origin.
-        let drag_anchor: Rc<RefCell<Option<(usize, [f32; METRIC_COLUMN_COUNT])>>> =
-            Rc::new(RefCell::new(None));
+        type HeaderDragAnchor = Option<(usize, [f32; METRIC_COLUMN_COUNT])>;
+        let drag_anchor: Rc<RefCell<HeaderDragAnchor>> = Rc::new(RefCell::new(None));
         let cursor_is_resize = Rc::new(Cell::new(false));
 
         let motion = EventControllerMotion::new();
@@ -1563,8 +1582,7 @@ impl UiController {
                 let Some(ctrl) = ctrl_w.upgrade() else {
                     return;
                 };
-                let want_resize =
-                    anchor.borrow().is_some() || ctrl.divider_hit_at(x, y).is_some();
+                let want_resize = anchor.borrow().is_some() || ctrl.divider_hit_at(x, y).is_some();
                 if want_resize != cursor_flag.get() {
                     cursor_flag.set(want_resize);
                     ctrl.column_view
@@ -4723,10 +4741,13 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
     );
     let ctrl = UiController::new(&app, endpoint.clone(), rt);
 
-    // 1) Verify ColumnView has 6 non-reorderable, fixed-width columns with PolicyType::Never.
+    // 1) Verify ColumnView has 6 non-reorderable, fixed-width columns with no horizontal scrollbar.
     assert!(!ctrl.column_view.is_reorderable());
     assert!(ctrl.column_view.shows_column_separators());
-    assert_eq!(ctrl.table_scroller.hscrollbar_policy(), PolicyType::Never);
+    assert_eq!(
+        ctrl.table_scroller.hscrollbar_policy(),
+        PolicyType::External
+    );
     assert_eq!(ctrl.columns.len(), TABLE_COLUMN_COUNT);
     for col in &ctrl.columns {
         assert!(
@@ -4924,7 +4945,7 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
         Some("table")
     );
 
-    // 6) Verify anchored divider drag clamping, window resize width lock, and v2 persistence.
+    // 6) Verify anchored divider drag clamping, resize width lock, and v2 persistence.
     let anchor = ctrl.layout_prefs.borrow().metric_widths;
     assert!(ctrl.apply_anchored_divider_drag(anchor, 0, -54.0));
     let expected_size = (DEFAULT_METRIC_COLUMN_WIDTHS[0] + 54.0).round() as i32;
@@ -4932,11 +4953,11 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
         ctrl.columns[SortColumn::Size.index()].fixed_width(),
         expected_size
     );
-    ctrl.window.set_default_width(1440);
+    ctrl.apply_column_widths(1440);
     let resized_sum: i32 = ctrl.columns.iter().map(ColumnViewColumn::fixed_width).sum();
     assert_eq!(
         resized_sum, 1440,
-        "window width change must redistribute exact width into File Name"
+        "viewport resize must redistribute exact width into File Name"
     );
     schedule_layout_save(
         endpoint.config_dir.clone(),
@@ -5064,11 +5085,18 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
     };
 
     pump_until(500, &|| {
-        ctrl.column_view
-            .first_child()
-            .is_some_and(|h| h.width() == MAIN_WINDOW_DEFAULT_WIDTH)
-            && ctrl.table_scroller.hadjustment().page_size().round() as i32
-                == MAIN_WINDOW_DEFAULT_WIDTH
+        let sw = ctrl.table_scroller.width();
+        sw > 0
+            && ctrl
+                .column_view
+                .first_child()
+                .is_some_and(|h| h.width() == sw)
+            && ctrl
+                .columns
+                .iter()
+                .map(ColumnViewColumn::fixed_width)
+                .sum::<i32>()
+                == sw
     });
     // One extra frame-clock settle pass for ColumnView header children.
     std::thread::sleep(Duration::from_millis(40));
@@ -5077,38 +5105,48 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
             .is_ok_and(|(hw, bs)| hw > 0.0 && bs.len() == TABLE_COLUMN_COUNT && bs[5].1 > 0.0)
     });
 
-    let assert_header_invariants = |c: &UiController, label: &str| -> anyhow::Result<(f32, Vec<(f32, f32)>)> {
-        let (hw, bs) = read_header_bounds(c)?;
-        anyhow::ensure!(
-            bs.len() == TABLE_COLUMN_COUNT,
-            "{label}: expected {TABLE_COLUMN_COUNT} header cells, got {}",
-            bs.len()
-        );
-        let sum: f32 = bs.iter().map(|(_, w)| *w).sum();
-        anyhow::ensure!(
-            (sum - hw).abs() <= 1.0,
-            "{label}: sum(header widths)={sum} != header.width()={hw} ({bs:?})"
-        );
-        let last_right = bs[5].0 + bs[5].1;
-        anyhow::ensure!(
-            (last_right - hw).abs() <= 1.0,
-            "{label}: Last Try right edge {last_right} != header.width() {hw}"
-        );
-        let hadj_upper = c.table_scroller.hadjustment().upper();
-        anyhow::ensure!(
-            hadj_upper <= f64::from(hw) + 1.0,
-            "{label}: horizontal overflow hadj.upper={hadj_upper} > header.width()={hw}"
-        );
-        Ok((hw, bs))
-    };
+    let assert_header_invariants =
+        |c: &UiController, label: &str| -> anyhow::Result<(f32, Vec<(f32, f32)>)> {
+            let (hw, bs) = read_header_bounds(c)?;
+            let scroller_w = c.table_scroller.width() as f32;
+            anyhow::ensure!(
+                (hw - scroller_w).abs() <= 1.0,
+                "{label}: header.width()={hw} != table_scroller.width()={scroller_w}"
+            );
+            anyhow::ensure!(
+                bs.len() == TABLE_COLUMN_COUNT,
+                "{label}: expected {TABLE_COLUMN_COUNT} header cells, got {}",
+                bs.len()
+            );
+            let sum: f32 = bs.iter().map(|(_, w)| *w).sum();
+            anyhow::ensure!(
+                (sum - hw).abs() <= 1.0,
+                "{label}: sum(header widths)={sum} != header.width()={hw} ({bs:?})"
+            );
+            let last_right = bs[5].0 + bs[5].1;
+            anyhow::ensure!(
+                (last_right - hw).abs() <= 1.0,
+                "{label}: Last Try right edge {last_right} != header.width() {hw}"
+            );
+            let hadj_upper = c.table_scroller.hadjustment().upper();
+            anyhow::ensure!(
+                hadj_upper <= f64::from(hw) + 1.0,
+                "{label}: horizontal overflow hadj.upper={hadj_upper} > header.width()={hw}"
+            );
+            Ok((hw, bs))
+        };
 
     let (hw0, initial_bounds) = assert_header_invariants(&ctrl, "initial 980px")?;
-    assert_eq!(hw0.round() as i32, MAIN_WINDOW_DEFAULT_WIDTH);
+    let chrome_dx = MAIN_WINDOW_DEFAULT_WIDTH - hw0.round() as i32;
+    assert!(
+        (0..=32).contains(&chrome_dx),
+        "unexpected window chrome width inset {chrome_dx}px for 980px default width"
+    );
 
     // Hit test verifies all 5 divider boundaries and rejects clicks in column centers (native sorting).
     let header_mid_y = ctrl.header_height() * 0.5;
-    for div_idx in 0..METRIC_COLUMN_COUNT {
-        let div_x = f64::from(initial_bounds[div_idx].0 + initial_bounds[div_idx].1);
+    for (div_idx, &(col_x, col_w)) in initial_bounds.iter().enumerate().take(METRIC_COLUMN_COUNT) {
+        let div_x = f64::from(col_x + col_w);
         assert_eq!(
             ctrl.divider_hit_at(div_x, header_mid_y),
             Some(div_idx),
@@ -5126,20 +5164,24 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
         "pointer below header must not trigger divider hit"
     );
 
-    let settle = |c: &UiController, expected_col0: i32| {
-        pump_until(200, &|| {
+    let settle = |c: &UiController| {
+        let expected: [i32; TABLE_COLUMN_COUNT] =
+            std::array::from_fn(|i| c.columns[i].fixed_width());
+        pump_until(250, &|| {
             read_header_bounds(c).is_ok_and(|(_, bs)| {
-                bs.len() == TABLE_COLUMN_COUNT && (bs[0].1.round() as i32 - expected_col0).abs() <= 1
+                bs.len() == TABLE_COLUMN_COUNT
+                    && bs
+                        .iter()
+                        .zip(expected.iter())
+                        .all(|((_, w), &exp)| (w.round() as i32 - exp).abs() <= 1)
             })
         });
-        std::thread::sleep(Duration::from_millis(25));
-        pump_until(80, &|| true);
     };
 
     // 1) Divider 0 (File Name | Size): drag LEFT -40px -> File Name shrinks -40, Size grows +40.
     let anchor0 = ctrl.layout_prefs.borrow().metric_widths;
     assert!(ctrl.apply_anchored_divider_drag(anchor0, 0, -40.0));
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_left) = assert_header_invariants(&ctrl, "divider 0 left -40px")?;
     assert!(((b_left[0].1 - initial_bounds[0].1) + 40.0).abs() <= 1.0);
     assert!(((b_left[1].1 - initial_bounds[1].1) - 40.0).abs() <= 1.0);
@@ -5149,20 +5191,20 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
 
     // 2) Divider 0 (File Name | Size): drag RIGHT +20px from anchor0 -> File Name grows +20, Size shrinks -20.
     assert!(ctrl.apply_anchored_divider_drag(anchor0, 0, 20.0));
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_right) = assert_header_invariants(&ctrl, "divider 0 right +20px")?;
     assert!(((b_right[0].1 - initial_bounds[0].1) - 20.0).abs() <= 1.0);
     assert!(((b_right[1].1 - initial_bounds[1].1) + 20.0).abs() <= 1.0);
 
     // Reset back to defaults before testing metric dividers 1..=4.
     ctrl.reset_all_column_widths();
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_reset) = assert_header_invariants(&ctrl, "after reset")?;
 
     // 3) Divider 1 (Size | Status): drag RIGHT +20px leaves File Name unchanged.
     let anchor1 = ctrl.layout_prefs.borrow().metric_widths;
     assert!(ctrl.apply_anchored_divider_drag(anchor1, 1, 20.0));
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_div1) = assert_header_invariants(&ctrl, "divider 1 right +20px")?;
     assert!(
         (b_div1[0].1 - b_reset[0].1).abs() <= 1.0,
@@ -5171,19 +5213,19 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
     assert!(((b_div1[1].1 - b_reset[1].1) - 20.0).abs() <= 1.0);
     assert!(((b_div1[2].1 - b_reset[2].1) + 20.0).abs() <= 1.0);
 
-    // 4) Divider 2 (Status | Bandwidth): drag LEFT -15px leaves File Name unchanged.
+    // 4) Divider 2 (Status | Bandwidth): drag RIGHT +15px leaves File Name unchanged.
     let anchor2 = ctrl.layout_prefs.borrow().metric_widths;
-    assert!(ctrl.apply_anchored_divider_drag(anchor2, 2, -15.0));
-    settle(&ctrl, ctrl.columns[0].fixed_width());
-    let (_, b_div2) = assert_header_invariants(&ctrl, "divider 2 left -15px")?;
+    assert!(ctrl.apply_anchored_divider_drag(anchor2, 2, 15.0));
+    settle(&ctrl);
+    let (_, b_div2) = assert_header_invariants(&ctrl, "divider 2 right +15px")?;
     assert!((b_div2[0].1 - b_div1[0].1).abs() <= 1.0);
-    assert!(((b_div2[2].1 - b_div1[2].1) + 15.0).abs() <= 1.0);
-    assert!(((b_div2[3].1 - b_div1[3].1) - 15.0).abs() <= 1.0);
+    assert!(((b_div2[2].1 - b_div1[2].1) - 15.0).abs() <= 1.0);
+    assert!(((b_div2[3].1 - b_div1[3].1) + 15.0).abs() <= 1.0);
 
     // 5) Divider 3 (Bandwidth | Remaining Time): drag RIGHT +15px leaves File Name unchanged.
     let anchor3 = ctrl.layout_prefs.borrow().metric_widths;
     assert!(ctrl.apply_anchored_divider_drag(anchor3, 3, 15.0));
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_div3) = assert_header_invariants(&ctrl, "divider 3 right +15px")?;
     assert!((b_div3[0].1 - b_div2[0].1).abs() <= 1.0);
     assert!(((b_div3[3].1 - b_div2[3].1) - 15.0).abs() <= 1.0);
@@ -5191,35 +5233,64 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
 
     // 6) Divider 4 (Remaining Time | Last Try): drag LEFT -15px grows Last Try and shrinks Remaining Time.
     ctrl.reset_all_column_widths();
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_before4) = assert_header_invariants(&ctrl, "before divider 4")?;
     let anchor4 = ctrl.layout_prefs.borrow().metric_widths;
     assert!(ctrl.apply_anchored_divider_drag(anchor4, 4, -15.0));
-    settle(&ctrl, ctrl.columns[0].fixed_width());
+    settle(&ctrl);
     let (_, b_div4) = assert_header_invariants(&ctrl, "divider 4 left -15px")?;
     assert!((b_div4[0].1 - b_before4[0].1).abs() <= 1.0);
     assert!(((b_div4[4].1 - b_before4[4].1) + 15.0).abs() <= 1.0);
     assert!(((b_div4[5].1 - b_before4[5].1) - 15.0).abs() <= 1.0);
 
     // 7) Resize parity: 980 -> 780 -> 1920 -> 980 with zero overflow and exact width sum.
+    let (win_min_req, _) = ctrl.window.preferred_size();
+    let monitor_max_w = gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_then(|m| m.downcast::<gdk::Monitor>().ok())
+        .map_or(1920, |m| m.geometry().width());
+    let mut observed_widths = Vec::new();
     for target_w in [980, 780, 1920, 980] {
+        let clamped_win_w = target_w.clamp(win_min_req.width(), monitor_max_w);
+        let expected_inner = (clamped_win_w - chrome_dx).max(1);
         ctrl.window.set_default_size(target_w, 560);
         ctrl.window.queue_resize();
         pump_until(500, &|| {
-            ctrl.column_view
-                .first_child()
-                .is_some_and(|h| h.width() == target_w)
-                && ctrl.columns.iter().map(ColumnViewColumn::fixed_width).sum::<i32>() == target_w
+            let sw = ctrl.table_scroller.width();
+            (sw - expected_inner).abs() <= 2
+                && ctrl
+                    .column_view
+                    .first_child()
+                    .is_some_and(|h| h.width() == sw)
+                && ctrl
+                    .columns
+                    .iter()
+                    .map(ColumnViewColumn::fixed_width)
+                    .sum::<i32>()
+                    == sw
         });
         std::thread::sleep(Duration::from_millis(30));
         pump_until(100, &|| true);
         let (hw, _) = assert_header_invariants(&ctrl, &format!("resize {target_w}px"))?;
-        assert_eq!(
-            hw.round() as i32,
-            target_w,
-            "window resize to {target_w}px did not allocate header width {target_w}px (got {hw})"
+        assert!(
+            (hw.round() as i32 - expected_inner).abs() <= 2,
+            "window resize to {target_w}px did not allocate expected inner width {expected_inner}px (got {hw}, win_min={}, monitor_max={monitor_max_w})",
+            win_min_req.width()
         );
+        observed_widths.push(hw.round() as i32);
     }
+    assert!(
+        observed_widths[1] < observed_widths[0],
+        "780px resize must shrink below 980px: {observed_widths:?}"
+    );
+    assert!(
+        observed_widths[2] > observed_widths[0],
+        "1920px resize must expand above 980px: {observed_widths:?}"
+    );
+    assert_eq!(
+        observed_widths[3], observed_widths[0],
+        "resizing back 1920 -> 980 must restore exact 980px inner width: {observed_widths:?}"
+    );
 
     ctrl.window.destroy();
     Ok(())

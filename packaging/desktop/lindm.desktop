@@ -7,3 +7,4 @@ Icon=lindm
 Terminal=false
 Categories=Network;FileTransfer;
 StartupNotify=true
+StartupWMClass=io.github.lindm.ui

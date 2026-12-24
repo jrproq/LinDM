@@ -55,11 +55,14 @@ fn build_runtime(worker_threads: usize) -> anyhow::Result<Arc<tokio::runtime::Ru
 }
 
 fn app_icon() -> Arc<egui::IconData> {
-    Arc::new(egui::IconData {
-        rgba: generate_rgba_icon(),
-        width: ICON_SIZE,
-        height: ICON_SIZE,
-    })
+    static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+    Arc::clone(ICON.get_or_init(|| {
+        Arc::new(egui::IconData {
+            rgba: generate_rgba_icon(),
+            width: ICON_SIZE,
+            height: ICON_SIZE,
+        })
+    }))
 }
 
 fn spawn_daemon_event_bridge<M, F>(

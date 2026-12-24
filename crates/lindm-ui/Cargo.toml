@@ -13,6 +13,7 @@ gtk4 = { version = "0.9", features = ["v4_10"] }
 ksni = "0.3"
 lindm-client.workspace = true
 lindm-core.workspace = true
+png.workspace = true
 tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
@@ -38,7 +39,14 @@ maintainer-scripts = "../../packaging/debian/"
 assets = [
     ["target/release/lindm-daemon", "usr/bin/lindm-daemon", "755"],
     ["target/release/lindm-ui", "usr/bin/lindm-ui", "755"],
-    ["../../packaging/desktop/lindm.desktop", "usr/share/applications/lindm.desktop", "644"],
+    ["../../packaging/desktop/lindm.desktop", "usr/share/applications/io.github.lindm.ui.desktop", "644"],
+    ["../../packaging/icons/hicolor/16x16/apps/lindm.png", "usr/share/icons/hicolor/16x16/apps/lindm.png", "644"],
+    ["../../packaging/icons/hicolor/24x24/apps/lindm.png", "usr/share/icons/hicolor/24x24/apps/lindm.png", "644"],
+    ["../../packaging/icons/hicolor/32x32/apps/lindm.png", "usr/share/icons/hicolor/32x32/apps/lindm.png", "644"],
+    ["../../packaging/icons/hicolor/48x48/apps/lindm.png", "usr/share/icons/hicolor/48x48/apps/lindm.png", "644"],
+    ["../../packaging/icons/hicolor/64x64/apps/lindm.png", "usr/share/icons/hicolor/64x64/apps/lindm.png", "644"],
+    ["../../packaging/icons/hicolor/128x128/apps/lindm.png", "usr/share/icons/hicolor/128x128/apps/lindm.png", "644"],
+    ["../../packaging/icons/hicolor/256x256/apps/lindm.png", "usr/share/icons/hicolor/256x256/apps/lindm.png", "644"],
     ["../../packaging/icons/hicolor/scalable/apps/lindm.svg", "usr/share/icons/hicolor/scalable/apps/lindm.svg", "644"],
     ["../../packaging/lindm.service", "usr/lib/systemd/user/lindm.service", "644"],
     ["../../packaging/native-messaging/lindm-native-host", "usr/lib/lindm/lindm-native-host", "755"],

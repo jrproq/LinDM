@@ -2466,7 +2466,9 @@ mod tests {
 
         // Narrow viewport (< TABLE_TOTAL_MIN_WIDTH = 688, e.g. 768px @ 150% zoom = 512pt) is non-resizable.
         assert!(!TableColumnLayout::dividers_resizable(512.0));
-        assert!(!TableColumnLayout::dividers_resizable(TABLE_TOTAL_MIN_WIDTH));
+        assert!(!TableColumnLayout::dividers_resizable(
+            TABLE_TOTAL_MIN_WIDTH
+        ));
         assert!(TableColumnLayout::dividers_resizable(768.0));
         assert_eq!(drag_divider_from_anchor(anchor, 1, 20.0, 512.0), None);
         assert_eq!(

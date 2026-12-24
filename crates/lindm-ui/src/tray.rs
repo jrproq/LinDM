@@ -1,7 +1,8 @@
+use std::io::Cursor;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
@@ -147,74 +148,75 @@ impl ksni::Tray for LindmTray {
     }
 }
 
-const TRAY_ICON_SIZES: [i32; 3] = [24, 32, 48];
+const TRAY_ICON_PNGS: [(i32, &[u8]); 3] = [
+    (
+        24,
+        include_bytes!("../../../packaging/icons/hicolor/24x24/apps/lindm.png"),
+    ),
+    (
+        32,
+        include_bytes!("../../../packaging/icons/hicolor/32x32/apps/lindm.png"),
+    ),
+    (
+        48,
+        include_bytes!("../../../packaging/icons/hicolor/48x48/apps/lindm.png"),
+    ),
+];
 
 fn tray_icon_pixmaps() -> Vec<ksni::Icon> {
-    TRAY_ICON_SIZES
-        .into_iter()
-        .map(render_argb32_tray_icon)
-        .collect()
+    static PIXMAPS: OnceLock<Vec<ksni::Icon>> = OnceLock::new();
+    PIXMAPS
+        .get_or_init(|| {
+            TRAY_ICON_PNGS
+                .into_iter()
+                .filter_map(|(expected_size, bytes)| {
+                    decode_png_as_argb32_tray_icon(expected_size, bytes)
+                })
+                .collect()
+        })
+        .clone()
 }
 
 // StatusNotifierItem IconPixmap requires big-endian ARGB32 ([a, r, g, b]) per pixel.
-fn render_argb32_tray_icon(size: i32) -> ksni::Icon {
-    let dim = size.max(1) as usize;
-    let mut data = vec![0u8; dim * dim * 4];
-    let radius = (dim * 3 / 16).max(3);
-    let inner_radius = radius.saturating_sub(1);
-    let dim_f = dim as f32;
+fn decode_png_as_argb32_tray_icon(expected_size: i32, png_bytes: &[u8]) -> Option<ksni::Icon> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut raw).ok()?;
+    let width = i32::try_from(info.width).ok()?;
+    let height = i32::try_from(info.height).ok()?;
+    if width != expected_size || height != expected_size {
+        return None;
+    }
 
-    for y in 0..dim {
-        for x in 0..dim {
-            if !is_inside_rounded_box(x, y, dim, radius) {
-                continue;
+    let bytes = &raw[..info.buffer_size()];
+    let pixel_count = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    let mut argb = Vec::with_capacity(pixel_count.checked_mul(4)?);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in bytes.as_chunks::<4>().0 {
+                argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
             }
-            let u = (x as f32 + 0.5) / dim_f;
-            let v = (y as f32 + 0.5) / dim_f;
-            let is_shaft = (0.40625..=0.59375).contains(&u) && (0.1875..=0.5625).contains(&v);
-            let is_head = (0.46875..=0.72).contains(&v) && (u - 0.5).abs() <= (0.72 - v);
-            let is_bar = (0.21875..=0.78125).contains(&u) && (0.75..=0.84375).contains(&v);
-            let is_inner = x > 0
-                && y > 0
-                && x + 1 < dim
-                && y + 1 < dim
-                && is_inside_rounded_box(x - 1, y - 1, dim - 2, inner_radius);
-
-            let argb = if is_shaft || is_head {
-                [255u8, 255, 255, 255]
-            } else if is_bar {
-                [255u8, 131, 215, 234]
-            } else if is_inner {
-                [255u8, 48, 75, 142]
-            } else {
-                [255u8, 30, 47, 87]
-            };
-            let idx = (y * dim + x) * 4;
-            data[idx..idx + 4].copy_from_slice(&argb);
         }
+        png::ColorType::Rgb => {
+            for px in bytes.as_chunks::<3>().0 {
+                argb.extend_from_slice(&[255, px[0], px[1], px[2]]);
+            }
+        }
+        _ => return None,
+    }
+    if argb.len() != pixel_count * 4 {
+        return None;
     }
 
-    ksni::Icon {
-        width: size,
-        height: size,
-        data,
-    }
-}
-
-fn is_inside_rounded_box(x: usize, y: usize, size: usize, radius: usize) -> bool {
-    let min = radius;
-    let max = size.saturating_sub(radius + 1);
-    let dx = if x < min {
-        min - x
-    } else {
-        x.saturating_sub(max)
-    };
-    let dy = if y < min {
-        min - y
-    } else {
-        y.saturating_sub(max)
-    };
-    dx * dx + dy * dy <= radius * radius
+    Some(ksni::Icon {
+        width,
+        height,
+        data: argb,
+    })
 }
 
 pub async fn spawn_tray(
@@ -261,7 +263,7 @@ pub fn completion_notification_args(filename: &str, dest_path: &Path) -> [String
     let safe_dest = escape_pango_markup(&dest_path.display().to_string());
     [
         "--app-name=LinDM".to_string(),
-        "--icon=folder-download".to_string(),
+        "--icon=lindm".to_string(),
         "--".to_string(),
         "Download Complete".to_string(),
         format!("{safe_filename}\nSaved to {safe_dest}"),
@@ -379,9 +381,9 @@ mod tests {
 
         assert_eq!(tray.icon_name(), "lindm");
         let icons = tray.icon_pixmap();
-        assert_eq!(icons.len(), TRAY_ICON_SIZES.len());
+        assert_eq!(icons.len(), TRAY_ICON_PNGS.len());
 
-        for (icon, expected_size) in icons.iter().zip(TRAY_ICON_SIZES) {
+        for (icon, (expected_size, _)) in icons.iter().zip(TRAY_ICON_PNGS) {
             assert_eq!(icon.width, expected_size);
             assert_eq!(icon.height, expected_size);
             assert_eq!(
@@ -389,12 +391,18 @@ mod tests {
                 (expected_size as usize) * (expected_size as usize) * 4
             );
 
-            // Outer corner is transparent; interior contains opaque ARGB32 brand pixels.
+            // Outer corner is transparent; interior contains canonical Tux/arrow ARGB32 pixels.
             assert_eq!(&icon.data[0..4], &[0, 0, 0, 0]);
             let chunks = icon.data.as_chunks::<4>().0;
             assert!(chunks.contains(&[255, 255, 255, 255]));
-            assert!(chunks.contains(&[255, 131, 215, 234]));
-            assert!(chunks.contains(&[255, 48, 75, 142]));
+            assert!(chunks
+                .iter()
+                .any(|&[a, r, g, b]| a == 255 && r < 24 && g < 32 && b < 56));
+            assert!(chunks.iter().any(|&[a, r, g, b]| a == 255
+                && r > 200
+                && g > 100
+                && g < 170
+                && b < 80));
         }
     }
 
@@ -405,6 +413,7 @@ mod tests {
             Path::new("/tmp/dir&1/<script>/<b>a&b<c>.zip"),
         );
         assert_eq!(args[0], "--app-name=LinDM");
+        assert_eq!(args[1], "--icon=lindm");
         assert_eq!(args[2], "--");
         assert_eq!(args[3], "Download Complete");
         assert_eq!(

@@ -59,7 +59,11 @@ else
     install -Dm0755 target/release/lindm-ui "$pkg_dir/usr/bin/lindm-ui"
     strip --strip-unneeded "$pkg_dir/usr/bin/lindm-daemon" "$pkg_dir/usr/bin/lindm-ui"
 
-    install -Dm0644 packaging/desktop/lindm.desktop "$pkg_dir/usr/share/applications/lindm.desktop"
+    install -Dm0644 packaging/desktop/lindm.desktop "$pkg_dir/usr/share/applications/io.github.lindm.ui.desktop"
+    for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256; do
+        install -Dm0644 "packaging/icons/hicolor/${size}/apps/lindm.png" \
+            "$pkg_dir/usr/share/icons/hicolor/${size}/apps/lindm.png"
+    done
     install -Dm0644 packaging/icons/hicolor/scalable/apps/lindm.svg \
         "$pkg_dir/usr/share/icons/hicolor/scalable/apps/lindm.svg"
     install -Dm0644 packaging/lindm.service "$pkg_dir/usr/lib/systemd/user/lindm.service"
@@ -127,7 +131,14 @@ contents="$(dpkg-deb --contents "$deb_path")"
 for expected in \
     "./usr/bin/lindm-daemon" \
     "./usr/bin/lindm-ui" \
-    "./usr/share/applications/lindm.desktop" \
+    "./usr/share/applications/io.github.lindm.ui.desktop" \
+    "./usr/share/icons/hicolor/16x16/apps/lindm.png" \
+    "./usr/share/icons/hicolor/24x24/apps/lindm.png" \
+    "./usr/share/icons/hicolor/32x32/apps/lindm.png" \
+    "./usr/share/icons/hicolor/48x48/apps/lindm.png" \
+    "./usr/share/icons/hicolor/64x64/apps/lindm.png" \
+    "./usr/share/icons/hicolor/128x128/apps/lindm.png" \
+    "./usr/share/icons/hicolor/256x256/apps/lindm.png" \
     "./usr/share/icons/hicolor/scalable/apps/lindm.svg" \
     "./usr/lib/systemd/user/lindm.service" \
     "./usr/lib/lindm/lindm-native-host" \

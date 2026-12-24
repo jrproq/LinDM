@@ -2,6 +2,8 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+    # Remove legacy pre-APP_ID launcher file on upgrade to prevent duplicate menu entries.
+    rm -f /usr/share/applications/lindm.desktop
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi

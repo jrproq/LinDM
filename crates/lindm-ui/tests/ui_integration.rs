@@ -647,3 +647,162 @@ fn column_width_bounds_match_shared_clamping_parity() -> anyhow::Result<()> {
     assert!(!raw.contains("column_widths"));
     Ok(())
 }
+
+#[test]
+fn linux_icon_chain_and_desktop_metadata_parity() -> anyhow::Result<()> {
+    use gtk4::gdk;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use std::io::Cursor;
+    use std::path::Path;
+
+    assert_eq!(lindm_ui::window::APP_ID, "io.github.lindm.ui");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let desktop_raw = std::fs::read_to_string(repo_root.join("packaging/desktop/lindm.desktop"))?;
+    assert!(
+        desktop_raw.lines().any(|line| line == "Icon=lindm"),
+        "lindm.desktop must declare Icon=lindm"
+    );
+    assert!(
+        desktop_raw
+            .lines()
+            .any(|line| line == "StartupWMClass=io.github.lindm.ui"),
+        "lindm.desktop must declare StartupWMClass=io.github.lindm.ui"
+    );
+
+    for size in [16u32, 24, 32, 48, 64, 128, 256] {
+        let png_path = repo_root.join(format!(
+            "packaging/icons/hicolor/{size}x{size}/apps/lindm.png"
+        ));
+        let bytes = std::fs::read(&png_path)?;
+        let decoder = png::Decoder::new(Cursor::new(bytes.as_slice()));
+        let mut reader = decoder.read_info()?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf)?;
+        assert_eq!(info.width, size, "{}", png_path.display());
+        assert_eq!(info.height, size, "{}", png_path.display());
+        assert_eq!(
+            info.color_type,
+            png::ColorType::Rgba,
+            "{}",
+            png_path.display()
+        );
+        assert_eq!(
+            info.buffer_size(),
+            (size as usize) * (size as usize) * 4,
+            "{}",
+            png_path.display()
+        );
+    }
+
+    let ico_bytes = std::fs::read(repo_root.join("packaging/windows/lindm.ico"))?;
+    anyhow::ensure!(ico_bytes.len() >= 6, "lindm.ico truncated");
+    let reserved = u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]);
+    let ico_type = u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]);
+    let count = usize::from(u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]));
+    assert_eq!(reserved, 0);
+    assert_eq!(ico_type, 1);
+    assert_eq!(count, 6);
+
+    let mut ico_sizes = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = 6 + idx * 16;
+        let entry = ico_bytes
+            .get(off..off + 16)
+            .ok_or_else(|| anyhow::anyhow!("lindm.ico directory entry {idx} out of bounds"))?;
+        let w = if entry[0] == 0 {
+            256u32
+        } else {
+            u32::from(entry[0])
+        };
+        let h = if entry[1] == 0 {
+            256u32
+        } else {
+            u32::from(entry[1])
+        };
+        assert_eq!(w, h);
+        let payload_len = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let payload_off = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let payload_end = payload_off
+            .checked_add(payload_len)
+            .ok_or_else(|| anyhow::anyhow!("lindm.ico entry {idx} offset overflow"))?;
+        let payload = ico_bytes
+            .get(payload_off..payload_end)
+            .ok_or_else(|| anyhow::anyhow!("lindm.ico entry {idx} payload out of bounds"))?;
+        if w == 256 {
+            let decoder = png::Decoder::new(Cursor::new(payload));
+            let mut reader = decoder.read_info()?;
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut buf)?;
+            assert_eq!((info.width, info.height), (256, 256));
+        } else {
+            anyhow::ensure!(payload.len() >= 40, "lindm.ico DIB header too short");
+            let header_size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let dib_w = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let dib_h = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+            let bpp = u16::from_le_bytes([payload[14], payload[15]]);
+            assert_eq!(header_size, 40);
+            assert_eq!(dib_w, w);
+            assert_eq!(dib_h, h * 2);
+            assert_eq!(bpp, 32);
+        }
+        ico_sizes.push(w);
+    }
+    ico_sizes.sort_unstable();
+    assert_eq!(ico_sizes, vec![16, 24, 32, 48, 64, 256]);
+
+    run_on_gtk_thread(|| {
+        lindm_ui::window::configure_app_icon();
+        assert_eq!(gtk4::Window::default_icon_name().as_deref(), Some("lindm"));
+
+        let display = gdk::Display::default()
+            .ok_or_else(|| anyhow::anyhow!("gdk::Display::default() returned None"))?;
+        let theme = gtk4::IconTheme::for_display(&display);
+        assert!(
+            theme.has_icon("lindm"),
+            "IconTheme must resolve 'lindm' via system theme or dev fallback"
+        );
+
+        let probe_title = format!("lindm-icon-probe-{}", std::process::id());
+        let probe_win = gtk4::Window::builder()
+            .title(&probe_title)
+            .default_width(200)
+            .default_height(120)
+            .build();
+        probe_win.present();
+
+        let ctx = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        if display.backend().is_x11() {
+            match Command::new("xprop")
+                .args(["-name", &probe_title, "_NET_WM_ICON"])
+                .output()
+            {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        out.status.success(),
+                        "xprop failed for '{probe_title}': stdout={stdout} stderr={stderr}"
+                    );
+                    assert!(
+                        stdout.contains("_NET_WM_ICON(CARDINAL) ="),
+                        "expected populated _NET_WM_ICON on X11, got: {stdout}"
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        probe_win.close();
+        while ctx.iteration(false) {}
+        Ok(())
+    })
+}

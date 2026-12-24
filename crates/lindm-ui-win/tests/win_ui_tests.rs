@@ -118,11 +118,20 @@ fn settings_draft_updates_fields_and_preserves_unexposed_settings() -> anyhow::R
 
 #[test]
 fn icon_and_windows_font_candidates_work() {
+    assert_eq!(ICON_SIZE, 64);
     let rgba = generate_rgba_icon();
     assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
-    assert!(rgba.as_chunks::<4>().0.contains(&[48, 75, 142, 255]));
-    assert!(rgba.as_chunks::<4>().0.contains(&[131, 215, 234, 255]));
-    assert!(!rgba.as_chunks::<4>().0.contains(&[13, 110, 110, 255]));
+    // Outer corner is transparent; interior contains canonical white circle, dark arrow, and orange Tux feet/beak.
+    assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+    let chunks = rgba.as_chunks::<4>().0;
+    assert!(chunks.contains(&[255, 255, 255, 255]));
+    assert!(chunks
+        .iter()
+        .any(|&[r, g, b, a]| a == 255 && r < 24 && g < 32 && b < 56));
+    assert!(chunks
+        .iter()
+        .any(|&[r, g, b, a]| a == 255 && r > 200 && g > 100 && g < 170 && b < 80));
+    assert!(!chunks.contains(&[48, 75, 142, 255]));
 
     let default_paths = windows_font_candidates(None, "segoeui.ttf");
     assert_eq!(default_paths.len(), 1);

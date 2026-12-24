@@ -1893,7 +1893,10 @@ fn quit_modal_zero_active_and_multi_select_context_and_standalone_close_guard() 
 fn divider_overshoot_drag_does_not_rebound_until_cursor_returns() {
     let size = egui::vec2(1040.0, 480.0);
     let mut model = DownloadTableModel::default();
-    model.upsert_item(sample_download("dl-overshoot", PersistedStatus::Downloading));
+    model.upsert_item(sample_download(
+        "dl-overshoot",
+        PersistedStatus::Downloading,
+    ));
 
     let mut table_state = TableViewState::default();
     // Give Status extra room so Size can hit MAX_METRIC_COLUMN_WIDTHS[0] (160.0) cleanly.
@@ -2158,8 +2161,15 @@ fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
     );
 
     let widths_before = zoom_harness.state().table_state.metric_widths;
-    simulate_pointer_drag(&mut zoom_harness, z_start, egui::pos2(z_div1_x + 30.0, header_y));
-    assert_eq!(zoom_harness.state().table_state.metric_widths, widths_before);
+    simulate_pointer_drag(
+        &mut zoom_harness,
+        z_start,
+        egui::pos2(z_div1_x + 30.0, header_y),
+    );
+    assert_eq!(
+        zoom_harness.state().table_state.metric_widths,
+        widths_before
+    );
     assert_eq!(zoom_harness.state().layout_changes, 0);
 }
 
@@ -2208,9 +2218,8 @@ fn table_25_rows_reserves_non_floating_scrollbar_width() {
         !scroll_style.floating,
         "apply_theme must set style.spacing.scroll.floating = false so scrollbar does not overlap Last Try"
     );
-    let reserve = scroll_style.bar_width
-        + scroll_style.bar_inner_margin
-        + scroll_style.bar_outer_margin;
+    let reserve =
+        scroll_style.bar_width + scroll_style.bar_inner_margin + scroll_style.bar_outer_margin;
     assert!(
         reserve > 0.0,
         "non-floating scrollbar must reserve positive horizontal width"
