@@ -200,7 +200,7 @@ impl MainWindowApp {
                         ctx.request_repaint_after(RAISE_PULSE_INTERVAL);
                     }
                 }
-                let actions = render_progress_contents(vp_ctx, &view, &palette, &id);
+                let actions = render_progress_contents(vp_ctx, &view, &palette, &id, false);
                 if actions.close {
                     to_close.push(id.clone());
                 }
@@ -354,7 +354,13 @@ impl eframe::App for StandaloneProgressApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        let actions = render_progress_contents(ctx, &view, &self.palette, &self.download_id);
+        let actions = render_progress_contents(
+            ctx,
+            &view,
+            &self.palette,
+            &self.download_id,
+            self.cancelling,
+        );
         if let Some(url) = actions.copied_url {
             ctx.copy_text(url);
         }

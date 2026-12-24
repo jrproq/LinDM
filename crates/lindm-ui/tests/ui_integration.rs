@@ -806,3 +806,184 @@ fn linux_icon_chain_and_desktop_metadata_parity() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use lindm_client::{load_ui_theme, save_ui_theme, SettingsTab, UiTheme};
+    use std::sync::Arc;
+
+    // 1) Verify COMPACT_CSS includes the WCAG dark contrast rules (P0-9).
+    let css = lindm_ui::window::app_css();
+    assert!(
+        css.contains(".lindm-dark button.destructive-action.flat"),
+        "COMPACT_CSS must style .lindm-dark button.destructive-action.flat for WCAG AA contrast"
+    );
+    assert!(
+        css.contains("#F6867E"),
+        "COMPACT_CSS must use readable #F6867E for dark flat destructive buttons"
+    );
+    assert!(
+        css.contains(".lindm-column-view row:selected .dim-label"),
+        "COMPACT_CSS must raise .dim-label opacity on selected table rows"
+    );
+    assert!(
+        css.contains("opacity: 0.92;"),
+        "COMPACT_CSS must set selected row .dim-label opacity to 0.92"
+    );
+
+    let dir = TempDir::new()?;
+    let config_dir = dir.path().to_path_buf();
+    save_ui_theme(&config_dir, UiTheme::Light)?;
+    let endpoint = DaemonEndpoint {
+        port: 1,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+
+    run_on_gtk_thread(move || {
+        fn collect_descendants(root: &gtk4::Widget, out: &mut Vec<gtk4::Widget>) {
+            out.push(root.clone());
+            let mut child = root.first_child();
+            while let Some(w) = child {
+                collect_descendants(&w, out);
+                child = w.next_sibling();
+            }
+        }
+
+        let gtk_settings = gtk4::Settings::default()
+            .ok_or_else(|| anyhow::anyhow!("gtk4::Settings::default() returned None"))?;
+
+        // 2) Verify standalone -dark/-Dark desktop theme falls back cleanly on Light and resets on System.
+        gtk_settings.set_gtk_theme_name(Some("Kali-Dark"));
+        lindm_ui::window::apply_gtk_theme(UiTheme::Light);
+        assert!(
+            !gtk_settings.is_gtk_application_prefer_dark_theme(),
+            "Light theme must disable gtk-application-prefer-dark-theme"
+        );
+        let light_name = gtk_settings
+            .gtk_theme_name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        assert!(
+            !light_name.to_ascii_lowercase().ends_with("-dark"),
+            "Light theme must fall back away from standalone -dark theme, got '{light_name}'"
+        );
+
+        // Start from persisted Light theme.
+        lindm_ui::window::apply_gtk_theme(UiTheme::Light);
+        assert!(!gtk_settings.is_gtk_application_prefer_dark_theme());
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        let client = DaemonClient::with_token(endpoint.clone(), "test-token".to_string())?;
+        let parent = gtk4::Window::builder().build();
+        let (dialog, notebook) = lindm_ui::settings_dialog::open_settings_dialog(
+            &parent,
+            client,
+            rt,
+            Settings::default(),
+            SettingsTab::General,
+            |_| {},
+            |_, _| {},
+        );
+
+        let ctx = glib::MainContext::default();
+        while ctx.iteration(false) {}
+
+        let mut widgets = Vec::new();
+        collect_descendants(dialog.upcast_ref::<gtk4::Widget>(), &mut widgets);
+
+        let save_btn = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk4::Button>())
+            .find(|b| b.label().as_deref() == Some("Save"))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("expected Save button in Settings dialog"))?;
+        let close_btn = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk4::Button>())
+            .find(|b| b.label().as_deref() == Some("Close"))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("expected Close button in Settings dialog"))?;
+        assert!(
+            !save_btn.is_sensitive(),
+            "Save button must start insensitive when clean"
+        );
+
+        // About tab while clean must show Close button instead of hiding the entire footer.
+        notebook.set_current_page(Some(SettingsTab::About.page_index()));
+        while ctx.iteration(false) {}
+        assert!(
+            close_btn.is_visible(),
+            "About tab must show Close button when clean"
+        );
+        notebook.set_current_page(Some(SettingsTab::General.page_index()));
+        while ctx.iteration(false) {}
+
+        // Find the Theme DropDown (3 choices: Light, Dark, System) and switch to Dark (index 1).
+        let theme_dd = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk4::DropDown>())
+            .find(|dd| {
+                dd.model()
+                    .and_downcast::<gtk4::StringList>()
+                    .is_some_and(|list| {
+                        list.n_items() == 3
+                            && list.string(0).as_deref() == Some("Light")
+                            && list.string(1).as_deref() == Some("Dark")
+                            && list.string(2).as_deref() == Some("System")
+                    })
+            })
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("expected Theme DropDown in General tab"))?;
+
+        theme_dd.set_selected(1);
+        while ctx.iteration(false) {}
+
+        assert!(
+            save_btn.is_sensitive(),
+            "changing Theme dropdown must mark Settings dirty and enable Save"
+        );
+        assert!(
+            gtk_settings.is_gtk_application_prefer_dark_theme(),
+            "changing Theme dropdown to Dark must live-preview dark theme"
+        );
+        assert_eq!(
+            load_ui_theme(&config_dir),
+            UiTheme::Light,
+            "Theme change must not persist to ui-theme.txt before Save"
+        );
+
+        // Switching to About tab while dirty must keep Save/Cancel visible.
+        notebook.set_current_page(Some(SettingsTab::About.page_index()));
+        while ctx.iteration(false) {}
+        assert!(
+            save_btn.is_visible(),
+            "About tab must keep Save visible when Settings has unsaved changes"
+        );
+
+        // Closing via Cancel / Escape must revert gtk-application-prefer-dark-theme and keep ui-theme.txt Light.
+        dialog.close();
+        while ctx.iteration(false) {}
+        assert!(
+            !gtk_settings.is_gtk_application_prefer_dark_theme(),
+            "closing Settings without Save must revert gtk-application-prefer-dark-theme"
+        );
+        assert_eq!(
+            load_ui_theme(&config_dir),
+            UiTheme::Light,
+            "closing Settings without Save must not modify ui-theme.txt"
+        );
+
+        // Restore System property cleanly before leaving the shared GTK thread.
+        lindm_ui::window::apply_gtk_theme(UiTheme::System);
+        parent.destroy();
+        while ctx.iteration(false) {}
+        Ok(())
+    })
+}

@@ -145,6 +145,7 @@ pub enum UpdateBannerAction {
 pub struct DownloadsTableActions {
     pub click_event: Option<(String, bool, bool)>,
     pub activate_id: Option<String>,
+    pub toggle_pause_id: Option<String>,
     pub sort_clicked: Option<SortColumn>,
     pub layout_changed: bool,
     pub context_pause: Option<Vec<String>>,
@@ -157,6 +158,36 @@ pub struct DownloadsTableActions {
     pub open_add_clicked: bool,
     pub reset_search_clicked: bool,
     pub copied_url: Option<String>,
+}
+
+fn estimate_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), font_id, egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    (text_w + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x)
+}
+
+fn right_aligned_buttons(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let spacing = ui.spacing().item_spacing.x;
+    let total_w: f32 = labels
+        .iter()
+        .map(|label| estimate_button_width(ui, label))
+        .sum::<f32>()
+        + spacing * labels.len().saturating_sub(1) as f32;
+    ui.horizontal(|ui| {
+        let spacer = (ui.available_width() - total_w).max(0.0);
+        if spacer > 0.0 {
+            ui.add_space(spacer);
+        }
+        add_contents(ui);
+    });
 }
 
 pub fn render_top_bar(ctx: &egui::Context, state: &TopBarState) -> TopBarActions {
@@ -223,7 +254,12 @@ pub fn render_top_bar(ctx: &egui::Context, state: &TopBarState) -> TopBarActions
                     }
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let right_labels: &[&str] = if state.show_settings {
+                    &["Back to Downloads"]
+                } else {
+                    &["Search", "Settings"]
+                };
+                right_aligned_buttons(ui, right_labels, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if state.show_settings {
                         if add_toolbar_button(ui, "Back to Downloads", false, palette)
@@ -233,18 +269,18 @@ pub fn render_top_bar(ctx: &egui::Context, state: &TopBarState) -> TopBarActions
                             actions.toggle_settings = true;
                         }
                     } else {
-                        if add_toolbar_button(ui, "Settings", false, palette)
-                            .on_hover_text("Open Settings (Ctrl+,)")
-                            .clicked()
-                        {
-                            actions.toggle_settings = true;
-                        }
-
                         if add_toolbar_button(ui, "Search", state.search_open, palette)
                             .on_hover_text("Filter downloads (Ctrl+F)")
                             .clicked()
                         {
                             actions.toggle_search = true;
+                        }
+
+                        if add_toolbar_button(ui, "Settings", false, palette)
+                            .on_hover_text("Open Settings (Ctrl+,)")
+                            .clicked()
+                        {
+                            actions.toggle_settings = true;
                         }
                     }
                 });
@@ -273,26 +309,24 @@ pub fn render_search_bar(
             let has_query = !search_query.trim().is_empty();
             let match_label = has_query.then(|| format!("{matched_count} of {total_count}"));
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if add_toolbar_button(ui, "Close", false, palette).clicked() {
-                    actions.close_clicked = true;
-                }
-                if !search_query.is_empty()
-                    && add_toolbar_button(ui, "Clear", false, palette).clicked()
-                {
-                    actions.clear_clicked = true;
-                }
-                if let Some(count_text) = match_label {
-                    ui.label(
-                        egui::RichText::new(count_text)
-                            .monospace()
-                            .small()
-                            .color(palette.text_muted.to_color32()),
-                    );
-                }
-                const CONTROLS_RESERVE: f32 = 206.0;
-                let input_w = (bar_w - 58.0 - CONTROLS_RESERVE).clamp(140.0, 240.0);
+                ui.label(egui::RichText::new("Search:").color(palette.text_muted.to_color32()));
+                let count_w = match_label.as_ref().map_or(0.0, |text| {
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    ui.fonts(|f| {
+                        f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE)
+                            .size()
+                            .x
+                    }) + 6.0
+                });
+                let clear_w = if search_query.is_empty() {
+                    0.0
+                } else {
+                    estimate_button_width(ui, "Clear") + 6.0
+                };
+                let close_w = estimate_button_width(ui, "Close") + 6.0;
+                let input_w = (bar_w - 58.0 - count_w - clear_w - close_w).clamp(140.0, 260.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(search_query)
                         .desired_width(input_w)
@@ -302,7 +336,22 @@ pub fn render_search_bar(
                     resp.request_focus();
                     *focus_search = false;
                 }
-                ui.label(egui::RichText::new("Search:").color(palette.text_muted.to_color32()));
+                if let Some(count_text) = match_label {
+                    ui.label(
+                        egui::RichText::new(count_text)
+                            .monospace()
+                            .small()
+                            .color(palette.text_muted.to_color32()),
+                    );
+                }
+                if !search_query.is_empty()
+                    && add_toolbar_button(ui, "Clear", false, palette).clicked()
+                {
+                    actions.clear_clicked = true;
+                }
+                if add_toolbar_button(ui, "Close", false, palette).clicked() {
+                    actions.close_clicked = true;
+                }
             });
         });
 
@@ -387,17 +436,20 @@ pub fn render_add_url_modal(
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        right_aligned_buttons(ui, &["Cancel", "Download"], |ui| {
+            if ui
+                .add_enabled(!modal.submitting, secondary_button("Cancel"))
+                .clicked()
+            {
+                cancel = true;
+            }
             if add_primary_button_enabled(ui, !modal.submitting, "Download", palette).clicked() {
                 submit = true;
-            }
-            if ui.add(secondary_button("Cancel")).clicked() {
-                cancel = true;
             }
         });
     });
 
-    if cancel || resp.should_close() {
+    if !modal.submitting && (cancel || resp.should_close()) {
         AddUrlModalAction::Cancel
     } else if submit && !modal.submitting {
         AddUrlModalAction::Submit
@@ -441,12 +493,12 @@ pub fn render_quit_modal(
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if add_destructive_button(ui, "Quit LinDM", palette).clicked() {
-                decision = Some(true);
-            }
+        right_aligned_buttons(ui, &["Cancel", "Quit LinDM"], |ui| {
             if ui.add(secondary_button("Cancel")).clicked() {
                 decision = Some(false);
+            }
+            if add_destructive_button(ui, "Quit LinDM", palette).clicked() {
+                decision = Some(true);
             }
         });
     });
@@ -498,15 +550,15 @@ pub fn render_completion_window(
         .show(ctx, |ui| {
             ui.checkbox(never_show, "Never show this again");
             ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if add_primary_button(ui, "Open File", palette).clicked() {
-                    action = CompletionAction::OpenFile;
+            right_aligned_buttons(ui, &["Close", "Open Folder", "Open File"], |ui| {
+                if ui.add(secondary_button("Close")).clicked() {
+                    action = CompletionAction::Close;
                 }
                 if ui.add(secondary_button("Open Folder")).clicked() {
                     action = CompletionAction::OpenFolder;
                 }
-                if ui.add(secondary_button("Close")).clicked() {
-                    action = CompletionAction::Close;
+                if add_primary_button(ui, "Open File", palette).clicked() {
+                    action = CompletionAction::OpenFile;
                 }
             });
         });
@@ -542,15 +594,15 @@ pub fn render_completion_modal_body(
     ui.separator();
     ui.add_space(8.0);
     let mut action = CompletionAction::None;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if add_primary_button(ui, "Open File", palette).clicked() {
-            action = CompletionAction::OpenFile;
+    right_aligned_buttons(ui, &["Close", "Open Folder", "Open File"], |ui| {
+        if ui.add(secondary_button("Close")).clicked() {
+            action = CompletionAction::Close;
         }
         if ui.add(secondary_button("Open Folder")).clicked() {
             action = CompletionAction::OpenFolder;
         }
-        if ui.add(secondary_button("Close")).clicked() {
-            action = CompletionAction::Close;
+        if add_primary_button(ui, "Open File", palette).clicked() {
+            action = CompletionAction::OpenFile;
         }
     });
     action
@@ -579,13 +631,31 @@ pub fn render_progress_contents(
     view: &DownloadView,
     palette: &ThemePalette,
     id: &str,
+    cancelling: bool,
 ) -> ProgressActions {
     let mut actions = ProgressActions::default();
-    if vp_ctx.input(|i| i.viewport().close_requested())
-        || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        actions.close = true;
-        return actions;
+    let confirm_cancel_id = egui::Id::new(("progress_confirm_cancel", id));
+    let mut confirming_cancel: bool = vp_ctx
+        .data(|d| d.get_temp(confirm_cancel_id))
+        .unwrap_or(false);
+    if cancelling {
+        confirming_cancel = false;
+    }
+
+    if !cancelling {
+        if vp_ctx.input(|i| i.viewport().close_requested()) {
+            actions.close = true;
+            return actions;
+        }
+        if vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if confirming_cancel {
+                confirming_cancel = false;
+                vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+            } else {
+                actions.close = true;
+                return actions;
+            }
+        }
     }
 
     egui::TopBottomPanel::bottom(egui::Id::new(("progress_footer", id)))
@@ -599,20 +669,62 @@ pub fn render_progress_contents(
         )
         .show_separator_line(true)
         .show(vp_ctx, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let is_active = is_pausable_status(view.item.status);
-                let toggle_label = if is_active { "Pause" } else { "Resume" };
-                if ui.add(secondary_button(toggle_label)).clicked() {
-                    if is_active {
-                        actions.pause = true;
-                    } else {
-                        actions.resume = true;
+            let is_active = is_pausable_status(view.item.status);
+            let toggle_label = if is_active { "Pause" } else { "Resume" };
+            if confirming_cancel {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Cancel download and delete partial data?")
+                            .color(palette.error.to_color32()),
+                    );
+                    ui.add_space(6.0);
+                    right_aligned_buttons(ui, &["Keep Downloading", "Confirm Cancel"], |ui| {
+                        if ui.add(secondary_button("Keep Downloading")).clicked() {
+                            vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+                        }
+                        if add_destructive_button(ui, "Confirm Cancel", palette).clicked() {
+                            vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+                            actions.cancel = true;
+                        }
+                    });
+                });
+            } else if cancelling {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Cancelling download...")
+                            .color(palette.text_muted.to_color32()),
+                    );
+                    right_aligned_buttons(ui, &["Cancel Download", "Close", toggle_label], |ui| {
+                        let _ = ui.add_enabled(false, secondary_button("Cancel Download"));
+                        let _ = ui.add_enabled(false, secondary_button("Close"));
+                        let _ = ui.add_enabled(false, secondary_button(toggle_label));
+                    });
+                });
+            } else {
+                right_aligned_buttons(ui, &["Cancel Download", "Close", toggle_label], |ui| {
+                    if ui
+                        .add(secondary_button("Cancel Download"))
+                        .on_hover_text("Abort download and remove partial data")
+                        .clicked()
+                    {
+                        vp_ctx.data_mut(|d| d.insert_temp(confirm_cancel_id, true));
                     }
-                }
-                if ui.add(secondary_button("Cancel")).clicked() {
-                    actions.cancel = true;
-                }
-            });
+                    if ui
+                        .add(secondary_button("Close"))
+                        .on_hover_text("Close this window without stopping the download")
+                        .clicked()
+                    {
+                        actions.close = true;
+                    }
+                    if ui.add(secondary_button(toggle_label)).clicked() {
+                        if is_active {
+                            actions.pause = true;
+                        } else {
+                            actions.resume = true;
+                        }
+                    }
+                });
+            }
         });
 
     egui::CentralPanel::default()
@@ -863,26 +975,39 @@ pub fn render_settings_panel(
                 } else {
                     "No unsaved changes"
                 };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let spacing = ui.spacing().item_spacing.x;
+                let buttons_w = estimate_button_width(ui, "Cancel")
+                    + estimate_button_width(ui, "Save")
+                    + spacing;
+                ui.horizontal(|ui| {
+                    if let Some(err) = state.error {
+                        let err_w = (ui.available_width() - buttons_w - spacing).max(0.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(err_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err).color(palette.error.to_color32()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(err);
+                            },
+                        );
+                    }
+                    let spacer = (ui.available_width() - buttons_w).max(0.0);
+                    if spacer > 0.0 {
+                        ui.add_space(spacer);
+                    }
+                    if ui.add(secondary_button("Cancel")).clicked() {
+                        actions.cancel = true;
+                    }
                     if add_primary_button_enabled(ui, can_save, "Save", &palette)
                         .on_disabled_hover_text(disabled_hint)
                         .clicked()
                     {
                         actions.save = true;
-                    }
-                    if ui.add(secondary_button("Cancel")).clicked() {
-                        actions.cancel = true;
-                    }
-                    if let Some(err) = state.error {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(err).color(palette.error.to_color32()),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(err);
-                        });
                     }
                 });
             });
@@ -1454,12 +1579,19 @@ pub fn render_properties_modal(
                             egui::RichText::new("Saved To:").color(palette.text_muted.to_color32()),
                         );
                         let saved_cell_w = col1_width(ui);
+                        let saved_btn_reserve = if item.status == PersistedStatus::Completed {
+                            200.0
+                        } else {
+                            110.0
+                        };
                         ui.horizontal_wrapped(|ui| {
                             let saved_str = item.dest_path.to_string_lossy().into_owned();
                             let mut saved_ro = saved_str.as_str();
                             ui.add(
                                 egui::TextEdit::singleline(&mut saved_ro)
-                                    .desired_width((saved_cell_w - 110.0).clamp(110.0, 220.0))
+                                    .desired_width(
+                                        (saved_cell_w - saved_btn_reserve).clamp(96.0, 220.0),
+                                    )
                                     .interactive(true),
                             );
                             if ui.add(secondary_button("Open Folder")).clicked() {
@@ -1468,6 +1600,7 @@ pub fn render_properties_modal(
                             if item.status == PersistedStatus::Completed
                                 && ui
                                     .add_enabled(!item.file_missing, secondary_button("Open File"))
+                                    .on_disabled_hover_text("Downloaded file is no longer on disk")
                                     .clicked()
                             {
                                 actions.open_file = Some(item.dest_path.clone());
@@ -1589,7 +1722,15 @@ pub fn render_properties_modal(
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let footer_labels: &[&str] = if url_editable {
+            &["OK", "Save"]
+        } else {
+            &["OK"]
+        };
+        right_aligned_buttons(ui, footer_labels, |ui| {
+            if ui.add(secondary_button("OK")).clicked() {
+                actions.close = true;
+            }
             if url_editable
                 && add_primary_button_enabled(ui, can_save, "Save", palette)
                     .on_disabled_hover_text(if modal.saving {
@@ -1602,9 +1743,6 @@ pub fn render_properties_modal(
                     .clicked()
             {
                 actions.save = true;
-            }
-            if ui.add(secondary_button("OK")).clicked() {
-                actions.close = true;
             }
         });
     });
@@ -1670,20 +1808,19 @@ pub fn render_remove_modal(
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let confirm_label = modal.mode.confirm_label();
+        right_aligned_buttons(ui, &["Cancel", confirm_label], |ui| {
+            if ui.add(secondary_button("Cancel")).clicked() {
+                decision = Some(false);
+            }
             let confirm_resp = match modal.mode {
                 RemoveMode::DeleteFileKeepHistory | RemoveMode::RemoveAndDeleteFile => {
-                    add_destructive_button(ui, modal.mode.confirm_label(), palette)
+                    add_destructive_button(ui, confirm_label, palette)
                 }
-                RemoveMode::RemoveFromList => {
-                    add_primary_button(ui, modal.mode.confirm_label(), palette)
-                }
+                RemoveMode::RemoveFromList => add_primary_button(ui, confirm_label, palette),
             };
             if confirm_resp.clicked() {
                 decision = Some(true);
-            }
-            if ui.add(secondary_button("Cancel")).clicked() {
-                decision = Some(false);
             }
         });
     });
@@ -1715,17 +1852,17 @@ pub fn render_pairing_banner(
                         .color(palette.accent_link.to_color32()),
                 );
                 ui.add_space(8.0);
-                if add_primary_button_enabled(ui, approve_ready && !in_flight, "Approve", palette)
-                    .on_disabled_hover_text("Verify the pairing code before approving")
-                    .clicked()
-                {
-                    decision = Some(true);
-                }
                 if ui
                     .add_enabled(!in_flight, secondary_button("Deny"))
                     .clicked()
                 {
                     decision = Some(false);
+                }
+                if add_primary_button_enabled(ui, approve_ready && !in_flight, "Approve", palette)
+                    .on_disabled_hover_text("Verify the pairing code before approving")
+                    .clicked()
+                {
+                    decision = Some(true);
                 }
             });
         });
@@ -1744,12 +1881,12 @@ pub fn render_update_banner(
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("LinDM v{version} is available."));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if add_toolbar_button(ui, "Dismiss", false, palette).clicked() {
-                        action = UpdateBannerAction::Dismiss;
-                    }
+                right_aligned_buttons(ui, &["Download Update", "Dismiss"], |ui| {
                     if add_primary_button(ui, "Download Update", palette).clicked() {
                         action = UpdateBannerAction::OpenRelease;
+                    }
+                    if add_toolbar_button(ui, "Dismiss", false, palette).clicked() {
+                        action = UpdateBannerAction::Dismiss;
                     }
                 });
             });
@@ -2416,8 +2553,22 @@ pub fn render_downloads_table(
                                 )
                             });
 
-                            if row_resp.double_clicked() {
+                            let row_enter = allow_keyboard_nav
+                                && row_resp.has_focus()
+                                && ctx.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
+                            let row_space = !row_enter
+                                && allow_keyboard_nav
+                                && row_resp.has_focus()
+                                && ctx.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                                });
+
+                            if row_enter || row_resp.double_clicked() {
                                 actions.activate_id = Some(id.clone());
+                            } else if row_space {
+                                actions.toggle_pause_id = Some(id.clone());
                             } else if row_resp.clicked() {
                                 let (ctrl, shift) =
                                     ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -2474,6 +2625,9 @@ pub fn render_downloads_table(
                                 if status == PersistedStatus::Completed
                                     && ui
                                         .add_enabled(!file_missing, egui::Button::new("Open File"))
+                                        .on_disabled_hover_text(
+                                            "Downloaded file is no longer on disk",
+                                        )
                                         .clicked()
                                 {
                                     actions.open_file = Some(dest_path.clone());

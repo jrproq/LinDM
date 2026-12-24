@@ -11,7 +11,9 @@ impl MainWindowApp {
         if self.add_modal.open {
             match render_add_url_modal(ctx, &mut self.add_modal, &palette) {
                 AddUrlModalAction::Cancel => {
-                    self.add_modal.open = false;
+                    if !self.add_modal.submitting {
+                        self.add_modal.open = false;
+                    }
                 }
                 AddUrlModalAction::Submit => {
                     self.submit_add_url(ctx);

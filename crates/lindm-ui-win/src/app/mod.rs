@@ -447,11 +447,15 @@ impl MainWindowApp {
                         );
                     }
                     Err(err) => {
+                        let was_open = self.add_modal.open;
                         apply_create_download_to_add_modal(
                             &mut self.add_modal,
                             CreateDownloadSource::AddModal,
-                            Err(err),
+                            Err(err.clone()),
                         );
+                        if !was_open {
+                            self.set_transient_status(ctx, format!("Add download failed: {err}"));
+                        }
                     }
                 },
                 UiMessage::RedownloadResult(res) => match res {
@@ -812,7 +816,9 @@ impl MainWindowApp {
                     return;
                 }
                 EscapeTarget::AddModal => {
-                    self.add_modal.open = false;
+                    if !self.add_modal.submitting {
+                        self.add_modal.open = false;
+                    }
                     return;
                 }
                 EscapeTarget::SearchBar => {

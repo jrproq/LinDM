@@ -7,7 +7,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
     LinkButton, ListBox, Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode,
-    Separator, SpinButton, StringList, Window,
+    Separator, SizeGroup, SizeGroupMode, SpinButton, StringList, Window,
 };
 pub use lindm_client::SettingsTab;
 use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
@@ -34,16 +34,18 @@ fn set_settings_status(lbl: &Label, text: &str, is_error: bool) {
     }
 }
 
-pub fn open_settings_dialog<F>(
+pub fn open_settings_dialog<F, U>(
     parent: &Window,
     client: DaemonClient,
     rt: Arc<tokio::runtime::Runtime>,
     initial: Settings,
     initial_tab: SettingsTab,
     on_saved: F,
+    on_update_available: U,
 ) -> (Window, Notebook)
 where
     F: Fn(Settings) + 'static,
+    U: Fn(String, String) + 'static,
 {
     let dialog = Window::builder()
         .title("LinDM Settings")
@@ -63,6 +65,9 @@ where
 
     let dirty = Rc::new(Cell::new(false));
     let applying = Rc::new(Cell::new(false));
+    let theme_cfg_dir = client.endpoint().config_dir.clone();
+    let initial_theme = load_ui_theme(&theme_cfg_dir);
+    let committed_theme = Rc::new(Cell::new(initial_theme));
 
     let status_label = Label::new(Some("Loading current settings…"));
     status_label.set_halign(Align::Start);
@@ -71,16 +76,39 @@ where
 
     let footer = GtkBox::new(Orientation::Horizontal, 8);
     status_label.set_hexpand(true);
+    let close_btn = Button::with_label("Close");
     let cancel_btn = Button::with_label("Cancel");
     let save_btn = Button::with_label("Save");
     save_btn.add_css_class("suggested-action");
     save_btn.set_sensitive(false);
     save_btn.set_tooltip_text(Some("No unsaved changes"));
 
+    let sync_footer_for_page: Rc<dyn Fn(u32)> = {
+        let dirty_ref = dirty.clone();
+        let cancel_w = cancel_btn.downgrade();
+        let save_w = save_btn.downgrade();
+        let close_w = close_btn.downgrade();
+        Rc::new(move |page_num: u32| {
+            let is_about = page_num == SettingsTab::About.page_index();
+            let show_save_cancel = !is_about || dirty_ref.get();
+            if let Some(btn) = cancel_w.upgrade() {
+                btn.set_visible(show_save_cancel);
+            }
+            if let Some(btn) = save_w.upgrade() {
+                btn.set_visible(show_save_cancel);
+            }
+            if let Some(btn) = close_w.upgrade() {
+                btn.set_visible(!show_save_cancel);
+            }
+        })
+    };
+
     let mark_dirty: Rc<dyn Fn()> = {
         let dirty_ref = dirty.clone();
         let applying_ref = applying.clone();
         let save_w = save_btn.downgrade();
+        let nb_w = notebook.downgrade();
+        let sync_footer = sync_footer_for_page.clone();
         Rc::new(move || {
             if !applying_ref.get() {
                 dirty_ref.set(true);
@@ -88,11 +116,21 @@ where
                     btn.set_sensitive(true);
                     btn.set_tooltip_text(None);
                 }
+                if let Some(nb) = nb_w.upgrade() {
+                    if let Some(page) = nb.current_page() {
+                        sync_footer(page);
+                    }
+                }
             }
         })
     };
 
-    let general_ui = build_general_tab(&dialog, &initial.general, client.endpoint().clone());
+    let general_ui = build_general_tab(
+        &dialog,
+        &initial.general,
+        client.endpoint().clone(),
+        initial_theme,
+    );
     general_ui.connect_dirty(&mark_dirty);
     notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
 
@@ -109,30 +147,25 @@ where
         Some(&Label::new(Some("Passwords"))),
     );
 
-    let about_ui = build_about_tab(client.clone(), rt.clone());
+    let about_ui = build_about_tab(client.clone(), rt.clone(), Rc::new(on_update_available));
     notebook.append_page(&about_ui.container, Some(&Label::new(Some("About"))));
     notebook.set_current_page(Some(initial_tab.page_index()));
 
     root.append(&notebook);
 
     footer.append(&status_label);
+    footer.append(&close_btn);
     footer.append(&cancel_btn);
     footer.append(&save_btn);
     root.append(&footer);
 
-    let sync_footer_for_page = {
-        let footer_w = footer.downgrade();
-        move |page_num: u32| {
-            let is_about = page_num == SettingsTab::About.page_index();
-            if let Some(f) = footer_w.upgrade() {
-                f.set_visible(!is_about);
-            }
-        }
-    };
     sync_footer_for_page(initial_tab.page_index());
-    notebook.connect_switch_page(move |_, _, page_num| {
-        sync_footer_for_page(page_num);
-    });
+    {
+        let sync_page = sync_footer_for_page.clone();
+        notebook.connect_switch_page(move |_, _, page_num| {
+            sync_page(page_num);
+        });
+    }
 
     dialog.set_child(Some(&root));
 
@@ -142,6 +175,20 @@ where
             d.close();
         }
     });
+    let close_dialog = dialog.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(d) = close_dialog.upgrade() {
+            d.close();
+        }
+    });
+
+    {
+        let committed_on_close = committed_theme.clone();
+        dialog.connect_close_request(move |_| {
+            apply_gtk_theme(committed_on_close.get());
+            gtk4::glib::Propagation::Proceed
+        });
+    }
 
     let base_settings = Rc::new(RefCell::new(initial));
 
@@ -195,11 +242,13 @@ where
     let save_status = status_label.downgrade();
     let save_btn_weak = save_btn.downgrade();
     let base_save = base_settings.clone();
+    let committed_save = committed_theme.clone();
     save_btn.connect_clicked(move |_| {
         let mut candidate = base_save.borrow().clone();
         general_ui.apply_to(&mut candidate.general);
         candidate.proxy = proxy_ui.collect();
         candidate.passwords = passwords_ui.collect();
+        let chosen_theme = general_ui.selected_theme();
 
         if let Err(err) = candidate.validate() {
             if let Some(lbl) = save_status.upgrade() {
@@ -220,12 +269,17 @@ where
         let status_put = save_status.clone();
         let btn_put = save_btn_weak.clone();
         let on_saved_put = on_saved.clone();
+        let theme_dir_put = theme_cfg_dir.clone();
+        let committed_put = committed_save.clone();
 
         spawn_rt_local(
             &rt,
             async move { client_put.update_settings(&candidate).await },
             move |res| match res {
                 Ok(Ok(saved)) => {
+                    let _ = save_ui_theme(&theme_dir_put, chosen_theme);
+                    committed_put.set(chosen_theme);
+                    apply_gtk_theme(chosen_theme);
                     on_saved_put(saved);
                     if let Some(d) = dialog_put.upgrade() {
                         d.close();
@@ -259,6 +313,7 @@ where
 #[derive(Clone)]
 struct GeneralTab {
     container: ScrolledWindow,
+    theme_dropdown: DropDown,
     max_connections: SpinButton,
     max_concurrent_downloads: SpinButton,
     spawn_mode: DropDown,
@@ -276,6 +331,14 @@ struct GeneralTab {
 }
 
 impl GeneralTab {
+    fn selected_theme(&self) -> UiTheme {
+        match self.theme_dropdown.selected() {
+            1 => UiTheme::Dark,
+            2 => UiTheme::System,
+            _ => UiTheme::Light,
+        }
+    }
+
     fn apply(&self, g: &GeneralSettings) {
         self.max_connections.set_value(f64::from(g.max_connections));
         self.max_concurrent_downloads
@@ -304,6 +367,10 @@ impl GeneralTab {
     }
 
     fn connect_dirty(&self, mark_dirty: &Rc<dyn Fn()>) {
+        {
+            let mark = mark_dirty.clone();
+            self.theme_dropdown.connect_selected_notify(move |_| mark());
+        }
         for spin in [
             &self.max_connections,
             &self.max_concurrent_downloads,
@@ -377,6 +444,7 @@ fn build_general_tab(
     parent: &Window,
     initial: &GeneralSettings,
     endpoint: DaemonEndpoint,
+    initial_theme: UiTheme,
 ) -> GeneralTab {
     let content = GtkBox::new(Orientation::Vertical, 10);
     set_margins(&content, 12);
@@ -384,13 +452,12 @@ fn build_general_tab(
     let theme_choices = StringList::new(&["Light", "Dark", "System"]);
     let theme_dropdown = DropDown::new(Some(theme_choices), gtk4::Expression::NONE);
     theme_dropdown.set_halign(Align::Start);
-    let current_theme = load_ui_theme(&endpoint.config_dir);
-    theme_dropdown.set_selected(match current_theme {
+    theme_dropdown.set_selected(match initial_theme {
         UiTheme::Light => 0,
         UiTheme::Dark => 1,
         UiTheme::System => 2,
     });
-    let theme_cfg_dir = endpoint.config_dir.clone();
+    // Live-preview theme selection; persisted only on Save and reverted on Cancel/Escape.
     theme_dropdown.connect_selected_notify(move |dd| {
         let next = match dd.selected() {
             1 => UiTheme::Dark,
@@ -398,7 +465,6 @@ fn build_general_tab(
             _ => UiTheme::Light,
         };
         apply_gtk_theme(next);
-        let _ = save_ui_theme(&theme_cfg_dir, next);
     });
 
     let max_connections =
@@ -484,31 +550,76 @@ fn build_general_tab(
         });
     });
 
+    let label_group = SizeGroup::new(SizeGroupMode::Horizontal);
+
     content.append(&make_section_heading("Appearance"));
     let appearance_grid = make_section_grid();
-    attach_row(&appearance_grid, 0, "Theme:", &theme_dropdown);
+    attach_row_grouped(
+        &appearance_grid,
+        0,
+        "Theme:",
+        &theme_dropdown,
+        Some(&label_group),
+    );
     content.append(&appearance_grid);
 
     content.append(&Separator::new(Orientation::Horizontal));
     content.append(&make_section_heading("Folders"));
     let folders_grid = make_section_grid();
-    attach_row(&folders_grid, 0, "Download folder:", &download_dir_row);
-    attach_row(&folders_grid, 1, "Temporary folder:", &temp_dir_row);
+    attach_row_grouped(
+        &folders_grid,
+        0,
+        "Download folder:",
+        &download_dir_row,
+        Some(&label_group),
+    );
+    attach_row_grouped(
+        &folders_grid,
+        1,
+        "Temporary folder:",
+        &temp_dir_row,
+        Some(&label_group),
+    );
     content.append(&folders_grid);
 
     content.append(&Separator::new(Orientation::Horizontal));
     content.append(&make_section_heading("Connections and Speed"));
     let conn_grid = make_section_grid();
-    attach_row(&conn_grid, 0, "Max connections:", &max_connections);
-    attach_row(
+    attach_row_grouped(
+        &conn_grid,
+        0,
+        "Max connections:",
+        &max_connections,
+        Some(&label_group),
+    );
+    attach_row_grouped(
         &conn_grid,
         1,
         "Max concurrent downloads:",
         &max_concurrent_downloads,
+        Some(&label_group),
     );
-    attach_row(&conn_grid, 2, "Start connections:", &spawn_mode);
-    attach_row(&conn_grid, 3, "Speed limit (KB/s):", &bandwidth_limit);
-    attach_row(&conn_grid, 4, "Default User-Agent:", &default_ua);
+    attach_row_grouped(
+        &conn_grid,
+        2,
+        "Start connections:",
+        &spawn_mode,
+        Some(&label_group),
+    );
+    attach_row_grouped(
+        &conn_grid,
+        3,
+        "Speed limit (KB/s):",
+        &bandwidth_limit,
+        Some(&label_group),
+    );
+    attach_row_grouped(
+        &conn_grid,
+        4,
+        "Default User-Agent:",
+        &default_ua,
+        Some(&label_group),
+    );
     content.append(&conn_grid);
 
     content.append(&Separator::new(Orientation::Horizontal));
@@ -534,6 +645,7 @@ fn build_general_tab(
 
     let tab = GeneralTab {
         container: scroller,
+        theme_dropdown,
         max_connections,
         max_concurrent_downloads,
         spawn_mode,
@@ -733,24 +845,44 @@ struct PasswordsTab {
     container: GtkBox,
     store: Rc<RefCell<PasswordStore>>,
     list: ListBox,
+    domain_entry: Entry,
+    user_entry: Entry,
+    pass_entry: PasswordEntry,
     mark_dirty: Rc<dyn Fn()>,
 }
 
 impl PasswordsTab {
     fn apply(&self, passwords: &PasswordStore) {
         *self.store.borrow_mut() = passwords.clone();
-        rebuild_passwords_list(&self.store, &self.list, &self.mark_dirty);
+        rebuild_passwords_list(
+            &self.store,
+            &self.list,
+            &self.domain_entry,
+            &self.mark_dirty,
+            false,
+        );
     }
 
     fn collect(&self) -> PasswordStore {
-        self.store.borrow().clone()
+        let mut store = self.store.borrow().clone();
+        let pending_domain = self.domain_entry.text().trim().to_string();
+        if !pending_domain.is_empty() {
+            store.upsert(
+                pending_domain,
+                self.user_entry.text().to_string(),
+                self.pass_entry.text().to_string(),
+            );
+        }
+        store
     }
 }
 
 fn rebuild_passwords_list(
     store: &Rc<RefCell<PasswordStore>>,
     list: &ListBox,
+    domain_entry: &Entry,
     mark_dirty: &Rc<dyn Fn()>,
+    restore_focus: bool,
 ) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
@@ -763,9 +895,13 @@ fn rebuild_passwords_list(
         empty.set_margin_top(16);
         empty.set_margin_bottom(16);
         list.append(&empty);
+        if restore_focus {
+            domain_entry.grab_focus();
+        }
         return;
     }
 
+    let mut first_remove_btn: Option<Button> = None;
     for entry in entries {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.set_margin_top(4);
@@ -780,6 +916,8 @@ fn rebuild_passwords_list(
 
         let user_lbl = Label::new(Some(&entry.username));
         user_lbl.set_halign(Align::Start);
+        user_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        user_lbl.set_max_width_chars(24);
         user_lbl.add_css_class("dim-label");
 
         let mask_lbl = Label::new(Some("••••••"));
@@ -788,16 +926,20 @@ fn rebuild_passwords_list(
         let remove_btn = Button::with_label("Remove");
         remove_btn.add_css_class("flat");
         remove_btn.add_css_class("destructive-action");
+        if first_remove_btn.is_none() {
+            first_remove_btn = Some(remove_btn.clone());
+        }
 
         let store_rm = store.clone();
         let list_rm = list.downgrade();
+        let domain_entry_rm = domain_entry.downgrade();
         let mark_rm = mark_dirty.clone();
         let domain = entry.domain.clone();
         remove_btn.connect_clicked(move |_| {
             store_rm.borrow_mut().remove(&domain);
             mark_rm();
-            if let Some(lb) = list_rm.upgrade() {
-                rebuild_passwords_list(&store_rm, &lb, &mark_rm);
+            if let (Some(lb), Some(de)) = (list_rm.upgrade(), domain_entry_rm.upgrade()) {
+                rebuild_passwords_list(&store_rm, &lb, &de, &mark_rm, true);
             }
         });
 
@@ -806,6 +948,14 @@ fn rebuild_passwords_list(
         row.append(&mask_lbl);
         row.append(&remove_btn);
         list.append(&row);
+    }
+
+    if restore_focus {
+        if let Some(btn) = first_remove_btn {
+            btn.grab_focus();
+        } else {
+            domain_entry.grab_focus();
+        }
     }
 }
 
@@ -849,15 +999,19 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
     add_btn.set_tooltip_text(Some("Enter a domain to add credentials"));
 
     let add_btn_w = add_btn.downgrade();
+    let mark_domain = mark_dirty.clone();
     domain_entry.connect_changed(move |entry| {
+        let valid = !entry.text().trim().is_empty();
         if let Some(btn) = add_btn_w.upgrade() {
-            let valid = !entry.text().trim().is_empty();
             btn.set_sensitive(valid);
             btn.set_tooltip_text(if valid {
                 None
             } else {
                 Some("Enter a domain to add credentials")
             });
+        }
+        if valid {
+            mark_domain();
         }
     });
 
@@ -868,7 +1022,7 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
     container.append(&form);
 
     let store = Rc::new(RefCell::new(initial.clone()));
-    rebuild_passwords_list(&store, &list, mark_dirty);
+    rebuild_passwords_list(&store, &list, &domain_entry, mark_dirty, false);
 
     let add_action = {
         let store_add = store.clone();
@@ -895,8 +1049,9 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
             u_e.set_text("");
             p_e.set_text("");
             if let Some(lb) = list_add.upgrade() {
-                rebuild_passwords_list(&store_add, &lb, &mark_add);
+                rebuild_passwords_list(&store_add, &lb, &d_e, &mark_add, false);
             }
+            d_e.grab_focus();
         })
     };
 
@@ -921,6 +1076,9 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
         container,
         store,
         list,
+        domain_entry,
+        user_entry,
+        pass_entry,
         mark_dirty: mark_dirty.clone(),
     }
 }
@@ -930,7 +1088,11 @@ struct AboutTab {
     container: ScrolledWindow,
 }
 
-fn build_about_tab(client: DaemonClient, rt: Arc<tokio::runtime::Runtime>) -> AboutTab {
+fn build_about_tab(
+    client: DaemonClient,
+    rt: Arc<tokio::runtime::Runtime>,
+    on_update_available: Rc<dyn Fn(String, String)>,
+) -> AboutTab {
     let content = GtkBox::new(Orientation::Vertical, 12);
     set_margins(&content, 14);
 
@@ -1018,6 +1180,7 @@ fn build_about_tab(client: DaemonClient, rt: Arc<tokio::runtime::Runtime>) -> Ab
             let client_chk = client.clone();
             let btn_done = btn_weak.clone();
             let result_done = result_weak.clone();
+            let on_update = on_update_available.clone();
             spawn_rt_local(
                 &rt,
                 async move { client_chk.check_updates(true).await },
@@ -1028,6 +1191,7 @@ fn build_about_tab(client: DaemonClient, rt: Arc<tokio::runtime::Runtime>) -> Ab
                                 if info.update_available {
                                     if let Some(latest) = info.latest_version {
                                         lbl.set_text(&format!("LinDM v{latest} is available"));
+                                        on_update(latest, info.release_url);
                                     } else {
                                         lbl.set_text("Update available");
                                     }
@@ -1090,8 +1254,21 @@ fn make_form_grid() -> Grid {
 }
 
 fn attach_row(grid: &Grid, row: i32, label_text: &str, widget: &impl IsA<gtk4::Widget>) {
+    attach_row_grouped(grid, row, label_text, widget, None);
+}
+
+fn attach_row_grouped(
+    grid: &Grid,
+    row: i32,
+    label_text: &str,
+    widget: &impl IsA<gtk4::Widget>,
+    size_group: Option<&SizeGroup>,
+) {
     let label = Label::new(Some(label_text));
     label.set_halign(Align::End);
+    if let Some(group) = size_group {
+        group.add_widget(&label);
+    }
     let widget_ref: &gtk4::Widget = widget.as_ref();
     widget_ref.update_relation(&[gtk4::accessible::Relation::LabelledBy(
         &[label.upcast_ref()],
@@ -1178,6 +1355,16 @@ mod tests {
             let mark_dirty: Rc<dyn Fn()> = Rc::new(|| {});
             let pw = build_passwords_tab(&PasswordStore::default(), &mark_dirty);
             assert!(pw.container.first_child().is_some());
+
+            // P1-7: non-empty domain_entry auto-commits on collect() without clicking Add.
+            pw.domain_entry.set_text("  cdn.example.com  ");
+            pw.user_entry.set_text("alice");
+            pw.pass_entry.set_text("s3cret");
+            let collected = pw.collect();
+            assert_eq!(collected.entries.len(), 1);
+            assert_eq!(collected.entries[0].domain, "cdn.example.com");
+            assert_eq!(collected.entries[0].username, "alice");
+            assert_eq!(collected.entries[0].password, "s3cret");
             Ok(())
         })
     }

@@ -504,12 +504,24 @@ pub mod egui_theme {
         ui.scope(|ui| {
             let radius = CornerRadius::same(CONTROL_RADIUS);
             let text = palette.accent_text.to_color32();
+            let disabled_fill = if is_dark {
+                palette.surface.to_color32()
+            } else {
+                palette.surface_hover.to_color32()
+            };
+            let disabled_text = palette.text_muted.to_color32();
             let hover_stroke = if is_dark {
                 Stroke::new(1.0_f32, palette.accent_link.to_color32())
             } else {
                 Stroke::NONE
             };
             let w = &mut ui.visuals_mut().widgets;
+            w.noninteractive.weak_bg_fill = disabled_fill;
+            w.noninteractive.bg_fill = disabled_fill;
+            w.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border_subtle.to_color32());
+            w.noninteractive.fg_stroke = Stroke::new(1.0_f32, disabled_text);
+            w.noninteractive.corner_radius = radius;
+
             w.inactive.weak_bg_fill = palette.accent.to_color32();
             w.inactive.bg_fill = palette.accent.to_color32();
             w.inactive.bg_stroke = Stroke::NONE;
@@ -528,9 +540,14 @@ pub mod egui_theme {
             w.active.fg_stroke = Stroke::new(1.0_f32, text);
             w.active.corner_radius = radius;
 
+            let rich = if enabled {
+                egui::RichText::new(label).strong().color(text)
+            } else {
+                egui::RichText::new(label).color(disabled_text)
+            };
             let resp = ui.add_enabled(
                 enabled,
-                egui::Button::new(egui::RichText::new(label).strong())
+                egui::Button::new(rich)
                     .corner_radius(radius)
                     .min_size(egui::vec2(0.0, BUTTON_MIN_HEIGHT)),
             );

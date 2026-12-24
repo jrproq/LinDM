@@ -33,6 +33,20 @@ impl MainWindowApp {
             self.selection.select_single(&id);
             self.open_properties_modal(&id);
         }
+        if let Some(id) = actions.toggle_pause_id {
+            if !self.selection.is_selected(&id) {
+                self.selection.select_single(&id);
+            }
+            let views = self.selected_views();
+            let summary = SelectionSummary::from_views(&views);
+            if summary.pausable > 0 {
+                let ids = filter_view_ids(views, is_pausable_status);
+                self.run_batch_pause(ctx, ids);
+            } else if summary.resumable > 0 {
+                let ids = filter_view_ids(views, is_resumable_status);
+                self.run_batch_resume(ctx, ids);
+            }
+        }
         if let Some(ids) = actions.context_pause {
             let target_ids = resolve_context_batch_ids(
                 &self.model,

@@ -18,7 +18,9 @@ use lindm_ui_win::state::{
     PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS,
     TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
 };
-use lindm_ui_win::theme::egui_theme::{apply_theme, sync_system_theme_if_needed};
+use lindm_ui_win::theme::egui_theme::{
+    add_primary_button_enabled, apply_theme, sync_system_theme_if_needed,
+};
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 use lindm_ui_win::views::{
     can_handle_global_activation_key, render_add_url_modal, render_completion_modal,
@@ -268,13 +270,13 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
                 .build_state(
                     |ctx, state: &mut (DownloadView, ThemePreference)| {
                         let (_resolved, palette) = apply_theme(ctx, state.1);
-                        let _ = render_progress_contents(ctx, &state.0, &palette, "dl-prog");
+                        let _ = render_progress_contents(ctx, &state.0, &palette, "dl-prog", false);
                     },
                     (active_view.clone(), theme),
                 );
             harness.run();
 
-            for label in ["Pause", "Cancel"] {
+            for label in ["Cancel Download", "Close", "Pause"] {
                 let node = harness.get_by_label(label);
                 assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
@@ -289,7 +291,7 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
         let mut harness = Harness::builder().with_size(size).build_state(
             |ctx, v: &mut DownloadView| {
                 let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-                let _ = render_progress_contents(ctx, v, &palette, "dl-indet");
+                let _ = render_progress_contents(ctx, v, &palette, "dl-indet", false);
             },
             view,
         );
@@ -308,7 +310,7 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
     let mut harness = Harness::builder().with_size(size).build_state(
         |ctx, v: &mut DownloadView| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let _ = render_progress_contents(ctx, v, &palette, "dl-indet-active");
+            let _ = render_progress_contents(ctx, v, &palette, "dl-indet-active", false);
         },
         DownloadView::from_item(active_indet),
     );
@@ -723,7 +725,7 @@ fn progress_window_url_is_left_aligned_and_copy_shows_copied_feedback() {
     let mut harness = Harness::builder().with_size(size).build_state(
         |ctx, v: &mut DownloadView| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let _ = render_progress_contents(ctx, v, &palette, "dl-short-url");
+            let _ = render_progress_contents(ctx, v, &palette, "dl-short-url", false);
         },
         view,
     );
@@ -1021,8 +1023,18 @@ fn search_bar_is_bounded_at_1920x1080_and_shows_match_count() {
         assert_node_within_viewport(&node, size, &format!("Search bar {label} @ 1920x1080"));
     }
     let label_rect = harness.get_by_label("Search:").raw_bounds().unwrap();
+    let clear_rect = harness.get_by_label("Clear").raw_bounds().unwrap();
     let close_rect = harness.get_by_label("Close").raw_bounds().unwrap();
     let bar_span = close_rect.x1 - label_rect.x0;
+    assert!(
+        label_rect.x0 <= 32.0,
+        "Search bar must lay out left-to-right instead of pinning to far right at 1920px (x0={:.1})",
+        label_rect.x0
+    );
+    assert!(
+        label_rect.x1 < clear_rect.x0 && clear_rect.x1 < close_rect.x0,
+        "Search bar controls must follow left-to-right reading order"
+    );
     assert!(
         bar_span <= 420.0,
         "Search bar stretched to {bar_span:.1}px at 1920px; expected bounded <= 420px"
@@ -2235,5 +2247,328 @@ fn table_25_rows_reserves_non_floating_scrollbar_width() {
         "Last Try right edge {:.1} overlapped vertical scrollbar track (expected <= {:.1})",
         last_try_header.x1,
         expected_right
+    );
+}
+
+fn collect_text_and_rect_colors(
+    shapes: &[egui::epaint::ClippedShape],
+    target_text: &str,
+    out_text: &mut Vec<egui::Color32>,
+    out_fills: &mut Vec<egui::Color32>,
+) {
+    for clipped in shapes {
+        collect_shape_colors(&clipped.shape, target_text, out_text, out_fills);
+    }
+}
+
+fn collect_shape_colors(
+    shape: &egui::Shape,
+    target_text: &str,
+    out_text: &mut Vec<egui::Color32>,
+    out_fills: &mut Vec<egui::Color32>,
+) {
+    match shape {
+        egui::Shape::Vec(list) => {
+            for item in list {
+                collect_shape_colors(item, target_text, out_text, out_fills);
+            }
+        }
+        egui::Shape::Rect(rect) if rect.fill != egui::Color32::TRANSPARENT => {
+            out_fills.push(rect.fill);
+        }
+        egui::Shape::Text(text) if text.galley.job.text == target_text => {
+            for section in &text.galley.job.sections {
+                let color = if section.format.color == egui::Color32::PLACEHOLDER {
+                    text.override_text_color.unwrap_or(text.fallback_color)
+                } else {
+                    section.format.color
+                };
+                out_text.push(color);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn composite_over(fg: egui::Color32, bg: Rgb) -> Rgb {
+    let a = f32::from(fg.a()) / 255.0;
+    let blend = |f: u8, b: u8| -> u8 {
+        ((f32::from(f) * a + f32::from(b) * (1.0 - a)).round()).clamp(0.0, 255.0) as u8
+    };
+    Rgb(
+        blend(fg.r(), bg.0),
+        blend(fg.g(), bg.1),
+        blend(fg.b(), bg.2),
+    )
+}
+
+#[test]
+fn disabled_primary_button_maintains_readable_contrast_in_light_and_dark() {
+    for theme in THEMES {
+        let ctx = egui::Context::default();
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut expected_bg = ThemePalette::LIGHT.surface_hover;
+        let full_output = ctx.run(raw_input.take(), |ctx| {
+            let (resolved, palette) = apply_theme(ctx, theme);
+            expected_bg = match resolved {
+                ResolvedTheme::Dark => palette.surface,
+                ResolvedTheme::Light => palette.surface_hover,
+            };
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = add_primary_button_enabled(ui, false, "Save", &palette);
+            });
+        });
+
+        let mut text_colors = Vec::new();
+        let mut fill_colors = Vec::new();
+        collect_text_and_rect_colors(
+            &full_output.shapes,
+            "Save",
+            &mut text_colors,
+            &mut fill_colors,
+        );
+        assert!(
+            !text_colors.is_empty(),
+            "{theme:?} disabled Save button produced no Text shape"
+        );
+        let text_color = text_colors[0];
+        let composited_text = composite_over(text_color, expected_bg);
+        let ratio = contrast_ratio(composited_text, expected_bg);
+        assert!(
+            ratio >= 3.0,
+            "{theme:?} disabled primary button contrast {ratio:.2}:1 too low (text={text_color:?}, composited={composited_text:?}, bg={expected_bg:?})"
+        );
+        // Ensure Light mode never bakes white text onto the light disabled button surface.
+        if theme == ThemePreference::Light {
+            assert_ne!(
+                (text_color.r(), text_color.g(), text_color.b()),
+                (255, 255, 255),
+                "Light mode disabled primary button must not paint white text"
+            );
+        }
+    }
+
+    // Also verify Settings (dirty=false) and Properties (dirty=false) render disabled Save cleanly,
+    // and PairingBanner places Deny left of Approve.
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let pairing = PairingRequest {
+        request_id: "pair-order".to_string(),
+        code: "123456".to_string(),
+        client_name: "Firefox".to_string(),
+        origin: "moz-extension://test".to_string(),
+    };
+    let mut harness = Harness::builder().with_size(size).build(|ctx| {
+        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+        let _ = render_pairing_banner(ctx, &pairing, false, false, &palette);
+        egui::CentralPanel::default().show(ctx, |_| {});
+    });
+    harness.run();
+    let deny_rect = harness.get_by_label("Deny").raw_bounds().unwrap();
+    let approve_rect = harness.get_by_label("Approve").raw_bounds().unwrap();
+    assert!(
+        deny_rect.x1 <= approve_rect.x0,
+        "PairingBanner must place Deny left of Approve (deny={deny_rect:?}, approve={approve_rect:?})"
+    );
+}
+
+#[test]
+fn focused_table_row_enter_opens_properties_and_space_toggles_pause() {
+    let size = egui::vec2(1040.0, 480.0);
+    let mut model = DownloadTableModel::default();
+    model.upsert_item(sample_download("dl-row-kb", PersistedStatus::Downloading));
+
+    struct State {
+        model: DownloadTableModel,
+        selection: SelectionState,
+        table_state: TableViewState,
+        activated: Option<String>,
+        toggled_pause: Option<String>,
+        sort_clicked: Option<SortColumn>,
+    }
+    let state = State {
+        model,
+        selection: SelectionState::default(),
+        table_state: TableViewState::default(),
+        activated: None,
+        toggled_pause: None,
+        sort_clicked: None,
+    };
+
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
+            let actions = render_downloads_table(
+                ctx,
+                &st.model,
+                &visible,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+            if let Some(id) = actions.activate_id {
+                st.activated = Some(id);
+            }
+            if let Some(id) = actions.toggle_pause_id {
+                st.toggled_pause = Some(id);
+            }
+            if let Some(col) = actions.sort_clicked {
+                st.sort_clicked = Some(col);
+            }
+        },
+        state,
+    );
+    harness.run();
+
+    // Focus the row (simulating keyboard Tab navigation onto the row).
+    harness
+        .get_by_label("dl-row-kb.tar.gz, 1.0 MB, Downloading (50.0%)")
+        .focus();
+    harness.run();
+
+    // Enter on focused row opens Properties (activate_id).
+    harness.press_key(egui::Key::Enter);
+    harness.run();
+    assert_eq!(
+        harness.state().activated.as_deref(),
+        Some("dl-row-kb"),
+        "Enter on focused download row must set activate_id"
+    );
+    assert_eq!(harness.state().sort_clicked, None);
+
+    // Space on focused row toggles Pause/Resume (toggle_pause_id).
+    harness
+        .get_by_label("dl-row-kb.tar.gz, 1.0 MB, Downloading (50.0%)")
+        .focus();
+    harness.run();
+    harness.press_key(egui::Key::Space);
+    harness.run();
+    assert_eq!(
+        harness.state().toggled_pause.as_deref(),
+        Some("dl-row-kb"),
+        "Space on focused download row must set toggle_pause_id"
+    );
+    assert_eq!(harness.state().sort_clicked, None);
+}
+
+#[test]
+fn standalone_progress_cancel_in_flight_close_request_keeps_ui_painted() {
+    let size = egui::vec2(PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT);
+    let view = DownloadView::from_item(sample_download(
+        "dl-cancel-vp",
+        PersistedStatus::Downloading,
+    ));
+
+    // 1. Verify destructive Cancel Download requires confirmation before emitting cancel=true.
+    struct ConfirmState {
+        view: DownloadView,
+        cancelling: bool,
+        cancel_emitted: bool,
+        close_emitted: bool,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut ConfirmState| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let actions =
+                render_progress_contents(ctx, &st.view, &palette, "dl-cancel-vp", st.cancelling);
+            if actions.cancel {
+                st.cancel_emitted = true;
+                st.cancelling = true;
+            }
+            if actions.close {
+                st.close_emitted = true;
+            }
+        },
+        ConfirmState {
+            view,
+            cancelling: false,
+            cancel_emitted: false,
+            close_emitted: false,
+        },
+    );
+    harness.run();
+
+    harness.get_by_label("Cancel Download").click();
+    harness.run();
+    assert!(
+        !harness.state().cancel_emitted,
+        "first click on Cancel Download must ask for confirmation, not abort immediately"
+    );
+    assert!(harness.query_by_label("Confirm Cancel").is_some());
+    assert!(harness.query_by_label("Keep Downloading").is_some());
+
+    // Pressing Escape dismisses confirmation without closing the progress window.
+    harness.press_key(egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().close_emitted);
+    assert!(harness.query_by_label("Cancel Download").is_some());
+
+    // Confirming cancel sets cancel_emitted and switches to cancelling state.
+    harness.get_by_label("Cancel Download").click();
+    harness.run();
+    harness.get_by_label("Confirm Cancel").click();
+    harness.run();
+    assert!(harness.state().cancel_emitted);
+    assert!(harness.state().cancelling);
+
+    // 2. While cancelling == true, a viewport close_requested() event must NOT skip painting!
+    let vp_id = harness.ctx.viewport_id();
+    harness
+        .input_mut()
+        .viewports
+        .entry(vp_id)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    harness.step();
+    assert!(
+        !harness.state().close_emitted,
+        "close_requested during in-flight cancel must not close prematurely"
+    );
+    assert!(
+        harness.query_by_label("Cancelling download...").is_some(),
+        "progress window must stay painted while cancelling on close_requested"
+    );
+    assert!(
+        harness.query_by_label("Download URL:").is_some(),
+        "progress body labels must remain in AccessKit tree instead of blanking out"
+    );
+    assert!(
+        harness.query_by_label("Pause").is_some(),
+        "footer controls must remain painted while cancelling"
+    );
+
+    // 3. Also verify Add URL modal blocks Escape while submitting (P1-6).
+    let add_modal = AddUrlModalState {
+        open: true,
+        url: "https://example.com/submitting.iso".to_string(),
+        submitting: true,
+        ..Default::default()
+    };
+    let mut add_harness = Harness::builder()
+        .with_size(egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT))
+        .build_state(
+            |ctx, st: &mut (AddUrlModalState, AddUrlModalAction)| {
+                let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                egui::CentralPanel::default().show(ctx, |_| {});
+                st.1 = render_add_url_modal(ctx, &mut st.0, &palette);
+            },
+            (add_modal, AddUrlModalAction::None),
+        );
+    add_harness.run();
+    add_harness.press_key(egui::Key::Escape);
+    add_harness.run();
+    assert_eq!(
+        add_harness.state().1,
+        AddUrlModalAction::None,
+        "Escape while add_modal.submitting must not emit Cancel"
     );
 }

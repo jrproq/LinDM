@@ -192,6 +192,12 @@ const COMPACT_CSS: &str = r#"
 .lindm-dark .lindm-status-error {
     color: #F6867E;
 }
+.lindm-dark button.destructive-action.flat {
+    color: #F6867E;
+}
+.lindm-column-view row:selected .dim-label {
+    opacity: 0.92;
+}
 .lindm-column-view row:selected .lindm-status-complete,
 .lindm-column-view row:selected .lindm-status-downloading,
 .lindm-column-view row:selected .lindm-status-warning,
@@ -300,30 +306,93 @@ pub(crate) fn attach_dark_class_sync(widget: &impl IsA<gtk4::Widget>) {
                 });
             }
         };
+        let mut handler_ids = Vec::with_capacity(3);
         let w_dark = w.downgrade();
-        let dark_id = settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
-            schedule_sync(w_dark.clone());
-        });
+        handler_ids.push(
+            settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
+                schedule_sync(w_dark.clone());
+            }),
+        );
         let w_theme = w.downgrade();
-        let theme_id = settings.connect_gtk_theme_name_notify(move |_| {
+        handler_ids.push(settings.connect_gtk_theme_name_notify(move |_| {
             schedule_sync(w_theme.clone());
-        });
-        let ids = RefCell::new(Some((settings, dark_id, theme_id)));
+        }));
+        if settings
+            .find_property("gtk-interface-color-scheme")
+            .is_some()
+        {
+            let w_scheme = w.downgrade();
+            handler_ids.push(settings.connect_notify_local(
+                Some("gtk-interface-color-scheme"),
+                move |_, _| {
+                    schedule_sync(w_scheme.clone());
+                },
+            ));
+        }
+        let ids = RefCell::new(Some((settings, handler_ids)));
         w.connect_destroy(move |_| {
-            if let Some((s, id1, id2)) = ids.borrow_mut().take() {
-                s.disconnect(id1);
-                s.disconnect(id2);
+            if let Some((s, ids)) = ids.borrow_mut().take() {
+                for id in ids {
+                    s.disconnect(id);
+                }
             }
         });
     }
 }
 
-pub(crate) fn apply_gtk_theme(theme: UiTheme) {
+fn gtk_theme_exists(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("Adwaita") {
+        return true;
+    }
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/themes"),
+        PathBuf::from("/usr/local/share/themes"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".themes"));
+        dirs.push(home.join(".local/share/themes"));
+    }
+    dirs.into_iter()
+        .any(|root| root.join(name).join("gtk-4.0").is_dir())
+}
+
+fn resolve_light_theme_fallback(theme_name: &str) -> Option<String> {
+    let base = theme_name
+        .strip_suffix("-dark")
+        .or_else(|| theme_name.strip_suffix("-Dark"))
+        .or_else(|| theme_name.strip_suffix("-DARK"))?;
+    for candidate in [
+        base.to_string(),
+        format!("{base}-Light"),
+        format!("{base}-light"),
+    ] {
+        if !candidate.is_empty() && gtk_theme_exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    Some("Adwaita".to_string())
+}
+
+pub fn apply_gtk_theme(theme: UiTheme) {
     if let Some(settings) = gtk4::Settings::default() {
         match theme {
-            UiTheme::Light => settings.set_gtk_application_prefer_dark_theme(false),
-            UiTheme::Dark => settings.set_gtk_application_prefer_dark_theme(true),
-            UiTheme::System => settings.reset_property("gtk-application-prefer-dark-theme"),
+            UiTheme::Light => {
+                settings.set_gtk_application_prefer_dark_theme(false);
+                if let Some(current) = settings.gtk_theme_name() {
+                    if let Some(fallback) = resolve_light_theme_fallback(current.as_str()) {
+                        settings.set_gtk_theme_name(Some(&fallback));
+                    }
+                }
+            }
+            UiTheme::Dark => {
+                settings.reset_property("gtk-theme-name");
+                settings.set_gtk_application_prefer_dark_theme(true);
+            }
+            UiTheme::System => {
+                settings.reset_property("gtk-theme-name");
+                settings.reset_property("gtk-application-prefer-dark-theme");
+            }
         }
     }
 }
@@ -486,6 +555,8 @@ struct ProgressWindowState {
     segment_strip: DrawingArea,
     segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>>,
     pause_resume_btn: Button,
+    action_error_label: Label,
+    rpc_in_flight: Rc<Cell<bool>>,
     current_status: Rc<Cell<PersistedStatus>>,
 }
 
@@ -560,6 +631,7 @@ struct UiController {
 
     status_label: Label,
     status_generation: Rc<Cell<u64>>,
+    disconnected_reason: Rc<RefCell<Option<String>>>,
     selection_count_label: Label,
     selection_sep: Separator,
     connection_label: Label,
@@ -918,9 +990,7 @@ impl UiController {
         empty_box.set_valign(Align::Center);
         empty_box.set_halign(Align::Center);
         set_margins(&empty_box, 28);
-        let empty_label = Label::new(Some(
-            "No downloads yet. Click \"+ Add URL\" or press Ctrl+N to start a download.",
-        ));
+        let empty_label = Label::new(Some("Connecting to LinDM..."));
         empty_label.add_css_class("dim-label");
         empty_label.set_wrap(true);
         empty_label.set_justify(gtk4::Justification::Center);
@@ -1078,6 +1148,7 @@ impl UiController {
             startup_update_checked: Cell::new(false),
             status_label,
             status_generation: Rc::new(Cell::new(0)),
+            disconnected_reason: Rc::new(RefCell::new(None)),
             selection_count_label,
             selection_sep,
             connection_label,
@@ -1796,6 +1867,7 @@ impl UiController {
         let popover = PopoverMenu::from_model(Some(&menu));
         popover.set_parent(&self.column_view);
         popover.set_has_arrow(false);
+        popover.set_halign(Align::Start);
         let pop_destroy = popover.clone();
         self.column_view
             .connect_destroy(move |_| pop_destroy.unparent());
@@ -1927,7 +1999,9 @@ impl UiController {
             if key == gdk::Key::Menu && default_mods.is_empty()
                 || key == gdk::Key::F10 && default_mods == gdk::ModifierType::SHIFT_MASK
             {
-                return if c.open_context_menu_for_selection() {
+                let focused_in_row = GtkWindowExt::focus(&c.window)
+                    .is_some_and(|w| is_focus_inside_table_row(&w, &c.column_view));
+                return if focused_in_row && c.open_context_menu_for_selection() {
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -1956,23 +2030,6 @@ impl UiController {
             }
         });
         self.column_view.add_controller(key_ctrl);
-
-        let menu_sc = ShortcutController::new();
-        menu_sc.set_scope(ShortcutScope::Local);
-        for trigger in ["<Shift>F10", "Menu"] {
-            let c_menu = self.clone();
-            menu_sc.add_shortcut(Shortcut::new(
-                ShortcutTrigger::parse_string(trigger),
-                Some(CallbackAction::new(move |_, _| {
-                    if c_menu.open_context_menu_for_selection() {
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                })),
-            ));
-        }
-        self.column_view.add_controller(menu_sc);
     }
 
     fn quit_ui(&self) {
@@ -1991,16 +2048,34 @@ impl UiController {
         self.app.quit();
     }
 
+    fn apply_status_style(lbl: &Label, is_error: bool) {
+        if is_error {
+            lbl.remove_css_class("dim-label");
+            lbl.add_css_class("lindm-status-error");
+        } else {
+            lbl.remove_css_class("lindm-status-error");
+            lbl.add_css_class("dim-label");
+        }
+    }
+
     fn set_transient_status(&self, msg: &str) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
+        Self::apply_status_style(&self.status_label, false);
         self.status_label.set_text(msg);
         let gen_ref = self.status_generation.clone();
         let lbl_w = self.status_label.downgrade();
+        let disc_ref = self.disconnected_reason.clone();
         glib::timeout_add_local_once(STATUS_TRANSIENT_TTL, move || {
             if gen_ref.get() == next_gen {
                 if let Some(lbl) = lbl_w.upgrade() {
-                    lbl.set_text("");
+                    if let Some(reason) = disc_ref.borrow().as_deref() {
+                        Self::apply_status_style(&lbl, true);
+                        lbl.set_text(reason);
+                    } else {
+                        Self::apply_status_style(&lbl, false);
+                        lbl.set_text("");
+                    }
                 }
             }
         });
@@ -2009,27 +2084,41 @@ impl UiController {
     fn set_sticky_status(&self, msg: &str) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
+        Self::apply_status_style(&self.status_label, false);
+        self.status_label.set_text(msg);
+    }
+
+    fn set_error_status(&self, msg: &str) {
+        let next_gen = self.status_generation.get().wrapping_add(1);
+        self.status_generation.set(next_gen);
+        Self::apply_status_style(&self.status_label, true);
         self.status_label.set_text(msg);
     }
 
     fn clear_status(&self) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
+        Self::apply_status_style(&self.status_label, false);
         self.status_label.set_text("");
     }
 
     fn set_connection_disconnected(&self, reason: &str) {
+        let sanitized = sanitize_disconnect_message(reason);
+        *self.disconnected_reason.borrow_mut() = Some(sanitized.clone());
         self.connection_label.set_text("Disconnected");
         self.connection_label.set_visible(true);
         self.connection_sep.set_visible(true);
-        self.set_sticky_status(&sanitize_disconnect_message(reason));
+        self.set_error_status(&sanitized);
+        self.update_search_and_empty_state();
     }
 
     fn set_connection_connected(&self) {
+        *self.disconnected_reason.borrow_mut() = None;
         self.connection_label.set_text("");
         self.connection_label.set_visible(false);
         self.connection_sep.set_visible(false);
         self.clear_status();
+        self.update_search_and_empty_state();
     }
 
     fn refresh_status_counts(&self) {
@@ -2187,7 +2276,7 @@ impl UiController {
             return;
         };
         let Some(client) = self.client.borrow().clone() else {
-            self.set_sticky_status("Not connected to LinDM.");
+            self.set_error_status("Not connected to LinDM.");
             return;
         };
         let req = redownload_request(&item);
@@ -2209,8 +2298,8 @@ impl UiController {
                     }
                     ctrl.set_transient_status("Redownload started");
                 }
-                Ok(Err(err)) => ctrl.set_sticky_status(&format!("Redownload failed: {err}")),
-                Err(err) => ctrl.set_sticky_status(&format!("Redownload task failed: {err}")),
+                Ok(Err(err)) => ctrl.set_error_status(&format!("Redownload failed: {err}")),
+                Err(err) => ctrl.set_error_status(&format!("Redownload task failed: {err}")),
             },
         );
     }
@@ -2236,9 +2325,18 @@ impl UiController {
             self.search_count_label.set_visible(false);
         }
         if total == 0 {
-            self.empty_label.set_text(
-                "No downloads yet. Click \"+ Add URL\" or press Ctrl+N to start a download.",
-            );
+            if self.client.borrow().is_none() {
+                if let Some(reason) = self.disconnected_reason.borrow().as_deref() {
+                    self.empty_label
+                        .set_text(&format!("Cannot reach LinDM service.\n{reason}"));
+                } else {
+                    self.empty_label.set_text("Connecting to LinDM...");
+                }
+            } else {
+                self.empty_label.set_text(
+                    "No downloads yet. Click \"+ Add URL\" or press Ctrl+N to start a download.",
+                );
+            }
             self.empty_clear_btn.set_visible(false);
             self.table_stack.set_visible_child_name("empty");
         } else if visible == 0 {
@@ -2375,10 +2473,15 @@ impl UiController {
     fn handle_tray_command(self: &Rc<Self>, cmd: TrayCommand) {
         match cmd {
             TrayCommand::ToggleWindow => {
+                let is_minimized = self
+                    .window
+                    .surface()
+                    .and_downcast::<gdk::Toplevel>()
+                    .is_some_and(|tl| tl.state().contains(gdk::ToplevelState::MINIMIZED));
                 if let Some(modal) = self.active_modal_window() {
                     bring_window_to_front(&self.window);
                     bring_window_to_front(&modal);
-                } else if self.window.is_visible() {
+                } else if self.window.is_visible() && !is_minimized {
                     self.window.set_visible(false);
                 } else {
                     bring_window_to_front(&self.window);
@@ -2386,11 +2489,25 @@ impl UiController {
             }
             TrayCommand::ShowAddUrl => {
                 bring_window_to_front(&self.window);
-                self.open_add_url_dialog(None);
+                if let Some(modal) = self.active_modal_window() {
+                    bring_window_to_front(&modal);
+                } else {
+                    self.open_add_url_dialog(None);
+                    if let Some(modal) = self.active_modal_window() {
+                        bring_window_to_front(&modal);
+                    }
+                }
             }
             TrayCommand::ShowSettings => {
                 bring_window_to_front(&self.window);
-                self.open_settings_on_tab(SettingsTab::General);
+                if let Some(modal) = self.active_modal_window() {
+                    bring_window_to_front(&modal);
+                } else {
+                    self.open_settings_on_tab(SettingsTab::General);
+                    if let Some(modal) = self.active_modal_window() {
+                        bring_window_to_front(&modal);
+                    }
+                }
             }
             TrayCommand::PauseAll => self.run_all_action(true),
             TrayCommand::ResumeAll => self.run_all_action(false),
@@ -2405,8 +2522,10 @@ impl UiController {
             }
             DaemonEvent::ClientUpdated(client) => {
                 *self.client.borrow_mut() = Some(client);
+                self.update_search_and_empty_state();
             }
             DaemonEvent::Disconnected(reason) => {
+                *self.client.borrow_mut() = None;
                 self.set_connection_disconnected(&reason);
             }
             DaemonEvent::DownloadsLoaded(items) => {
@@ -2605,10 +2724,10 @@ impl UiController {
                         });
                     }
                     Ok(Err(err)) => {
-                        ctrl.set_sticky_status(&format!("Connection update failed: {err}"));
+                        ctrl.set_error_status(&format!("Connection update failed: {err}"));
                     }
                     Err(err) => {
-                        ctrl.set_sticky_status(&format!("Connection update failed: {err}"));
+                        ctrl.set_error_status(&format!("Connection update failed: {err}"));
                     }
                 }
                 ctrl.advance_pairing_queue();
@@ -2637,10 +2756,10 @@ impl UiController {
                         ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(items));
                     }
                     Ok(Err(err)) => {
-                        ctrl.set_sticky_status(&format!("Failed to refresh downloads: {err}"));
+                        ctrl.set_error_status(&format!("Failed to refresh downloads: {err}"));
                     }
                     Err(err) => {
-                        ctrl.set_sticky_status(&format!("Refresh task failed: {err}"));
+                        ctrl.set_error_status(&format!("Refresh task failed: {err}"));
                     }
                 }
                 if ctrl.refresh_pending.replace(false) {
@@ -3177,11 +3296,41 @@ impl UiController {
             root.append(&rb_remove_and_delete);
         }
 
+        let has_incomplete = summary.pausable > 0 || summary.resumable > 0;
+        let warning_for_mode = move |mode: RemoveMode| -> String {
+            let base = mode.warning_text();
+            if has_incomplete && mode != RemoveMode::DeleteFileKeepHistory {
+                if base.is_empty() {
+                    "Active or paused downloads will be aborted and partial (.part) data deleted."
+                        .to_string()
+                } else {
+                    format!(
+                        "{base} Active or paused downloads will also be aborted and partial data deleted."
+                    )
+                }
+            } else {
+                base.to_string()
+            }
+        };
+        let apply_confirm_style = |btn: &Button, mode: RemoveMode| match mode {
+            RemoveMode::DeleteFileKeepHistory | RemoveMode::RemoveAndDeleteFile => {
+                btn.remove_css_class("suggested-action");
+                btn.add_css_class("destructive-action");
+            }
+            RemoveMode::RemoveFromList => {
+                btn.remove_css_class("destructive-action");
+                btn.add_css_class("suggested-action");
+            }
+        };
+
+        let initial_warn = warning_for_mode(effective_mode);
         let warn_lbl = Label::builder()
-            .label(effective_mode.warning_text())
+            .label(&initial_warn)
             .halign(Align::Start)
             .wrap(true)
-            .visible(effective_mode != RemoveMode::RemoveFromList)
+            .wrap_mode(gtk4::pango::WrapMode::WordChar)
+            .max_width_chars(46)
+            .visible(!initial_warn.is_empty())
             .build();
         warn_lbl.add_css_class("lindm-status-error");
         root.append(&warn_lbl);
@@ -3193,7 +3342,7 @@ impl UiController {
             .build();
         let cancel_btn = Button::with_label("Cancel");
         let confirm_btn = Button::with_label(effective_mode.confirm_label());
-        confirm_btn.add_css_class("destructive-action");
+        apply_confirm_style(&confirm_btn, effective_mode);
         buttons.append(&cancel_btn);
         buttons.append(&confirm_btn);
         root.append(&buttons);
@@ -3207,13 +3356,14 @@ impl UiController {
             rb.connect_toggled(move |btn| {
                 if btn.is_active() {
                     mode_cell.set(mode);
-                    let txt = mode.warning_text();
+                    let txt = warning_for_mode(mode);
                     if let Some(w) = warn.upgrade() {
-                        w.set_text(txt);
+                        w.set_text(&txt);
                         w.set_visible(!txt.is_empty());
                     }
                     if let Some(c) = confirm.upgrade() {
                         c.set_label(mode.confirm_label());
+                        apply_confirm_style(&c, mode);
                     }
                     if let Some(d) = dlg_title.upgrade() {
                         d.set_title(Some(title_for_mode(mode)));
@@ -3324,12 +3474,12 @@ impl UiController {
                 self.sync_all_progress_windows();
                 let msg = format_batch_status(verb, ok, failed, suffix);
                 if failed > 0 {
-                    self.set_sticky_status(&msg);
+                    self.set_error_status(&msg);
                 } else {
                     self.set_transient_status(&msg);
                 }
             }
-            Err(err) => self.set_sticky_status(&format!("{task_label} task failed: {err}")),
+            Err(err) => self.set_error_status(&format!("{task_label} task failed: {err}")),
         }
     }
 
@@ -3422,12 +3572,12 @@ impl UiController {
                     };
                     let msg = format_batch_status("Removed", ok, failed, &suffix);
                     if failed > 0 {
-                        ctrl.set_sticky_status(&msg);
+                        ctrl.set_error_status(&msg);
                     } else {
                         ctrl.set_transient_status(&msg);
                     }
                 }
-                Err(err) => ctrl.set_sticky_status(&format!("Delete task failed: {err}")),
+                Err(err) => ctrl.set_error_status(&format!("Delete task failed: {err}")),
             },
         );
     }
@@ -3447,6 +3597,13 @@ impl UiController {
         );
     }
 
+    fn show_update_banner(&self, latest: String, release_url: String) {
+        self.update_label
+            .set_text(&format!("LinDM v{latest} is available."));
+        *self.pending_update.borrow_mut() = Some((latest, release_url));
+        self.update_revealer.set_reveal_child(true);
+    }
+
     fn open_settings_on_tab(self: &Rc<Self>, tab: SettingsTab) {
         if let Some((existing, notebook)) = self.settings_dialog.borrow().as_ref() {
             notebook.set_current_page(Some(tab.page_index()));
@@ -3454,11 +3611,12 @@ impl UiController {
             return;
         }
         let Some(client) = self.client.borrow().clone() else {
-            self.set_sticky_status("Wait until LinDM is connected before opening Settings.");
+            self.set_error_status("Wait until LinDM is connected before opening Settings.");
             return;
         };
         let current = self.settings.borrow().clone();
         let ctrl = self.clone();
+        let ctrl_update = self.clone();
         let (dialog, notebook) = open_settings_dialog(
             self.window.upcast_ref::<Window>(),
             client,
@@ -3468,6 +3626,9 @@ impl UiController {
             move |saved| {
                 *ctrl.settings.borrow_mut() = saved;
                 ctrl.set_transient_status("Settings saved");
+            },
+            move |latest, release_url| {
+                ctrl_update.show_update_banner(latest, release_url);
             },
         );
         let ctrl_close = self.clone();
@@ -3497,11 +3658,7 @@ impl UiController {
                                 .dismissed_update_version
                                 .clone();
                             if dismissed.as_deref() != Some(latest.as_str()) {
-                                ctrl.update_label
-                                    .set_text(&format!("LinDM v{latest} is available."));
-                                *ctrl.pending_update.borrow_mut() =
-                                    Some((latest, info.release_url));
-                                ctrl.update_revealer.set_reveal_child(true);
+                                ctrl.show_update_banner(latest, info.release_url);
                             }
                         }
                     }
@@ -3551,12 +3708,12 @@ impl UiController {
                     *ctrl.settings.borrow_mut() = saved;
                 }
                 Ok(Err(err)) => {
-                    ctrl.set_sticky_status(&format!(
+                    ctrl.set_error_status(&format!(
                         "Failed to save completion dialog preference: {err}"
                     ));
                 }
                 Err(err) => {
-                    ctrl.set_sticky_status(&format!("Settings task failed: {err}"));
+                    ctrl.set_error_status(&format!("Settings task failed: {err}"));
                 }
             },
         );
@@ -3582,6 +3739,7 @@ impl UiController {
         if show_dialog {
             let ctrl = self.clone();
             let _ = show_completion_dialog(
+                &self.app,
                 self.window.upcast_ref::<Window>(),
                 item,
                 self.rt.clone(),
@@ -3606,6 +3764,8 @@ impl UiController {
             .application(&self.app)
             .title(format_progress_window_title(&view))
             .default_width(510)
+            .default_height(390)
+            .height_request(320)
             .resizable(true)
             .build();
         attach_dark_class_sync(&win);
@@ -3613,6 +3773,8 @@ impl UiController {
 
         let root = GtkBox::new(Orientation::Vertical, 10);
         set_margins(&root, 14);
+
+        let body = GtkBox::new(Orientation::Vertical, 10);
 
         let grid = Grid::new();
         grid.set_row_spacing(6);
@@ -3655,18 +3817,18 @@ impl UiController {
         attach_kv_row(&grid, 4, "Speed:", &speed_label);
         attach_kv_row(&grid, 5, "Remaining Time:", &eta_label);
         attach_kv_row(&grid, 6, "Resumable:", &resumable_label);
-        root.append(&grid);
+        body.append(&grid);
 
         let progress_bar = ProgressBar::new();
         progress_bar.add_css_class("lindm-seg-progress");
         progress_bar.set_hexpand(true);
-        root.append(&progress_bar);
+        body.append(&progress_bar);
 
         let segments_label = Label::new(Some("Segments: 0"));
         segments_label.set_halign(Align::Start);
         segments_label.add_css_class("dim-label");
         segments_label.add_css_class("lindm-numeric");
-        root.append(&segments_label);
+        body.append(&segments_label);
 
         let segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>> = Rc::new(
             RefCell::new((view.item.segments.clone(), view.item.total_bytes)),
@@ -3721,22 +3883,60 @@ impl UiController {
             cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
             let _ = cr.stroke();
         });
-        root.append(&segment_strip);
+        body.append(&segment_strip);
+
+        let body_scroller = ScrolledWindow::builder()
+            .vexpand(true)
+            .min_content_height(220)
+            .hscrollbar_policy(PolicyType::Never)
+            .child(&body)
+            .build();
+        root.append(&body_scroller);
+
+        let action_error_label = Label::new(None);
+        action_error_label.set_halign(Align::Start);
+        action_error_label.set_wrap(true);
+        action_error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        action_error_label.add_css_class("lindm-status-error");
+        action_error_label.set_visible(false);
+        root.append(&action_error_label);
 
         root.append(&Separator::new(Orientation::Horizontal));
 
         let actions = GtkBox::new(Orientation::Horizontal, 8);
         actions.set_halign(Align::End);
-        let cancel_btn = Button::with_label("Cancel");
+        let cancel_btn = Button::with_label("Cancel Download");
         cancel_btn.add_css_class("destructive-action");
+        cancel_btn.set_tooltip_text(Some("Abort download and remove partial data"));
+        let close_btn = Button::with_label("Close");
+        close_btn.set_tooltip_text(Some("Close this window without stopping the download"));
         let pause_resume_btn = Button::with_label("Pause");
         actions.append(&cancel_btn);
+        actions.append(&close_btn);
         actions.append(&pause_resume_btn);
         root.append(&actions);
+
+        let confirm_box = GtkBox::new(Orientation::Vertical, 6);
+        confirm_box.set_visible(false);
+        let confirm_warn = Label::new(Some("Cancel download and delete partial data?"));
+        confirm_warn.set_halign(Align::Start);
+        confirm_warn.set_wrap(true);
+        confirm_warn.add_css_class("lindm-status-error");
+        let confirm_actions = GtkBox::new(Orientation::Horizontal, 8);
+        confirm_actions.set_halign(Align::End);
+        let keep_btn = Button::with_label("Keep Downloading");
+        let confirm_cancel_btn = Button::with_label("Confirm Cancel");
+        confirm_cancel_btn.add_css_class("destructive-action");
+        confirm_actions.append(&keep_btn);
+        confirm_actions.append(&confirm_cancel_btn);
+        confirm_box.append(&confirm_warn);
+        confirm_box.append(&confirm_actions);
+        root.append(&confirm_box);
 
         win.set_child(Some(&root));
 
         let current_status = Rc::new(Cell::new(view.item.status));
+        let rpc_in_flight = Rc::new(Cell::new(false));
         let state = ProgressWindowState {
             window: win.clone(),
             _window_group: window_group,
@@ -3752,6 +3952,8 @@ impl UiController {
             segment_strip,
             segments_data,
             pause_resume_btn: pause_resume_btn.clone(),
+            action_error_label: action_error_label.clone(),
+            rpc_in_flight: rpc_in_flight.clone(),
             current_status: current_status.clone(),
         };
         apply_view_to_progress_window(&state, &view);
@@ -3779,9 +3981,63 @@ impl UiController {
             let ctrl = self.clone();
             let dl_id = id.to_string();
             let status_cell = current_status.clone();
-            pause_resume_btn.connect_clicked(move |_| {
+            let in_flight = rpc_in_flight.clone();
+            let err_lbl = action_error_label.downgrade();
+            pause_resume_btn.connect_clicked(move |btn| {
+                if in_flight.get() {
+                    return;
+                }
+                in_flight.set(true);
+                btn.set_sensitive(false);
+                if let Some(lbl) = err_lbl.upgrade() {
+                    lbl.set_text("");
+                    lbl.set_visible(false);
+                }
                 let pause = is_pausable_status(status_cell.get());
                 ctrl.run_single_pause_resume(&dl_id, pause);
+            });
+        }
+
+        {
+            let win_close = win.downgrade();
+            close_btn.connect_clicked(move |_| {
+                if let Some(w) = win_close.upgrade() {
+                    w.close();
+                }
+            });
+        }
+
+        {
+            let actions_w = actions.downgrade();
+            let confirm_w = confirm_box.downgrade();
+            let keep_w = keep_btn.downgrade();
+            cancel_btn.connect_clicked(move |_| {
+                if let Some(a) = actions_w.upgrade() {
+                    a.set_visible(false);
+                }
+                if let Some(c) = confirm_w.upgrade() {
+                    c.set_visible(true);
+                }
+                if let Some(k) = keep_w.upgrade() {
+                    k.grab_focus();
+                }
+            });
+        }
+
+        {
+            let actions_w = actions.downgrade();
+            let confirm_w = confirm_box.downgrade();
+            let pause_w = pause_resume_btn.downgrade();
+            keep_btn.connect_clicked(move |_| {
+                if let Some(c) = confirm_w.upgrade() {
+                    c.set_visible(false);
+                }
+                if let Some(a) = actions_w.upgrade() {
+                    a.set_visible(true);
+                }
+                if let Some(p) = pause_w.upgrade() {
+                    p.grab_focus();
+                }
             });
         }
 
@@ -3789,7 +4045,7 @@ impl UiController {
             let ctrl = self.clone();
             let dl_id = id.to_string();
             let win_cancel = win.downgrade();
-            cancel_btn.connect_clicked(move |_| {
+            confirm_cancel_btn.connect_clicked(move |_| {
                 if let Some(w) = win_cancel.upgrade() {
                     w.close();
                 }
@@ -3806,7 +4062,32 @@ impl UiController {
             });
         }
 
-        attach_escape_close(&win);
+        {
+            let sc = ShortcutController::new();
+            sc.set_scope(ShortcutScope::Local);
+            let dlg = win.downgrade();
+            let confirm_w = confirm_box.downgrade();
+            let actions_w = actions.downgrade();
+            sc.add_shortcut(Shortcut::new(
+                ShortcutTrigger::parse_string("Escape"),
+                Some(CallbackAction::new(move |_, _| {
+                    if let Some(c) = confirm_w.upgrade() {
+                        if c.is_visible() {
+                            c.set_visible(false);
+                            if let Some(a) = actions_w.upgrade() {
+                                a.set_visible(true);
+                            }
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    if let Some(d) = dlg.upgrade() {
+                        d.close();
+                    }
+                    glib::Propagation::Stop
+                })),
+            ));
+            win.add_controller(sc);
+        }
         self.progress_windows
             .borrow_mut()
             .insert(id.to_string(), state);
@@ -3853,9 +4134,19 @@ impl UiController {
 
     fn run_single_pause_resume(self: &Rc<Self>, id: &str, pause: bool) {
         let Some(client) = self.client.borrow().clone() else {
+            if let Some(state) = self.progress_windows.borrow().get(id).cloned() {
+                state.rpc_in_flight.set(false);
+                state.action_error_label.set_text("Not connected to LinDM.");
+                state.action_error_label.set_visible(true);
+                state
+                    .pause_resume_btn
+                    .set_sensitive(state.current_status.get() != PersistedStatus::Completed);
+            }
+            self.set_error_status("Not connected to LinDM.");
             return;
         };
         let dl_id = id.to_string();
+        let id_done = id.to_string();
         let ctrl = self.clone();
         spawn_rt_local(
             &self.rt,
@@ -3867,13 +4158,48 @@ impl UiController {
                 }
             },
             move |res| {
-                if let Ok(Ok(item)) = res {
-                    let updated_id = item.id.clone();
-                    let completed = ctrl.model.borrow_mut().upsert_item(item);
-                    ctrl.rebuild_or_update_table();
-                    ctrl.update_progress_window(&updated_id);
-                    if let Some(done) = completed {
-                        ctrl.on_download_completed(&done);
+                if let Some(state) = ctrl.progress_windows.borrow().get(&id_done).cloned() {
+                    state.rpc_in_flight.set(false);
+                }
+                match res {
+                    Ok(Ok(item)) => {
+                        let updated_id = item.id.clone();
+                        if let Some(state) =
+                            ctrl.progress_windows.borrow().get(&updated_id).cloned()
+                        {
+                            state.action_error_label.set_text("");
+                            state.action_error_label.set_visible(false);
+                        }
+                        let completed = ctrl.model.borrow_mut().upsert_item(item);
+                        ctrl.rebuild_or_update_table();
+                        ctrl.update_progress_window(&updated_id);
+                        if let Some(done) = completed {
+                            ctrl.on_download_completed(&done);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let verb = if pause { "Pause" } else { "Resume" };
+                        let msg = format!("{verb} failed: {err}");
+                        if let Some(state) = ctrl.progress_windows.borrow().get(&id_done).cloned() {
+                            state.action_error_label.set_text(&msg);
+                            state.action_error_label.set_visible(true);
+                            state.pause_resume_btn.set_sensitive(
+                                state.current_status.get() != PersistedStatus::Completed,
+                            );
+                        }
+                        ctrl.set_error_status(&msg);
+                    }
+                    Err(err) => {
+                        let verb = if pause { "Pause" } else { "Resume" };
+                        let msg = format!("{verb} task failed: {err}");
+                        if let Some(state) = ctrl.progress_windows.borrow().get(&id_done).cloned() {
+                            state.action_error_label.set_text(&msg);
+                            state.action_error_label.set_visible(true);
+                            state.pause_resume_btn.set_sensitive(
+                                state.current_status.get() != PersistedStatus::Completed,
+                            );
+                        }
+                        ctrl.set_error_status(&msg);
                     }
                 }
             },
@@ -3992,13 +4318,32 @@ impl UiController {
         url_entry.set_editable(url_editable);
         url_entry.set_hexpand(true);
         url_row.append(&url_entry);
-        if !url_editable {
-            let copy_btn = Button::with_label("Copy");
-            let url_copy = item.url.clone();
-            let ctrl_copy = self.clone();
-            copy_btn.connect_clicked(move |_| ctrl_copy.copy_url_with_status(&url_copy));
-            url_row.append(&copy_btn);
-        }
+        let copy_btn = Button::with_label("Copy");
+        let copy_gen = Rc::new(Cell::new(0u64));
+        let url_entry_copy = url_entry.downgrade();
+        let ctrl_copy = self.clone();
+        copy_btn.connect_clicked(move |btn| {
+            let Some(entry) = url_entry_copy.upgrade() else {
+                return;
+            };
+            let current_url = entry.text();
+            if copy_to_clipboard(&current_url) {
+                ctrl_copy.set_transient_status("URL copied to clipboard");
+                let gen = copy_gen.get().wrapping_add(1);
+                copy_gen.set(gen);
+                btn.set_label("Copied");
+                let btn_reset = btn.downgrade();
+                let gen_check = copy_gen.clone();
+                glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                    if gen_check.get() == gen {
+                        if let Some(b) = btn_reset.upgrade() {
+                            b.set_label("Copy");
+                        }
+                    }
+                });
+            }
+        });
+        url_row.append(&copy_btn);
         attach_kv_row(&grid, row_idx, "URL:", &url_row);
         row_idx += 1;
 
@@ -4190,6 +4535,11 @@ impl UiController {
         dialog.set_child(Some(&root));
         attach_escape_close(&dialog);
         dialog.present();
+        if url_editable {
+            url_entry.grab_focus();
+        } else {
+            close_btn.grab_focus();
+        }
     }
 }
 
@@ -4215,11 +4565,16 @@ fn attach_kv_row(grid: &Grid, row: i32, key: &str, widget: &impl IsA<gtk4::Widge
 }
 
 fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadView) {
-    state
-        .window
-        .set_title(Some(&format_progress_window_title(view)));
-    state.url_label.set_text(&view.item.url);
-    state.url_label.set_tooltip_text(Some(&view.item.url));
+    let title = format_progress_window_title(view);
+    if state.window.title().as_deref() != Some(title.as_str()) {
+        state.window.set_title(Some(&title));
+    }
+    if state.url_label.text().as_str() != view.item.url {
+        state.url_label.set_text(&view.item.url);
+    }
+    if state.url_label.tooltip_text().as_deref() != Some(view.item.url.as_str()) {
+        state.url_label.set_tooltip_text(Some(&view.item.url));
+    }
     state.status_label.set_text(&format_progress_status(view));
     state
         .size_label
@@ -4253,14 +4608,15 @@ fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadVie
     state.segment_strip.queue_draw();
 
     state.current_status.set(view.item.status);
+    let in_flight = state.rpc_in_flight.get();
     match view.item.status {
         PersistedStatus::Downloading | PersistedStatus::Queued => {
             state.pause_resume_btn.set_label("Pause");
-            state.pause_resume_btn.set_sensitive(true);
+            state.pause_resume_btn.set_sensitive(!in_flight);
         }
         PersistedStatus::Paused | PersistedStatus::Failed => {
             state.pause_resume_btn.set_label("Resume");
-            state.pause_resume_btn.set_sensitive(true);
+            state.pause_resume_btn.set_sensitive(!in_flight);
         }
         PersistedStatus::Completed => {
             state.pause_resume_btn.set_label("Completed");
@@ -4556,6 +4912,7 @@ fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
 }
 
 fn show_completion_dialog<F>(
+    app: &Application,
     parent: &Window,
     item: &DownloadItem,
     rt: Arc<tokio::runtime::Runtime>,
@@ -4565,6 +4922,7 @@ where
     F: Fn() + 'static,
 {
     let mut builder = Window::builder()
+        .application(app)
         .title("Download Complete")
         .modal(false)
         .default_width(420)
@@ -5436,7 +5794,10 @@ mod tests {
     fn completion_dialog_wraps_200_char_spaceless_path_and_sets_default_open_file(
     ) -> anyhow::Result<()> {
         crate::run_on_gtk_thread(|| {
-            let parent = Window::builder().build();
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let parent = Window::builder().application(&app).build();
             let rt = Arc::new(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -5447,7 +5808,11 @@ mod tests {
             let long_segment = "a".repeat(200);
             item.dest_path = PathBuf::from(format!("/tmp/{long_segment}/archive.tar.gz"));
 
-            let dialog = show_completion_dialog(&parent, &item, rt, || {});
+            let dialog = show_completion_dialog(&app, &parent, &item, rt, || {});
+            assert!(
+                dialog.application().is_some(),
+                "Completion dialog must be attached to GtkApplication"
+            );
             let mut widgets = Vec::new();
             collect_descendants(dialog.upcast_ref::<gtk4::Widget>(), &mut widgets);
 
@@ -5633,6 +5998,113 @@ mod tests {
             assert!(!done_labels.iter().any(|l| l == "Save"));
 
             dlg_done.destroy();
+            ctrl.window.destroy();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn batch3_linux_dialogs_and_disconnected_states() -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let endpoint = DaemonEndpoint {
+                port: 1,
+                config_dir: PathBuf::from("/tmp/lindm-test-batch3"),
+                daemon_bin: None,
+            };
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let ctrl = UiController::new(&app, endpoint, rt);
+
+            // P1-15: Connecting -> Disconnected empty state & error styling.
+            assert_eq!(ctrl.empty_label.text().as_str(), "Connecting to LinDM...");
+            ctrl.set_connection_disconnected("connection refused");
+            assert!(ctrl.empty_label.text().contains("Cannot reach LinDM"));
+            assert!(ctrl.status_label.has_css_class("lindm-status-error"));
+
+            // P0-7 & P1-11: Progress window has Cancel Download + Close, inline confirm, ScrolledWindow.
+            let active = sample_download_item("dl-prog-b3");
+            ctrl.model.borrow_mut().upsert_item(active);
+            ctrl.open_or_focus_progress_window("dl-prog-b3");
+            let prog_win = ctrl
+                .progress_windows
+                .borrow()
+                .get("dl-prog-b3")
+                .map(|s| s.window.clone())
+                .ok_or_else(|| anyhow::anyhow!("expected progress window"))?;
+            let mut prog_widgets = Vec::new();
+            collect_descendants(prog_win.upcast_ref::<gtk4::Widget>(), &mut prog_widgets);
+            let prog_labels: Vec<String> = prog_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .filter_map(|b| b.label().map(|s| s.to_string()))
+                .collect();
+            assert!(prog_labels.iter().any(|l| l == "Cancel Download"));
+            assert!(prog_labels.iter().any(|l| l == "Close"));
+            assert!(prog_labels.iter().any(|l| l == "Confirm Cancel"));
+            assert!(prog_widgets.iter().any(|w| w.is::<ScrolledWindow>()));
+            ctrl.close_progress_window("dl-prog-b3");
+
+            // P1-9: Properties keeps Copy button even on editable (Paused) downloads.
+            let mut paused = sample_download_item("dl-prop-b3");
+            paused.status = PersistedStatus::Paused;
+            ctrl.model.borrow_mut().upsert_item(paused);
+            ctrl.open_properties_dialog("dl-prop-b3");
+            let prop_dlg = ctrl
+                .properties_dialog
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("expected properties dialog"))?;
+            let mut prop_widgets = Vec::new();
+            collect_descendants(prop_dlg.upcast_ref::<gtk4::Widget>(), &mut prop_widgets);
+            assert!(prop_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .any(|b| b.label().as_deref() == Some("Copy")));
+
+            // P0-10: Tray ShowAddUrl does not stack a second modal when Properties is already open.
+            ctrl.handle_tray_command(TrayCommand::ShowAddUrl);
+            assert!(
+                ctrl.add_url_dialog.borrow().is_none(),
+                "Tray ShowAddUrl must not stack a second modal while another modal is open"
+            );
+            prop_dlg.destroy();
+            *ctrl.properties_dialog.borrow_mut() = None;
+
+            // P1-10: Delete dialog wraps warn_lbl to 46 chars WordChar, warns for active/paused,
+            // and uses suggested-action for RemoveFromList.
+            ctrl.rebuild_or_update_table();
+            ctrl.selection_model.select_item(0, true);
+            ctrl.open_delete_confirm_dialog(RemoveMode::RemoveFromList);
+            let del_dlg = ctrl
+                .delete_dialog
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("expected delete dialog"))?;
+            let mut del_widgets = Vec::new();
+            collect_descendants(del_dlg.upcast_ref::<gtk4::Widget>(), &mut del_widgets);
+            let warn_lbl = del_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Label>())
+                .find(|l| l.has_css_class("lindm-status-error"))
+                .ok_or_else(|| anyhow::anyhow!("expected delete warn label"))?;
+            assert_eq!(warn_lbl.max_width_chars(), 46);
+            assert_eq!(warn_lbl.wrap_mode(), gtk4::pango::WrapMode::WordChar);
+            assert!(warn_lbl.is_visible());
+            let confirm_btn = del_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .find(|b| b.label().as_deref() == Some(RemoveMode::RemoveFromList.confirm_label()))
+                .ok_or_else(|| anyhow::anyhow!("expected delete confirm button"))?;
+            assert!(confirm_btn.has_css_class("suggested-action"));
+            assert!(!confirm_btn.has_css_class("destructive-action"));
+
+            del_dlg.destroy();
             ctrl.window.destroy();
             Ok(())
         })
