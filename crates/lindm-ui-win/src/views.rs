@@ -22,7 +22,7 @@ use crate::state::{
     TableViewState, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y, PROGRESS_GRID_SPACING_Y,
     PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN, PROGRESS_SECTION_GAP_SEGMENTS,
     PROGRESS_SEGMENTS_BAR_H, TABLE_AUTO_FIT_PAD_X, TABLE_CELL_PAD_X, TABLE_DIVIDER_HIT_W,
-    TABLE_HEADER_HEIGHT, TABLE_METRIC_MAXS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
+    TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
 };
 use crate::theme::egui_theme::{
     add_destructive_button, add_primary_button, add_primary_button_enabled,
@@ -2862,8 +2862,7 @@ fn measure_metric_autofit_width(
         max_text_w = max_text_w.max(w);
     }
 
-    (max_text_w + TABLE_AUTO_FIT_PAD_X)
-        .clamp(TABLE_METRIC_MINS[metric_idx], TABLE_METRIC_MAXS[metric_idx])
+    lindm_client::clamp_metric_column_width(metric_idx, max_text_w + TABLE_AUTO_FIT_PAD_X)
 }
 
 fn aligned_cell(ui: &mut egui::Ui, rect: egui::Rect, align: egui::Align, text: egui::RichText) {

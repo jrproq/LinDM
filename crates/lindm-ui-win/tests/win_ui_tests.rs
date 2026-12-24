@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lindm_client::{
     filter_view_ids, is_pausable_status, is_resumable_status, load_ui_layout, matches_search,
     save_ui_layout, DownloadItem, DownloadTableModel, SelectionSummary, SortColumn, SortDirection,
-    FILE_NAME_MIN_WIDTH, METRIC_COLUMN_COUNT,
+    FILE_NAME_MIN_WIDTH, METRIC_COLUMN_COUNT, METRIC_COLUMN_SANITY_MAX,
 };
 use lindm_core::{PersistedStatus, ProxyMode, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
@@ -25,7 +25,7 @@ use lindm_ui_win::state::{
     RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TableViewState,
     MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
     PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X, TABLE_HEADER_HEIGHT,
-    TABLE_METRIC_DEFAULTS, TABLE_METRIC_MAXS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
+    TABLE_METRIC_DEFAULTS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -878,14 +878,41 @@ fn table_column_layout_viewport_locks_and_splits_neighbors() -> anyhow::Result<(
         }
     }
 
-    // Clamping out-of-range metric widths respects per-column mins and maxs.
-    let clamped = TableColumnLayout::compute(1400.0, [5.0, 9999.0, -20.0, 1200.0, 0.0]);
+    // Clamping out-of-range metric widths respects per-column mins and sanity max.
+    let clamped = TableColumnLayout::compute(9000.0, [5.0, 9999.0, -20.0, 5000.0, 0.0]);
     assert_eq!(clamped.columns[1].width, TABLE_METRIC_MINS[0]);
-    assert_eq!(clamped.columns[2].width, TABLE_METRIC_MAXS[1]);
+    assert_eq!(clamped.columns[2].width, METRIC_COLUMN_SANITY_MAX);
     assert_eq!(clamped.columns[3].width, TABLE_METRIC_MINS[2]);
-    assert_eq!(clamped.columns[4].width, TABLE_METRIC_MAXS[3]);
+    assert_eq!(clamped.columns[4].width, METRIC_COLUMN_SANITY_MAX);
     assert_eq!(clamped.columns[5].width, TABLE_METRIC_MINS[4]);
-    assert!((clamped.total_width() - 1400.0).abs() < 0.01);
+    assert!((clamped.total_width() - 9000.0).abs() < 0.01);
+
+    // Cascading drag scenarios at 980px:
+    // 1) File Name | Size dragged left -300px widens Size freely by +300px.
+    let mut c1 = TableViewState::default();
+    assert!(c1.drag_divider(0, -300.0, MAIN_WINDOW_DEFAULT_WIDTH));
+    assert_eq!(c1.metric_widths[0], TABLE_METRIC_DEFAULTS[0] + 300.0);
+    assert!(
+        (c1.layout(MAIN_WINDOW_DEFAULT_WIDTH).total_width() - MAIN_WINDOW_DEFAULT_WIDTH).abs()
+            < 0.01
+    );
+
+    // 2) Size | Status dragged right +200px cascades through Status, Bandwidth, Remaining Time, Last Try.
+    let mut c2 = TableViewState::default();
+    assert!(c2.drag_divider(1, 200.0, MAIN_WINDOW_DEFAULT_WIDTH));
+    assert_eq!(c2.metric_widths, [296.0, 56.0, 48.0, 56.0, 124.0]);
+    assert!(
+        (c2.layout(MAIN_WINDOW_DEFAULT_WIDTH).total_width() - MAIN_WINDOW_DEFAULT_WIDTH).abs()
+            < 0.01
+    );
+
+    // 3) Remaining Time | Last Try dragged left -250px cascades leftward into all left columns including File Name.
+    let mut c3 = TableViewState::default();
+    assert!(c3.drag_divider(4, -250.0, MAIN_WINDOW_DEFAULT_WIDTH));
+    assert_eq!(c3.metric_widths, [48.0, 56.0, 48.0, 56.0, 398.0]);
+    let c3_layout = c3.layout(MAIN_WINDOW_DEFAULT_WIDTH);
+    assert!((c3_layout.total_width() - MAIN_WINDOW_DEFAULT_WIDTH).abs() < 0.01);
+    assert!((c3_layout.columns[0].width - 374.0).abs() < 0.01);
 
     // Dragging any of the 5 internal dividers keeps sum(widths) == viewport_width invariant
     // and never moves the right edge of Last Try.
@@ -910,17 +937,17 @@ fn table_column_layout_viewport_locks_and_splits_neighbors() -> anyhow::Result<(
                 after.columns[0].width >= FILE_NAME_MIN_WIDTH - 0.01,
                 "divider {div_idx} drag {delta} crushed File Name below min"
             );
-            if div_idx > 0 {
-                // Neighbor split between two metric columns leaves File Name and total metric sum invariant.
+            if div_idx > 0 && delta > 0.0 {
+                // Rightward cascade from an internal metric divider never alters File Name width.
                 assert!(
                     (after.columns[0].width - before.columns[0].width).abs() < 0.01,
-                    "internal metric divider {div_idx} must not alter File Name width"
+                    "rightward drag on metric divider {div_idx} must not alter File Name width"
                 );
             }
             for m_idx in 0..METRIC_COLUMN_COUNT {
                 assert!(
                     state.metric_widths[m_idx] >= TABLE_METRIC_MINS[m_idx] - 0.01
-                        && state.metric_widths[m_idx] <= TABLE_METRIC_MAXS[m_idx] + 0.01
+                        && state.metric_widths[m_idx] <= viewport + 0.01
                 );
             }
         }

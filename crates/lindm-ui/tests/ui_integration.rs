@@ -597,22 +597,56 @@ fn column_view_live_neighbor_drag_geometry_across_all_5_dividers() -> anyhow::Re
 #[test]
 fn column_width_bounds_match_shared_clamping_parity() -> anyhow::Result<()> {
     use lindm_client::{
-        clamp_metric_column_width, load_ui_layout, load_ui_layout_opt, save_ui_layout,
-        UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS, FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS,
-        METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_FILENAME, UI_LAYOUT_VERSION,
+        clamp_metric_column_width, drag_divider_from_anchor, load_ui_layout, load_ui_layout_opt,
+        save_ui_layout, TableColumnLayout, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS,
+        FILE_NAME_MIN_WIDTH, METRIC_COLUMN_COUNT, METRIC_COLUMN_SANITY_MAX,
+        MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_FILENAME, UI_LAYOUT_VERSION,
     };
 
     for idx in 0..METRIC_COLUMN_COUNT {
         assert!(MIN_METRIC_COLUMN_WIDTHS[idx] <= DEFAULT_METRIC_COLUMN_WIDTHS[idx]);
-        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[idx] <= MAX_METRIC_COLUMN_WIDTHS[idx]);
+        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[idx] <= METRIC_COLUMN_SANITY_MAX);
         assert_eq!(
             clamp_metric_column_width(idx, -10_000.0),
             MIN_METRIC_COLUMN_WIDTHS[idx]
         );
         assert_eq!(
             clamp_metric_column_width(idx, 10_000.0),
-            MAX_METRIC_COLUMN_WIDTHS[idx]
+            METRIC_COLUMN_SANITY_MAX
         );
+    }
+
+    // Cascading drag parity across all 4 boundary scenarios at 980px.
+    let viewport = 980.0_f32;
+    let d0_left = drag_divider_from_anchor(DEFAULT_METRIC_COLUMN_WIDTHS, 0, -300.0, viewport)
+        .expect("divider 0 left -300px");
+    assert_eq!(d0_left[0], DEFAULT_METRIC_COLUMN_WIDTHS[0] + 300.0);
+    assert!((TableColumnLayout::compute(viewport, d0_left).total_width() - viewport).abs() < 0.01);
+
+    let d1_right = drag_divider_from_anchor(DEFAULT_METRIC_COLUMN_WIDTHS, 1, 200.0, viewport)
+        .expect("divider 1 right +200px");
+    assert_eq!(d1_right, [296.0, 56.0, 48.0, 56.0, 124.0]);
+    assert!((TableColumnLayout::compute(viewport, d1_right).total_width() - viewport).abs() < 0.01);
+
+    let d4_left = drag_divider_from_anchor(DEFAULT_METRIC_COLUMN_WIDTHS, 4, -250.0, viewport)
+        .expect("divider 4 left -250px");
+    assert_eq!(d4_left, [48.0, 56.0, 48.0, 56.0, 398.0]);
+    let d4_layout = TableColumnLayout::compute(viewport, d4_left);
+    assert!((d4_layout.total_width() - viewport).abs() < 0.01);
+    assert!((d4_layout.columns[0].width - 374.0).abs() < 0.01);
+
+    for div_idx in 0..METRIC_COLUMN_COUNT {
+        for delta in [10_000.0_f32, -10_000.0] {
+            let next =
+                drag_divider_from_anchor(DEFAULT_METRIC_COLUMN_WIDTHS, div_idx, delta, viewport)
+                    .expect("extreme drag");
+            let layout = TableColumnLayout::compute(viewport, next);
+            assert!((layout.total_width() - viewport).abs() < 0.01);
+            assert!(layout.columns[0].width >= FILE_NAME_MIN_WIDTH - 0.01);
+            for m_idx in 0..METRIC_COLUMN_COUNT {
+                assert!(layout.columns[m_idx + 1].width >= MIN_METRIC_COLUMN_WIDTHS[m_idx] - 0.01);
+            }
+        }
     }
 
     // 1) All 6 columns fit inside the default unmaximized window without clipping.

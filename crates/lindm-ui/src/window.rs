@@ -1437,7 +1437,7 @@ impl UiController {
         for (idx, col) in self.columns[..METRIC_COLUMN_COUNT].iter().enumerate() {
             acc += f64::from(col.fixed_width().max(0));
             let dist = (x - acc).abs();
-            if dist <= 4.0 && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            if dist <= 6.0 && best.is_none_or(|(_, best_dist)| dist < best_dist) {
                 best = Some((idx, dist));
             }
         }
@@ -4658,6 +4658,8 @@ fn create_column_cell_label(col: SortColumn) -> Label {
     let label = Label::new(None);
     label.set_single_line_mode(true);
     label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    label.set_width_chars(-1);
+    label.set_width_request(-1);
     label.add_css_class("lindm-col-cell");
     match col {
         SortColumn::FileName => {
@@ -5600,6 +5602,26 @@ pub fn exercise_column_view_live_neighbor_drag_geometry(
     assert!((b_div4[0].1 - b_before4[0].1).abs() <= 1.0);
     assert!(((b_div4[4].1 - b_before4[4].1) + 15.0).abs() <= 1.0);
     assert!(((b_div4[5].1 - b_before4[5].1) - 15.0).abs() <= 1.0);
+
+    // 6b) Cascading drag in live GTK4 ColumnView: drag Size | Status right +200px shrinks down to 48px cleanly.
+    ctrl.reset_all_column_widths();
+    settle(&ctrl);
+    let anchor_cascade = ctrl.layout_prefs.borrow().metric_widths;
+    assert!(ctrl.apply_anchored_divider_drag(anchor_cascade, 1, 200.0));
+    settle(&ctrl);
+    let (_, b_cascade) = assert_header_invariants(&ctrl, "divider 1 cascade right +200px")?;
+    assert!(
+        b_cascade[1].1 >= 290.0,
+        "Size should widen past old 160px cap via cascade, got {}",
+        b_cascade[1].1
+    );
+    assert!(
+        (b_cascade[3].1 - 48.0).abs() <= 1.0,
+        "Bandwidth should shrink smoothly to 48px in GTK4 ColumnView, got {}",
+        b_cascade[3].1
+    );
+    ctrl.reset_all_column_widths();
+    settle(&ctrl);
 
     // 7) Resize parity: 980 -> 780 -> 1920 -> 980 with zero overflow and exact width sum.
     let (win_min_req, _) = ctrl.window.preferred_size();

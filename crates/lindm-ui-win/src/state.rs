@@ -8,7 +8,7 @@ use lindm_client::{
     clamp_metric_column_width, drag_divider_from_anchor, matches_search, metric_widths_changed,
     reset_divider_metrics, sanitize_disconnect_message, DownloadItem, DownloadTableModel,
     DownloadView, SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS,
-    MAX_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
+    METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
 };
 pub use lindm_client::{ColumnSpan, TableColumnLayout};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
@@ -170,11 +170,10 @@ impl ProgressWindowLayout {
 pub const TABLE_HEADER_HEIGHT: f32 = 30.0;
 pub const TABLE_ROW_HEIGHT: f32 = 30.0;
 pub const TABLE_CELL_PAD_X: f32 = 10.0;
-pub const TABLE_DIVIDER_HIT_W: f32 = 8.0;
+pub const TABLE_DIVIDER_HIT_W: f32 = 12.0;
 pub const TABLE_AUTO_FIT_PAD_X: f32 = 24.0;
 pub const TABLE_METRIC_DEFAULTS: [f32; METRIC_COLUMN_COUNT] = DEFAULT_METRIC_COLUMN_WIDTHS;
 pub const TABLE_METRIC_MINS: [f32; METRIC_COLUMN_COUNT] = MIN_METRIC_COLUMN_WIDTHS;
-pub const TABLE_METRIC_MAXS: [f32; METRIC_COLUMN_COUNT] = MAX_METRIC_COLUMN_WIDTHS;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableViewState {

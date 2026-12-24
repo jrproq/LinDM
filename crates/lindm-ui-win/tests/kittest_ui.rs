@@ -16,7 +16,7 @@ use lindm_ui_win::state::{
     COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_WIDTH,
     MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT,
     PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS,
-    TABLE_METRIC_MAXS, TABLE_METRIC_MINS,
+    TABLE_METRIC_MINS,
 };
 use lindm_ui_win::theme::egui_theme::{
     add_primary_button_enabled, apply_theme, sync_system_theme_if_needed,
@@ -1270,8 +1270,8 @@ fn table_column_drag_splits_neighbors_locks_viewport_and_persists_v2() -> anyhow
         "dragging Size | Status must conserve Size + Status width"
     );
     assert!(
-        size_after <= TABLE_METRIC_MAXS[0] && status_after >= TABLE_METRIC_MINS[1],
-        "neighbor drag must respect column bounds"
+        size_after >= TABLE_METRIC_MINS[0] && status_after >= TABLE_METRIC_MINS[1],
+        "neighbor drag must respect column minimum bounds"
     );
     let after_div1 = harness.state().table_state.layout(size.x);
     assert!((after_div1.total_width() - size.x).abs() < 0.01);
@@ -1911,8 +1911,9 @@ fn divider_overshoot_drag_does_not_rebound_until_cursor_returns() {
     ));
 
     let mut table_state = TableViewState::default();
-    // Give Status extra room so Size can hit MAX_METRIC_COLUMN_WIDTHS[0] (160.0) cleanly.
+    // Give Status extra room; rightward cascade can take 124 + 52 + 62 + 92 = 330px into Size (max 426px).
     table_state.metric_widths[1] = 180.0;
+    let max_size_width = 96.0 + (180.0 - 56.0) + (100.0 - 48.0) + (118.0 - 56.0) + (148.0 - 56.0);
 
     struct State {
         model: DownloadTableModel,
@@ -1966,29 +1967,28 @@ fn divider_overshoot_drag_does_not_rebound_until_cursor_returns() {
     });
     harness.step();
 
-    // Drag +200px right (far past Size max of 160px -> +64px clamp, +136px overshoot).
-    let overshoot = egui::pos2(div1_x + 200.0, header_y);
+    // Drag +500px right (past all 330px of rightward slack -> +170px overshoot).
+    let overshoot = egui::pos2(div1_x + 500.0, header_y);
     harness
         .input_mut()
         .events
         .push(egui::Event::PointerMoved(overshoot));
     harness.step();
     assert!(
-        (harness.state().table_state.metric_widths[0] - TABLE_METRIC_MAXS[0]).abs() < 0.01,
-        "expected Size clamped at {}, got {}",
-        TABLE_METRIC_MAXS[0],
+        (harness.state().table_state.metric_widths[0] - max_size_width).abs() < 0.01,
+        "expected Size clamped at {max_size_width}, got {}",
         harness.state().table_state.metric_widths[0]
     );
 
-    // Reverse by -10px while still +126px past the clamped divider: must NOT rebound early.
-    let small_reverse = egui::pos2(div1_x + 190.0, header_y);
+    // Reverse by -10px while still +160px past the clamped divider: must NOT rebound early.
+    let small_reverse = egui::pos2(div1_x + 490.0, header_y);
     harness
         .input_mut()
         .events
         .push(egui::Event::PointerMoved(small_reverse));
     harness.step();
     assert!(
-        (harness.state().table_state.metric_widths[0] - TABLE_METRIC_MAXS[0]).abs() < 0.01,
+        (harness.state().table_state.metric_widths[0] - max_size_width).abs() < 0.01,
         "overshoot reversal rebounded early: Size dropped to {}",
         harness.state().table_state.metric_widths[0]
     );
@@ -2111,7 +2111,7 @@ fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
         "returning to start position before drag release must not trigger layout_changed"
     );
 
-    // 2) At 768x440 with 150% zoom (512pt usable width < 688pt min), dividers must not
+    // 2) At 768x440 with 250% zoom (307.2pt usable width < 344pt min), dividers must not
     //    masquerade as active resize handles or mutate widths.
     let narrow_size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
     let mut narrow_model = DownloadTableModel::default();
@@ -2126,7 +2126,7 @@ fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
     }
     let mut zoom_harness = Harness::builder().with_size(narrow_size).build_state(
         |ctx, st: &mut ZoomState| {
-            ctx.set_zoom_factor(1.5);
+            ctx.set_zoom_factor(2.5);
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
             let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
             let actions = render_downloads_table(
@@ -2154,7 +2154,7 @@ fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
     );
     zoom_harness.run();
 
-    let zoomed_w = MAIN_WINDOW_MIN_WIDTH / 1.5;
+    let zoomed_w = MAIN_WINDOW_MIN_WIDTH / 2.5;
     let z_div1_x = zoom_harness
         .state()
         .table_state
@@ -2169,7 +2169,7 @@ fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
     assert_ne!(
         zoom_harness.state().last_cursor,
         egui::CursorIcon::ResizeHorizontal,
-        "non-resizable narrow viewport (512pt @ 150% zoom) must not show ResizeHorizontal cursor"
+        "non-resizable narrow viewport (307.2pt @ 250% zoom) must not show ResizeHorizontal cursor"
     );
 
     let widths_before = zoom_harness.state().table_state.metric_widths;

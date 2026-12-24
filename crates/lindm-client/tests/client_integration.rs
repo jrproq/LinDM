@@ -1016,11 +1016,11 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     use std::path::PathBuf;
 
     use lindm_client::{
-        clamp_metric_column_width, format_last_try, format_last_try_with_offset,
-        format_timestamp_local, load_ui_layout, load_ui_layout_opt, save_ui_layout, DownloadItem,
-        SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS,
-        FILE_NAME_MIN_WIDTH, MAX_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT,
-        MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_FILENAME, UI_LAYOUT_VERSION,
+        clamp_metric_column_width, drag_divider_from_anchor, format_last_try,
+        format_last_try_with_offset, format_timestamp_local, load_ui_layout, load_ui_layout_opt,
+        save_ui_layout, DownloadItem, SortColumn, SortDirection, TableColumnLayout, UiLayoutPrefs,
+        DEFAULT_METRIC_COLUMN_WIDTHS, FILE_NAME_MIN_WIDTH, METRIC_COLUMN_COUNT,
+        METRIC_COLUMN_SANITY_MAX, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_FILENAME, UI_LAYOUT_VERSION,
     };
     use lindm_core::PersistedStatus;
 
@@ -1070,7 +1070,7 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
         580.0,
         "default metric column widths must sum to 580px"
     );
-    assert_eq!(FILE_NAME_MIN_WIDTH, 200.0);
+    assert_eq!(FILE_NAME_MIN_WIDTH, 80.0);
     assert_eq!(defaults.sort_column, SortColumn::LastTry);
     assert_eq!(defaults.sort_direction, SortDirection::Desc);
 
@@ -1114,17 +1114,17 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     assert_eq!(load_ui_layout_opt(dir.path()), None);
     assert_eq!(load_ui_layout(dir.path()), UiLayoutPrefs::default());
 
-    // Out-of-range values in v2 JSON are safely clamped to [MIN, MAX].
+    // Out-of-range values in v2 JSON are safely clamped to [MIN, SANITY_MAX].
     std::fs::write(
         &layout_path,
-        r#"{"version":2,"metric_widths":[10.0, 9999.0, 0.0, 1200.0, 50.0],"sort_column":"size","sort_direction":"asc"}"#,
+        r#"{"version":2,"metric_widths":[10.0, 9999.0, 0.0, 5000.0, 20.0],"sort_column":"size","sort_direction":"asc"}"#,
     )?;
     let clamped = load_ui_layout(dir.path());
     assert_eq!(clamped.version, UI_LAYOUT_VERSION);
     assert_eq!(clamped.metric_widths[0], MIN_METRIC_COLUMN_WIDTHS[0]);
-    assert_eq!(clamped.metric_widths[1], MAX_METRIC_COLUMN_WIDTHS[1]);
+    assert_eq!(clamped.metric_widths[1], METRIC_COLUMN_SANITY_MAX);
     assert_eq!(clamped.metric_widths[2], MIN_METRIC_COLUMN_WIDTHS[2]);
-    assert_eq!(clamped.metric_widths[3], MAX_METRIC_COLUMN_WIDTHS[3]);
+    assert_eq!(clamped.metric_widths[3], METRIC_COLUMN_SANITY_MAX);
     assert_eq!(clamped.metric_widths[4], MIN_METRIC_COLUMN_WIDTHS[4]);
     assert_eq!(clamped.sort_column, SortColumn::Size);
     assert_eq!(clamped.sort_direction, SortDirection::Asc);
@@ -1132,19 +1132,61 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     // Every metric column has finite, ordered bounds and clamps extremes cleanly.
     for idx in 0..METRIC_COLUMN_COUNT {
         assert!(MIN_METRIC_COLUMN_WIDTHS[idx] <= DEFAULT_METRIC_COLUMN_WIDTHS[idx]);
-        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[idx] <= MAX_METRIC_COLUMN_WIDTHS[idx]);
+        assert!(DEFAULT_METRIC_COLUMN_WIDTHS[idx] <= METRIC_COLUMN_SANITY_MAX);
         assert_eq!(
             clamp_metric_column_width(idx, -10_000.0),
             MIN_METRIC_COLUMN_WIDTHS[idx]
         );
         assert_eq!(
             clamp_metric_column_width(idx, 10_000.0),
-            MAX_METRIC_COLUMN_WIDTHS[idx]
+            METRIC_COLUMN_SANITY_MAX
         );
         assert_eq!(
             clamp_metric_column_width(idx, f32::NAN),
             DEFAULT_METRIC_COLUMN_WIDTHS[idx]
         );
+    }
+
+    // Cascading drag transfers width smoothly across all columns without artificial caps.
+    let viewport = 980.0_f32;
+    let defaults_m = DEFAULT_METRIC_COLUMN_WIDTHS;
+
+    // 1) Dragging File Name | Size left by -300px freely widens Size by +300px (not capped at 160px).
+    let d0_left =
+        drag_divider_from_anchor(defaults_m, 0, -300.0, viewport).expect("divider 0 left -300px");
+    assert_eq!(d0_left[0], defaults_m[0] + 300.0);
+    let d0_layout = TableColumnLayout::compute(viewport, d0_left);
+    assert!((d0_layout.total_width() - viewport).abs() < 0.01);
+    assert!((d0_layout.columns[0].width - 100.0).abs() < 0.01);
+
+    // 2) Dragging Size | Status right by +200px cascades through Status, Bandwidth, Remaining Time, and Last Try.
+    let d1_right =
+        drag_divider_from_anchor(defaults_m, 1, 200.0, viewport).expect("divider 1 right +200px");
+    assert_eq!(d1_right, [296.0, 56.0, 48.0, 56.0, 124.0]);
+    let d1_layout = TableColumnLayout::compute(viewport, d1_right);
+    assert!((d1_layout.total_width() - viewport).abs() < 0.01);
+    assert!((d1_layout.columns[0].width - 400.0).abs() < 0.01);
+
+    // 3) Dragging Remaining Time | Last Try left by -250px cascades leftward into all left columns including File Name.
+    let d4_left =
+        drag_divider_from_anchor(defaults_m, 4, -250.0, viewport).expect("divider 4 left -250px");
+    assert_eq!(d4_left, [48.0, 56.0, 48.0, 56.0, 398.0]);
+    let d4_layout = TableColumnLayout::compute(viewport, d4_left);
+    assert!((d4_layout.total_width() - viewport).abs() < 0.01);
+    assert!((d4_layout.columns[0].width - 374.0).abs() < 0.01);
+
+    // 4) Extreme drags (+10_000 / -10_000) stop cleanly at viewport/min bounds with zero overflow.
+    for div_idx in 0..METRIC_COLUMN_COUNT {
+        for delta in [10_000.0_f32, -10_000.0] {
+            let next = drag_divider_from_anchor(defaults_m, div_idx, delta, viewport)
+                .expect("extreme drag");
+            let layout = TableColumnLayout::compute(viewport, next);
+            assert!((layout.total_width() - viewport).abs() < 0.01);
+            assert!(layout.columns[0].width >= FILE_NAME_MIN_WIDTH - 0.01);
+            for idx in 0..METRIC_COLUMN_COUNT {
+                assert!(layout.columns[idx + 1].width >= MIN_METRIC_COLUMN_WIDTHS[idx] - 0.01);
+            }
+        }
     }
 
     // Malformed JSON falls back cleanly to safe defaults.
