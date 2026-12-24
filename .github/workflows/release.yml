@@ -76,7 +76,14 @@ jobs:
           for path in \
             "./usr/bin/lindm-daemon" \
             "./usr/bin/lindm-ui" \
-            "./usr/share/applications/lindm.desktop" \
+            "./usr/share/applications/io.github.lindm.ui.desktop" \
+            "./usr/share/icons/hicolor/16x16/apps/lindm.png" \
+            "./usr/share/icons/hicolor/24x24/apps/lindm.png" \
+            "./usr/share/icons/hicolor/32x32/apps/lindm.png" \
+            "./usr/share/icons/hicolor/48x48/apps/lindm.png" \
+            "./usr/share/icons/hicolor/64x64/apps/lindm.png" \
+            "./usr/share/icons/hicolor/128x128/apps/lindm.png" \
+            "./usr/share/icons/hicolor/256x256/apps/lindm.png" \
             "./usr/share/icons/hicolor/scalable/apps/lindm.svg" \
             "./usr/lib/systemd/user/lindm.service" \
             "./usr/lib/lindm/lindm-native-host" \
