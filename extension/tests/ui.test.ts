@@ -520,7 +520,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
         query: async () => [{ id: 7, url: "https://video.example/watch" }],
       },
       runtime: {
-        getManifest: () => ({ version: "0.5.1" }),
+        getManifest: () => ({ version: "0.5.2" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             if (failState) {
@@ -536,7 +536,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.5.1",
+                daemonVersion: "0.5.2",
                 lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -661,7 +661,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 9, url: "https://video.example/watch" }] },
       runtime: {
-        getManifest: () => ({ version: "0.5.1" }),
+        getManifest: () => ({ version: "0.5.2" }),
         sendMessage: async () => ({
           settings: {
             enabled: true,
@@ -672,7 +672,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
           },
           session: {
             daemonReachable: true,
-            daemonVersion: "0.5.1",
+            daemonVersion: "0.5.2",
             lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
             lastError: null,
             activeHandoffs: [],
@@ -735,7 +735,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 15, url: "https://video.example/watch" }] },
       runtime: {
-        getManifest: () => ({ version: "0.5.1" }),
+        getManifest: () => ({ version: "0.5.2" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             stateLoads += 1;
@@ -749,7 +749,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.5.1",
+                daemonVersion: "0.5.2",
                 lastCheckedAtIso: "2026-12-23T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: Array.from({ length: handoffCount }, (_, i) => ({
@@ -835,7 +835,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       },
       session: {
         daemonReachable: true,
-        daemonVersion: "0.5.1",
+        daemonVersion: "0.5.2",
         lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
         lastError: null,
         activeHandoffs: [],
@@ -862,7 +862,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 11, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.5.1" }),
+        getManifest: () => ({ version: "0.5.2" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             stateLoads += 1;
@@ -947,7 +947,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 12, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.5.1" }),
+        getManifest: () => ({ version: "0.5.2" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             loadCount += 1;
@@ -966,7 +966,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.5.1",
+                daemonVersion: "0.5.2",
                 lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -1004,7 +1004,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.5.1",
+                daemonVersion: "0.5.2",
                 lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -1114,7 +1114,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       },
     };
     const prevFetch = globalThis.fetch;
-    globalThis.fetch = (async () => jsonResponse({ status: "ok", version: "0.5.1" })) as typeof fetch;
+    globalThis.fetch = (async () => jsonResponse({ status: "ok", version: "0.5.2" })) as typeof fetch;
     try {
       await withDomEnv(optDoc, optWin, optBrowserApi, async () => {
         await initOptions();
@@ -1147,7 +1147,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 13, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.5.1" }),
+        getManifest: () => ({ version: "0.5.2" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             return {
@@ -1160,7 +1160,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.5.1",
+                daemonVersion: "0.5.2",
                 lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
                 lastError,
                 activeHandoffs: [],
