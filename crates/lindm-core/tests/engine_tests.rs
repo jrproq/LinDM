@@ -1075,6 +1075,7 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
         change_lm: Arc<AtomicBool>,
         disable_ranges: Arc<AtomicBool>,
         use_v2_redirect: Arc<AtomicBool>,
+        pause_gate: Arc<Notify>,
     }
 
     let payload = generate_deterministic_payload(1024 * 1024);
@@ -1085,6 +1086,7 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
         change_lm: Arc::new(AtomicBool::new(false)),
         disable_ranges: Arc::new(AtomicBool::new(false)),
         use_v2_redirect: Arc::new(AtomicBool::new(false)),
+        pause_gate: Arc::new(Notify::new()),
     };
 
     let serve_blob = |st: MutatingState, req_headers: HeaderMap, is_head: bool| {
@@ -1183,6 +1185,18 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
                     if st.use_v2_redirect.load(Ordering::SeqCst) {
                         return StatusCode::GONE.into_response();
                     }
+                    // Hold trailing ranges so segment 0 commits partial bytes without finishing before pause.
+                    if let Some(raw_range) = h.get(RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some((start, _)) = parse_single_range(raw_range, st.payload.len()) {
+                            if start > 0 {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    st.pause_gate.notified(),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     serve_blob(st, h, false)
                 },
             )
@@ -1213,11 +1227,10 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
     let (addr, stop_tx) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
-    let slow_settings = make_settings(&temp, 2, 128);
     let db_path = temp.path().join("resume_validate.sqlite");
-    let slow_engine = DownloadEngine::new(slow_settings, &db_path).unwrap();
+    let engine = DownloadEngine::new(make_settings(&temp, 2, 0), &db_path).unwrap();
 
-    let (handle, join) = slow_engine
+    let (handle, join) = engine
         .start_download(DownloadTaskSpec {
             url: format!("http://{addr}/entry"),
             filename: Some("validated.bin".to_string()),
@@ -1226,16 +1239,25 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
         })
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while handle.downloaded_bytes() == 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let total = payload.len() as u64;
+    let mut progress_rx = handle.subscribe_progress();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        progress_rx.wait_for(|p| p.downloaded_bytes > 0),
+    )
+    .await;
+    let partial = handle.downloaded_bytes();
     assert!(
-        handle.downloaded_bytes() > 0,
-        "download should transfer partial bytes before pause"
+        partial > 0 && partial < total,
+        "expected 0 < partial < total before pause, got partial={partial}, total={total}"
     );
     handle.pause();
-    let _ = join.await.unwrap().unwrap();
+    let paused = join.await.unwrap().unwrap();
+    state.pause_gate.notify_waiters();
+    assert!(
+        matches!(paused, DownloadOutcome::Paused(_)),
+        "expected Paused outcome before resume checks, got {paused:?}"
+    );
     let id = handle.download_id().to_string();
 
     let fast_engine = DownloadEngine::new(make_settings(&temp, 2, 0), &db_path).unwrap();
