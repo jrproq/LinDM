@@ -232,10 +232,9 @@ pub mod egui_theme {
         let windir = std::env::var("WINDIR").ok();
         let windir_ref = windir.as_deref();
         let regular = load_first_font(windir_ref, &["segoeui.ttf"]);
-        let semibold = load_first_font(windir_ref, &["seguisb.ttf", "segoeuib.ttf"]);
         let mono = load_first_font(windir_ref, &["consola.ttf"]);
 
-        if regular.is_none() && semibold.is_none() && mono.is_none() {
+        if regular.is_none() && mono.is_none() {
             return;
         }
 
@@ -250,19 +249,6 @@ pub mod egui_theme {
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .insert(0, "segoe_ui".to_string());
-        }
-        if let Some(bytes) = semibold {
-            fonts.font_data.insert(
-                "segoe_ui_semibold".to_string(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            let mut strong_chain = vec!["segoe_ui_semibold".to_string()];
-            if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
-                strong_chain.extend(prop.iter().cloned());
-            }
-            fonts
-                .families
-                .insert(FontFamily::Name("semibold".into()), strong_chain);
         }
         if let Some(bytes) = mono {
             fonts.font_data.insert(

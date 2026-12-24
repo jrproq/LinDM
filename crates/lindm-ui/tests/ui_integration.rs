@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use lindm_client::format_table_status;
 use lindm_core::{PersistedStatus, ProxyAuth, ProxyMode, SegmentSnapshot, Settings, SpawnMode};
 use lindm_daemon::{start_server, ServerConfig};
 use lindm_ui::{
-    format_status_label, segment_fraction, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem,
-    DownloadTableModel, PairingQueue, PairingRequest, ProgressFrame,
+    segment_fraction, DaemonClient, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel,
+    PairingQueue, PairingRequest, ProgressFrame,
 };
 use tempfile::TempDir;
 
@@ -117,7 +118,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
     assert!(view.is_some());
     if let Some(v) = view {
         assert_eq!(v.active_connections(), 1);
-        assert_eq!(format_status_label(&v), "75.0%");
+        assert_eq!(format_table_status(&v), "Downloading (75.0%)");
         assert!((segment_fraction(&v.item.segments[0]) - 1.0).abs() < f64::EPSILON);
         assert!((segment_fraction(&v.item.segments[1]) - 0.5).abs() < f64::EPSILON);
     }
@@ -134,8 +135,8 @@ fn table_model_tracks_segments_completion_and_cancel() {
         file_missing: false,
     });
     assert_eq!(
-        model.get("dl-2").map(format_status_label).as_deref(),
-        Some("Verifying…")
+        model.get("dl-2").map(format_table_status).as_deref(),
+        Some("Verifying...")
     );
 
     let (_, completed) = model.apply_progress(&ProgressFrame {
@@ -173,7 +174,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         file_missing: false,
     });
     if let Some(q) = model.get("q-1") {
-        assert_eq!(format_status_label(q), "Queued");
+        assert_eq!(format_table_status(q), "Queued");
         assert_eq!(q.active_connections(), 0);
     }
     let _ = model.apply_progress(&ProgressFrame {

@@ -120,9 +120,19 @@ pub(super) async fn request_pairing(
         return api_error(StatusCode::FORBIDDEN, "extension Origin required");
     };
 
-    let parsed_body = (!body.is_empty())
-        .then(|| serde_json::from_slice::<PairRequestBody>(&body).ok())
-        .flatten();
+    let parsed_body = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<PairRequestBody>(&body) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return with_extension_cors(
+                    api_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")),
+                    &origin,
+                );
+            }
+        }
+    };
     let client_name = sanitize_client_name(parsed_body.and_then(|b| b.client_name), &origin);
 
     let now = Instant::now();

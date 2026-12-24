@@ -135,7 +135,7 @@ impl ksni::Tray for LindmTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Close window (keep downloading in background)".to_string(),
+                label: "Quit LinDM UI (keep daemon running)".to_string(),
                 icon_name: "application-exit".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::QuitUi);

@@ -34,10 +34,28 @@ impl MainWindowApp {
             self.open_properties_modal(&id);
         }
         if let Some(ids) = actions.context_pause {
-            self.run_batch_pause(ctx, ids);
+            let target_ids = resolve_context_batch_ids(
+                &self.model,
+                &mut self.selection,
+                &visible_ids,
+                &ids,
+                is_pausable_status,
+            );
+            if !target_ids.is_empty() {
+                self.run_batch_pause(ctx, target_ids);
+            }
         }
         if let Some(ids) = actions.context_resume {
-            self.run_batch_resume(ctx, ids);
+            let target_ids = resolve_context_batch_ids(
+                &self.model,
+                &mut self.selection,
+                &visible_ids,
+                &ids,
+                is_resumable_status,
+            );
+            if !target_ids.is_empty() {
+                self.run_batch_resume(ctx, target_ids);
+            }
         }
         if let Some(id) = actions.context_redownload {
             self.run_redownload(ctx, &id);

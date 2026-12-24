@@ -886,3 +886,32 @@ pub fn reset_on_disconnect(
     *settings_loading = false;
     *connection_state = ConnectionState::Disconnected(sanitize_disconnect_message(reason));
 }
+
+pub fn should_cancel_standalone_close(http_in_flight: bool, close_requested: bool) -> bool {
+    http_in_flight && close_requested
+}
+
+pub fn resolve_context_batch_ids(
+    model: &DownloadTableModel,
+    selection: &mut SelectionState,
+    visible_ids: &[String],
+    clicked_ids: &[String],
+    predicate: fn(lindm_core::PersistedStatus) -> bool,
+) -> Vec<String> {
+    if let Some(first) = clicked_ids.first() {
+        if !selection.is_selected(first) {
+            selection.select_single(first);
+        }
+    }
+    let selected_ids = selection.ids_in_order(visible_ids);
+    let source = if selected_ids.is_empty() {
+        clicked_ids
+    } else {
+        selected_ids.as_slice()
+    };
+    source
+        .iter()
+        .filter(|id| model.get(id).is_some_and(|v| predicate(v.item.status)))
+        .cloned()
+        .collect()
+}

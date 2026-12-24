@@ -36,7 +36,7 @@ async function buildTarget(target) {
     minify: false,
     format: "iife",
     platform: "browser",
-    target: target === "firefox" ? ["firefox140"] : ["chrome116"],
+    target: target === "firefox" ? ["firefox140"] : ["chrome123"],
     sourcemap: false,
     logLevel: "info",
     define: {

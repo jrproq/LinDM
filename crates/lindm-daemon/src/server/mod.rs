@@ -82,6 +82,10 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     pub fn with_default_paths(port: u16) -> anyhow::Result<Self> {
+        Self::with_paths(port, None)
+    }
+
+    pub fn with_paths(port: u16, config_dir: Option<PathBuf>) -> anyhow::Result<Self> {
         #[cfg(windows)]
         let exec_path = {
             let current = std::env::current_exe().ok();
@@ -95,10 +99,14 @@ impl ServerConfig {
             .ok()
             .and_then(|p| p.to_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string());
+        let (resolved_config_dir, autostart_path) = match config_dir {
+            Some(dir) => (dir, default_autostart_path().ok()),
+            None => (default_config_dir()?, Some(default_autostart_path()?)),
+        };
         Ok(Self {
             port,
-            config_dir: default_config_dir()?,
-            autostart_path: Some(default_autostart_path()?),
+            config_dir: resolved_config_dir,
+            autostart_path,
             exec_path: Some(exec_path),
             ..Self::default()
         })
@@ -210,6 +218,7 @@ struct DaemonInner {
     starting: HashSet<String>,
     starting_controls: HashMap<String, StartingControl>,
     cancelled_starting: HashSet<String>,
+    cancelling: HashSet<String>,
     // Value tracks whether a `paused` WS frame was already emitted for this `starting` download.
     paused_starting: HashMap<String, bool>,
     queue: VecDeque<String>,
@@ -256,6 +265,27 @@ impl Drop for StartGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.finish_starting(&self.id);
+    }
+}
+
+struct CancelGuard {
+    inner: Arc<Mutex<DaemonInner>>,
+    id: String,
+}
+
+impl CancelGuard {
+    fn new(inner: Arc<Mutex<DaemonInner>>, id: String) -> Self {
+        Self { inner, id }
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.cancelling.remove(&self.id);
     }
 }
 
@@ -484,6 +514,7 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
             starting: HashSet::new(),
             starting_controls: HashMap::new(),
             cancelled_starting: HashSet::new(),
+            cancelling: HashSet::new(),
             paused_starting: HashMap::new(),
             queue: VecDeque::from(queued_ids),
             extra_headers: HashMap::new(),

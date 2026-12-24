@@ -1226,6 +1226,14 @@ async fn resume_rejects_disappearing_etag_changed_last_modified_and_refreshes_re
         })
         .await
         .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while handle.downloaded_bytes() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        handle.downloaded_bytes() > 0,
+        "download should transfer partial bytes before pause"
+    );
     handle.pause();
     let _ = join.await.unwrap().unwrap();
     let id = handle.download_id().to_string();
@@ -3282,5 +3290,266 @@ async fn segmented_download_rejects_mid_download_last_modified_mismatch_without_
         matches!(res, Err(CoreError::ValidatorMismatch { .. })),
         "expected ValidatorMismatch on mid-download Last-Modified change, got {res:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_after_checksum_mismatch_or_non_resumable_restarts_with_updated_etag(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload_v1 = Bytes::from(vec![0x11u8; 64 * 1024]);
+    let payload_v2 = Bytes::from(vec![0x22u8; 48 * 1024]);
+    let expected_sha_v2 = sha256_bytes(&payload_v2);
+    let use_v2 = Arc::new(AtomicBool::new(false));
+    let use_v2_h = Arc::clone(&use_v2);
+    let p1 = payload_v1.clone();
+    let p2 = payload_v2.clone();
+
+    let app = Router::new().route(
+        "/fixable.bin",
+        get(move |headers: HeaderMap| {
+            let use_v2 = Arc::clone(&use_v2_h);
+            let p1 = p1.clone();
+            let p2 = p2.clone();
+            async move {
+                let (data, etag) = if use_v2.load(Ordering::SeqCst) {
+                    (p2, "\"v2\"")
+                } else {
+                    (p1, "\"v1\"")
+                };
+                if let Some((start, end)) = headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| parse_single_range(raw, data.len()))
+                {
+                    let slice = data.slice(start..=end);
+                    let mut r = (StatusCode::PARTIAL_CONTENT, Body::from(slice)).into_response();
+                    insert_header(
+                        r.headers_mut(),
+                        CONTENT_LENGTH,
+                        &(end - start + 1).to_string(),
+                    );
+                    insert_header(
+                        r.headers_mut(),
+                        CONTENT_RANGE,
+                        &format!("bytes {start}-{end}/{}", data.len()),
+                    );
+                    insert_header(r.headers_mut(), ETAG, etag);
+                    insert_header(r.headers_mut(), ACCEPT_RANGES, "bytes");
+                    return r;
+                }
+                let mut r = (StatusCode::OK, Body::from(data.clone())).into_response();
+                insert_header(r.headers_mut(), CONTENT_LENGTH, &data.len().to_string());
+                insert_header(r.headers_mut(), ETAG, etag);
+                insert_header(r.headers_mut(), ACCEPT_RANGES, "bytes");
+                r
+            }
+        })
+        .head({
+            let use_v2 = Arc::clone(&use_v2);
+            let len1 = payload_v1.len();
+            let len2 = payload_v2.len();
+            move || {
+                let use_v2 = Arc::clone(&use_v2);
+                async move {
+                    if use_v2.load(Ordering::SeqCst) {
+                        head_response(len2, Some("bytes"), Some("\"v2\""))
+                    } else {
+                        head_response(len1, Some("bytes"), Some("\"v1\""))
+                    }
+                }
+            }
+        }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+    let temp = TempDir::new()?;
+    let engine = DownloadEngine::new(make_settings(&temp, 2, 0), temp.path().join("cs.sqlite"))?;
+
+    let first = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/fixable.bin"),
+            filename: Some("fixable.bin".to_string()),
+            checksum: Some(format!("sha256:{expected_sha_v2}")),
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(first, Err(CoreError::ChecksumMismatch { .. })));
+
+    let rec = engine.store().list_downloads()?.remove(0);
+    // Simulate deleted .part and mirror updating the file (new ETag + new length).
+    let _ = std::fs::remove_file(&rec.part_path);
+    use_v2.store(true, Ordering::SeqCst);
+
+    let resumed = expect_completed(engine.resume(&rec.id).await?);
+    assert_eq!(sha256_file(&resumed.final_path)?, expected_sha_v2);
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_redirect_uses_final_url_filename_and_sanitizes_category(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = Bytes::from(vec![0x33u8; 16 * 1024]);
+    let payload_len = payload.len();
+    let app = Router::new()
+        .route(
+            "/download",
+            get(|| async {
+                let mut r = StatusCode::FOUND.into_response();
+                insert_header(r.headers_mut(), LOCATION, "/files/installer.iso");
+                r
+            })
+            .head(|| async {
+                let mut r = StatusCode::FOUND.into_response();
+                insert_header(r.headers_mut(), LOCATION, "/files/installer.iso");
+                r
+            }),
+        )
+        .route(
+            "/files/installer.iso",
+            get({
+                let p = payload.clone();
+                move || async move {
+                    let mut r = (StatusCode::OK, Body::from(p.clone())).into_response();
+                    insert_header(r.headers_mut(), CONTENT_LENGTH, &p.len().to_string());
+                    insert_header(r.headers_mut(), ACCEPT_RANGES, "none");
+                    r
+                }
+            })
+            .head(move || async move { head_response(payload_len, Some("none"), None) }),
+        );
+    let (addr, stop_tx) = spawn_router(app).await?;
+    let temp = TempDir::new()?;
+    let db_path = temp.path().join("queued_redirect.sqlite");
+    let engine = DownloadEngine::new(make_settings(&temp, 2, 0), &db_path)?;
+
+    let queued = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: format!("http://{addr}/download"),
+            category: Some("../evil/cat".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(queued.category.as_deref(), Some("cat"));
+
+    let (_handle, join) = engine
+        .start_persisted_with_cancel(&queued.id, None, || false)
+        .await?
+        .expect("queued start");
+    let done = expect_completed(join.await??);
+    assert_eq!(
+        done.final_path.file_name().and_then(|n| n.to_str()),
+        Some("installer.iso")
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&db_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "SQLite DB should be 0600 on Unix");
+    }
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_stream_honors_get_content_length_and_detects_truncation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = Bytes::from(vec![0x44u8; 32 * 1024]);
+    let app = Router::new().route(
+        "/truncated.bin",
+        get({
+            let p = payload.clone();
+            move |headers: HeaderMap| {
+                let p = p.clone();
+                async move {
+                    if headers.contains_key(RANGE) {
+                        let mut r = (StatusCode::PARTIAL_CONTENT, Body::from(p.slice(0..1)))
+                            .into_response();
+                        insert_header(r.headers_mut(), CONTENT_LENGTH, "1");
+                        insert_header(r.headers_mut(), CONTENT_RANGE, "bytes 0-0/*");
+                        return r;
+                    }
+                    // Claim 64 KiB Content-Length but close after 32 KiB.
+                    let mut r = (StatusCode::OK, Body::from(p)).into_response();
+                    insert_header(r.headers_mut(), CONTENT_LENGTH, "65536");
+                    r
+                }
+            }
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+    let temp = TempDir::new()?;
+    let engine = DownloadEngine::new(make_settings(&temp, 2, 0), temp.path().join("trunc.sqlite"))?;
+
+    let res = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/truncated.bin"),
+            filename: Some("truncated.bin".to_string()),
+            ..Default::default()
+        })
+        .await;
+    let _ = stop_tx.send(());
+    assert!(
+        res.is_err(),
+        "truncated single-stream download must fail when GET Content-Length mismatches"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_disk_collision_increments_without_nested_suffixes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = Bytes::from(vec![0x55u8; 8 * 1024]);
+    let payload_len = payload.len();
+    let app = Router::new().route(
+        "/report.bin",
+        get({
+            let p = payload.clone();
+            move || async move {
+                let mut r = (StatusCode::OK, Body::from(p.clone())).into_response();
+                insert_header(r.headers_mut(), CONTENT_LENGTH, &p.len().to_string());
+                insert_header(r.headers_mut(), ACCEPT_RANGES, "none");
+                r
+            }
+        })
+        .head(move || async move { head_response(payload_len, Some("none"), None) }),
+    );
+    let (addr, stop_tx) = spawn_router(app).await?;
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 1, 0);
+    std::fs::create_dir_all(&settings.general.download_dir)?;
+    std::fs::write(
+        settings.general.download_dir.join("report.bin"),
+        b"existing0",
+    )?;
+    let engine = DownloadEngine::new(settings.clone(), temp.path().join("collide.sqlite"))?;
+
+    // Enqueue reserves "report (1).bin". Create it on disk before finalization.
+    let queued = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: format!("http://{addr}/report.bin"),
+            filename: Some("report.bin".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(queued.filename, "report (1).bin");
+    std::fs::write(
+        settings.general.download_dir.join("report (1).bin"),
+        b"late-collision",
+    )?;
+
+    let (_handle, join) = engine
+        .start_persisted_with_cancel(&queued.id, None, || false)
+        .await?
+        .expect("start queued");
+    let done = expect_completed(join.await??);
+    assert_eq!(
+        done.final_path.file_name().and_then(|n| n.to_str()),
+        Some("report (2).bin"),
+        "must increment to report (2).bin instead of report (1) (1).bin"
+    );
+    let _ = stop_tx.send(());
     Ok(())
 }

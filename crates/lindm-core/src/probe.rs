@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -20,12 +21,28 @@ use crate::config::{ProxyMode, Settings};
 use crate::error::CoreError;
 use crate::validate_download_url;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProbeOptions {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub cookies: Option<String>,
     pub headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ProbeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("ProbeOptions")
+            .field("user_agent", &self.user_agent)
+            .field("referer", &self.referer)
+            .field("cookies", &self.cookies.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &redacted_headers)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +267,7 @@ pub fn build_http_client(settings: &Settings) -> Result<Client, CoreError> {
     settings.validate()?;
 
     let mut builder = Client::builder()
-        .user_agent(settings.general.default_ua.clone())
+        .user_agent(settings.general.default_ua.trim())
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
@@ -293,14 +310,17 @@ fn is_https_to_http_downgrade(origin_url: &str, target_url: &str) -> bool {
 }
 
 fn sanitize_referer(referer: &str, target_url: &str) -> Option<String> {
-    let (ref_url, target) = (Url::parse(referer).ok()?, Url::parse(target_url).ok()?);
+    let (mut ref_url, target) = (Url::parse(referer).ok()?, Url::parse(target_url).ok()?);
     if !matches!(ref_url.scheme(), "http" | "https")
         || (ref_url.scheme() == "https" && target.scheme() == "http")
     {
         return None;
     }
     if same_origin_urls(&ref_url, &target) {
-        Some(referer.to_string())
+        let _ = ref_url.set_username("");
+        let _ = ref_url.set_password(None);
+        ref_url.set_fragment(None);
+        Some(ref_url.into())
     } else {
         Some(format!("{}/", ref_url.origin().ascii_serialization()))
     }
@@ -652,8 +672,19 @@ pub(crate) async fn probe_url_until<F: std::future::Future<Output = ()>>(
     cancel: F,
 ) -> Result<Option<ProbeResult>, CoreError> {
     validate_download_url(raw_url)?;
-    let origin_url = raw_url.trim();
     let probe_client = build_http_client(settings)?;
+    probe_url_with_client_until(&probe_client, raw_url, settings, options, cancel).await
+}
+
+pub(crate) async fn probe_url_with_client_until<F: std::future::Future<Output = ()>>(
+    probe_client: &Client,
+    raw_url: &str,
+    settings: &Settings,
+    options: &ProbeOptions,
+    cancel: F,
+) -> Result<Option<ProbeResult>, CoreError> {
+    validate_download_url(raw_url)?;
+    let origin_url = raw_url.trim();
 
     tokio::pin!(cancel);
 
@@ -664,7 +695,7 @@ pub(crate) async fn probe_url_until<F: std::future::Future<Output = ()>>(
             biased;
             _ = &mut cancel => return Ok(None),
             res = send_request_with_redirects(
-                &probe_client,
+                probe_client,
                 Method::HEAD,
                 origin_url,
                 origin_url,
@@ -703,7 +734,7 @@ pub(crate) async fn probe_url_until<F: std::future::Future<Output = ()>>(
             biased;
             _ = &mut cancel => return Ok(None),
             res = send_request_with_redirects(
-                &probe_client,
+                probe_client,
                 Method::GET,
                 origin_url,
                 origin_url,
@@ -835,12 +866,17 @@ fn content_range_total(headers: &HeaderMap) -> Option<u64> {
 }
 
 pub fn parse_content_range_total(header_value: &str) -> Option<u64> {
-    let (_, total_part) = header_value.rsplit_once('/')?;
-    let trimmed = total_part.trim();
-    if trimmed == "*" {
+    let trimmed = header_value.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    trimmed.parse::<u64>().ok()
+    let (_, total_part) = rest.rsplit_once('/')?;
+    let total_trimmed = total_part.trim();
+    if total_trimmed == "*" {
+        return None;
+    }
+    total_trimmed.parse::<u64>().ok()
 }
 
 pub fn parse_content_disposition(header_value: &str) -> Option<String> {
@@ -860,14 +896,11 @@ pub fn parse_content_disposition(header_value: &str) -> Option<String> {
 
         if key.eq_ignore_ascii_case("filename*") {
             let unquoted = strip_quotes(val);
-
-            let encoded = match unquoted.split_once("''") {
-                Some((_, rest)) => rest,
-                None => unquoted
-                    .rsplit_once('\'')
-                    .map(|(_, rest)| rest)
-                    .unwrap_or(unquoted),
-            };
+            let encoded = unquoted
+                .split_once('\'')
+                .and_then(|(_, rest)| rest.split_once('\''))
+                .map(|(_, value)| value)
+                .unwrap_or(unquoted);
             let decoded = percent_decode(encoded);
             if let Some(sanitized) = sanitize_filename(&decoded) {
                 ext_filename = Some(sanitized);
@@ -1393,5 +1426,39 @@ mod tests {
             "cancelled 429 Retry-After: 60 probe took too long: {elapsed:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn rfc5987_content_range_referer_and_probe_options_redaction() {
+        assert_eq!(
+            parse_content_disposition("attachment; filename*=UTF-8'en'Bob's%20report.pdf")
+                .as_deref(),
+            Some("Bob's report.pdf")
+        );
+        assert_eq!(parse_content_range_total("bytes 0-0/100"), Some(100));
+        assert_eq!(parse_content_range_total("bytes */0"), Some(0));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("items 0-0/100"), None);
+        assert_eq!(parse_content_range_total("0-0/100"), None);
+
+        assert_eq!(
+            sanitize_referer(
+                "https://alice:s3cret@example.com/dir/page?q=1#frag",
+                "https://example.com/file.bin"
+            )
+            .as_deref(),
+            Some("https://example.com/dir/page?q=1")
+        );
+
+        let mut opts = ProbeOptions {
+            cookies: Some("session=topsecret".to_string()),
+            ..Default::default()
+        };
+        opts.headers
+            .insert("Authorization".to_string(), "Bearer secret-tok".to_string());
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("topsecret"));
+        assert!(!dbg.contains("secret-tok"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

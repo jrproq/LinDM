@@ -23,13 +23,12 @@ Browser extension setup:
     /usr/share/lindm/extensions/chrome
     Click "Connect to LinDM" in the popup and approve in LinDM.
 
-  Firefox (unpacked temporary add-on):
-    Open about:debugging#/runtime/this-firefox, click "Load Temporary Add-on...", and select:
-    /usr/share/lindm/extensions/firefox/manifest.json
+  Firefox:
+    Install from Firefox Add-ons:
+    https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/
     Zero-click pairing is enabled via /usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json.
-
-  Signed packages:
-    Install the signed lindm .xpi (Firefox) or .crx (Chromium) package from the release artifacts if available.
+    For manual temporary loading: open about:debugging#/runtime/this-firefox, click
+    "Load Temporary Add-on...", and select /usr/share/lindm/extensions/firefox/manifest.json.
 EOF
 fi
 

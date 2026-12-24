@@ -9,8 +9,11 @@ This directory contains distribution assets for **Kali Linux** (Debian testing/r
 
 ## Contents
 
-- `lindm.service` — Canonical user `systemd` service unit installed to `/usr/lib/systemd/user/lindm.service`.
-- `desktop/lindm.desktop` — Freedesktop application entry installed to `/usr/share/applications/lindm.desktop`.
-- `icons/hicolor/scalable/apps/lindm.svg` — Application icon installed to `/usr/share/icons/hicolor/scalable/apps/lindm.svg`.
-- `debian/postinst` — Post-install hook refreshing desktop/icon caches and printing extension setup paths.
-- `build-deb.sh` — Local `.deb` builder wrapping `cargo-deb` (with a `dpkg-deb` fallback).
+- `lindm.service`: Canonical user `systemd` service unit installed to `/usr/lib/systemd/user/lindm.service`.
+- `desktop/lindm.desktop`: Freedesktop application entry installed to `/usr/share/applications/lindm.desktop`.
+- `icons/hicolor/scalable/apps/lindm.svg`: Application icon installed to `/usr/share/icons/hicolor/scalable/apps/lindm.svg`.
+- `debian/postinst`: Post-install hook refreshing desktop/icon caches and printing extension setup paths.
+- `debian/postrm`: Post-remove hook refreshing desktop/icon caches and cleaning up on uninstall/purge.
+- `native-messaging/`: Native messaging wrapper (`lindm-native-host`) and Firefox host manifest (`com.lindm.host.json`).
+- `windows/`: Inno Setup installer script (`lindm.iss`), Windows build script (`build-windows.ps1`), and smoke test (`smoke-test.ps1`).
+- `build-deb.sh`: Local `.deb` builder wrapping `cargo-deb` (with a `dpkg-deb` fallback).

@@ -452,4 +452,51 @@ describe("Browser duplicate-suffix cleanup in downloads.onCreated", () => {
       true
     );
   });
+
+  test("cleanBrowserDuplicateFilename strips duplicate counters without stripping 4-digit years", () => {
+    assert.equal(
+      cleanBrowserDuplicateFilename("/tmp/report (1).pdf", "https://example.com/download"),
+      "report.pdf"
+    );
+    assert.equal(
+      cleanBrowserDuplicateFilename("/tmp/archive (12).tar.gz", "https://example.com/download"),
+      "archive.tar.gz"
+    );
+    assert.equal(
+      cleanBrowserDuplicateFilename("/tmp/report (2026).pdf", "https://example.com/download"),
+      "report (2026).pdf"
+    );
+    assert.equal(
+      cleanBrowserDuplicateFilename("/tmp/movie (1999).mkv", "https://example.com/download"),
+      "movie (1999).mkv"
+    );
+  });
+
+  test("Firefox webRequestBlocking deduplicates repeated clicks within recent intercept TTL", async () => {
+    clearInterceptTracking();
+    const ctx = await createTestContext({
+      settings: { authToken: "test-token" },
+      routes: HEALTHY_DAEMON_ROUTES,
+      cookies: DEFAULT_INTERCEPT_COOKIES,
+    });
+    const details = {
+      url: "https://example.com/downloads/setup.exe",
+      method: "GET",
+      statusCode: 200,
+      tabId: 1,
+      responseHeaders: [
+        { name: "Content-Disposition", value: 'attachment; filename="setup.exe"' },
+        { name: "Content-Length", value: "2097152" },
+      ],
+    };
+
+    const first = await handleBlockingHeadersReceived(ctx.deps, details);
+    const second = await handleBlockingHeadersReceived(ctx.deps, details);
+    assert.deepEqual(first, { cancel: true });
+    assert.deepEqual(second, { cancel: true });
+    const postCalls = ctx.requests.filter(
+      (r) => (r.init?.method ?? "GET") === "POST" && r.url.endsWith("/api/v1/downloads")
+    );
+    assert.equal(postCalls.length, 1, "duplicate click within TTL must only enqueue once");
+  });
 });

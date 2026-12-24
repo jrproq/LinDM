@@ -338,17 +338,22 @@ pub struct EndpointArgs {
 
 impl EndpointArgs {
     pub fn from_env() -> anyhow::Result<Self> {
-        let raw_port = std::env::var("LINDM_PORT").ok();
-        let raw_dir = std::env::var("LINDM_CONFIG_DIR").ok();
-        let custom_target = raw_port.is_some() || raw_dir.is_some();
-        let port = match raw_port {
-            Some(raw) if !raw.trim().is_empty() => raw
-                .trim()
+        Self::from_raw_env(
+            std::env::var("LINDM_PORT").ok().as_deref(),
+            std::env::var("LINDM_CONFIG_DIR").ok().as_deref(),
+        )
+    }
+
+    pub fn from_raw_env(raw_port: Option<&str>, raw_dir: Option<&str>) -> anyhow::Result<Self> {
+        let port_str = raw_port.and_then(non_empty_trimmed);
+        let config_dir = raw_dir.and_then(non_empty_trimmed).map(PathBuf::from);
+        let custom_target = port_str.is_some() || config_dir.is_some();
+        let port = match port_str {
+            Some(raw) => raw
                 .parse::<u16>()
                 .with_context(|| format!("invalid LINDM_PORT value `{raw}`"))?,
-            _ => DEFAULT_DAEMON_PORT,
+            None => DEFAULT_DAEMON_PORT,
         };
-        let config_dir = raw_dir.and_then(|raw| non_empty_trimmed(&raw).map(PathBuf::from));
         Ok(Self {
             port,
             config_dir,
@@ -982,6 +987,11 @@ impl DaemonClient {
                                             break;
                                         }
                                     }
+                                    if let Ok(settings) = self.get_settings().await {
+                                        if tx.send(DaemonEvent::SettingsLoaded(settings)).is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                                 "settings_changed" => {
                                     if let Ok(settings) = self.get_settings().await {
@@ -1071,12 +1081,12 @@ impl DownloadTableModel {
         let mut newly_completed = Vec::new();
         let mut next_order = Vec::with_capacity(incoming.len());
         let mut next_items = BTreeMap::new();
-        let pending_ids = std::mem::take(&mut self.pending_refresh_ids);
 
         for item in incoming {
             let prev = self.items.get(&item.id);
             let prev_status = prev.map(|v| v.item.status);
-            let was_pending_unseen = prev_status.is_none() && pending_ids.contains(&item.id);
+            let was_pending = self.pending_refresh_ids.remove(&item.id);
+            let was_pending_unseen = prev_status.is_none() && was_pending;
             if self.initialized
                 && item.status == PersistedStatus::Completed
                 && (prev_status.is_some_and(|s| s != PersistedStatus::Completed)
@@ -1121,7 +1131,7 @@ impl DownloadTableModel {
 
     pub fn upsert_item(&mut self, item: DownloadItem) -> Option<DownloadItem> {
         let mut newly_completed = None;
-        let was_pending = self.pending_refresh_ids.remove(&item.id);
+        self.pending_refresh_ids.remove(&item.id);
         if let Some(existing) = self.items.get_mut(&item.id) {
             if self.initialized
                 && item.status == PersistedStatus::Completed
@@ -1136,7 +1146,7 @@ impl DownloadTableModel {
             }
             existing.item = item;
         } else {
-            if self.initialized && was_pending && item.status == PersistedStatus::Completed {
+            if self.initialized && item.status == PersistedStatus::Completed {
                 newly_completed = Some(item.clone());
             }
             let id = item.id.clone();
@@ -1795,34 +1805,6 @@ fn local_utc_offset_secs(unix_secs: i64) -> i64 {
         .map_or(0, |dt| i64::from(dt.offset().local_minus_utc()))
 }
 
-pub fn format_eta(eta_seconds: Option<u64>) -> String {
-    let Some(secs) = eta_seconds else {
-        return "-".to_string();
-    };
-    if secs >= 3600 {
-        format!(
-            "{:02}:{:02}:{:02}",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        )
-    } else if secs >= 60 {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
-pub fn format_conns(view: &DownloadView) -> String {
-    let active = view.active_connections();
-    let total = view.item.segments.len().max(active);
-    if total > 0 {
-        format!("{active}/{total}")
-    } else {
-        "-".to_string()
-    }
-}
-
 pub fn completion_dialog_subtitle(item: &DownloadItem) -> String {
     let size = format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes));
     format!("{size} | Saved to {}", item.dest_path.display())
@@ -1951,31 +1933,6 @@ pub fn run_daemon_check(
         ),
     }
     Ok(())
-}
-
-pub fn format_status_label(view: &DownloadView) -> String {
-    if view.verifying {
-        return "Verifying…".to_string();
-    }
-    match view.item.status {
-        PersistedStatus::Queued => "Queued".to_string(),
-        PersistedStatus::Downloading => match view.progress_fraction() {
-            Some(frac) => format!("{:.1}%", frac * 100.0),
-            None => format_bytes(view.item.downloaded_bytes),
-        },
-        PersistedStatus::Paused => match view.progress_fraction() {
-            Some(frac) => format!("Paused ({:.0}%)", frac * 100.0),
-            None => "Paused".to_string(),
-        },
-        PersistedStatus::Completed => {
-            if view.item.file_missing {
-                "File missing".to_string()
-            } else {
-                "Completed".to_string()
-            }
-        }
-        PersistedStatus::Failed => "Failed".to_string(),
-    }
 }
 
 fn build_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {

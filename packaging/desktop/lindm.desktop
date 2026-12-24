@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=lindm
+Name=LinDM
 Comment=Pure-Rust Linux Download Manager
 Exec=/usr/bin/lindm-ui
 Icon=lindm

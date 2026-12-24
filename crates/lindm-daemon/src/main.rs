@@ -70,10 +70,7 @@ where
         }
     }
 
-    let mut cfg = ServerConfig::with_default_paths(port)?;
-    if let Some(dir) = config_dir {
-        cfg.config_dir = dir;
-    }
+    let cfg = ServerConfig::with_paths(port, config_dir)?;
     Ok((cfg, native_host))
 }
 

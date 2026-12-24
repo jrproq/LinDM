@@ -760,6 +760,7 @@ export async function initPopup(): Promise<void> {
 
   toggleEl.addEventListener("change", async () => {
     const desired = toggleEl.checked;
+    const seq = ++stateLoadSeq;
     toggleEl.disabled = true;
     setTransientError(null);
     try {
@@ -767,8 +768,14 @@ export async function initPopup(): Promise<void> {
         await sendExtensionMessage({ kind: "set_enabled", enabled: desired }),
         "Could not load extension state."
       );
+      if (seq !== stateLoadSeq) {
+        return;
+      }
       applySnapshot(snapshot);
     } catch (err) {
+      if (seq !== stateLoadSeq) {
+        return;
+      }
       toggleEl.checked = !desired;
       setTransientError(
         err instanceof Error ? err.message : "Could not update download setting."

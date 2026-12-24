@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
@@ -102,11 +101,13 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
 fn is_transient_fs_lock_error(err: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33))
     }
     #[cfg(not(windows))]
     {
-        err.kind() == ErrorKind::PermissionDenied
+        let _ = err;
+        false
     }
 }
 

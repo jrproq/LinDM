@@ -547,7 +547,7 @@ impl UiController {
             .title("LinDM")
             .default_width(MAIN_WINDOW_DEFAULT_WIDTH)
             .default_height(560)
-            .width_request(768)
+            .width_request(780)
             .build();
         attach_dark_class_sync(&window);
 
@@ -2003,10 +2003,27 @@ impl UiController {
         });
     }
 
+    fn active_modal_window(&self) -> Option<Window> {
+        self.delete_dialog
+            .borrow()
+            .clone()
+            .or_else(|| self.properties_dialog.borrow().clone())
+            .or_else(|| self.add_url_dialog.borrow().clone())
+            .or_else(|| {
+                self.settings_dialog
+                    .borrow()
+                    .as_ref()
+                    .map(|(win, _)| win.clone())
+            })
+    }
+
     fn handle_tray_command(self: &Rc<Self>, cmd: TrayCommand) {
         match cmd {
             TrayCommand::ToggleWindow => {
-                if self.window.is_visible() {
+                if let Some(modal) = self.active_modal_window() {
+                    bring_window_to_front(&self.window);
+                    bring_window_to_front(&modal);
+                } else if self.window.is_visible() {
                     self.window.set_visible(false);
                 } else {
                     bring_window_to_front(&self.window);
@@ -2506,12 +2523,24 @@ impl UiController {
 
         let url_lbl = Label::new(Some("URL:"));
         url_lbl.set_halign(Align::End);
+        url_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            url_lbl.upcast_ref()
+        ])]);
         let file_lbl = Label::new(Some("Save as:"));
         file_lbl.set_halign(Align::End);
+        filename_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            file_lbl.upcast_ref()
+        ])]);
         let ref_lbl = Label::new(Some("Referer:"));
         ref_lbl.set_halign(Align::End);
+        referer_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            ref_lbl.upcast_ref()
+        ])]);
         let checksum_lbl = Label::new(Some("Checksum:"));
         checksum_lbl.set_halign(Align::End);
+        checksum_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            checksum_lbl.upcast_ref()
+        ])]);
 
         grid.attach(&url_lbl, 0, 0, 1, 1);
         grid.attach(&url_entry, 1, 0, 1, 1);
@@ -2700,12 +2729,20 @@ impl UiController {
             RemoveMode::RemoveFromList
         };
 
+        let is_single = single_name.is_some();
+        let title_for_mode = move |mode: RemoveMode| -> &'static str {
+            match (mode, is_single) {
+                (RemoveMode::RemoveFromList, true) => "Remove Download",
+                (RemoveMode::RemoveFromList, false) => "Remove Downloads",
+                (RemoveMode::DeleteFileKeepHistory, true) => "Delete File",
+                (RemoveMode::DeleteFileKeepHistory, false) => "Delete Files",
+                (RemoveMode::RemoveAndDeleteFile, true) => "Remove and Delete File",
+                (RemoveMode::RemoveAndDeleteFile, false) => "Remove and Delete Files",
+            }
+        };
+
         let dialog = Window::builder()
-            .title(if effective_mode == RemoveMode::DeleteFileKeepHistory {
-                "Delete File"
-            } else {
-                "Remove Downloads"
-            })
+            .title(title_for_mode(effective_mode))
             .transient_for(&self.window)
             .modal(true)
             .default_width(440)
@@ -2720,12 +2757,21 @@ impl UiController {
             Some(name) => {
                 let display = middle_truncate_chars(&name, 72);
                 let tip = (display != name).then_some(name);
-                (format!("Manage \"{display}\"?"), tip)
+                let text = if can_delete_disk {
+                    format!("Manage \"{display}\"?")
+                } else {
+                    format!("Remove \"{display}\" from list?")
+                };
+                (text, tip)
             }
-            None => (
-                format!("Manage {} selected downloads?", summary.total),
-                None,
-            ),
+            None => {
+                let text = if can_delete_disk {
+                    format!("Manage {} selected downloads?", summary.total)
+                } else {
+                    format!("Remove {} selected downloads from list?", summary.total)
+                };
+                (text, None)
+            }
         };
         let heading = Label::builder()
             .label(&heading_text)
@@ -2802,6 +2848,7 @@ impl UiController {
             let mode_cell = selected_mode.clone();
             let warn = warn_lbl.downgrade();
             let confirm = confirm_btn.downgrade();
+            let dlg_title = dialog.downgrade();
             rb.connect_toggled(move |btn| {
                 if btn.is_active() {
                     mode_cell.set(mode);
@@ -2812,6 +2859,9 @@ impl UiController {
                     }
                     if let Some(c) = confirm.upgrade() {
                         c.set_label(mode.confirm_label());
+                    }
+                    if let Some(d) = dlg_title.upgrade() {
+                        d.set_title(Some(title_for_mode(mode)));
                     }
                 }
             });
@@ -2997,13 +3047,15 @@ impl UiController {
                         match outcome {
                             Ok(resp) => {
                                 ctrl.model.borrow_mut().remove(&id);
-                                ctrl.remove_row_widget(&id);
                                 ctrl.close_progress_window(&id);
                                 ok += 1;
                                 deleted_files += usize::from(resp.deleted_from_disk);
                             }
                             Err(_) => failed += 1,
                         }
+                    }
+                    if ok > 0 {
+                        ctrl.rebuild_or_update_table();
                     }
                     let suffix = if deleted_files > 0 {
                         format!(
@@ -3792,6 +3844,17 @@ fn attach_kv_row(grid: &Grid, row: i32, key: &str, widget: &impl IsA<gtk4::Widge
     key_lbl.set_valign(Align::Start);
     key_lbl.add_css_class("lindm-kv-key");
     key_lbl.add_css_class("dim-label");
+    let widget_ref: &gtk4::Widget = widget.as_ref();
+    widget_ref.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        key_lbl.upcast_ref()
+    ])]);
+    if let Some(child) = widget_ref.first_child() {
+        if child.is::<Entry>() || child.is::<Label>() {
+            child.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+                key_lbl.upcast_ref()
+            ])]);
+        }
+    }
     grid.attach(&key_lbl, 0, row, 1, 1);
     grid.attach(widget, 1, row, 1, 1);
 }
@@ -4597,6 +4660,21 @@ pub fn exercise_column_view_and_progress_lifecycle(endpoint: DaemonEndpoint) -> 
     gtk4::prelude::WidgetExt::realize(&prog_win);
     ctrl.close_progress_window("b");
     assert!(!ctrl.progress_windows.borrow().contains_key("b"));
+
+    ctrl.open_or_focus_progress_window("a");
+    let unrealized_win = ctrl
+        .progress_windows
+        .borrow()
+        .get("a")
+        .map(|s| s.window.clone())
+        .ok_or_else(|| anyhow::anyhow!("expected progress window for a"))?;
+    gtk4::prelude::WidgetExt::unrealize(&unrealized_win);
+    ctrl.close_progress_window("a");
+    let ctx = glib::MainContext::default();
+    while ctx.pending() {
+        ctx.iteration(false);
+    }
+    assert!(!unrealized_win.is_visible());
     ctrl.window.destroy();
     Ok(())
 }
@@ -4629,15 +4707,14 @@ mod tests {
     }
 
     #[test]
-    fn close_progress_window_handles_realized_and_unrealized_windows_without_borrow_panic(
-    ) -> anyhow::Result<()> {
+    fn tray_toggle_window_does_not_hide_parent_while_modal_is_open() -> anyhow::Result<()> {
         crate::run_on_gtk_thread(|| {
             let app = Application::builder()
                 .flags(ApplicationFlags::NON_UNIQUE)
                 .build();
             let endpoint = DaemonEndpoint {
                 port: 1,
-                config_dir: PathBuf::from("/tmp/lindm-test-p0-1"),
+                config_dir: PathBuf::from("/tmp/lindm-test-e08"),
                 daemon_bin: None,
             };
             let rt = Arc::new(
@@ -4646,46 +4723,26 @@ mod tests {
                     .build()?,
             );
             let ctrl = UiController::new(&app, endpoint, rt);
-            ctrl.model
-                .borrow_mut()
-                .upsert_item(sample_download_item("dl-realized"));
-            ctrl.model
-                .borrow_mut()
-                .upsert_item(sample_download_item("dl-unrealized"));
+            assert_eq!(ctrl.window.width_request(), 780);
+            ctrl.window.present();
+            ctrl.open_add_url_dialog(None);
+            assert!(ctrl.active_modal_window().is_some());
 
-            // 1) Realized window: close_progress_window must not hold RefMut across close().
-            ctrl.open_or_focus_progress_window("dl-realized");
-            let realized_win = ctrl
-                .progress_windows
-                .borrow()
-                .get("dl-realized")
-                .map(|s| s.window.clone())
-                .ok_or_else(|| anyhow::anyhow!("expected dl-realized progress window"))?;
-            gtk4::prelude::WidgetExt::realize(&realized_win);
-            assert!(realized_win.is_realized());
-            ctrl.close_progress_window("dl-realized");
-            assert!(!ctrl.progress_windows.borrow().contains_key("dl-realized"));
-
-            // 2) Unrealized window: close_progress_window must destroy it so idle_add_local_once
-            //    from bring_window_to_front cannot re-present it.
-            ctrl.open_or_focus_progress_window("dl-unrealized");
-            let unrealized_win = ctrl
-                .progress_windows
-                .borrow()
-                .get("dl-unrealized")
-                .map(|s| s.window.clone())
-                .ok_or_else(|| anyhow::anyhow!("expected dl-unrealized progress window"))?;
-            gtk4::prelude::WidgetExt::unrealize(&unrealized_win);
-            assert!(!unrealized_win.is_realized());
-            ctrl.close_progress_window("dl-unrealized");
-            let ctx = glib::MainContext::default();
-            while ctx.pending() {
-                ctx.iteration(false);
-            }
+            ctrl.handle_tray_command(TrayCommand::ToggleWindow);
             assert!(
-                !unrealized_win.is_visible(),
-                "unrealized progress window must stay closed after idle flush"
+                ctrl.window.is_visible(),
+                "Tray ToggleWindow must not hide main window while a modal dialog is open"
             );
+
+            if let Some(dlg) = ctrl.add_url_dialog.borrow_mut().take() {
+                dlg.destroy();
+            }
+            ctrl.handle_tray_command(TrayCommand::ToggleWindow);
+            assert!(
+                !ctrl.window.is_visible(),
+                "Tray ToggleWindow should hide main window when no modal is open"
+            );
+
             ctrl.window.destroy();
             Ok(())
         })

@@ -1,0 +1,58 @@
+name: Linux & Extension CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-and-extension-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build and headless GTK test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config xvfb
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting and Clippy
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace (with Xvfb for GTK4)
+        run: xvfb-run -a cargo test --workspace -- --test-threads=2
+
+      - name: Build daemon binary for extension contract tests
+        run: cargo build --locked --bin lindm-daemon
+
+      - name: Build, lint, and test browser extensions
+        working-directory: extension
+        env:
+          LINDM_DAEMON_BIN: ${{ github.workspace }}/target/debug/lindm-daemon
+        run: |
+          npm ci
+          npm run build:all
+          npm run lint
+          npm test
+
+      - name: Check packaging shell scripts
+        run: bash -n install.sh packaging/build-deb.sh packaging/debian/postinst packaging/debian/postrm

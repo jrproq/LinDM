@@ -65,6 +65,22 @@ if [ -z "$sums_url" ]; then
     exit 1
 fi
 
+expected_prefix="https://github.com/${REPO}/releases/download/"
+case "$deb_url" in
+    "${expected_prefix}"*) ;;
+    *)
+        echo "error: unexpected package URL outside ${expected_prefix}: ${deb_url}" >&2
+        exit 1
+        ;;
+esac
+case "$sums_url" in
+    "${expected_prefix}"*) ;;
+    *)
+        echo "error: unexpected checksum URL outside ${expected_prefix}: ${sums_url}" >&2
+        exit 1
+        ;;
+esac
+
 deb_file="$(basename "$deb_url")"
 deb_path="${INSTALL_DIR}/${deb_file}"
 sums_path="${INSTALL_DIR}/SHA256SUMS.txt"
@@ -101,15 +117,20 @@ EOF
     chmod 0644 "$1/com.lindm.host.json"
 }
 
+system_mozilla_manifest="/usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json"
 if [ -x "$native_host" ]; then
     gecko_id="$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]+"' /usr/share/lindm/extensions/firefox/manifest.json \
         | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     if [ -n "$gecko_id" ]; then
-        write_host_manifest "${HOME}/.mozilla/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
-        echo "Registered Firefox native messaging host for ${gecko_id}."
+        if [ -f "$system_mozilla_manifest" ]; then
+            echo "Using system Firefox native messaging host manifest at ${system_mozilla_manifest}."
+        else
+            write_host_manifest "${HOME}/.mozilla/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
+            echo "Registered user Firefox native messaging host for ${gecko_id}."
+        fi
         if [ -d "${HOME}/.zen" ]; then
             write_host_manifest "${HOME}/.zen/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
-            echo "Registered Zen Browser native messaging host for ${gecko_id}."
+            echo "Registered Zen Browser native messaging host for ${gecko_id} (remove ~/.zen/native-messaging-hosts/com.lindm.host.json when uninstalling)."
         fi
     fi
 else
@@ -146,8 +167,9 @@ Next steps:
      Open chrome://extensions, enable Developer mode, click "Load unpacked", and select:
        /usr/share/lindm/extensions/chrome/
   2. Firefox:
-     Open about:debugging#/runtime/this-firefox, click "Load Temporary Add-on...", and select:
-       /usr/share/lindm/extensions/firefox/manifest.json
+     Install LinDM Companion from Firefox Add-ons:
+       https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/
+     (Or load temporarily from /usr/share/lindm/extensions/firefox/manifest.json via about:debugging.)
   3. Pair the extension:
      Firefox pairs automatically through the com.lindm.host native messaging host.
      For Chromium-family browsers, open LinDM (lindm-ui), click the LinDM extension icon ->

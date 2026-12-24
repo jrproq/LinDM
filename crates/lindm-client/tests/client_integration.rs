@@ -2,9 +2,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    apply_never_show_completion_dialog, default_config_dir, format_bytes, format_eta,
-    is_safe_open_path, persist_disable_completion_dialog, DaemonClient, DaemonEndpoint,
-    DaemonEvent, DownloadTableModel, PairingQueue, PairingRequest, ProgressFrame,
+    apply_never_show_completion_dialog, default_config_dir, format_bytes, is_safe_open_path,
+    persist_disable_completion_dialog, DaemonClient, DaemonEndpoint, DaemonEvent,
+    DownloadTableModel, PairingQueue, PairingRequest, ProgressFrame,
 };
 use lindm_core::{ProxyMode, Settings};
 use lindm_daemon::{start_server, ServerConfig};
@@ -27,11 +27,6 @@ fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
     assert_eq!(format_bytes(1024), "1.0 KB");
     assert_eq!(format_bytes(2048), "2.0 KB");
     assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
-    assert_eq!(format_eta(None), "-");
-    assert_eq!(format_eta(Some(42)), "42s");
-    assert_eq!(format_eta(Some(65)), "01:05");
-    assert_eq!(format_eta(Some(125)), "02:05");
-    assert_eq!(format_eta(Some(3661)), "01:01:01");
 
     let safe_dir = TempDir::new()?;
     let existing = safe_dir.path().join("archive.zip");
@@ -286,9 +281,9 @@ fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow:
 
     use lindm_client::{
         clipboard_download_url, completion_dialog_subtitle, count_label, detect_newly_started_ids,
-        filter_view_ids, format_batch_status, format_conns, format_pairing_banner_label,
+        filter_view_ids, format_batch_status, format_pairing_banner_label,
         format_progress_downloaded, format_progress_file_size, format_progress_status,
-        format_properties_file_size, format_properties_status, format_speed, format_status_label,
+        format_properties_file_size, format_properties_status, format_speed, format_table_status,
         is_pausable_status, is_resumable_status, matches_search, non_empty_trimmed, parent_folder,
         redownload_request, segment_bar_slices, should_delete_file_for, snapshot_completed_ids,
         DownloadItem, DownloadView, EndpointArgs, RemoveMode, SelectionSummary, SettingsTab,
@@ -390,7 +385,7 @@ fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow:
 
     let mut missing_done = make_view("d_missing", PersistedStatus::Completed);
     missing_done.item.file_missing = true;
-    assert_eq!(format_status_label(&missing_done), "File missing");
+    assert_eq!(format_table_status(&missing_done), "File missing");
     let missing_summary = SelectionSummary::from_views(&[&missing_done]);
     assert_eq!(missing_summary.completed, 1);
     assert_eq!(missing_summary.completed_present, 0);
@@ -459,8 +454,6 @@ fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow:
 
     assert_eq!(format_speed(0), "-");
     assert_eq!(format_speed(2048), "2.0 KB/s");
-    assert_eq!(format_conns(&active), "1/2");
-    assert_eq!(format_conns(&done), "-");
     assert_eq!(count_label("Pause", 2, 3), "Pause (2)");
     assert_eq!(count_label("Pause", 1, 1), "Pause");
     assert_eq!(
@@ -1255,6 +1248,52 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
     assert_eq!(ids(&model)[0], "id-a");
     model.set_sort(SortColumn::RemainingTime, SortDirection::Desc);
     assert_eq!(ids(&model)[0], "id-a");
+
+    // Fast download already Completed on HTTP 201 upsert must emit newly_completed once.
+    let fast_done = make_item(
+        "fast-1",
+        "fast.bin",
+        PersistedStatus::Completed,
+        Some(1024),
+        0,
+        400,
+    );
+    assert_eq!(
+        model.upsert_item(fast_done.clone()).map(|i| i.id),
+        Some("fast-1".to_string())
+    );
+    assert_eq!(model.upsert_item(fast_done), None);
+
+    // Unseen pending_refresh_ids survive an unrelated sync_downloads.
+    let (needs_refresh, _) = model.apply_progress(&ProgressFrame {
+        download_id: "unseen-1".to_string(),
+        status: "completed".to_string(),
+        downloaded_bytes: 512,
+        total_bytes: Some(512),
+        total_speed_bps: 0,
+        eta_seconds: Some(0),
+        segments: vec![],
+        last_error: None,
+        file_missing: false,
+    });
+    assert!(needs_refresh);
+    let _ = model.sync_downloads(vec![]);
+    let completed = model.sync_downloads(vec![make_item(
+        "unseen-1",
+        "unseen.bin",
+        PersistedStatus::Completed,
+        Some(512),
+        0,
+        500,
+    )]);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].id, "unseen-1");
+
+    // Blank LINDM_PORT / LINDM_CONFIG_DIR env vars are ignored.
+    let ep = lindm_client::EndpointArgs::from_raw_env(Some(""), Some("   "))?;
+    assert!(!ep.custom_target);
+    assert_eq!(ep.port, lindm_client::DEFAULT_DAEMON_PORT);
+    assert!(ep.config_dir.is_none());
 
     Ok(())
 }

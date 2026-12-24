@@ -24,7 +24,7 @@ use super::progress::{
 };
 use super::{
     load_item_response, random_hex_16, run_store, ActiveDownload, ApiError, AppState, AuthScope,
-    RegisterOutcome, StartGuard, WsEvent,
+    CancelGuard, RegisterOutcome, StartGuard, WsEvent,
 };
 
 const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,7 +36,8 @@ pub(super) async fn create_download(
     State(state): State<AppState>,
     Json(req): Json<CreateDownloadRequest>,
 ) -> Result<Response, ApiError> {
-    validate_download_url(&req.url)?;
+    let url = req.url.trim().to_string();
+    validate_download_url(&url)?;
     if req.headers.len() > MAX_DOWNLOAD_HEADERS {
         return Err(ApiError::bad_request(format!(
             "too many custom headers (max {MAX_DOWNLOAD_HEADERS})"
@@ -82,7 +83,7 @@ pub(super) async fn create_download(
         .collect();
     let spec = DownloadTaskSpec {
         id: Some(download_id.clone()),
-        url: req.url,
+        url,
         filename: req.filename,
         user_agent: req.user_agent,
         referer: req.referer,
@@ -252,21 +253,33 @@ pub(super) async fn resume_download(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let (pre_live, pre_queued) = {
-        let guard = state.lock_inner();
+    let (pre_live, pre_queued, mut start_guard, abort_rx) = {
+        let mut guard = state.lock_inner();
         if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
-            (Some(live), false)
+            (Some(live), false, None, None)
         } else if guard.starting.contains(&id) {
             return Err(ApiError::conflict("download is already resuming"));
         } else if guard.queue.iter().any(|q| q == &id) {
-            (None, true)
+            (None, true, None, None)
         } else {
-            (None, false)
+            let abort_rx = guard.begin_starting(&id);
+            (
+                None,
+                false,
+                Some(StartGuard::new(state.inner.clone(), id.clone())),
+                Some(abort_rx),
+            )
         }
     };
     if pre_live.is_some() || pre_queued {
         return load_item_response(&state, &id, StatusCode::OK, pre_live).await;
     }
+    let Some(mut start_guard) = start_guard.take() else {
+        return Err(ApiError::internal("missing start guard"));
+    };
+    let Some(abort_rx) = abort_rx else {
+        return Err(ApiError::internal("missing start abort receiver"));
+    };
 
     let id_check = id.clone();
     let (existing_rec, existing_missing) = run_store(&state.store, move |store| {
@@ -276,6 +289,7 @@ pub(super) async fn resume_download(
     })
     .await?;
     if existing_rec.status == PersistedStatus::Completed {
+        drop(start_guard);
         return Ok((
             StatusCode::OK,
             Json(build_download_item(
@@ -288,68 +302,99 @@ pub(super) async fn resume_download(
             .into_response());
     }
 
-    let (already_live, already_queued, start_bundle) = {
-        let mut guard = state.lock_inner();
-        if let Some(live) = guard.active.get(&id).map(|a| a.handle.progress()) {
-            (Some(live), false, None)
-        } else if guard.starting.contains(&id) {
-            return Err(ApiError::conflict("download is already resuming"));
-        } else if guard.queue.iter().any(|q| q == &id) {
-            (None, true, None)
+    enum ResumeDecision {
+        Cancelled,
+        Paused,
+        Start(Box<(DownloadEngine, Option<DownloadTaskSpec>)>),
+        Enqueue,
+    }
+
+    let decision = {
+        let guard = state.lock_inner();
+        if guard.cancelled_starting.contains(&id) {
+            ResumeDecision::Cancelled
+        } else if guard.paused_starting.contains_key(&id) {
+            ResumeDecision::Paused
         } else if guard.active.len() + guard.starting.len()
-            < usize::from(guard.settings.general.max_concurrent_downloads)
+            <= usize::from(guard.settings.general.max_concurrent_downloads)
         {
-            let abort_rx = guard.begin_starting(&id);
-            let spec = guard.override_spec_for(&id);
-            (
-                None,
-                false,
-                Some((
-                    guard.engine.clone(),
-                    spec,
-                    StartGuard::new(state.inner.clone(), id.clone()),
-                    abort_rx,
-                )),
-            )
+            // `id` is already counted in `guard.starting`, so `<= cap` means a slot is available.
+            ResumeDecision::Start(Box::new((
+                guard.engine.clone(),
+                guard.override_spec_for(&id),
+            )))
         } else {
-            (None, false, None)
+            ResumeDecision::Enqueue
         }
     };
 
-    if already_live.is_some() || already_queued {
-        return load_item_response(&state, &id, StatusCode::OK, already_live).await;
-    }
-
-    let Some((engine, override_spec, start_guard, abort_rx)) = start_bundle else {
-        let id_q = id.clone();
-        let (record, file_missing) = run_store(&state.store, move |store| {
-            let mut rec = store.load_download(&id_q)?;
-            if rec.status != PersistedStatus::Completed {
-                store.save_segments_and_status(&id_q, PersistedStatus::Queued, &[])?;
-                rec.status = PersistedStatus::Queued;
-            }
-            let missing = rec.status == PersistedStatus::Completed && !rec.dest_path.is_file();
-            Ok((rec, missing))
-        })
-        .await?;
-        if record.status != PersistedStatus::Completed {
-            {
-                let mut guard = state.lock_inner();
-                if !guard.active.contains_key(&id)
-                    && !guard.starting.contains(&id)
-                    && !guard.queue.iter().any(|q| q == &id)
-                {
-                    guard.queue.push_back(id.clone());
-                }
-            }
-            emit_status_frame(&state, &record, PersistedStatus::Queued);
-            promote_queued(&state);
+    let (engine, override_spec) = match decision {
+        ResumeDecision::Cancelled => {
+            drop(start_guard);
+            return Err(ApiError::not_found("download was cancelled"));
         }
-        return Ok((
-            StatusCode::OK,
-            Json(build_download_item(&state, record, None, file_missing)),
-        )
-            .into_response());
+        ResumeDecision::Paused => {
+            drop(start_guard);
+            return load_item_response(&state, &id, StatusCode::OK, None).await;
+        }
+        ResumeDecision::Start(boxed) => *boxed,
+        ResumeDecision::Enqueue => {
+            let id_q = id.clone();
+            let (record, file_missing) = run_store(&state.store, move |store| {
+                let mut rec = store.load_download(&id_q)?;
+                if rec.status != PersistedStatus::Completed {
+                    store.save_segments_and_status(&id_q, PersistedStatus::Queued, &[])?;
+                    rec.status = PersistedStatus::Queued;
+                }
+                let missing = rec.status == PersistedStatus::Completed && !rec.dest_path.is_file();
+                Ok((rec, missing))
+            })
+            .await?;
+            if record.status != PersistedStatus::Completed {
+                enum EnqueueResult {
+                    Cancelled,
+                    Paused,
+                    Queued,
+                }
+                let enq = {
+                    let mut guard = state.lock_inner();
+                    if guard.cancelled_starting.contains(&id) {
+                        EnqueueResult::Cancelled
+                    } else if guard.paused_starting.contains_key(&id) {
+                        EnqueueResult::Paused
+                    } else {
+                        guard.finish_starting(&id);
+                        start_guard.disarm();
+                        if !guard.active.contains_key(&id) && !guard.queue.iter().any(|q| q == &id)
+                        {
+                            guard.queue.push_back(id.clone());
+                        }
+                        EnqueueResult::Queued
+                    }
+                };
+                match enq {
+                    EnqueueResult::Cancelled => {
+                        drop(start_guard);
+                        return Err(ApiError::not_found("download was cancelled"));
+                    }
+                    EnqueueResult::Paused => {
+                        drop(start_guard);
+                        return load_item_response(&state, &id, StatusCode::OK, None).await;
+                    }
+                    EnqueueResult::Queued => {
+                        emit_status_frame(&state, &record, PersistedStatus::Queued);
+                        promote_queued(&state);
+                    }
+                }
+            } else {
+                drop(start_guard);
+            }
+            return Ok((
+                StatusCode::OK,
+                Json(build_download_item(&state, record, None, file_missing)),
+            )
+                .into_response());
+        }
     };
 
     match start_persisted_download(&state, &id, engine, override_spec, start_guard, abort_rx)
@@ -371,17 +416,22 @@ pub(super) async fn cancel_download(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<CancelResponse>), ApiError> {
-    let delete_file = (!body.is_empty())
-        .then(|| serde_json::from_slice::<CancelDownloadRequest>(&body).ok())
-        .flatten()
-        .is_some_and(|req| req.delete_file);
+    let delete_file = if body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<CancelDownloadRequest>(&body)
+            .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?
+            .delete_file
+    };
     if delete_file && scope != AuthScope::Master {
         return Err(ApiError::forbidden(
             "master token required to delete files from disk",
         ));
     }
-    let (active_pair, starting_done_rx) = {
+    let (active_pair, starting_done_rx, _cancel_guard) = {
         let mut guard = state.lock_inner();
+        guard.cancelling.insert(id.clone());
+        let cancel_guard = CancelGuard::new(state.inner.clone(), id.clone());
         guard.queue.retain(|q| q != &id);
         let starting_done = if guard.starting.contains(&id) {
             guard.cancelled_starting.insert(id.clone());
@@ -396,7 +446,7 @@ pub(super) async fn cancel_download(
             .active
             .get(&id)
             .map(|a| (a.handle.clone(), a.done_rx.clone()));
-        (active, starting_done)
+        (active, starting_done, cancel_guard)
     };
 
     let was_starting = starting_done_rx.is_some();
@@ -482,17 +532,19 @@ pub(super) async fn update_download_url(
 ) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
     let trimmed = req.url.trim().to_string();
     validate_download_url(&trimmed)?;
-    let busy = {
-        let guard = state.lock_inner();
-        guard.active.contains_key(&id)
+    let _edit_guard = {
+        let mut guard = state.lock_inner();
+        if guard.active.contains_key(&id)
             || guard.starting.contains(&id)
             || guard.queue.iter().any(|q| q == &id)
+        {
+            return Err(ApiError::conflict(
+                "URL cannot be edited while download is active or queued",
+            ));
+        }
+        let _abort_rx = guard.begin_starting(&id);
+        StartGuard::new(state.inner.clone(), id.clone())
     };
-    if busy {
-        return Err(ApiError::conflict(
-            "URL cannot be edited while download is active or queued",
-        ));
-    }
     let id_owned = id.clone();
     let trimmed_for_store = trimmed.clone();
     let (old_url, record) = run_store(&state.store, move |store| {
@@ -797,15 +849,16 @@ async fn register_active_or_abort(
             }
         };
 
-        let removed = {
+        let (removed, is_cancelling) = {
             let mut guard = watcher_state.lock_inner();
-            if status == PersistedStatus::Completed {
+            let cancelling = guard.cancelling.contains(&id);
+            if status == PersistedStatus::Completed || cancelling {
                 guard.extra_headers.remove(&id);
             }
-            guard.active.remove(&id)
+            (guard.active.remove(&id), cancelling)
         };
 
-        if has_subscribers {
+        if has_subscribers && !is_cancelling {
             let progress = handle.progress();
             let total_speed_bps = match removed {
                 Some(entry) => completion_speed_bps(

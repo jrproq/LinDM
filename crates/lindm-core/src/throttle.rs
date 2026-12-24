@@ -84,6 +84,9 @@ impl BandwidthThrottle {
 
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
         let mut guard = self.lock_state();
+        if self.inner.limit_kbps.load(Ordering::Acquire) == limit_kbps {
+            return;
+        }
         let now = Instant::now();
         guard.refill(now);
         let (rate, capacity) = rate_and_capacity(limit_kbps);
@@ -112,26 +115,53 @@ impl BandwidthThrottle {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let mut wait = self.wait_after_deduct(bytes);
-        if wait.is_zero() {
+        let (mut remaining_debt, mut active_rate, mut last_checked) =
+            self.deduct_reservation(bytes);
+        if remaining_debt <= 0.0 || active_rate <= 0.0 {
             return !*cancel.borrow();
         }
+
+        let mut refund_guard = DebtRefundGuard {
+            throttle: self,
+            reserved_bytes: (bytes as f64).min(remaining_debt),
+            remaining_debt,
+            active_rate,
+            last_checked,
+            armed: true,
+        };
 
         let mut cancel_rx = cancel.clone();
         if *cancel_rx.borrow() {
             return false;
         }
 
+        let mut wait = Duration::from_secs_f64(remaining_debt / active_rate);
         while !wait.is_zero() {
             tokio::select! {
-                _ = tokio::time::sleep(wait) => return !*cancel_rx.borrow(),
+                _ = tokio::time::sleep(wait) => {
+                    if *cancel_rx.borrow() {
+                        return false;
+                    }
+                    refund_guard.armed = false;
+                    return true;
+                }
                 _ = &mut notified => {
                     if *cancel_rx.borrow() {
                         return false;
                     }
                     notified.set(self.inner.config_notify.notified());
                     notified.as_mut().enable();
-                    wait = self.wait_after_deduct(0);
+                    let now = Instant::now();
+                    let elapsed = now.saturating_duration_since(last_checked).as_secs_f64();
+                    remaining_debt = (remaining_debt - elapsed * active_rate).max(0.0);
+                    active_rate = self.current_rate_bytes_per_sec();
+                    last_checked = now;
+                    refund_guard.update(remaining_debt, active_rate, last_checked);
+                    wait = if remaining_debt <= 0.0 || active_rate <= 0.0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs_f64(remaining_debt / active_rate)
+                    };
                 }
                 changed = cancel_rx.changed() => {
                     match changed {
@@ -139,7 +169,16 @@ impl BandwidthThrottle {
                             if *cancel_rx.borrow() {
                                 return false;
                             }
-                            wait = self.wait_after_deduct(0);
+                            let now = Instant::now();
+                            let elapsed = now.saturating_duration_since(last_checked).as_secs_f64();
+                            remaining_debt = (remaining_debt - elapsed * active_rate).max(0.0);
+                            last_checked = now;
+                            refund_guard.update(remaining_debt, active_rate, last_checked);
+                            wait = if remaining_debt <= 0.0 || active_rate <= 0.0 {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_secs_f64(remaining_debt / active_rate)
+                            };
                         }
                         Err(_) => return false,
                     }
@@ -147,21 +186,73 @@ impl BandwidthThrottle {
             }
         }
 
-        !*cancel.borrow()
+        if *cancel.borrow() {
+            return false;
+        }
+        refund_guard.armed = false;
+        true
     }
 
-    fn wait_after_deduct(&self, bytes: usize) -> Duration {
+    fn deduct_reservation(&self, bytes: usize) -> (f64, f64, Instant) {
+        let mut guard = self.lock_state();
+        let now = Instant::now();
+        if guard.rate_bytes_per_sec <= 0.0 {
+            return (0.0, 0.0, now);
+        }
+        guard.refill(now);
+        guard.tokens -= bytes as f64;
+        let debt = if guard.tokens < 0.0 {
+            -guard.tokens
+        } else {
+            0.0
+        };
+        (debt, guard.rate_bytes_per_sec, now)
+    }
+
+    fn current_rate_bytes_per_sec(&self) -> f64 {
+        self.lock_state().rate_bytes_per_sec
+    }
+
+    fn refund_debt(&self, amount: f64) {
+        if amount <= 0.0 {
+            return;
+        }
         let mut guard = self.lock_state();
         if guard.rate_bytes_per_sec <= 0.0 {
-            return Duration::ZERO;
+            return;
         }
         guard.refill(Instant::now());
-        guard.tokens -= bytes as f64;
-        if guard.tokens >= 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64((-guard.tokens) / guard.rate_bytes_per_sec)
+        guard.tokens = (guard.tokens + amount).min(guard.capacity_bytes);
+    }
+}
+
+struct DebtRefundGuard<'a> {
+    throttle: &'a BandwidthThrottle,
+    reserved_bytes: f64,
+    remaining_debt: f64,
+    active_rate: f64,
+    last_checked: Instant,
+    armed: bool,
+}
+
+impl DebtRefundGuard<'_> {
+    fn update(&mut self, remaining_debt: f64, active_rate: f64, last_checked: Instant) {
+        self.remaining_debt = remaining_debt;
+        self.active_rate = active_rate;
+        self.last_checked = last_checked;
+    }
+}
+
+impl Drop for DebtRefundGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
         }
+        let elapsed = Instant::now()
+            .saturating_duration_since(self.last_checked)
+            .as_secs_f64();
+        let unpaid = (self.remaining_debt - elapsed * self.active_rate).max(0.0);
+        self.throttle.refund_debt(unpaid.min(self.reserved_bytes));
     }
 }
 
@@ -252,5 +343,47 @@ mod tests {
         let _ = cancel_tx.send(true);
         throttle.set_limit_kbps(0);
         assert!(!throttle.acquire_or_cancel(1024, &cancel_rx).await);
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_and_cancel_refund_do_not_double_wait() {
+        let throttle = BandwidthThrottle::new(500);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_b_tx, cancel_b_rx) = watch::channel(false);
+
+        let start = Instant::now();
+        let t1 = throttle.clone();
+        let r1 = cancel_rx.clone();
+        let w1 = tokio::spawn(async move {
+            let ok = t1.acquire_or_cancel(50 * 1024, &r1).await;
+            (ok, Instant::now())
+        });
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let t2 = throttle.clone();
+        let w2 = tokio::spawn(async move { t2.acquire_or_cancel(200 * 1024, &cancel_b_rx).await });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Same-limit update is a no-op and does not force w1 to inherit w2's debt.
+        throttle.set_limit_kbps(500);
+        // Cancel w2 so its 200 KiB debt is refunded.
+        let _ = cancel_b_tx.send(true);
+
+        let (ok1, end1) = w1.await.unwrap();
+        let ok2 = w2.await.unwrap();
+        assert!(ok1);
+        assert!(!ok2);
+        let w1_elapsed = end1.saturating_duration_since(start);
+        assert!(
+            w1_elapsed < Duration::from_millis(250),
+            "w1 should not inherit w2's 400ms debt, took {w1_elapsed:?}"
+        );
+
+        let after_cancel_start = Instant::now();
+        assert!(throttle.acquire_or_cancel(20 * 1024, &cancel_rx).await);
+        assert!(
+            after_cancel_start.elapsed() < Duration::from_millis(180),
+            "w3 should not inherit cancelled w2's debt"
+        );
     }
 }

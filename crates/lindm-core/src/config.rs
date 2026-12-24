@@ -1,5 +1,7 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -25,7 +27,7 @@ const fn default_true() -> bool {
     true
 }
 
-pub const DEFAULT_USER_AGENT: &str = "lindm/0.1";
+pub const DEFAULT_USER_AGENT: &str = concat!("lindm/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -118,10 +120,17 @@ impl GeneralSettings {
             });
         }
 
-        if self.default_ua.trim().is_empty() {
+        let ua = self.default_ua.trim();
+        if ua.is_empty() {
             return Err(CoreError::InvalidConfig {
                 field: "general.default_ua",
                 reason: "must not be empty".to_string(),
+            });
+        }
+        if HeaderValue::from_str(ua).is_err() {
+            return Err(CoreError::InvalidConfig {
+                field: "general.default_ua",
+                reason: "contains invalid HTTP header characters".to_string(),
             });
         }
 
@@ -144,11 +153,11 @@ impl GeneralSettings {
 
     pub fn effective_user_agent<'a>(&'a self, override_ua: Option<&'a str>) -> &'a str {
         if self.force_default_ua {
-            return self.default_ua.as_str();
+            return self.default_ua.trim();
         }
-        match override_ua {
-            Some(ua) if !ua.trim().is_empty() => ua,
-            _ => self.default_ua.as_str(),
+        match override_ua.map(str::trim) {
+            Some(ua) if !ua.is_empty() && HeaderValue::from_str(ua).is_ok() => ua,
+            _ => self.default_ua.trim(),
         }
     }
 
@@ -169,10 +178,19 @@ pub enum ProxyMode {
     Socks5,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyAuth {
     pub username: String,
     pub password: String,
+}
+
+impl fmt::Debug for ProxyAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyAuth")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -260,11 +278,21 @@ impl ProxySettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainCredential {
     pub domain: String,
     pub username: String,
     pub password: String,
+}
+
+impl fmt::Debug for DomainCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainCredential")
+            .field("domain", &self.domain)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -353,16 +381,27 @@ impl PasswordStore {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         for entry in &self.entries {
-            let norm = normalize_domain(&entry.domain);
-            if norm.is_empty()
-                || norm == "*"
-                || norm
-                    .strip_prefix("*.")
-                    .is_some_and(|s| s.trim_start_matches('.').is_empty())
+            let raw = entry.domain.trim();
+            if raw.is_empty() || raw.starts_with('.') || raw.ends_with('.') {
+                return Err(CoreError::InvalidConfig {
+                    field: "passwords.entries",
+                    reason: "domain must be a valid host or wildcard pattern".to_string(),
+                });
+            }
+            let body = raw.strip_prefix("*.").unwrap_or(raw);
+            if body.is_empty()
+                || body.starts_with('.')
+                || body.ends_with('.')
+                || body.contains("..")
+                || body.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '*' | '/' | '\\' | ':' | '?' | '#' | '@')
+                })
             {
                 return Err(CoreError::InvalidConfig {
                     field: "passwords.entries",
-                    reason: "domain must not be empty".to_string(),
+                    reason: "domain must be a valid host or wildcard pattern".to_string(),
                 });
             }
         }
@@ -666,6 +705,74 @@ mod tests {
             assert!(
                 bad.validate().is_err(),
                 "expected invalid proxy host `{bad_host}` to fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn user_agent_and_password_store_validation_and_redacted_debug() {
+        assert_eq!(
+            DEFAULT_USER_AGENT,
+            concat!("lindm/", env!("CARGO_PKG_VERSION"))
+        );
+
+        let mut settings = Settings::default();
+        settings.general.default_ua = "bad\nua".to_string();
+        assert!(settings.general.validate().is_err());
+
+        settings.general.default_ua = "  CustomUA/1.0  ".to_string();
+        assert!(settings.general.validate().is_ok());
+        assert_eq!(
+            settings
+                .general
+                .effective_user_agent(Some("  Override/2.0  ")),
+            "Override/2.0"
+        );
+        assert_eq!(
+            settings.general.effective_user_agent(Some("bad\r\nua")),
+            "CustomUA/1.0"
+        );
+
+        let mut valid_store = PasswordStore::default();
+        valid_store.entries.push(DomainCredential {
+            domain: "*.example.org".to_string(),
+            username: "u".to_string(),
+            password: "super-secret-password".to_string(),
+        });
+        assert!(valid_store.validate().is_ok());
+        let dbg_cred = format!("{:?}", valid_store.entries[0]);
+        assert!(!dbg_cred.contains("super-secret-password"));
+        assert!(dbg_cred.contains("[REDACTED]"));
+
+        let auth = ProxyAuth {
+            username: "proxyuser".to_string(),
+            password: "proxy-secret-password".to_string(),
+        };
+        let dbg_auth = format!("{auth:?}");
+        assert!(!dbg_auth.contains("proxy-secret-password"));
+        assert!(dbg_auth.contains("[REDACTED]"));
+
+        for bad_domain in [
+            "",
+            "*",
+            "*.",
+            "*..example.org",
+            ".example.org",
+            "example.org.",
+            "https://example.org",
+            "example.org/path",
+            "example.org:8080",
+            "bad host.org",
+        ] {
+            let mut store = PasswordStore::default();
+            store.entries.push(DomainCredential {
+                domain: bad_domain.to_string(),
+                username: "u".to_string(),
+                password: "p".to_string(),
+            });
+            assert!(
+                store.validate().is_err(),
+                "expected invalid password domain `{bad_domain}` to fail validation"
             );
         }
     }

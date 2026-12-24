@@ -886,6 +886,11 @@ export async function handleBlockingHeadersReceived(
     return {};
   }
 
+  const now = nowMs(deps);
+  if (isUrlRecentlyIntercepted(details.url, now)) {
+    return { cancel: true };
+  }
+
   const settings = await loadSettings(deps.storage);
   if (!settings.enabled || settings.authToken.trim().length === 0) {
     return {};

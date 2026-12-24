@@ -101,6 +101,7 @@ async function validateChrome() {
     "[chrome] service worker bundle"
   );
   console.log("PASS dist/chrome/manifest.json schema & assets valid");
+  return manifest.version;
 }
 
 async function validateFirefox() {
@@ -153,7 +154,35 @@ async function validateFirefox() {
     "[firefox] desktop extension manifest must not declare browser_specific_settings.gecko_android"
   );
   console.log("PASS dist/firefox/manifest.json schema & assets valid");
+  return manifest.version;
 }
 
-await validateChrome();
-await validateFirefox();
+async function validateVersionParity(chromeVersion, firefoxVersion) {
+  const pkgJson = JSON.parse(await readFile(path.join(rootDir, "package.json"), "utf8"));
+  const cargoToml = await readFile(path.resolve(rootDir, "..", "Cargo.toml"), "utf8");
+  const wsSection = cargoToml.split("[workspace.package]")[1] ?? "";
+  const cargoMatch = /^\s*version\s*=\s*"([^"]+)"/m.exec(wsSection);
+  assert.ok(cargoMatch?.[1], "Failed to read [workspace.package].version from Cargo.toml");
+  const cargoVersion = cargoMatch[1];
+
+  assert.equal(
+    chromeVersion,
+    firefoxVersion,
+    `Manifest version mismatch: chrome=${chromeVersion} vs firefox=${firefoxVersion}`
+  );
+  assert.equal(
+    chromeVersion,
+    pkgJson.version,
+    `Version mismatch: manifest=${chromeVersion} vs extension/package.json=${pkgJson.version}`
+  );
+  assert.equal(
+    chromeVersion,
+    cargoVersion,
+    `Version mismatch: manifest=${chromeVersion} vs Cargo.toml=${cargoVersion}`
+  );
+  console.log(`PASS version parity verified (${cargoVersion})`);
+}
+
+const chromeVersion = await validateChrome();
+const firefoxVersion = await validateFirefox();
+await validateVersionParity(chromeVersion, firefoxVersion);

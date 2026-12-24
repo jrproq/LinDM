@@ -193,17 +193,22 @@ mod unix_impl {
         Ok(())
     }
 
+    fn is_systemd_running() -> bool {
+        Path::new("/run/systemd/system").is_dir()
+    }
+
     fn apply_autostart_with<F>(
         desktop_path: &Path,
         enabled: bool,
         exec_path: &str,
         unit_dirs: &[PathBuf],
+        systemd_running: bool,
         toggle_systemd: F,
     ) -> anyhow::Result<()>
     where
         F: FnOnce(bool) -> anyhow::Result<()>,
     {
-        if is_systemd_unit_installed_in(unit_dirs) {
+        if systemd_running && is_systemd_unit_installed_in(unit_dirs) {
             toggle_systemd(enabled)?;
 
             set_autostart_at(desktop_path, false, exec_path)?;
@@ -222,6 +227,7 @@ mod unix_impl {
             enabled,
             exec_path,
             &default_systemd_unit_dirs(),
+            is_systemd_running(),
             toggle_systemd_unit,
         )
     }
@@ -255,6 +261,7 @@ mod unix_impl {
                 true,
                 DEFAULT_DAEMON_EXEC,
                 std::slice::from_ref(&unit_dir),
+                true,
                 |enabled| {
                     toggled.set(Some(enabled));
                     Ok(())
@@ -268,6 +275,7 @@ mod unix_impl {
                 false,
                 DEFAULT_DAEMON_EXEC,
                 std::slice::from_ref(&unit_dir),
+                true,
                 |enabled| {
                     toggled.set(Some(enabled));
                     Ok(())
@@ -278,7 +286,8 @@ mod unix_impl {
         }
 
         #[test]
-        fn falls_back_to_desktop_entry_when_systemd_unit_is_absent() -> anyhow::Result<()> {
+        fn falls_back_to_desktop_entry_when_systemd_unit_is_absent_or_inactive(
+        ) -> anyhow::Result<()> {
             let temp = TempDir::new()?;
             let empty_unit_dir = temp.path().join("systemd-user");
             let desktop_path = temp.path().join("autostart").join(AUTOSTART_FILENAME);
@@ -289,6 +298,7 @@ mod unix_impl {
                 true,
                 DEFAULT_DAEMON_EXEC,
                 std::slice::from_ref(&empty_unit_dir),
+                true,
                 |_| {
                     systemd_called.set(true);
                     Ok(())
@@ -296,6 +306,23 @@ mod unix_impl {
             )?;
             assert!(!systemd_called.get());
             assert!(is_autostart_enabled_at(&desktop_path));
+
+            // Even when the unit file exists, non-systemd environments fall back to XDG desktop.
+            fs::create_dir_all(&empty_unit_dir)?;
+            fs::write(empty_unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
+            apply_autostart_with(
+                &desktop_path,
+                false,
+                DEFAULT_DAEMON_EXEC,
+                std::slice::from_ref(&empty_unit_dir),
+                false,
+                |_| {
+                    systemd_called.set(true);
+                    Ok(())
+                },
+            )?;
+            assert!(!systemd_called.get());
+            assert!(!is_autostart_enabled_at(&desktop_path));
             Ok(())
         }
     }

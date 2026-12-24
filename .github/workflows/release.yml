@@ -82,7 +82,9 @@ jobs:
             "./usr/lib/lindm/lindm-native-host" \
             "./usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json" \
             "./usr/share/lindm/extensions/chrome/manifest.json" \
-            "./usr/share/lindm/extensions/firefox/manifest.json"; do
+            "./usr/share/lindm/extensions/chrome/icons/icon-128.png" \
+            "./usr/share/lindm/extensions/firefox/manifest.json" \
+            "./usr/share/lindm/extensions/firefox/icons/icon-128.png"; do
             printf '%s\n' "$contents" | grep -Fq "$path" || { echo "Missing $path in $deb_file" >&2; exit 1; }
           done
 

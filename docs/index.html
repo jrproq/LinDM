@@ -314,7 +314,7 @@
         function applyLatestRelease(info) {
           if (winCta && info.winUrl) winCta.setAttribute("href", info.winUrl);
           if (chromeCta && info.chromeUrl) chromeCta.setAttribute("href", info.chromeUrl);
-          if (winVersion && info.tag) {
+          if (winVersion && info.tag && info.winUrl) {
             winVersion.textContent = "Installer " + info.tag + " (64-bit)";
           }
         }
@@ -384,6 +384,7 @@
               if (copyTimer) clearTimeout(copyTimer);
               copyTimer = setTimeout(function () {
                 copyBtn.textContent = "Copy";
+                if (copyStatus) copyStatus.textContent = "";
               }, 2000);
             }).catch(function () {
               if (copyStatus) copyStatus.textContent = "Could not copy automatically. Select the command text manually.";

@@ -45,11 +45,13 @@ pub(super) fn run_completed_dialog(
         Box::new(move |cc| {
             install_windows_fonts(&cc.egui_ctx);
             let theme_pref = load_theme_preference(&config_dir);
-            let (_resolved, palette) = apply_theme(&cc.egui_ctx, theme_pref);
+            let (resolved_theme, palette) = apply_theme(&cc.egui_ctx, theme_pref);
             Ok(Box::new(StandaloneCompletionApp {
                 rt,
                 client,
                 item,
+                theme_pref,
+                resolved_theme,
                 palette,
                 never_show: false,
                 persisting_never_show: false,
@@ -116,7 +118,7 @@ pub(super) fn run_progress_dialog(
         Box::new(move |cc| {
             install_windows_fonts(&cc.egui_ctx);
             let theme_pref = load_theme_preference(&endpoint.config_dir);
-            let (_resolved, palette) = apply_theme(&cc.egui_ctx, theme_pref);
+            let (resolved_theme, palette) = apply_theme(&cc.egui_ctx, theme_pref);
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             spawn_daemon_event_bridge(
                 &rt,
@@ -136,6 +138,8 @@ pub(super) fn run_progress_dialog(
                 download_id,
                 ev_rx,
                 model,
+                theme_pref,
+                resolved_theme,
                 palette,
                 last_title: initial_title,
                 raise_pulse: Some(RaisePulse::start()),
@@ -186,7 +190,8 @@ impl MainWindowApp {
                 .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
                 .with_resizable(true)
                 .with_visible(true)
-                .with_window_level(window_level);
+                .with_window_level(window_level)
+                .with_icon(app_icon());
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 if let Some(action) = raise_action {
@@ -272,6 +277,8 @@ struct StandaloneProgressApp {
     download_id: String,
     ev_rx: mpsc::UnboundedReceiver<DaemonEvent>,
     model: DownloadTableModel,
+    theme_pref: ThemePreference,
+    resolved_theme: ResolvedTheme,
     palette: ThemePalette,
     last_title: String,
     raise_pulse: Option<RaisePulse>,
@@ -281,9 +288,19 @@ struct StandaloneProgressApp {
 
 impl eframe::App for StandaloneProgressApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        sync_system_theme_if_needed(
+            ctx,
+            self.theme_pref,
+            &mut self.resolved_theme,
+            &mut self.palette,
+        );
         if self.cancel_done.load(std::sync::atomic::Ordering::Acquire) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
+        }
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if should_cancel_standalone_close(self.cancelling, close_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         if let Some(pulse) = &mut self.raise_pulse {
             let action = pulse.step();
@@ -378,6 +395,8 @@ struct StandaloneCompletionApp {
     rt: Arc<tokio::runtime::Runtime>,
     client: DaemonClient,
     item: DownloadItem,
+    theme_pref: ThemePreference,
+    resolved_theme: ResolvedTheme,
     palette: ThemePalette,
     never_show: bool,
     persisting_never_show: bool,
@@ -386,7 +405,14 @@ struct StandaloneCompletionApp {
 
 impl StandaloneCompletionApp {
     fn begin_close(&mut self, ctx: &egui::Context, from_viewport_close: bool) {
-        if self.never_show && !self.persisting_never_show {
+        if should_cancel_standalone_close(self.persisting_never_show, from_viewport_close) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if self.persisting_never_show {
+            return;
+        }
+        if self.never_show {
             self.persisting_never_show = true;
             if from_viewport_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -399,7 +425,7 @@ impl StandaloneCompletionApp {
                 done.store(true, std::sync::atomic::Ordering::Release);
                 repaint_ctx.request_repaint();
             });
-        } else if !self.persisting_never_show && !from_viewport_close {
+        } else if !from_viewport_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -407,6 +433,12 @@ impl StandaloneCompletionApp {
 
 impl eframe::App for StandaloneCompletionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        sync_system_theme_if_needed(
+            ctx,
+            self.theme_pref,
+            &mut self.resolved_theme,
+            &mut self.palette,
+        );
         if self.persist_done.load(std::sync::atomic::Ordering::Acquire) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;

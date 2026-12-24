@@ -291,14 +291,8 @@ pub fn render_search_bar(
                             .color(palette.text_muted.to_color32()),
                     );
                 }
-                let controls_reserve = if has_query {
-                    206.0
-                } else if !search_query.is_empty() {
-                    136.0
-                } else {
-                    76.0
-                };
-                let input_w = (bar_w - 58.0 - controls_reserve).clamp(100.0, 240.0);
+                const CONTROLS_RESERVE: f32 = 206.0;
+                let input_w = (bar_w - 58.0 - CONTROLS_RESERVE).clamp(140.0, 240.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(search_query)
                         .desired_width(input_w)
@@ -423,23 +417,27 @@ pub fn render_quit_modal(
     let resp = egui::Modal::new(egui::Id::new("confirm_quit_modal")).show(ctx, |ui| {
         ui.set_width(w);
         ui.set_max_width(w);
-        ui.label(
-            egui::RichText::new("Active Downloads in Progress")
-                .heading()
-                .strong(),
-        );
-        ui.add_space(6.0);
-        let noun = if active_count == 1 {
-            "download is"
+        let (heading, body) = if active_count == 0 {
+            (
+                "Quit LinDM",
+                "All active downloads have finished. Quit LinDM now?".to_string(),
+            )
         } else {
-            "downloads are"
+            let noun = if active_count == 1 {
+                "download is"
+            } else {
+                "downloads are"
+            };
+            (
+                "Active Downloads in Progress",
+                format!(
+                    "{active_count} active or queued {noun} in progress. Quit LinDM and pause active downloads?"
+                ),
+            )
         };
-        ui.add(
-            egui::Label::new(format!(
-                "{active_count} active or queued {noun} in progress. Quit LinDM and pause active downloads?"
-            ))
-            .wrap(),
-        );
+        ui.label(egui::RichText::new(heading).heading().strong());
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(body).wrap());
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
@@ -865,21 +863,27 @@ pub fn render_settings_panel(
                 } else {
                     "No unsaved changes"
                 };
-                ui.horizontal(|ui| {
-                    if let Some(err) = state.error {
-                        ui.colored_label(palette.error.to_color32(), err);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if add_primary_button_enabled(ui, can_save, "Save", &palette)
+                        .on_disabled_hover_text(disabled_hint)
+                        .clicked()
+                    {
+                        actions.save = true;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if add_primary_button_enabled(ui, can_save, "Save", &palette)
-                            .on_disabled_hover_text(disabled_hint)
-                            .clicked()
-                        {
-                            actions.save = true;
-                        }
-                        if ui.add(secondary_button("Cancel")).clicked() {
-                            actions.cancel = true;
-                        }
-                    });
+                    if ui.add(secondary_button("Cancel")).clicked() {
+                        actions.cancel = true;
+                    }
+                    if let Some(err) = state.error {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).color(palette.error.to_color32()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(err);
+                        });
+                    }
                 });
             });
     }
@@ -1367,10 +1371,11 @@ pub fn render_properties_modal(
     } else {
         None
     };
+    let can_save = url_editable && dirty && validation_err.is_none() && !modal.saving;
 
     let screen = ctx.screen_rect();
     let modal_w = modal_width(ctx, 540.0);
-    let max_scroll_h = (screen.height() - 180.0).max(100.0);
+    let max_scroll_h = (screen.height() - 160.0).max(120.0);
     let fallback_col1_w = (modal_w - 156.0).max(140.0);
 
     let resp = egui::Modal::new(egui::Id::new("properties_modal")).show(ctx, |ui| {
@@ -1492,10 +1497,16 @@ pub fn render_properties_modal(
                         let url_cell_w = col1_width(ui);
                         ui.horizontal(|ui| {
                             if url_editable {
-                                ui.add(
+                                let url_resp = ui.add(
                                     egui::TextEdit::singleline(&mut modal.url)
                                         .desired_width(url_cell_w),
                                 );
+                                if can_save
+                                    && url_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    actions.save = true;
+                                }
                             } else {
                                 let mut ro_url = item.url.as_str();
                                 ui.add(
@@ -1579,9 +1590,8 @@ pub fn render_properties_modal(
         ui.separator();
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if url_editable {
-                let can_save = dirty && validation_err.is_none() && !modal.saving;
-                if add_primary_button_enabled(ui, can_save, "Save", palette)
+            if url_editable
+                && add_primary_button_enabled(ui, can_save, "Save", palette)
                     .on_disabled_hover_text(if modal.saving {
                         "Saving URL..."
                     } else if validation_err.is_some() {
@@ -1590,9 +1600,8 @@ pub fn render_properties_modal(
                         "No changes to save"
                     })
                     .clicked()
-                {
-                    actions.save = true;
-                }
+            {
+                actions.save = true;
             }
             if ui.add(secondary_button("OK")).clicked() {
                 actions.close = true;
@@ -1763,55 +1772,53 @@ pub fn render_status_bar(
         .frame(status_bar_frame(palette))
         .show_separator_line(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let left_text = match connection_state {
-                    ConnectionState::Connecting => {
-                        if status_text.is_empty() {
-                            "Connecting to LinDM..."
-                        } else {
-                            status_text
-                        }
+            let left_text = match connection_state {
+                ConnectionState::Connecting => {
+                    if status_text.is_empty() {
+                        "Connecting to LinDM..."
+                    } else {
+                        status_text
                     }
-                    ConnectionState::Disconnected(reason) => reason.as_str(),
-                    ConnectionState::Connected => status_text,
-                };
-                if !left_text.is_empty() {
-                    ui.label(left_text);
+                }
+                ConnectionState::Disconnected(reason) => reason.as_str(),
+                ConnectionState::Connected => status_text,
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let summary_text = format!("{active} active / {total} total");
+                ui.label(
+                    egui::RichText::new(summary_text)
+                        .monospace()
+                        .color(palette.text_muted.to_color32()),
+                );
+                match connection_state {
+                    ConnectionState::Disconnected(_) => {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Disconnected").color(palette.error.to_color32()),
+                        );
+                    }
+                    ConnectionState::Connecting => {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Connecting...")
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    }
+                    ConnectionState::Connected => {}
                 }
                 if selected > 0 && !show_settings {
-                    if !left_text.is_empty() {
-                        ui.separator();
-                    }
+                    ui.separator();
                     ui.label(
                         egui::RichText::new(format!("{selected} selected"))
                             .color(palette.text_muted.to_color32()),
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match connection_state {
-                        ConnectionState::Disconnected(_) => {
-                            ui.label(
-                                egui::RichText::new("Disconnected")
-                                    .color(palette.error.to_color32()),
-                            );
-                            ui.separator();
-                        }
-                        ConnectionState::Connecting => {
-                            ui.label(
-                                egui::RichText::new("Connecting...")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.separator();
-                        }
-                        ConnectionState::Connected => {}
-                    }
-                    let summary_text = format!("{active} active / {total} total");
-                    ui.label(
-                        egui::RichText::new(summary_text)
-                            .monospace()
-                            .color(palette.text_muted.to_color32()),
-                    );
-                });
+                if !left_text.is_empty() {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(left_text).truncate())
+                            .on_hover_text(left_text);
+                    });
+                }
             });
         });
 }

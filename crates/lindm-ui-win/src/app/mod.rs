@@ -9,7 +9,7 @@ use eframe::egui;
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, detect_newly_started_ids,
     filter_view_ids, format_batch_status, format_progress_window_title, is_pausable_status,
-    is_resumable_status, load_ui_layout, matches_search, non_empty_trimmed,
+    is_resumable_status, load_ui_layout, matches_search, middle_truncate, non_empty_trimmed,
     persist_disable_completion_dialog, redownload_request, save_ui_layout, should_delete_file_for,
     snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
     DownloadItem, DownloadTableModel, DownloadView, PairingQueue, RemoveMode, SelectionSummary,
@@ -27,10 +27,11 @@ use crate::instance::{
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
     apply_create_download_to_add_modal, decide_close_action, reset_on_disconnect,
-    resolve_escape_target, should_standalone_progress_run, visible_selected_views,
-    AddUrlModalState, AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource,
-    EscapeContext, EscapeTarget, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse,
-    SelectionState, SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
+    resolve_context_batch_ids, resolve_escape_target, should_cancel_standalone_close,
+    should_standalone_progress_run, visible_selected_views, AddUrlModalState, AtomicFlagGuard,
+    CloseAction, ConnectionState, CreateDownloadSource, EscapeContext, EscapeTarget,
+    ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse, SelectionState,
+    SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
     COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
     MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT,
     PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
@@ -330,7 +331,7 @@ impl MainWindowApp {
             settings_tab: SettingsTab::General,
             settings_error: None,
             settings_dirty: false,
-            settings_loading: show_settings,
+            settings_loading: false,
             settings_saving: false,
             token_copy_feedback: None,
             picking_folder: false,
@@ -750,7 +751,10 @@ impl MainWindowApp {
         self.progress_opened_ids.release(&item.id);
         self.progress_window_ids.retain(|id| id != &item.id);
         self.progress_raise_pulses.remove(&item.id);
-        self.set_transient_status(ctx, format!("Completed: {}", item.filename));
+        self.set_transient_status(
+            ctx,
+            format!("Completed: {}", middle_truncate(&item.filename, 48)),
+        );
         if self.settings.general.show_completion_dialog {
             self.completion_popups.push_back(CompletionPopup {
                 item,

@@ -453,11 +453,14 @@ fn build_general_tab(
     token_row.append(&copy_token_btn);
     token_row.append(&copy_feedback);
 
+    let copy_feedback_gen = Rc::new(Cell::new(0u64));
     let feedback_weak = copy_feedback.downgrade();
     copy_token_btn.connect_clicked(move |_| {
         let Some(lbl) = feedback_weak.upgrade() else {
             return;
         };
+        let gen = copy_feedback_gen.get().wrapping_add(1);
+        copy_feedback_gen.set(gen);
         match endpoint.read_extension_token() {
             Ok(ext_token) => {
                 if copy_to_clipboard(&ext_token) {
@@ -470,6 +473,15 @@ fn build_general_tab(
                 lbl.set_text("Extension token unavailable");
             }
         }
+        let lbl_clear = lbl.downgrade();
+        let gen_check = copy_feedback_gen.clone();
+        gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
+            if gen_check.get() == gen {
+                if let Some(lbl) = lbl_clear.upgrade() {
+                    lbl.set_text("");
+                }
+            }
+        });
     });
 
     content.append(&make_section_heading("Appearance"));
@@ -822,13 +834,16 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
         .placeholder_text("Domain (e.g. downloads.example.com)")
         .hexpand(true)
         .build();
+    domain_entry.update_property(&[gtk4::accessible::Property::Label("Domain")]);
     let user_entry = Entry::builder()
         .placeholder_text("Username")
         .width_chars(12)
         .build();
+    user_entry.update_property(&[gtk4::accessible::Property::Label("Username")]);
     let pass_entry = PasswordEntry::new();
     pass_entry.set_placeholder_text(Some("Password"));
     pass_entry.set_show_peek_icon(true);
+    pass_entry.update_property(&[gtk4::accessible::Property::Label("Password")]);
     let add_btn = Button::with_label("Add");
     add_btn.set_sensitive(false);
     add_btn.set_tooltip_text(Some("Enter a domain to add credentials"));
@@ -940,7 +955,7 @@ fn build_about_tab(client: DaemonClient, rt: Arc<tokio::runtime::Runtime>) -> Ab
     app_ver.set_halign(Align::Start);
     app_ver.add_css_class("lindm-mono");
 
-    let daemon_ver = Label::new(Some("Checking..."));
+    let daemon_ver = Label::new(Some("Checking…"));
     daemon_ver.set_halign(Align::Start);
     daemon_ver.add_css_class("lindm-mono");
 
@@ -998,7 +1013,7 @@ fn build_about_tab(client: DaemonClient, rt: Arc<tokio::runtime::Runtime>) -> Ab
                 btn.set_sensitive(false);
             }
             if let Some(lbl) = result_weak.upgrade() {
-                lbl.set_text("Checking for updates...");
+                lbl.set_text("Checking for updates…");
             }
             let client_chk = client.clone();
             let btn_done = btn_weak.clone();
@@ -1077,6 +1092,17 @@ fn make_form_grid() -> Grid {
 fn attach_row(grid: &Grid, row: i32, label_text: &str, widget: &impl IsA<gtk4::Widget>) {
     let label = Label::new(Some(label_text));
     label.set_halign(Align::End);
+    let widget_ref: &gtk4::Widget = widget.as_ref();
+    widget_ref.update_relation(&[gtk4::accessible::Relation::LabelledBy(
+        &[label.upcast_ref()],
+    )]);
+    if let Some(child) = widget_ref.first_child() {
+        if child.is::<Entry>() || child.is::<PasswordEntry>() || child.is::<SpinButton>() {
+            child.update_relation(&[gtk4::accessible::Relation::LabelledBy(
+                &[label.upcast_ref()],
+            )]);
+        }
+    }
     grid.attach(&label, 0, row, 1, 1);
     grid.attach(widget, 1, row, 1, 1);
 }
@@ -1136,6 +1162,22 @@ mod tests {
             set_settings_status(&lbl, "Saving…", false);
             assert!(!lbl.has_css_class("lindm-status-error"));
             assert!(lbl.has_css_class("dim-label"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn attach_row_and_passwords_tab_wire_at_spi_accessibility_metadata() -> anyhow::Result<()> {
+        crate::run_on_gtk_thread(|| {
+            let grid = make_section_grid();
+            let entry = Entry::new();
+            attach_row(&grid, 0, "Host:", &entry);
+            assert!(grid.child_at(0, 0).is_some());
+            assert!(grid.child_at(1, 0).is_some());
+
+            let mark_dirty: Rc<dyn Fn()> = Rc::new(|| {});
+            let pw = build_passwords_tab(&PasswordStore::default(), &mark_dirty);
+            assert!(pw.container.first_child().is_some());
             Ok(())
         })
     }

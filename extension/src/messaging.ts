@@ -260,8 +260,14 @@ export function cleanBrowserDuplicateFilename(
   if (!base || urlBasename(rawUrl) === base) {
     return base;
   }
-  const match = /^(.+?)\s*\(\d+\)(\.(?:tar\.[a-z0-9]{1,8}|[a-z0-9]{1,16}))$/i.exec(base);
-  return match?.[1] && match[2] ? `${match[1].trimEnd()}${match[2]}` : base;
+  const match = /^(.+?)\s*\((\d{1,3})\)(\.(?:tar\.[a-z0-9]{1,8}|[a-z0-9]{1,16}))$/i.exec(base);
+  if (match?.[1] && match[2] && match[3]) {
+    const n = Number(match[2]);
+    if (n >= 1 && n <= 999) {
+      return `${match[1].trimEnd()}${match[3]}`;
+    }
+  }
+  return base;
 }
 
 export function filenameFromUrl(rawUrl: string): string {

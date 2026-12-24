@@ -93,9 +93,18 @@ async fn serve_ws(
     loop {
         tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => {
-                while let Ok(payload) = rx.try_recv() {
-                    if !send_ws_message(&mut socket, Message::Text(payload.to_string())).await {
-                        break;
+                loop {
+                    match rx.try_recv() {
+                        Ok(payload) => {
+                            if !send_ws_message(&mut socket, Message::Text(payload.to_string())).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
                     }
                 }
                 let _ = send_ws_message(&mut socket, Message::Close(None)).await;
@@ -150,12 +159,19 @@ pub(super) fn emit_record_frame(
     if state.events_tx.receiver_count() == 0 {
         return;
     }
+    let downloaded_bytes = if status == "completed" {
+        record
+            .total_size
+            .unwrap_or_else(|| sum_segment_bytes(&record.segments))
+    } else {
+        sum_segment_bytes(&record.segments)
+    };
     publish_ws_event(
         state,
         &WsEvent::Progress(ProgressFrame {
             download_id: record.id.clone(),
             status: status.to_string(),
-            downloaded_bytes: sum_segment_bytes(&record.segments),
+            downloaded_bytes,
             total_bytes: record.total_size,
             total_speed_bps: 0,
             eta_seconds: None,

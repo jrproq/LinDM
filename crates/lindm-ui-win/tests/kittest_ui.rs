@@ -1750,3 +1750,141 @@ fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check()
         "Check Now must stay disabled while disconnected"
     );
 }
+
+#[test]
+fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long_text() {
+    let long_err = "E".repeat(140);
+    let long_status = format!("Completed: {}.tar.gz", "a".repeat(140));
+    let size = egui::vec2(768.0, 440.0);
+
+    struct FooterState {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+        save_clicked: bool,
+    }
+    let err_copy = long_err.clone();
+    let mut settings_harness = Harness::builder().with_size(size).build_state(
+        move |ctx, st: &mut FooterState| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: ThemePreference::Light,
+                palette,
+                loading: false,
+                saving: false,
+                picking_folder: false,
+                error: Some(err_copy.as_str()),
+                token_copy_feedback: None,
+                daemon_version: Some("0.5.0"),
+                connected: true,
+                update_checking: false,
+                can_check_updates: true,
+                update_status_text: None,
+            };
+            let actions = render_settings_panel(ctx, &mut view_state);
+            if actions.save {
+                st.save_clicked = true;
+            }
+        },
+        FooterState {
+            tab: SettingsTab::General,
+            draft: SettingsDraft::from_settings(&Settings::default()),
+            dirty: true,
+            save_clicked: false,
+        },
+    );
+    settings_harness.run();
+    let save_node = settings_harness.get_by_label("Save");
+    assert_node_within_viewport(&save_node, size, "Save");
+    save_node.click();
+    settings_harness.run();
+    assert!(settings_harness.state().save_clicked);
+
+    let status_copy = long_status.clone();
+    let mut status_harness = Harness::builder().with_size(size).build(move |ctx| {
+        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+        render_status_bar(
+            ctx,
+            &status_copy,
+            &ConnectionState::Connected,
+            2,
+            false,
+            1,
+            5,
+            &palette,
+        );
+    });
+    status_harness.run();
+    let summary_node = status_harness.get_by_label("1 active / 5 total");
+    assert_node_within_viewport(&summary_node, size, "1 active / 5 total");
+}
+
+#[test]
+fn quit_modal_zero_active_and_multi_select_context_and_standalone_close_guard() {
+    use lindm_client::{is_pausable_status, is_resumable_status};
+    use lindm_ui_win::state::{resolve_context_batch_ids, should_cancel_standalone_close};
+
+    // D-09: standalone close guard
+    assert!(should_cancel_standalone_close(true, true));
+    assert!(!should_cancel_standalone_close(false, true));
+    assert!(!should_cancel_standalone_close(true, false));
+
+    // D-11: multi-select context pause/resume
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        sample_download("a", PersistedStatus::Downloading),
+        sample_download("b", PersistedStatus::Queued),
+        sample_download("c", PersistedStatus::Paused),
+        sample_download("d", PersistedStatus::Failed),
+    ]);
+    let visible = vec![
+        "a".to_string(),
+        "b".to_string(),
+        "c".to_string(),
+        "d".to_string(),
+    ];
+    let mut sel = SelectionState::default();
+    sel.click_row("a", &visible, false, false);
+    sel.click_row("b", &visible, true, false);
+    sel.click_row("c", &visible, true, false);
+    let pause_ids = resolve_context_batch_ids(
+        &model,
+        &mut sel,
+        &visible,
+        &["a".to_string()],
+        is_pausable_status,
+    );
+    assert_eq!(pause_ids, vec!["a".to_string(), "b".to_string()]);
+    let resume_ids = resolve_context_batch_ids(
+        &model,
+        &mut sel,
+        &visible,
+        &["c".to_string()],
+        is_resumable_status,
+    );
+    assert_eq!(resume_ids, vec!["c".to_string()]);
+    // Right-clicking an unselected row selects only that row.
+    let single_resume = resolve_context_batch_ids(
+        &model,
+        &mut sel,
+        &visible,
+        &["d".to_string()],
+        is_resumable_status,
+    );
+    assert_eq!(single_resume, vec!["d".to_string()]);
+
+    // D-12: Quit modal with 0 active downloads avoids "0 active..." wording.
+    let mut quit_harness = Harness::builder()
+        .with_size(egui::vec2(768.0, 440.0))
+        .build(|ctx| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_quit_modal(ctx, 0, &palette);
+        });
+    quit_harness.run();
+    assert!(quit_harness
+        .query_by_label("All active downloads have finished. Quit LinDM now?")
+        .is_some());
+}

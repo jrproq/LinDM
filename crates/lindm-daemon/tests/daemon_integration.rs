@@ -3727,3 +3727,162 @@ async fn update_metadata_clears_stale_version_on_prerelease_and_survives_put_set
     let _ = stop_tx.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn active_cancel_suppresses_paused_frame_and_rejects_malformed_json_bodies(
+) -> anyhow::Result<()> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let payload = make_payload(1024 * 1024);
+    let mock = start_mock_file_server(payload).await?;
+    let temp = TempDir::new()?;
+    let mut cfg = test_server_config(&temp, 0);
+    let mut initial = Settings::default();
+    initial.general.download_dir = temp.path().join("downloads");
+    initial.general.temp_dir = temp.path().join("tmp");
+    initial.general.bandwidth_limit_kbps = 16;
+    cfg.initial_settings = Some(initial);
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    // Malformed non-empty JSON on /cancel and /pair/request returns 400.
+    let bad_pair = api
+        .http
+        .post(format!("{}/api/v1/pair/request", api.base))
+        .header("Origin", "chrome-extension://abcdefghijklmnop")
+        .header("Content-Type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await?;
+    assert_eq!(bad_pair.status(), StatusCode::BAD_REQUEST);
+
+    let mut req = format!("ws://{}/api/v1/events", daemon.addr).into_client_request()?;
+    req.headers_mut().insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", daemon.token))?,
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
+
+    // Trimmed URL is persisted on create_download.
+    let raw_url = format!("  http://{}/file.bin  ", mock.addr);
+    let created: DownloadItem = api
+        .post("/api/v1/downloads")
+        .json(&CreateDownloadRequest {
+            url: raw_url,
+            filename: Some("cancel-me.bin".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(created.url, format!("http://{}/file.bin", mock.addr));
+
+    let bad_cancel = api
+        .post(&format!("/api/v1/downloads/{}/cancel", created.id))
+        .header("Content-Type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await?;
+    assert_eq!(bad_cancel.status(), StatusCode::BAD_REQUEST);
+
+    let cancel_resp = api
+        .post(&format!("/api/v1/downloads/{}/cancel", created.id))
+        .send()
+        .await?;
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+    let mut statuses = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        else {
+            break;
+        };
+        if let WsMessage::Text(text) = msg {
+            if let Ok(frame) = serde_json::from_str::<lindm_core::ProgressFrame>(&text) {
+                if frame.download_id == created.id {
+                    let st = frame.status.clone();
+                    statuses.push(st.clone());
+                    if st == "cancelled" {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        statuses.iter().any(|s| s == "cancelled"),
+        "expected cancelled frame, saw {statuses:?}"
+    );
+    assert!(
+        !statuses.iter().any(|s| s == "paused" || s == "completed"),
+        "active cancel must not emit paused/completed before cancelled: {statuses:?}"
+    );
+
+    // DELETE /file for completed row with empty segments emits non-zero downloaded_bytes.
+    let done_path = temp.path().join("downloads").join("empty-segs.bin");
+    std::fs::create_dir_all(done_path.parent().unwrap())?;
+    std::fs::write(&done_path, b"hello world!")?;
+    let db_path = daemon.token_path.parent().unwrap().join("state.sqlite");
+    let store = lindm_core::CheckpointStore::open(db_path)?;
+    store.save_download(&lindm_core::PersistedDownload {
+        id: "dl-empty-segs".to_string(),
+        url: format!("http://{}/empty-segs.bin", mock.addr),
+        final_url: format!("http://{}/empty-segs.bin", mock.addr),
+        filename: "empty-segs.bin".to_string(),
+        dest_path: done_path,
+        part_path: temp.path().join("tmp").join("dl-empty-segs.part"),
+        total_size: Some(12),
+        accept_ranges: true,
+        etag: None,
+        last_modified: None,
+        category: None,
+        referer: None,
+        user_agent: None,
+        cookies: None,
+        expected_checksum: None,
+        last_error: None,
+        status: PersistedStatus::Completed,
+        created_at: 1,
+        updated_at: 1,
+        segments: vec![],
+    })?;
+
+    let del_resp = api
+        .http
+        .delete(format!("{}/api/v1/downloads/dl-empty-segs/file", api.base))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", api.token),
+        )
+        .send()
+        .await?;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let mut saw_frame = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        else {
+            break;
+        };
+        if let WsMessage::Text(text) = msg {
+            if let Ok(frame) = serde_json::from_str::<lindm_core::ProgressFrame>(&text) {
+                if frame.download_id == "dl-empty-segs" {
+                    saw_frame = Some(frame);
+                    break;
+                }
+            }
+        }
+    }
+    let frame = saw_frame.expect("expected WS frame on DELETE /file");
+    assert_eq!(frame.downloaded_bytes, 12);
+    assert!(frame.file_missing);
+
+    daemon.shutdown().await?;
+    let _ = mock.stop.send(());
+    Ok(())
+}

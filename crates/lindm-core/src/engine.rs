@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -21,8 +22,8 @@ use crate::error::CoreError;
 #[cfg(any(windows, test))]
 use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
-    build_http_client, exponential_backoff_with_jitter, is_rate_limit_status, probe_url,
-    probe_url_until, retry_after_from_headers, same_origin, sanitize_filename,
+    build_http_client, exponential_backoff_with_jitter, is_rate_limit_status,
+    probe_url_with_client_until, retry_after_from_headers, same_origin, sanitize_filename,
     send_request_with_redirects, suggested_filename_from_url, ProbeOptions, ProbeResult,
     RequestHopError,
 };
@@ -46,7 +47,7 @@ const AIMD_MD_DEBOUNCE: Duration = Duration::from_secs(1);
 const AIMD_AI_HOLDOFF: Duration = Duration::from_secs(5);
 const AIMD_AI_CLEAN_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DownloadTaskSpec {
     pub id: Option<String>,
     pub url: String,
@@ -65,6 +66,28 @@ pub struct DownloadTaskSpec {
     pub bandwidth_limit_kbps: Option<u64>,
 
     pub checksum: Option<String>,
+}
+
+impl fmt::Debug for DownloadTaskSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("DownloadTaskSpec")
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("filename", &self.filename)
+            .field("user_agent", &self.user_agent)
+            .field("referer", &self.referer)
+            .field("cookies", &self.cookies.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &redacted_headers)
+            .field("category", &self.category)
+            .field("bandwidth_limit_kbps", &self.bandwidth_limit_kbps)
+            .field("checksum", &self.checksum)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +200,7 @@ pub fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
         .sum()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedDownload {
     pub id: String,
     pub url: String,
@@ -207,6 +230,33 @@ pub struct PersistedDownload {
     #[serde(default)]
     pub updated_at: i64,
     pub segments: Vec<SegmentSnapshot>,
+}
+
+impl fmt::Debug for PersistedDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistedDownload")
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("final_url", &self.final_url)
+            .field("filename", &self.filename)
+            .field("dest_path", &self.dest_path)
+            .field("part_path", &self.part_path)
+            .field("total_size", &self.total_size)
+            .field("accept_ranges", &self.accept_ranges)
+            .field("etag", &self.etag)
+            .field("last_modified", &self.last_modified)
+            .field("category", &self.category)
+            .field("referer", &self.referer)
+            .field("user_agent", &self.user_agent)
+            .field("cookies", &self.cookies.as_ref().map(|_| "[REDACTED]"))
+            .field("expected_checksum", &self.expected_checksum)
+            .field("last_error", &self.last_error)
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("segments", &self.segments)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +334,19 @@ impl CheckpointStore {
             }
         }
         let conn = Connection::open(path)?;
-        Self::init_connection(conn)
+        let store = Self::init_connection(conn)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(path, mode.clone());
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::set_permissions(Path::new(&sidecar), mode.clone());
+            }
+        }
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, CoreError> {
@@ -295,6 +357,7 @@ impl CheckpointStore {
     fn init_connection(conn: Connection) -> Result<Self, CoreError> {
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
@@ -723,6 +786,10 @@ impl DownloadRowRecord {
     }
 }
 
+fn u64_to_sql_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 fn upsert_download_tx(
     tx: &rusqlite::Transaction<'_>,
     record: &PersistedDownload,
@@ -768,7 +835,7 @@ fn upsert_download_tx(
             record.filename,
             record.dest_path.to_string_lossy().as_ref(),
             record.part_path.to_string_lossy().as_ref(),
-            record.total_size.map(|v| v as i64),
+            record.total_size.map(u64_to_sql_i64),
             i64::from(record.accept_ranges),
             record.etag,
             record.last_modified,
@@ -812,9 +879,9 @@ fn upsert_segments_tx(
         stmt.execute(params![
             download_id,
             i64::from(seg.segment_id),
-            seg.start_byte as i64,
-            seg.written_byte as i64,
-            seg.end_byte as i64,
+            u64_to_sql_i64(seg.start_byte),
+            u64_to_sql_i64(seg.written_byte),
+            u64_to_sql_i64(seg.end_byte),
             i64::from(seg.completed),
         ])?;
     }
@@ -961,7 +1028,8 @@ impl DownloadEngine {
                     ProbeResult::suggested_filename,
                 )
             });
-        let target_dir = match spec.category.as_deref().and_then(sanitize_filename) {
+        let sanitized_category = spec.category.as_deref().and_then(sanitize_filename);
+        let target_dir = match sanitized_category.as_deref() {
             Some(category) => self.settings.general.download_dir.join(category),
             None => self.settings.general.target_directory_for(&filename),
         };
@@ -988,7 +1056,7 @@ impl DownloadEngine {
             accept_ranges: probe.is_some_and(|p| p.accept_ranges),
             etag: probe.and_then(|p| p.etag.clone()),
             last_modified: probe.and_then(|p| p.last_modified.clone()),
-            category: spec.category.clone(),
+            category: sanitized_category,
             referer: spec.referer.clone(),
             user_agent: spec.user_agent.clone(),
             cookies: spec.cookies.clone(),
@@ -1055,7 +1123,15 @@ impl DownloadEngine {
             cookies: spec.cookies.clone(),
             headers: spec.headers.clone(),
         };
-        let probe = probe_url(&spec.url, &self.settings, &options).await?;
+        let probe = probe_url_with_client_until(
+            &self.client,
+            &spec.url,
+            &self.settings,
+            &options,
+            std::future::pending::<()>(),
+        )
+        .await?
+        .ok_or_else(|| CoreError::InvalidState("probe cancelled".to_string()))?;
         if is_cancelled() {
             return Ok(None);
         }
@@ -1073,7 +1149,7 @@ impl DownloadEngine {
         )
         .await?;
         if is_cancelled() {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+            remove_part_file_async(record.part_path).await;
             return Ok(None);
         }
         let record = self.persist_new_record(record, target_dir).await?;
@@ -1107,7 +1183,8 @@ impl DownloadEngine {
             cookies: spec.cookies.clone(),
             headers: spec.headers.clone(),
         };
-        let Some(probe) = probe_url_until(
+        let Some(probe) = probe_url_with_client_until(
+            &self.client,
             &spec.url,
             &self.settings,
             &options,
@@ -1134,7 +1211,7 @@ impl DownloadEngine {
         )
         .await?;
         if *abort_rx.borrow() != StartAbort::None {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+            remove_part_file_async(record.part_path).await;
             return Ok(None);
         }
         let record = self.persist_new_record(record, target_dir).await?;
@@ -1228,7 +1305,8 @@ impl DownloadEngine {
         let throttle =
             self.throttle_for(override_spec.as_ref().and_then(|s| s.bandwidth_limit_kbps));
 
-        let Some(probe) = probe_url_until(
+        let Some(probe) = probe_url_with_client_until(
+            &self.client,
             &record.url,
             &self.settings,
             &options,
@@ -1237,14 +1315,14 @@ impl DownloadEngine {
         .await?
         else {
             if *abort_rx.borrow() == StartAbort::Cancel || is_cancelled() {
-                let _ = tokio::fs::remove_file(&record.part_path).await;
+                remove_part_file_async(record.part_path).await;
             }
             return Ok(None);
         };
         let abort_state = *abort_rx.borrow();
         if abort_state != StartAbort::None || is_cancelled() {
             if abort_state == StartAbort::Cancel || is_cancelled() {
-                let _ = tokio::fs::remove_file(&record.part_path).await;
+                remove_part_file_async(record.part_path).await;
             }
             return Ok(None);
         }
@@ -1254,11 +1332,11 @@ impl DownloadEngine {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(&self.settings.general.download_dir)
             .to_path_buf();
-        let probed_filename = probe
-            .filename
-            .as_deref()
-            .and_then(sanitize_filename)
-            .filter(|_| is_url_fallback_filename(&record.url, &target_dir, &record.filename));
+        let initial_fallback = suggested_filename_from_url(&record.url);
+        let suggested = probe.suggested_filename();
+        let probed_filename = (suggested != initial_fallback
+            && is_url_fallback_filename(&record.url, &target_dir, &record.filename))
+        .then_some(suggested);
         if let Some(ref name) = probed_filename {
             if record.category.is_none() && self.settings.general.create_category_folders {
                 target_dir = self.settings.general.target_directory_for(name);
@@ -1274,7 +1352,7 @@ impl DownloadEngine {
         let abort_state = *abort_rx.borrow();
         if abort_state != StartAbort::None || is_cancelled() {
             if abort_state == StartAbort::Cancel || is_cancelled() {
-                let _ = tokio::fs::remove_file(&record.part_path).await;
+                remove_part_file_async(record.part_path).await;
             }
             return Ok(None);
         }
@@ -1366,7 +1444,8 @@ impl DownloadEngine {
             return Ok(Some((handle, join)));
         }
 
-        let Some(fresh_probe) = probe_url_until(
+        let Some(fresh_probe) = probe_url_with_client_until(
+            &self.client,
             &record.url,
             &self.settings,
             &options,
@@ -1375,36 +1454,38 @@ impl DownloadEngine {
         .await?
         else {
             if *abort_rx.borrow() == StartAbort::Cancel || is_cancelled() {
-                let _ = tokio::fs::remove_file(&record.part_path).await;
+                remove_part_file_async(record.part_path).await;
             }
             return Ok(None);
         };
         let abort_state = *abort_rx.borrow();
         if abort_state != StartAbort::None || is_cancelled() {
             if abort_state == StartAbort::Cancel || is_cancelled() {
-                let _ = tokio::fs::remove_file(&record.part_path).await;
+                remove_part_file_async(record.part_path).await;
             }
             return Ok(None);
         }
-        validate_resume_probe(&record, &fresh_probe)?;
-        record.final_url = fresh_probe.final_url;
-        if record.etag.is_none() {
-            record.etag = fresh_probe.etag;
-        }
-        if record.last_modified.is_none() {
-            record.last_modified = fresh_probe.last_modified;
-        }
 
-        if !record.accept_ranges || record.total_size.is_none() {
+        let restart_fresh = !record.accept_ranges
+            || record.total_size.is_none()
+            || sum_segment_bytes(&record.segments) == 0;
+
+        if restart_fresh {
+            record.final_url = fresh_probe.final_url;
+            record.accept_ranges = fresh_probe.accept_ranges;
+            record.total_size = fresh_probe.content_length;
+            record.etag = fresh_probe.etag;
+            record.last_modified = fresh_probe.last_modified;
+
             let part_path = record.part_path.clone();
-            let total_size = fresh_probe.content_length;
+            let total_size = record.total_size;
             run_blocking(move || {
                 if let Some(parent) = part_path.parent() {
                     if !parent.as_os_str().is_empty() {
                         ensure_private_dir(parent)?;
                     }
                 }
-                let file = open_part_file_create(&part_path)?;
+                let file = retry_transient_fs(|| open_part_file_create(&part_path))?;
                 if let Some(size) = total_size {
                     preallocate_part_file(&file, &part_path, size, true)?;
                 }
@@ -1412,27 +1493,36 @@ impl DownloadEngine {
             })
             .await?;
 
-            record.total_size = fresh_probe.content_length;
             record.segments = build_initial_segments(
                 record.total_size,
-                record.accept_ranges && fresh_probe.accept_ranges,
+                record.accept_ranges,
                 self.settings.general.max_connections,
                 self.settings.general.spawn_mode,
             );
         } else {
+            validate_resume_probe(&record, &fresh_probe)?;
+            record.final_url = fresh_probe.final_url;
+            if record.etag.is_none() {
+                record.etag = fresh_probe.etag;
+            }
+            if record.last_modified.is_none() {
+                record.last_modified = fresh_probe.last_modified;
+            }
+
             let part_path = record.part_path.clone();
             let expected_size = record.total_size;
             run_blocking(move || {
-                let file = match open_part_file_existing(&part_path, false, true) {
-                    Ok(f) => f,
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        return Err(CoreError::InvalidState(format!(
-                            "missing partial file at {}",
-                            part_path.display()
-                        )));
-                    }
-                    Err(err) => return Err(CoreError::Io(err)),
-                };
+                let file =
+                    match retry_transient_fs(|| open_part_file_existing(&part_path, false, true)) {
+                        Ok(f) => f,
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            return Err(CoreError::InvalidState(format!(
+                                "missing partial file at {}",
+                                part_path.display()
+                            )));
+                        }
+                        Err(err) => return Err(CoreError::Io(err)),
+                    };
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1451,7 +1541,7 @@ impl DownloadEngine {
         let abort_state = *abort_rx.borrow();
         if abort_state != StartAbort::None || is_cancelled() {
             if abort_state == StartAbort::Cancel || is_cancelled() {
-                let _ = tokio::fs::remove_file(&record.part_path).await;
+                remove_part_file_async(record.part_path).await;
             }
             return Ok(None);
         }
@@ -2048,6 +2138,7 @@ impl DownloadEngine {
             break (resp, permit);
         };
 
+        let expected_total = record.total_size.or_else(|| resp.content_length());
         let download_id: Arc<str> = Arc::from(record.id.as_str());
         let mut offset: u64 = 0;
         let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
@@ -2066,9 +2157,9 @@ impl DownloadEngine {
             progress_tx.send_replace(DownloadProgress {
                 download_id: Arc::clone(&download_id),
                 downloaded_bytes: offset,
-                total_bytes: record.total_size,
+                total_bytes: expected_total,
                 active_workers: 1,
-                segments: vec![single_segment_snapshot(offset, record.total_size, false)],
+                segments: vec![single_segment_snapshot(offset, expected_total, false)],
                 status: PersistedStatus::Downloading,
                 verifying: false,
             });
@@ -2083,13 +2174,13 @@ impl DownloadEngine {
                             if let Ok(flushed) = flush_write_buf(&file, &mut write_buf, offset).await {
                                 offset += flushed as u64;
                             }
-                            let snap = single_segment_snapshot(offset, record.total_size, false);
+                            let snap = single_segment_snapshot(offset, expected_total, false);
                             return Err((CoreError::from(err), vec![snap]));
                         }
                     }
                 }
                 _ = wait_for_cancel(&mut cancel_rx) => {
-                    return flush_single_and_pause(&file, &mut write_buf, offset, record.total_size)
+                    return flush_single_and_pause(&file, &mut write_buf, offset, expected_total)
                         .await;
                 }
             };
@@ -2102,7 +2193,7 @@ impl DownloadEngine {
                 continue;
             }
 
-            if let Some(expected) = record.total_size {
+            if let Some(expected) = expected_total {
                 let projected = offset
                     .saturating_add(write_buf.len() as u64)
                     .saturating_add(chunk.len() as u64);
@@ -2115,8 +2206,7 @@ impl DownloadEngine {
             }
 
             if !throttle.acquire_or_cancel(chunk.len(), &cancel_rx).await {
-                return flush_single_and_pause(&file, &mut write_buf, offset, record.total_size)
-                    .await;
+                return flush_single_and_pause(&file, &mut write_buf, offset, expected_total).await;
             }
 
             if !write_buf.is_empty() && write_buf.len() + chunk.len() > WRITE_BUFFER_BYTES {
@@ -2124,7 +2214,7 @@ impl DownloadEngine {
                     &file,
                     &mut write_buf,
                     &mut offset,
-                    record.total_size,
+                    expected_total,
                     &host_gate,
                     |off| publish_single(off, &mut last_publish, false),
                 )
@@ -2142,7 +2232,7 @@ impl DownloadEngine {
                 .map_err(|err| {
                     (
                         err,
-                        vec![single_segment_snapshot(offset, record.total_size, false)],
+                        vec![single_segment_snapshot(offset, expected_total, false)],
                     )
                 })?;
                 offset += write_len;
@@ -2155,7 +2245,7 @@ impl DownloadEngine {
                         &file,
                         &mut write_buf,
                         &mut offset,
-                        record.total_size,
+                        expected_total,
                         &host_gate,
                         |off| publish_single(off, &mut last_publish, false),
                     )
@@ -2168,13 +2258,13 @@ impl DownloadEngine {
             &file,
             &mut write_buf,
             &mut offset,
-            record.total_size,
+            expected_total,
             &host_gate,
             |off| publish_single(off, &mut last_publish, true),
         )
         .await?;
 
-        if let Some(expected) = record.total_size {
+        if let Some(expected) = expected_total {
             if offset != expected {
                 let snap = single_segment_snapshot(offset, Some(expected), false);
                 return Err((
@@ -2267,7 +2357,7 @@ async fn verify_part_checksum(
     });
     let flag_worker = Arc::clone(&cancel_flag);
     let res = run_blocking(move || {
-        let mut file = open_part_file_existing(&part_path, true, false)?;
+        let mut file = retry_transient_fs(|| open_part_file_existing(&part_path, true, false))?;
         let mut buf = vec![0u8; WRITE_BUFFER_BYTES];
         let (alg, want, got) = match &expected {
             ExpectedChecksum::Sha256(w) => (
@@ -2852,6 +2942,14 @@ impl HostGate {
                     notify = true;
                 } else if guard.cwnd < guard.max_cap {
                     self.ai_active.store(true, Ordering::Release);
+                }
+            } else if cap < guard.max_cap {
+                guard.max_cap = cap;
+                if guard.cwnd > cap {
+                    guard.cwnd = cap;
+                }
+                if guard.cwnd >= guard.max_cap {
+                    self.ai_active.store(false, Ordering::Release);
                 }
             }
         }
@@ -3861,6 +3959,44 @@ fn fit_filename_to_dir(dir: &Path, filename: &str) -> String {
     }
 }
 
+fn strip_collision_number_from_stem(stem: &str) -> &str {
+    let Some(without_close) = stem.strip_suffix(')') else {
+        return stem;
+    };
+    let Some((base, num_str)) = without_close.rsplit_once(" (") else {
+        return stem;
+    };
+    if !base.is_empty()
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+        && num_str
+            .parse::<usize>()
+            .is_ok_and(|n| (1..=999).contains(&n))
+    {
+        base
+    } else {
+        stem
+    }
+}
+
+fn unnumbered_filename(filename: &str) -> String {
+    let path = Path::new(filename);
+    match (
+        path.file_stem().and_then(|s| s.to_str()),
+        path.extension().and_then(|e| e.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !stem.is_empty() && !ext.is_empty() => {
+            let stripped = strip_collision_number_from_stem(stem);
+            if stripped == stem {
+                filename.to_string()
+            } else {
+                format!("{stripped}.{ext}")
+            }
+        }
+        _ => strip_collision_number_from_stem(filename).to_string(),
+    }
+}
+
 fn numbered_filename(filename: &str, n: usize) -> String {
     let path = Path::new(filename);
     match (
@@ -3915,11 +4051,12 @@ fn pick_unique_dest_path(
 ) -> Result<(String, PathBuf), CoreError> {
     const MAX_COLLISION_ATTEMPTS: usize = 10_000;
     let fitted = fit_filename_to_dir(dir, base_filename);
+    let unnumbered = unnumbered_filename(&fitted);
     for n in 0..MAX_COLLISION_ATTEMPTS {
         let name = if n == 0 {
             fitted.clone()
         } else {
-            numbered_filename(&fitted, n)
+            numbered_filename(&unnumbered, n)
         };
         let candidate = dir.join(&name);
         let candidate_key = normalize_reserved_key(candidate.to_string_lossy().as_ref());
@@ -4033,13 +4170,14 @@ async fn finalize_part_file(
 
         let reserved = store.reserved_dest_paths(&download_id)?;
         let fitted_base = fit_filename_to_dir(&target_dir, &base_filename);
+        let unnumbered_base = unnumbered_filename(&fitted_base);
 
         const MAX_COLLISION_ATTEMPTS: usize = 10_000;
         for n in 0..MAX_COLLISION_ATTEMPTS {
             let candidate_name = if n == 0 {
                 fitted_base.clone()
             } else {
-                numbered_filename(&fitted_base, n)
+                numbered_filename(&unnumbered_base, n)
             };
             let candidate_path = target_dir.join(&candidate_name);
             let candidate_key = normalize_reserved_key(candidate_path.to_string_lossy().as_ref());
@@ -4151,6 +4289,14 @@ fn probe_options_for_record(
     }
 }
 
+async fn remove_part_file_async(part_path: PathBuf) {
+    let _ = run_blocking(move || {
+        let _ = remove_part_file_with_retry(&part_path);
+        Ok(())
+    })
+    .await;
+}
+
 async fn prepare_part_file_async(
     temp_dir: PathBuf,
     target_dir: PathBuf,
@@ -4160,7 +4306,7 @@ async fn prepare_part_file_async(
     run_blocking(move || {
         ensure_private_dir(&temp_dir)?;
         std::fs::create_dir_all(&target_dir)?;
-        let file = open_part_file_create(&part_path)?;
+        let file = retry_transient_fs(|| open_part_file_create(&part_path))?;
         if let Some(size) = total_size {
             preallocate_part_file(&file, &part_path, size, true)?;
         }
@@ -5055,7 +5201,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_transient_fs_retries_permission_denied_then_succeeds() {
+    fn retry_transient_fs_behavior_by_platform() {
         let mut attempts = 0usize;
         let out = retry_transient_fs(|| {
             attempts += 1;
@@ -5068,8 +5214,16 @@ mod tests {
                 Ok(42usize)
             }
         });
-        assert_eq!(out.ok(), Some(42));
-        assert_eq!(attempts, 3);
+        #[cfg(windows)]
+        {
+            assert_eq!(out.ok(), Some(42));
+            assert_eq!(attempts, 3);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(out.is_err());
+            assert_eq!(attempts, 1);
+        }
     }
 
     #[test]
