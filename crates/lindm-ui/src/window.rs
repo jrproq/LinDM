@@ -2629,12 +2629,6 @@ impl UiController {
         open_path_async(&self.rt, path);
     }
 
-    fn copy_url_with_status(&self, url: &str) {
-        if copy_to_clipboard(url) {
-            self.set_transient_status("URL copied to clipboard");
-        }
-    }
-
     fn copy_selected_url(&self) {
         let ids = self.selected_ids.borrow();
         if ids.len() != 1 {
@@ -2643,7 +2637,9 @@ impl UiController {
         let Some(url) = self.model.borrow().get(&ids[0]).map(|v| v.item.url.clone()) else {
             return;
         };
-        self.copy_url_with_status(&url);
+        if copy_to_clipboard(&url) {
+            self.set_transient_status("URL copied to clipboard");
+        }
     }
 
     fn redownload_selected(self: &Rc<Self>) {

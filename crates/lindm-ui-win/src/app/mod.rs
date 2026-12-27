@@ -28,10 +28,10 @@ use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
     apply_create_download_to_add_modal, decide_close_action, reset_on_disconnect,
     resolve_context_batch_ids, resolve_escape_target, should_cancel_standalone_close,
-    should_standalone_progress_run, visible_selected_views, AddUrlModalState, AtomicFlagGuard,
-    CloseAction, ConnectionState, CreateDownloadSource, EscapeContext, EscapeTarget,
-    ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse, SelectionState,
-    SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
+    should_standalone_progress_run, summarize_visible_selection, visible_selected_views,
+    AddUrlModalState, AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource,
+    EscapeContext, EscapeTarget, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse,
+    SelectionState, SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
     COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
     MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT,
     PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
@@ -746,32 +746,12 @@ impl MainWindowApp {
     }
 
     pub(super) fn selected_summary_for_cached_visible(&self) -> SelectionSummary {
-        if self.selection.is_empty() {
-            return SelectionSummary::default();
-        }
-        let mut s = SelectionSummary::default();
-        for id in &self.cached_visible_ids {
-            if !self.selection.is_selected(id) {
-                continue;
-            }
-            let Some(v) = self.model.get(id) else {
-                continue;
-            };
-            s.total += 1;
-            match v.item.status {
-                PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
-                PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
-                PersistedStatus::Completed => {
-                    s.completed += 1;
-                    if !v.item.file_missing {
-                        s.completed_present += 1;
-                    }
-                }
-            }
-        }
-        s.single_openable = s.total == 1 && s.completed_present == 1;
-        s.single_redownloadable = s.total == 1 && s.completed == 1;
-        s
+        summarize_visible_selection(
+            &self.model,
+            &self.cached_visible_ids,
+            &self.selection,
+            &self.search_query,
+        )
     }
 
     fn selected_views(&self) -> Vec<&DownloadView> {

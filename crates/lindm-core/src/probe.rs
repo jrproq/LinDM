@@ -652,28 +652,19 @@ pub async fn probe_url_with_cancel(
     options: &ProbeOptions,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<Option<ProbeResult>, CoreError> {
+    validate_download_url(raw_url)?;
     if *cancel_rx.borrow() {
-        validate_download_url(raw_url)?;
         return Ok(None);
     }
-    probe_url_until(
+    let probe_client = build_http_client(settings)?;
+    probe_url_with_client_until(
+        &probe_client,
         raw_url,
         settings,
         options,
         wait_for_cancel_watch(&mut cancel_rx),
     )
     .await
-}
-
-pub(crate) async fn probe_url_until<F: std::future::Future<Output = ()>>(
-    raw_url: &str,
-    settings: &Settings,
-    options: &ProbeOptions,
-    cancel: F,
-) -> Result<Option<ProbeResult>, CoreError> {
-    validate_download_url(raw_url)?;
-    let probe_client = build_http_client(settings)?;
-    probe_url_with_client_until(&probe_client, raw_url, settings, options, cancel).await
 }
 
 pub(crate) async fn probe_url_with_client_until<F: std::future::Future<Output = ()>>(

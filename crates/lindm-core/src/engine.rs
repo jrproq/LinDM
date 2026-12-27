@@ -538,7 +538,7 @@ impl CheckpointStore {
         segments: &[SegmentSnapshot],
     ) -> Result<(), CoreError> {
         let now = unix_timestamp_secs();
-        let total_size = i64::try_from(total_bytes).unwrap_or(i64::MAX);
+        let total_size = u64_to_sql_i64(total_bytes);
         let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
 

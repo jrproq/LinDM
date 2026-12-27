@@ -339,6 +339,10 @@ function scanResponseHeaders(
     if (!h || typeof h.value !== "string") {
       continue;
     }
+    const len = h.name.length;
+    if (len !== 12 && len !== 14 && len !== 19) {
+      continue;
+    }
     const lower = h.name.toLowerCase();
     if (contentType === "" && lower === "content-type") {
       const semi = h.value.indexOf(";");
@@ -347,6 +351,13 @@ function scanResponseHeaders(
       contentDisposition = h.value;
     } else if (contentLength === undefined && lower === "content-length") {
       contentLength = h.value;
+    }
+    if (
+      contentType !== "" &&
+      contentDisposition !== undefined &&
+      contentLength !== undefined
+    ) {
+      break;
     }
   }
   return { contentType, contentDisposition, contentLength };
@@ -452,7 +463,7 @@ export function detectMediaFromResponse(
   const isHlsMime = HLS_MIME_TYPES.has(mimeType);
   const isVideoMime = mimeType.startsWith("video/");
   const isAudioMime = mimeType.startsWith("audio/");
-  const maybeM3u8 = rawUrl.includes(".m3u8") || rawUrl.includes(".M3U8") || /\.m3u8/i.test(rawUrl);
+  const maybeM3u8 = /\.m3u8/i.test(rawUrl);
 
   if (!isHlsMime && !isVideoMime && !isAudioMime && !maybeM3u8) {
     return null;

@@ -7,7 +7,9 @@
 
   function initThemeAndMenu() {
     var root = document.documentElement;
-    var btn = document.getElementById("theme-toggle");
+    var toggles = Array.prototype.slice.call(document.querySelectorAll("[data-theme-toggle]"));
+    var headerBtn = document.getElementById("theme-toggle");
+    if (headerBtn && toggles.indexOf(headerBtn) === -1) toggles.push(headerBtn);
     var mq = window.matchMedia("(prefers-color-scheme: dark)");
 
     function isDark() {
@@ -15,9 +17,12 @@
     }
 
     function syncTheme() {
-      if (btn) {
-        btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
-      }
+      var dark = isDark();
+      var label = dark ? "Switch to light mode" : "Switch to dark mode";
+      toggles.forEach(function (el) {
+        el.setAttribute("aria-label", label);
+        el.setAttribute("aria-pressed", dark ? "true" : "false");
+      });
     }
 
     function syncStoredTheme() {
@@ -32,14 +37,14 @@
       syncTheme();
     }
 
-    if (btn) {
-      btn.addEventListener("click", function () {
+    toggles.forEach(function (el) {
+      el.addEventListener("click", function () {
         var next = isDark() ? "light" : "dark";
         root.dataset.theme = next;
         try { localStorage.setItem("lindm-theme", next); } catch (e) {}
         syncTheme();
       });
-    }
+    });
 
     if (mq && mq.addEventListener) mq.addEventListener("change", syncTheme);
     window.addEventListener("pageshow", syncStoredTheme);
@@ -225,13 +230,20 @@
       var copyStatus = document.getElementById(statusId);
       var timer = null;
       if (!copyBtn || !cmdCode) return;
+      var defaultAria = copyBtn.getAttribute("aria-label") || "Copy to clipboard";
 
-      function announce(btnLabel, msg) {
-        copyBtn.textContent = btnLabel;
+      function announce(copiedState, ariaLabel, msg) {
+        if (copiedState) {
+          copyBtn.setAttribute("data-copied", "true");
+        } else {
+          copyBtn.removeAttribute("data-copied");
+        }
+        copyBtn.setAttribute("aria-label", ariaLabel);
         if (copyStatus) copyStatus.textContent = msg;
         if (timer) clearTimeout(timer);
         timer = setTimeout(function () {
-          copyBtn.textContent = "Copy";
+          copyBtn.removeAttribute("data-copied");
+          copyBtn.setAttribute("aria-label", defaultAria);
           if (copyStatus) copyStatus.textContent = "";
         }, 2500);
       }
@@ -240,14 +252,14 @@
         var text = cmdCode.textContent || "";
         if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
           selectText(cmdCode);
-          announce("Selected", "Copy unavailable. Command selected for manual copy.");
+          announce(false, defaultAria, "Copy unavailable. Command selected for manual copy.");
           return;
         }
         navigator.clipboard.writeText(text).then(function () {
-          announce("Copied", label + " copied to clipboard.");
+          announce(true, "Copied " + label, label + " copied to clipboard.");
         }).catch(function () {
           selectText(cmdCode);
-          announce("Selected", "Could not copy automatically. Command selected for manual copy.");
+          announce(false, defaultAria, "Could not copy automatically. Command selected for manual copy.");
         });
       });
     }

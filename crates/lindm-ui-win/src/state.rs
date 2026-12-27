@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use lindm_client::{
     clamp_metric_column_width, drag_divider_from_anchor, matches_search, metric_widths_changed,
     reset_divider_metrics, sanitize_disconnect_message, DownloadItem, DownloadTableModel,
-    DownloadView, SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS,
-    METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
+    DownloadView, SelectionSummary, SortColumn, SortDirection, UiLayoutPrefs,
+    DEFAULT_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
 };
 pub use lindm_client::{ColumnSpan, TableColumnLayout};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
-    PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS,
-    MIN_CONNECTIONS,
+    PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
+    MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 
 use crate::instance::{is_instance_running, UI_INSTANCE_FILE};
@@ -511,6 +511,10 @@ impl SelectionState {
         self.selected.is_empty()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.selected.iter().map(String::as_str)
+    }
+
     pub fn ids_in_order(&self, visible_order: &[String]) -> Vec<String> {
         visible_order
             .iter()
@@ -670,6 +674,60 @@ pub fn visible_selected_views<'a>(
         .iter()
         .filter(|v| selection.is_selected(&v.item.id) && matches_search(v, &query_lower))
         .collect()
+}
+
+fn accumulate_selection_summary(summary: &mut SelectionSummary, view: &DownloadView) {
+    summary.total += 1;
+    match view.item.status {
+        PersistedStatus::Downloading | PersistedStatus::Queued => summary.pausable += 1,
+        PersistedStatus::Paused | PersistedStatus::Failed => summary.resumable += 1,
+        PersistedStatus::Completed => {
+            summary.completed += 1;
+            if !view.item.file_missing {
+                summary.completed_present += 1;
+            }
+        }
+    }
+}
+
+pub fn summarize_visible_selection(
+    model: &DownloadTableModel,
+    cached_visible_ids: &[String],
+    selection: &SelectionState,
+    search_query: &str,
+) -> SelectionSummary {
+    if selection.is_empty() || cached_visible_ids.is_empty() {
+        return SelectionSummary::default();
+    }
+    let mut s = SelectionSummary::default();
+    let trimmed = search_query.trim();
+    if trimmed.is_empty() {
+        for id in selection.iter() {
+            if let Some(v) = model.get(id) {
+                accumulate_selection_summary(&mut s, v);
+            }
+        }
+    } else if selection.len() < cached_visible_ids.len() {
+        let query_lower = trimmed.to_lowercase();
+        for id in selection.iter() {
+            if let Some(v) = model.get(id) {
+                if matches_search(v, &query_lower) {
+                    accumulate_selection_summary(&mut s, v);
+                }
+            }
+        }
+    } else {
+        for id in cached_visible_ids {
+            if selection.is_selected(id) {
+                if let Some(v) = model.get(id) {
+                    accumulate_selection_summary(&mut s, v);
+                }
+            }
+        }
+    }
+    s.single_openable = s.total == 1 && s.completed_present == 1;
+    s.single_redownloadable = s.total == 1 && s.completed == 1;
+    s
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

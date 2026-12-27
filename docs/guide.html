@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Guides | LinDM</title>
-  <meta name="description" content="Installation, checksum verification, browser extension pairing, keyboard shortcuts, and troubleshooting for LinDM on Linux and Windows.">
+  <meta name="description" content="Installation, checksum verification, browser extension pairing, and troubleshooting for LinDM on Linux and Windows.">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
@@ -19,8 +19,8 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./index.html">
-        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
-        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
+        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="24" height="24">
+        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="24" height="24">
         <span>LinDM</span>
       </a>
 
@@ -33,7 +33,7 @@
           <a href="https://github.com/jrproq/LinDM">GitHub</a>
         </nav>
 
-        <button type="button" class="icon-btn theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
+        <button type="button" class="icon-btn theme-toggle" id="theme-toggle" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
           <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
@@ -62,7 +62,6 @@
         <ul class="docs-nav">
           <li><a href="#install">Install &amp; Checksums</a></li>
           <li><a href="#browser-extension">Browser Extension</a></li>
-          <li><a href="#shortcuts">Keyboard Shortcuts</a></li>
           <li><a href="#troubleshooting">Troubleshooting &amp; Uninstall</a></li>
           <li><a href="./privacy.html">Privacy Policy</a></li>
         </ul>
@@ -71,7 +70,7 @@
       <div class="docs-content">
         <h1>LinDM Guides</h1>
         <p class="doc-lead">
-          Manual package installation, checksum verification, browser extension pairing, keyboard shortcuts, and troubleshooting for Linux and Windows.
+          Manual package installation, checksum verification, browser extension pairing, and troubleshooting for Linux and Windows.
         </p>
 
         <article id="install" class="docs-block">
@@ -103,14 +102,14 @@
         <article id="browser-extension" class="docs-block">
           <h2>Browser Extension &amp; Pairing</h2>
 
-          <h3>Firefox (140+) and Zen Browser</h3>
+          <h3>Firefox and Gecko-based browsers</h3>
           <ol>
             <li>Install <a href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">LinDM Companion on Firefox Add-ons</a>.</li>
             <li>For temporary local loading, open <code>about:debugging#/runtime/this-firefox</code>, click <strong>Load Temporary Add-on...</strong>, and select <code>/usr/share/lindm/extensions/firefox/manifest.json</code> on Linux or <code>lindm-firefox.zip</code> from Releases.</li>
             <li>Firefox connects automatically through the <code>com.lindm.host</code> native messaging host registered during installation.</li>
           </ol>
 
-          <h3>Chromium-based Browsers (Chrome 123+, Brave, Chromium, Edge)</h3>
+          <h3>Chromium-based browsers</h3>
           <ol>
             <li>Download and unzip <code>lindm-chrome.zip</code> from <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a> (already unpacked at <code>/usr/share/lindm/extensions/chrome/</code> on Linux).</li>
             <li>Open <code>chrome://extensions</code>, enable <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>.</li>
@@ -119,66 +118,6 @@
 
           <div class="info-note">
             <p><strong>Manual token fallback:</strong> Copy the scoped token from <strong>Settings &gt; Copy Extension Token</strong> in LinDM and paste it into the extension Options page. When <code>lindm-daemon</code> is stopped, browser downloads fall back to normal browser handling.</p>
-          </div>
-        </article>
-
-        <article id="shortcuts" class="docs-block">
-          <h2>Keyboard Shortcuts</h2>
-          <p>
-            Both desktop apps share the same keyboard shortcuts for queue management.
-          </p>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Action</th>
-                  <th scope="col">Linux (GTK4)</th>
-                  <th scope="col">Windows (egui)</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>Add download URL</td>
-                  <td><kbd>Ctrl</kbd> + <kbd>N</kbd></td>
-                  <td><kbd>Ctrl</kbd> + <kbd>N</kbd></td>
-                </tr>
-                <tr>
-                  <td>Paste URL from clipboard</td>
-                  <td><kbd>Ctrl</kbd> + <kbd>V</kbd></td>
-                  <td><kbd>Ctrl</kbd> + <kbd>V</kbd></td>
-                </tr>
-                <tr>
-                  <td>Search downloads</td>
-                  <td><kbd>Ctrl</kbd> + <kbd>F</kbd></td>
-                  <td><kbd>Ctrl</kbd> + <kbd>F</kbd></td>
-                </tr>
-                <tr>
-                  <td>Pause or resume selected</td>
-                  <td><kbd>Space</kbd></td>
-                  <td><kbd>Space</kbd></td>
-                </tr>
-                <tr>
-                  <td>Select all / clear selection</td>
-                  <td><kbd>Ctrl</kbd> + <kbd>A</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd></td>
-                  <td><kbd>Ctrl</kbd> + <kbd>A</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd></td>
-                </tr>
-                <tr>
-                  <td>Remove from list / delete file</td>
-                  <td><kbd>Delete</kbd> / <kbd>Shift</kbd> + <kbd>Delete</kbd></td>
-                  <td><kbd>Delete</kbd> / <kbd>Shift</kbd> + <kbd>Delete</kbd></td>
-                </tr>
-                <tr>
-                  <td>Open Settings</td>
-                  <td><kbd>Ctrl</kbd> + <kbd>,</kbd></td>
-                  <td><kbd>Ctrl</kbd> + <kbd>,</kbd></td>
-                </tr>
-                <tr>
-                  <td>Close search, selection, or dialog</td>
-                  <td><kbd>Escape</kbd></td>
-                  <td><kbd>Escape</kbd></td>
-                </tr>
-              </tbody>
-            </table>
           </div>
         </article>
 

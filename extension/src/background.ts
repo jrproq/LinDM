@@ -234,12 +234,6 @@ function readCookieStoreId(source: unknown): string | undefined {
   return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
-function normalizeHeaders(
-  headers: chrome.webRequest.HttpHeader[] | undefined
-): HttpHeader[] | undefined {
-  return headers?.map((h) => ({ name: h.name, value: h.value }));
-}
-
 async function persistAuthToken(
   deps: BackgroundDependencies,
   settings: PersistedSettings,
@@ -1407,7 +1401,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
       void handleHeadersReceived(getRuntimeDependencies(), {
         url: details.url,
         tabId: details.tabId,
-        responseHeaders: normalizeHeaders(details.responseHeaders),
+        responseHeaders: details.responseHeaders,
       }).catch(() => {});
     },
     { urls: ["http://*/*", "https://*/*"] },
@@ -1438,7 +1432,7 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
         documentUrl: typeof fxDetails.documentUrl === "string" ? fxDetails.documentUrl : undefined,
         cookieStoreId: readCookieStoreId(fxDetails),
         incognito: typeof fxDetails.incognito === "boolean" ? fxDetails.incognito : undefined,
-        responseHeaders: normalizeHeaders(details.responseHeaders),
+        responseHeaders: details.responseHeaders,
       };
       return handleBlockingHeadersReceived(getRuntimeDependencies(), payload).catch(() => ({}));
     };

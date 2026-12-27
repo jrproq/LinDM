@@ -20,12 +20,12 @@ use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
     apply_create_download_to_add_modal, decide_close_action, resolve_escape_target,
     should_standalone_progress_run, should_tray_spawn_popup, should_tray_spawn_progress_window,
-    visible_selected_views, AddUrlModalState, AtomicFlagGuard, CloseAction, CreateDownloadSource,
-    EscapeContext, EscapeTarget, ProgressDispatchTracker, ProgressWindowLayout, RaiseAction,
-    RaisePulse, SelectionState, SettingsDraft, TableColumnLayout, TableViewState,
-    MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X, TABLE_HEADER_HEIGHT,
-    TABLE_METRIC_DEFAULTS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
+    summarize_visible_selection, visible_selected_views, AddUrlModalState, AtomicFlagGuard,
+    CloseAction, CreateDownloadSource, EscapeContext, EscapeTarget, ProgressDispatchTracker,
+    ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
+    TableColumnLayout, TableViewState, MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X,
+    TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
 };
 use lindm_ui_win::theme::{
     contrast_ratio, load_theme_preference, save_theme_preference, windows_font_candidates,
@@ -453,6 +453,37 @@ fn visible_selected_views_scopes_toolbar_actions_and_counts_during_search() {
     let empty_summary = SelectionSummary::from_views(&empty_selected);
     assert_eq!(empty_selected.len(), 0);
     assert_eq!(empty_summary.total, 0);
+
+    // summarize_visible_selection matches SelectionSummary::from_views across all branches.
+    assert_eq!(
+        summarize_visible_selection(&model, &all_ids, &selection, ""),
+        SelectionSummary::from_views(&visible_selected_views(&model, &selection, ""))
+    );
+    assert_eq!(
+        summarize_visible_selection(&model, &visible_ids, &selection, query),
+        summary
+    );
+    assert_eq!(
+        summarize_visible_selection(&model, &[], &selection, "arch"),
+        empty_summary
+    );
+
+    // Single selection under a multi-row filter hits the O(K) selection-iter branch.
+    let mut single = SelectionState::default();
+    single.select_single("dl-2");
+    let iso_visible: Vec<String> = model
+        .iter()
+        .filter(|v| matches_search(v, "iso"))
+        .map(|v| v.item.id.clone())
+        .collect();
+    assert_eq!(
+        summarize_visible_selection(&model, &iso_visible, &single, "iso"),
+        SelectionSummary::from_views(&visible_selected_views(&model, &single, "iso"))
+    );
+    assert_eq!(
+        summarize_visible_selection(&model, &iso_visible, &single, "ubuntu").total,
+        0
+    );
 }
 
 #[test]
