@@ -7,7 +7,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
     LinkButton, ListBox, Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode,
-    Separator, SizeGroup, SizeGroupMode, SpinButton, StringList, Window,
+    SizeGroup, SizeGroupMode, SpinButton, StringList, Window,
 };
 pub use lindm_client::SettingsTab;
 use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
@@ -57,8 +57,8 @@ where
         .build();
     attach_dark_class_sync(&dialog);
 
-    let root = GtkBox::new(Orientation::Vertical, 10);
-    set_margins(&root, 12);
+    let root = GtkBox::new(Orientation::Vertical, 12);
+    set_margins(&root, 14);
 
     let notebook = Notebook::new();
     notebook.set_vexpand(true);
@@ -75,11 +75,13 @@ where
     status_label.add_css_class("dim-label");
 
     let footer = GtkBox::new(Orientation::Horizontal, 8);
+    footer.add_css_class("lindm-dialog-footer");
     status_label.set_hexpand(true);
     let close_btn = Button::with_label("Close");
     let cancel_btn = Button::with_label("Cancel");
     let save_btn = Button::with_label("Save");
     save_btn.add_css_class("suggested-action");
+    save_btn.add_css_class("lindm-primary-btn");
     save_btn.set_sensitive(false);
     save_btn.set_tooltip_text(Some("No unsaved changes"));
 
@@ -440,14 +442,22 @@ fn make_section_heading(text: &str) -> Label {
     lbl
 }
 
+fn make_section_card(title: &str, body: &impl IsA<gtk4::Widget>) -> GtkBox {
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("lindm-settings-card");
+    card.append(&make_section_heading(title));
+    card.append(body);
+    card
+}
+
 fn build_general_tab(
     parent: &Window,
     initial: &GeneralSettings,
     endpoint: DaemonEndpoint,
     initial_theme: UiTheme,
 ) -> GeneralTab {
-    let content = GtkBox::new(Orientation::Vertical, 10);
-    set_margins(&content, 12);
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    set_margins(&content, 14);
 
     let theme_choices = StringList::new(&["Light", "Dark", "System"]);
     let theme_dropdown = DropDown::new(Some(theme_choices), gtk4::Expression::NONE);
@@ -552,7 +562,6 @@ fn build_general_tab(
 
     let label_group = SizeGroup::new(SizeGroupMode::Horizontal);
 
-    content.append(&make_section_heading("Appearance"));
     let appearance_grid = make_section_grid();
     attach_row_grouped(
         &appearance_grid,
@@ -561,10 +570,8 @@ fn build_general_tab(
         &theme_dropdown,
         Some(&label_group),
     );
-    content.append(&appearance_grid);
+    content.append(&make_section_card("Appearance", &appearance_grid));
 
-    content.append(&Separator::new(Orientation::Horizontal));
-    content.append(&make_section_heading("Folders"));
     let folders_grid = make_section_grid();
     attach_row_grouped(
         &folders_grid,
@@ -580,10 +587,8 @@ fn build_general_tab(
         &temp_dir_row,
         Some(&label_group),
     );
-    content.append(&folders_grid);
+    content.append(&make_section_card("Folders", &folders_grid));
 
-    content.append(&Separator::new(Orientation::Horizontal));
-    content.append(&make_section_heading("Connections and Speed"));
     let conn_grid = make_section_grid();
     attach_row_grouped(
         &conn_grid,
@@ -620,10 +625,8 @@ fn build_general_tab(
         &default_ua,
         Some(&label_group),
     );
-    content.append(&conn_grid);
+    content.append(&make_section_card("Connections and Speed", &conn_grid));
 
-    content.append(&Separator::new(Orientation::Horizontal));
-    content.append(&make_section_heading("Behavior"));
     let behavior_box = GtkBox::new(Orientation::Vertical, 6);
     behavior_box.append(&create_category_folders);
     behavior_box.append(&preserve_server_mtime);
@@ -632,11 +635,9 @@ fn build_general_tab(
     behavior_box.append(&show_completion_dialog);
     behavior_box.append(&autostart);
     behavior_box.append(&check_updates_on_startup);
-    content.append(&behavior_box);
+    content.append(&make_section_card("Behavior", &behavior_box));
 
-    content.append(&Separator::new(Orientation::Horizontal));
-    content.append(&make_section_heading("Browser Extension"));
-    content.append(&token_row);
+    content.append(&make_section_card("Browser Extension", &token_row));
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -761,8 +762,11 @@ impl ProxyTab {
 }
 
 fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
-    let grid = make_form_grid();
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    set_margins(&content, 14);
+    let label_group = SizeGroup::new(SizeGroupMode::Horizontal);
 
+    let server_grid = make_section_grid();
     let modes = StringList::new(&["No Proxy", "HTTP Proxy", "SOCKS5 Proxy"]);
     let mode = DropDown::new(Some(modes), gtk4::Expression::NONE);
     mode.set_halign(Align::Start);
@@ -774,6 +778,12 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
     let port = SpinButton::with_range(0.0, 65535.0, 1.0);
     port.set_halign(Align::Start);
 
+    attach_row_grouped(&server_grid, 0, "Proxy type:", &mode, Some(&label_group));
+    attach_row_grouped(&server_grid, 1, "Host:", &host, Some(&label_group));
+    attach_row_grouped(&server_grid, 2, "Port:", &port, Some(&label_group));
+    content.append(&make_section_card("Proxy Server", &server_grid));
+
+    let auth_grid = make_section_grid();
     let use_auth = CheckButton::with_label("Proxy requires authentication");
 
     let username = Entry::new();
@@ -783,16 +793,14 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
     password.set_hexpand(true);
     password.set_show_peek_icon(true);
 
-    attach_row(&grid, 0, "Proxy type:", &mode);
-    attach_row(&grid, 1, "Host:", &host);
-    attach_row(&grid, 2, "Port:", &port);
-    grid.attach(&use_auth, 1, 3, 1, 1);
-    attach_row(&grid, 4, "Username:", &username);
-    attach_row(&grid, 5, "Password:", &password);
+    auth_grid.attach(&use_auth, 1, 0, 1, 1);
+    attach_row_grouped(&auth_grid, 1, "Username:", &username, Some(&label_group));
+    attach_row_grouped(&auth_grid, 2, "Password:", &password, Some(&label_group));
+    content.append(&make_section_card("Authentication", &auth_grid));
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&grid)
+        .child(&content)
         .build();
 
     let tab = ProxyTab {
@@ -1096,10 +1104,11 @@ fn build_about_tab(
     let content = GtkBox::new(Orientation::Vertical, 12);
     set_margins(&content, 14);
 
+    let about_box = GtkBox::new(Orientation::Vertical, 10);
     let title = Label::new(Some("LinDM"));
     title.set_halign(Align::Start);
     title.add_css_class("lindm-prop-title");
-    content.append(&title);
+    about_box.append(&title);
 
     let summary = Label::new(Some(
         "Open-source desktop download manager for Linux and Windows",
@@ -1107,7 +1116,7 @@ fn build_about_tab(
     summary.set_halign(Align::Start);
     summary.set_wrap(true);
     summary.add_css_class("dim-label");
-    content.append(&summary);
+    about_box.append(&summary);
 
     let info_grid = Grid::new();
     info_grid.set_row_spacing(6);
@@ -1131,7 +1140,9 @@ fn build_about_tab(
     attach_row(&info_grid, 1, "Daemon version:", &daemon_ver);
     attach_row(&info_grid, 2, "Platform:", &platform);
     attach_row(&info_grid, 3, "License:", &license);
-    content.append(&info_grid);
+    about_box.append(&info_grid);
+    about_box.add_css_class("lindm-settings-card");
+    content.append(&about_box);
 
     {
         let client_health = client.clone();
@@ -1150,12 +1161,6 @@ fn build_about_tab(
         );
     }
 
-    let updates_heading = Label::new(Some("Updates"));
-    updates_heading.set_halign(Align::Start);
-    updates_heading.add_css_class("lindm-section-heading");
-    updates_heading.set_margin_top(6);
-    content.append(&updates_heading);
-
     let update_row = GtkBox::new(Orientation::Horizontal, 8);
     let check_now_btn = Button::with_label("Check Now");
     let update_result_lbl = Label::new(None);
@@ -1165,7 +1170,7 @@ fn build_about_tab(
     update_result_lbl.add_css_class("dim-label");
     update_row.append(&check_now_btn);
     update_row.append(&update_result_lbl);
-    content.append(&update_row);
+    content.append(&make_section_card("Updates", &update_row));
 
     {
         let btn_weak = check_now_btn.downgrade();
@@ -1215,12 +1220,6 @@ fn build_about_tab(
         });
     }
 
-    let links_heading = Label::new(Some("Links"));
-    links_heading.set_halign(Align::Start);
-    links_heading.add_css_class("lindm-section-heading");
-    links_heading.set_margin_top(6);
-    content.append(&links_heading);
-
     let links_box = GtkBox::new(Orientation::Vertical, 2);
     for &(label, uri) in ABOUT_LINKS {
         let link = LinkButton::with_label(uri, label);
@@ -1228,7 +1227,7 @@ fn build_about_tab(
         link.add_css_class("lindm-link");
         links_box.append(&link);
     }
-    content.append(&links_box);
+    content.append(&make_section_card("Links", &links_box));
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1244,12 +1243,6 @@ fn make_section_grid() -> Grid {
     let grid = Grid::new();
     grid.set_row_spacing(8);
     grid.set_column_spacing(12);
-    grid
-}
-
-fn make_form_grid() -> Grid {
-    let grid = make_section_grid();
-    set_margins(&grid, 12);
     grid
 }
 

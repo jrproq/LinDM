@@ -140,67 +140,67 @@ pub struct ThemePalette {
 
 impl ThemePalette {
     pub const DARK: Self = Self {
-        canvas: Rgb(0x12, 0x15, 0x1A),
-        row_alt: Rgb(0x16, 0x1A, 0x21),
-        table_header: Rgb(0x19, 0x1E, 0x27),
-        chrome: Rgb(0x1E, 0x23, 0x2E),
-        surface: Rgb(0x22, 0x27, 0x31),
-        surface_hover: Rgb(0x2D, 0x34, 0x42),
-        surface_active: Rgb(0x38, 0x40, 0x52),
-        input_bg: Rgb(0x0F, 0x12, 0x17),
-        row_hover: Rgb(0x20, 0x26, 0x33),
-        row_selected: Rgb(0x1D, 0x38, 0x5C),
-        border: Rgb(0x71, 0x7B, 0x8E),
-        border_subtle: Rgb(0x2E, 0x35, 0x44),
-        text: Rgb(0xEC, 0xEF, 0xF4),
-        text_muted: Rgb(0xA6, 0xB2, 0xC4),
-        accent: Rgb(0x28, 0x6B, 0xE6),
-        accent_hover: Rgb(0x2F, 0x71, 0xE8),
-        accent_active: Rgb(0x1F, 0x5A, 0xC9),
+        canvas: Rgb(0x0E, 0x11, 0x16),
+        row_alt: Rgb(0x13, 0x17, 0x1E),
+        table_header: Rgb(0x16, 0x1B, 0x23),
+        chrome: Rgb(0x19, 0x1E, 0x27),
+        surface: Rgb(0x1D, 0x23, 0x2C),
+        surface_hover: Rgb(0x28, 0x30, 0x3E),
+        surface_active: Rgb(0x33, 0x3D, 0x4F),
+        input_bg: Rgb(0x0B, 0x0E, 0x12),
+        row_hover: Rgb(0x1B, 0x23, 0x30),
+        row_selected: Rgb(0x1A, 0x32, 0x54),
+        border: Rgb(0x73, 0x7D, 0x8F),
+        border_subtle: Rgb(0x2B, 0x33, 0x40),
+        text: Rgb(0xEE, 0xF1, 0xF6),
+        text_muted: Rgb(0x9F, 0xA9, 0xBA),
+        accent: Rgb(0x26, 0x6A, 0xE6),
+        accent_hover: Rgb(0x2C, 0x6E, 0xE6),
+        accent_active: Rgb(0x1E, 0x58, 0xC7),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
         accent_link: Rgb(0x6E, 0xB4, 0xFF),
-        progress_track: Rgb(0x2B, 0x32, 0x42),
-        progress_track_selected: Rgb(0x13, 0x24, 0x3D),
-        progress_paused: Rgb(0x9A, 0xA6, 0xB8),
+        progress_track: Rgb(0x29, 0x31, 0x40),
+        progress_track_selected: Rgb(0x12, 0x23, 0x3B),
+        progress_paused: Rgb(0x99, 0xA5, 0xB8),
         success: Rgb(0x5A, 0xD4, 0x88),
         warning_text: Rgb(0xF2, 0xBA, 0x54),
         error: Rgb(0xF6, 0x86, 0x7E),
         destructive: Rgb(0xC4, 0x2E, 0x2E),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
-        info_bg: Rgb(0x1B, 0x2A, 0x40),
+        info_bg: Rgb(0x18, 0x26, 0x3A),
         info_border: Rgb(0x4C, 0x8D, 0xF6),
     };
 
     pub const LIGHT: Self = Self {
         canvas: Rgb(0xFF, 0xFF, 0xFF),
-        row_alt: Rgb(0xF9, 0xFA, 0xFC),
-        table_header: Rgb(0xF5, 0xF7, 0xFA),
-        chrome: Rgb(0xED, 0xF1, 0xF6),
+        row_alt: Rgb(0xF7, 0xF6, 0xF2),
+        table_header: Rgb(0xF2, 0xF0, 0xEA),
+        chrome: Rgb(0xEA, 0xE7, 0xDF),
         surface: Rgb(0xFF, 0xFF, 0xFF),
-        surface_hover: Rgb(0xE3, 0xE9, 0xF2),
-        surface_active: Rgb(0xD6, 0xDF, 0xEC),
+        surface_hover: Rgb(0xE2, 0xDF, 0xD6),
+        surface_active: Rgb(0xD5, 0xD1, 0xC6),
         input_bg: Rgb(0xFF, 0xFF, 0xFF),
-        row_hover: Rgb(0xEE, 0xF3, 0xFA),
-        row_selected: Rgb(0xDC, 0xEA, 0xFE),
-        border: Rgb(0x76, 0x82, 0x94),
-        border_subtle: Rgb(0xD6, 0xDE, 0xE8),
-        text: Rgb(0x16, 0x1B, 0x22),
-        text_muted: Rgb(0x4F, 0x5A, 0x6B),
-        accent: Rgb(0x1A, 0x56, 0xDB),
-        accent_hover: Rgb(0x15, 0x46, 0xB5),
-        accent_active: Rgb(0x11, 0x3A, 0x96),
+        row_hover: Rgb(0xED, 0xF2, 0xFA),
+        row_selected: Rgb(0xDC, 0xE8, 0xFC),
+        border: Rgb(0x6F, 0x6D, 0x66),
+        border_subtle: Rgb(0xD6, 0xD2, 0xC8),
+        text: Rgb(0x15, 0x17, 0x1A),
+        text_muted: Rgb(0x4F, 0x54, 0x5E),
+        accent: Rgb(0x1D, 0x4E, 0xD8),
+        accent_hover: Rgb(0x1E, 0x40, 0xAF),
+        accent_active: Rgb(0x1E, 0x3A, 0x8A),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
-        accent_link: Rgb(0x16, 0x50, 0xC4),
-        progress_track: Rgb(0xDC, 0xE3, 0xEE),
-        progress_track_selected: Rgb(0xBD, 0xD4, 0xFA),
-        progress_paused: Rgb(0x52, 0x5D, 0x6E),
+        accent_link: Rgb(0x1D, 0x4E, 0xD8),
+        progress_track: Rgb(0xDC, 0xD8, 0xCE),
+        progress_track_selected: Rgb(0xBD, 0xD2, 0xFA),
+        progress_paused: Rgb(0x52, 0x58, 0x64),
         success: Rgb(0x15, 0x73, 0x47),
         warning_text: Rgb(0x9A, 0x4D, 0x00),
         error: Rgb(0xB9, 0x1C, 0x1C),
-        destructive: Rgb(0xC0, 0x26, 0x26),
+        destructive: Rgb(0xB9, 0x1C, 0x1C),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
-        info_bg: Rgb(0xEF, 0xF5, 0xFE),
-        info_border: Rgb(0x1A, 0x56, 0xDB),
+        info_bg: Rgb(0xED, 0xF3, 0xFD),
+        info_border: Rgb(0x1D, 0x4E, 0xD8),
     };
 
     pub const fn for_theme(theme: ResolvedTheme) -> Self {
@@ -222,8 +222,9 @@ pub mod egui_theme {
 
     use super::{windows_font_candidates, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 
-    const CONTROL_RADIUS: u8 = 4;
-    const MODAL_RADIUS: u8 = 6;
+    const CONTROL_RADIUS: u8 = 5;
+    const MODAL_RADIUS: u8 = 8;
+    const CARD_RADIUS: u8 = 8;
     const BUTTON_MIN_HEIGHT: f32 = 28.0;
 
     fn load_first_font(windir: Option<&str>, names: &[&str]) -> Option<Vec<u8>> {
@@ -481,7 +482,30 @@ pub mod egui_theme {
         egui::Frame::NONE
             .fill(palette.info_bg.to_color32())
             .stroke(Stroke::new(1.0_f32, palette.info_border.to_color32()))
-            .inner_margin(Margin::symmetric(12, 7))
+            .inner_margin(Margin::symmetric(14, 8))
+    }
+
+    pub fn section_card_frame(palette: &ThemePalette) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(palette.surface.to_color32())
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
+            .corner_radius(CornerRadius::same(CARD_RADIUS))
+            .inner_margin(Margin::symmetric(14, 12))
+    }
+
+    pub fn tool_group_frame(palette: &ThemePalette) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(palette.table_header.to_color32())
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS + 1))
+            .inner_margin(Margin::same(2))
+    }
+
+    pub fn pill_frame(fill: Color32) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(fill)
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(7, 2))
     }
 
     fn paint_focus_ring(ui: &egui::Ui, resp: &egui::Response, radius: CornerRadius) {

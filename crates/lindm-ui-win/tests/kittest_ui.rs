@@ -2922,7 +2922,7 @@ fn inline_progress_bar_rules_and_selected_row_paint_geometry() {
         });
         for clipped in &shapes.shapes {
             if let egui::Shape::Rect(r) = &clipped.shape {
-                if (r.rect.height() - 3.0).abs() <= 0.25 && r.rect.width() > 4.0 {
+                if (r.rect.height() - 4.0).abs() <= 0.25 && r.rect.width() > 4.0 {
                     count_thin += 1;
                     if r.fill == selected_track_color {
                         found_sel_track = true;
@@ -2976,7 +2976,7 @@ fn inline_progress_bar_rules_and_selected_row_paint_geometry() {
             .shapes
             .iter()
             .filter(|cs| {
-                matches!(&cs.shape, egui::Shape::Rect(r) if (r.rect.height() - 3.0).abs() <= 0.25 && r.rect.width() > 4.0)
+                matches!(&cs.shape, egui::Shape::Rect(r) if (r.rect.height() - 4.0).abs() <= 0.25 && r.rect.width() > 4.0)
             })
             .count();
         assert_eq!(
@@ -3189,4 +3189,143 @@ fn empty_state_cta_isolation_and_toolbar_label_uniqueness() {
         h_truly_empty.state().open_add_clicked,
         "clicking empty-state Add Download URL CTA must trigger open_add_clicked"
     );
+}
+
+#[test]
+fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
+    // 1) Verify redesigned Light & Dark workbench palette surface pairings meet WCAG AA.
+    for theme in THEMES {
+        let palette = ThemePalette::for_theme(theme.resolve());
+        for (pair, fg, bg) in [
+            ("text/row_alt", palette.text, palette.row_alt),
+            ("text/table_header", palette.text, palette.table_header),
+            ("text_muted/row_alt", palette.text_muted, palette.row_alt),
+            ("accent_link/info_bg", palette.accent_link, palette.info_bg),
+            ("accent_text/accent", palette.accent_text, palette.accent),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{theme:?} redesigned {pair} contrast {ratio:.2}:1 fell below 4.5:1"
+            );
+        }
+        for (pair, fg, bg) in [
+            ("accent/surface", palette.accent, palette.surface),
+            ("accent/chrome", palette.accent, palette.chrome),
+            (
+                "accent_link/progress_track_selected",
+                palette.accent_link,
+                palette.progress_track_selected,
+            ),
+            (
+                "progress_paused/progress_track_selected",
+                palette.progress_paused,
+                palette.progress_track_selected,
+            ),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.0,
+                "{theme:?} redesigned {pair} UI contrast {ratio:.2}:1 fell below 3.0:1"
+            );
+        }
+    }
+
+    // 2) Full shell (top bar + table + status bar) at narrow 768x440 @ 100% and 150% zoom:
+    //    zero clipping on key interactive controls and zero idle repaints once settled.
+    let narrow = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    for theme in THEMES {
+        for ppp in [1.0_f32, 1.5] {
+            let mut model = DownloadTableModel::default();
+            let mut dl = sample_download("dl-narrow-active", PersistedStatus::Downloading);
+            dl.speed_bps = 4_200_000;
+            model.sync_downloads(vec![
+                dl,
+                sample_download("dl-narrow-done", PersistedStatus::Completed),
+            ]);
+            let visible_ids: Vec<String> = model.iter().map(|v| v.item.id.clone()).collect();
+            let mut selection = SelectionState::default();
+            selection.select_single("dl-narrow-active");
+
+            struct ShellState {
+                model: DownloadTableModel,
+                visible_ids: Vec<String>,
+                selection: SelectionState,
+                table_state: TableViewState,
+                theme: ThemePreference,
+            }
+            let mut harness = Harness::builder()
+                .with_size(narrow)
+                .with_pixels_per_point(ppp)
+                .build_state(
+                    |ctx, st: &mut ShellState| {
+                        let (_resolved, palette) = apply_theme(ctx, st.theme);
+                        let summary = SelectionSummary::from_views(
+                            &st.visible_ids
+                                .iter()
+                                .filter(|id| st.selection.is_selected(id))
+                                .filter_map(|id| st.model.get(id))
+                                .collect::<Vec<_>>(),
+                        );
+                        let _ = render_top_bar(
+                            ctx,
+                            &TopBarState {
+                                show_settings: false,
+                                search_open: false,
+                                summary,
+                                palette,
+                            },
+                        );
+                        render_status_bar(
+                            ctx,
+                            "",
+                            &ConnectionState::Connected,
+                            summary.total,
+                            false,
+                            st.model.active_count(),
+                            st.model.len(),
+                            st.model.aggregate_speed_bps(),
+                            &palette,
+                        );
+                        let _ = render_downloads_table(
+                            ctx,
+                            &st.model,
+                            &st.visible_ids,
+                            &mut st.selection,
+                            &mut st.table_state,
+                            &ConnectionState::Connected,
+                            &palette,
+                            true,
+                        );
+                    },
+                    ShellState {
+                        model,
+                        visible_ids,
+                        selection,
+                        table_state: TableViewState::default(),
+                        theme,
+                    },
+                );
+            harness.run();
+            for label in [
+                "+ Add URL",
+                "Pause",
+                "Delete",
+                "Search",
+                "Settings",
+                "Ready",
+            ] {
+                let node = harness.get_by_label(label);
+                assert_node_within_viewport(
+                    &node,
+                    narrow,
+                    &format!("redesigned shell '{label}' ({theme:?} @ {ppp}x)"),
+                );
+            }
+            assert!(
+                !harness.ctx.has_requested_repaint(),
+                "redesigned shell ({theme:?} @ {ppp}x) must not request idle repaints"
+            );
+        }
+    }
 }

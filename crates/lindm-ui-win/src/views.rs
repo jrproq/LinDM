@@ -27,7 +27,8 @@ use crate::state::{
 use crate::theme::egui_theme::{
     add_destructive_button, add_primary_button, add_primary_button_enabled,
     add_settings_tab_button, add_toolbar_button, add_toolbar_button_enabled, banner_frame,
-    chrome_frame, hint_text, modal_width, secondary_button, status_bar_frame, styled_link,
+    chrome_frame, hint_text, modal_width, pill_frame, secondary_button, section_card_frame,
+    status_bar_frame, styled_link, tool_group_frame,
 };
 use crate::theme::{ThemePalette, ThemePreference};
 
@@ -208,81 +209,83 @@ pub fn render_top_bar(ctx: &egui::Context, state: &TopBarState) -> TopBarActions
                 }
 
                 if !state.show_settings && state.summary.total > 0 {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
+                    tool_group_frame(palette).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let pause_lbl =
-                        count_label("Pause", state.summary.pausable, state.summary.total);
-                    if add_toolbar_button_enabled(
-                        ui,
-                        state.summary.pausable > 0,
-                        &pause_lbl,
-                        false,
-                        palette,
-                    )
-                    .on_hover_text("Pause selected downloads (Space)")
-                    .on_disabled_hover_text("No selected downloads can be paused")
-                    .clicked()
-                    {
-                        actions.pause_clicked = true;
-                    }
+                            let pause_lbl =
+                                count_label("Pause", state.summary.pausable, state.summary.total);
+                            if add_toolbar_button_enabled(
+                                ui,
+                                state.summary.pausable > 0,
+                                &pause_lbl,
+                                false,
+                                palette,
+                            )
+                            .on_hover_text("Pause selected downloads (Space)")
+                            .on_disabled_hover_text("No selected downloads can be paused")
+                            .clicked()
+                            {
+                                actions.pause_clicked = true;
+                            }
 
-                    let resume_lbl =
-                        count_label("Resume", state.summary.resumable, state.summary.total);
-                    if add_toolbar_button_enabled(
-                        ui,
-                        state.summary.resumable > 0,
-                        &resume_lbl,
-                        false,
-                        palette,
-                    )
-                    .on_hover_text("Resume selected downloads (Space)")
-                    .on_disabled_hover_text("No selected downloads can be resumed")
-                    .clicked()
-                    {
-                        actions.resume_clicked = true;
-                    }
+                            let resume_lbl =
+                                count_label("Resume", state.summary.resumable, state.summary.total);
+                            if add_toolbar_button_enabled(
+                                ui,
+                                state.summary.resumable > 0,
+                                &resume_lbl,
+                                false,
+                                palette,
+                            )
+                            .on_hover_text("Resume selected downloads (Space)")
+                            .on_disabled_hover_text("No selected downloads can be resumed")
+                            .clicked()
+                            {
+                                actions.resume_clicked = true;
+                            }
 
-                    let delete_lbl =
-                        count_label("Delete", state.summary.total, state.summary.total);
-                    if add_toolbar_button(ui, &delete_lbl, false, palette)
-                        .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
-                        .clicked()
-                    {
-                        actions.delete_clicked = true;
-                    }
+                            let delete_lbl =
+                                count_label("Delete", state.summary.total, state.summary.total);
+                            if add_toolbar_button(ui, &delete_lbl, false, palette)
+                                .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
+                                .clicked()
+                            {
+                                actions.delete_clicked = true;
+                            }
+                        });
+                    });
                 }
 
-                let right_labels: &[&str] = if state.show_settings {
-                    &["Back to Downloads"]
-                } else {
-                    &["Search", "Settings"]
-                };
-                right_aligned_buttons(ui, right_labels, |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if state.show_settings {
-                        if add_toolbar_button(ui, "Back to Downloads", false, palette)
-                            .on_hover_text("Return to Downloads (Ctrl+, or Esc)")
-                            .clicked()
-                        {
-                            actions.toggle_settings = true;
-                        }
-                    } else {
-                        if add_toolbar_button(ui, "Search", state.search_open, palette)
-                            .on_hover_text("Filter downloads (Ctrl+F)")
-                            .clicked()
-                        {
-                            actions.toggle_search = true;
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    tool_group_frame(palette).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if state.show_settings {
+                                if add_toolbar_button(ui, "Back to Downloads", false, palette)
+                                    .on_hover_text("Return to Downloads (Ctrl+, or Esc)")
+                                    .clicked()
+                                {
+                                    actions.toggle_settings = true;
+                                }
+                            } else {
+                                if add_toolbar_button(ui, "Settings", false, palette)
+                                    .on_hover_text("Open Settings (Ctrl+,)")
+                                    .clicked()
+                                {
+                                    actions.toggle_settings = true;
+                                }
 
-                        if add_toolbar_button(ui, "Settings", false, palette)
-                            .on_hover_text("Open Settings (Ctrl+,)")
-                            .clicked()
-                        {
-                            actions.toggle_settings = true;
-                        }
-                    }
+                                if add_toolbar_button(ui, "Search", state.search_open, palette)
+                                    .on_hover_text("Filter downloads (Ctrl+F)")
+                                    .clicked()
+                                {
+                                    actions.toggle_search = true;
+                                }
+                            }
+                        });
+                    });
                 });
             });
         });
@@ -317,7 +320,7 @@ pub fn render_search_bar(
                         f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE)
                             .size()
                             .x
-                    }) + 6.0
+                    }) + 22.0
                 });
                 let clear_w = if search_query.is_empty() {
                     0.0
@@ -336,12 +339,14 @@ pub fn render_search_bar(
                     *focus_search = false;
                 }
                 if let Some(count_text) = match_label {
-                    ui.label(
-                        egui::RichText::new(count_text)
-                            .monospace()
-                            .small()
-                            .color(palette.text_muted.to_color32()),
-                    );
+                    pill_frame(palette.surface_hover.to_color32()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(count_text)
+                                .monospace()
+                                .small()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    });
                 }
                 if !search_query.is_empty()
                     && add_toolbar_button(ui, "Clear", false, palette).clicked()
@@ -944,13 +949,21 @@ pub fn render_progress_contents(
 
 fn section_heading(ui: &mut egui::Ui, title: &str) {
     ui.label(egui::RichText::new(title).strong());
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
-fn section_divider(ui: &mut egui::Ui) {
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(12.0);
+fn section_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    palette: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    section_card_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_heading(ui, title);
+        add_contents(ui);
+    });
+    ui.add_space(10.0);
 }
 
 pub fn render_settings_panel(
@@ -1016,7 +1029,7 @@ pub fn render_settings_panel(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(palette.canvas.to_color32())
+                .fill(palette.table_header.to_color32())
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
@@ -1092,168 +1105,171 @@ fn render_settings_general_tab(
     content_w: f32,
 ) {
     let palette = state.palette;
-    let folder_input_w = (content_w - 260.0).clamp(180.0, 380.0);
-    let ua_input_w = (content_w - 230.0).clamp(180.0, 380.0);
+    let folder_input_w = (content_w - 296.0).clamp(160.0, 360.0);
+    let ua_input_w = (content_w - 260.0).clamp(160.0, 360.0);
 
-    section_heading(ui, "Appearance");
-    egui::Grid::new("settings_appearance_grid")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Theme:");
-            ui.horizontal(|ui| {
-                let mut selected = state.theme_pref;
-                for pref in [
-                    ThemePreference::Light,
-                    ThemePreference::Dark,
-                    ThemePreference::System,
-                ] {
-                    if ui.radio_value(&mut selected, pref, pref.label()).changed() {
-                        actions.next_theme = Some(pref);
+    section_card(ui, "Appearance", &palette, |ui| {
+        egui::Grid::new("settings_appearance_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Theme:");
+                ui.horizontal(|ui| {
+                    let mut selected = state.theme_pref;
+                    for pref in [
+                        ThemePreference::Light,
+                        ThemePreference::Dark,
+                        ThemePreference::System,
+                    ] {
+                        if ui.radio_value(&mut selected, pref, pref.label()).changed() {
+                            actions.next_theme = Some(pref);
+                        }
                     }
-                }
-            });
-            ui.end_row();
-        });
-
-    section_divider(ui);
-    section_heading(ui, "Folders");
-    egui::Grid::new("settings_folders_grid")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Download folder:");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.draft.download_dir)
-                        .desired_width(folder_input_w),
-                );
-                if ui
-                    .add_enabled(!state.picking_folder, secondary_button("Browse..."))
-                    .on_hover_text("Browse for Download folder")
-                    .clicked()
-                {
-                    actions.pick_target = Some(FolderPickTarget::DownloadDir);
-                }
-            });
-            ui.end_row();
-
-            ui.label("Temporary folder:");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.draft.temp_dir)
-                        .desired_width(folder_input_w),
-                );
-                if ui
-                    .add_enabled(!state.picking_folder, secondary_button("Browse..."))
-                    .on_hover_text("Browse for Temporary folder")
-                    .clicked()
-                {
-                    actions.pick_target = Some(FolderPickTarget::TempDir);
-                }
-            });
-            ui.end_row();
-        });
-
-    section_divider(ui);
-    section_heading(ui, "Connections and Speed");
-    egui::Grid::new("settings_connections_grid")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Max connections:");
-            ui.add(
-                egui::DragValue::new(&mut state.draft.max_connections)
-                    .range(MIN_CONNECTIONS..=MAX_CONNECTIONS),
-            );
-            ui.end_row();
-
-            ui.label("Max concurrent downloads:");
-            ui.add(
-                egui::DragValue::new(&mut state.draft.max_concurrent_downloads)
-                    .range(MIN_CONCURRENT_DOWNLOADS..=MAX_CONCURRENT_DOWNLOADS),
-            );
-            ui.end_row();
-
-            ui.label("Start connections:");
-            let spawn_label = match state.draft.spawn_mode {
-                SpawnMode::AllAtOnce => "All at once",
-                SpawnMode::OneByOne => "One by one",
-            };
-            egui::ComboBox::from_id_salt("spawn_mode_combo")
-                .selected_text(spawn_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut state.draft.spawn_mode,
-                        SpawnMode::AllAtOnce,
-                        "All at once",
-                    );
-                    ui.selectable_value(
-                        &mut state.draft.spawn_mode,
-                        SpawnMode::OneByOne,
-                        "One by one",
-                    );
                 });
-            ui.end_row();
+                ui.end_row();
+            });
+    });
 
-            ui.label("Speed limit (KB/s, 0 = unlimited):");
-            ui.add(
-                egui::DragValue::new(&mut state.draft.bandwidth_limit_kbps).range(0..=1_000_000),
-            );
-            ui.end_row();
+    section_card(ui, "Folders", &palette, |ui| {
+        egui::Grid::new("settings_folders_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Download folder:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.draft.download_dir)
+                            .desired_width(folder_input_w),
+                    );
+                    if ui
+                        .add_enabled(!state.picking_folder, secondary_button("Browse..."))
+                        .on_hover_text("Browse for Download folder")
+                        .clicked()
+                    {
+                        actions.pick_target = Some(FolderPickTarget::DownloadDir);
+                    }
+                });
+                ui.end_row();
 
-            ui.label("Default User-Agent:");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.draft.default_ua).desired_width(ua_input_w),
-            );
-            ui.end_row();
+                ui.label("Temporary folder:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.draft.temp_dir)
+                            .desired_width(folder_input_w),
+                    );
+                    if ui
+                        .add_enabled(!state.picking_folder, secondary_button("Browse..."))
+                        .on_hover_text("Browse for Temporary folder")
+                        .clicked()
+                    {
+                        actions.pick_target = Some(FolderPickTarget::TempDir);
+                    }
+                });
+                ui.end_row();
+            });
+    });
+
+    section_card(ui, "Connections and Speed", &palette, |ui| {
+        egui::Grid::new("settings_connections_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Max connections:");
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.max_connections)
+                        .range(MIN_CONNECTIONS..=MAX_CONNECTIONS),
+                );
+                ui.end_row();
+
+                ui.label("Max concurrent downloads:");
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.max_concurrent_downloads)
+                        .range(MIN_CONCURRENT_DOWNLOADS..=MAX_CONCURRENT_DOWNLOADS),
+                );
+                ui.end_row();
+
+                ui.label("Start connections:");
+                let spawn_label = match state.draft.spawn_mode {
+                    SpawnMode::AllAtOnce => "All at once",
+                    SpawnMode::OneByOne => "One by one",
+                };
+                egui::ComboBox::from_id_salt("spawn_mode_combo")
+                    .selected_text(spawn_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.draft.spawn_mode,
+                            SpawnMode::AllAtOnce,
+                            "All at once",
+                        );
+                        ui.selectable_value(
+                            &mut state.draft.spawn_mode,
+                            SpawnMode::OneByOne,
+                            "One by one",
+                        );
+                    });
+                ui.end_row();
+
+                ui.label("Speed limit (KB/s, 0 = unlimited):");
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.bandwidth_limit_kbps)
+                        .range(0..=1_000_000),
+                );
+                ui.end_row();
+
+                ui.label("Default User-Agent:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.draft.default_ua)
+                        .desired_width(ua_input_w),
+                );
+                ui.end_row();
+            });
+    });
+
+    section_card(ui, "Behavior", &palette, |ui| {
+        ui.checkbox(
+            &mut state.draft.create_category_folders,
+            "Sort downloads into category subfolders",
+        );
+        ui.checkbox(
+            &mut state.draft.preserve_server_mtime,
+            "Keep original file date from server",
+        );
+        ui.checkbox(
+            &mut state.draft.force_default_ua,
+            "Always use default User-Agent",
+        );
+        ui.checkbox(&mut state.draft.autostart, "Start at Windows sign-in");
+        ui.checkbox(
+            &mut state.draft.close_to_tray,
+            "Keep running in background when closed",
+        );
+        ui.checkbox(
+            &mut state.draft.show_progress_window,
+            "Show compact progress window when download starts",
+        );
+        ui.checkbox(
+            &mut state.draft.show_completion_dialog,
+            "Show completion dialog when finished",
+        );
+        ui.checkbox(
+            &mut state.draft.check_updates_on_startup,
+            "Check for updates on startup",
+        );
+    });
+
+    section_card(ui, "Browser Extension", &palette, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .add(secondary_button("Copy Extension Token"))
+                .on_hover_text("Copy connection token to paste into browser extension Settings")
+                .clicked()
+            {
+                actions.copy_token = true;
+            }
+            if let Some(feedback) = state.token_copy_feedback {
+                ui.label(egui::RichText::new(feedback).color(palette.text_muted.to_color32()));
+            }
         });
-
-    section_divider(ui);
-    section_heading(ui, "Behavior");
-    ui.checkbox(
-        &mut state.draft.create_category_folders,
-        "Sort downloads into category subfolders",
-    );
-    ui.checkbox(
-        &mut state.draft.preserve_server_mtime,
-        "Keep original file date from server",
-    );
-    ui.checkbox(
-        &mut state.draft.force_default_ua,
-        "Always use default User-Agent",
-    );
-    ui.checkbox(&mut state.draft.autostart, "Start at Windows sign-in");
-    ui.checkbox(
-        &mut state.draft.close_to_tray,
-        "Keep running in background when closed",
-    );
-    ui.checkbox(
-        &mut state.draft.show_progress_window,
-        "Show compact progress window when download starts",
-    );
-    ui.checkbox(
-        &mut state.draft.show_completion_dialog,
-        "Show completion dialog when finished",
-    );
-    ui.checkbox(
-        &mut state.draft.check_updates_on_startup,
-        "Check for updates on startup",
-    );
-
-    section_divider(ui);
-    section_heading(ui, "Browser Extension");
-    ui.horizontal(|ui| {
-        if ui
-            .add(secondary_button("Copy Extension Token"))
-            .on_hover_text("Copy connection token to paste into browser extension Settings")
-            .clicked()
-        {
-            actions.copy_token = true;
-        }
-        if let Some(feedback) = state.token_copy_feedback {
-            ui.label(egui::RichText::new(feedback).color(palette.text_muted.to_color32()));
-        }
     });
 }
 
@@ -1261,72 +1277,73 @@ fn render_settings_proxy_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, palet
     let proxy_enabled = draft.proxy_mode != ProxyMode::None;
     let auth_enabled = proxy_enabled && draft.proxy_use_auth;
 
-    section_heading(ui, "Proxy Server");
-    egui::Grid::new("settings_proxy_grid")
-        .num_columns(2)
-        .spacing([14.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("Proxy type:");
-            let mode_label = match draft.proxy_mode {
-                ProxyMode::None => "None",
-                ProxyMode::Http => "HTTP",
-                ProxyMode::Socks5 => "SOCKS5",
-            };
-            egui::ComboBox::from_id_salt("proxy_mode_combo")
-                .selected_text(mode_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut draft.proxy_mode, ProxyMode::None, "None");
-                    ui.selectable_value(&mut draft.proxy_mode, ProxyMode::Http, "HTTP");
-                    ui.selectable_value(&mut draft.proxy_mode, ProxyMode::Socks5, "SOCKS5");
-                });
-            ui.end_row();
+    section_card(ui, "Proxy Server", palette, |ui| {
+        egui::Grid::new("settings_proxy_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Proxy type:");
+                let mode_label = match draft.proxy_mode {
+                    ProxyMode::None => "None",
+                    ProxyMode::Http => "HTTP",
+                    ProxyMode::Socks5 => "SOCKS5",
+                };
+                egui::ComboBox::from_id_salt("proxy_mode_combo")
+                    .selected_text(mode_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.proxy_mode, ProxyMode::None, "None");
+                        ui.selectable_value(&mut draft.proxy_mode, ProxyMode::Http, "HTTP");
+                        ui.selectable_value(&mut draft.proxy_mode, ProxyMode::Socks5, "SOCKS5");
+                    });
+                ui.end_row();
 
-            ui.label("Host:");
-            ui.add_enabled(
-                proxy_enabled,
-                egui::TextEdit::singleline(&mut draft.proxy_host)
-                    .desired_width(280.0)
-                    .hint_text(hint_text("127.0.0.1", palette)),
-            );
-            ui.end_row();
+                ui.label("Host:");
+                ui.add_enabled(
+                    proxy_enabled,
+                    egui::TextEdit::singleline(&mut draft.proxy_host)
+                        .desired_width(260.0)
+                        .hint_text(hint_text("127.0.0.1", palette)),
+                );
+                ui.end_row();
 
-            ui.label("Port:");
-            ui.add_enabled(
-                proxy_enabled,
-                egui::DragValue::new(&mut draft.proxy_port).range(0..=65535),
-            );
-            ui.end_row();
-        });
+                ui.label("Port:");
+                ui.add_enabled(
+                    proxy_enabled,
+                    egui::DragValue::new(&mut draft.proxy_port).range(0..=65535),
+                );
+                ui.end_row();
+            });
+    });
 
-    section_divider(ui);
-    section_heading(ui, "Authentication");
-    egui::Grid::new("settings_proxy_auth_grid")
-        .num_columns(2)
-        .spacing([14.0, 8.0])
-        .show(ui, |ui| {
-            ui.label("");
-            ui.add_enabled(
-                proxy_enabled,
-                egui::Checkbox::new(&mut draft.proxy_use_auth, "Proxy requires authentication"),
-            );
-            ui.end_row();
+    section_card(ui, "Authentication", palette, |ui| {
+        egui::Grid::new("settings_proxy_auth_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("");
+                ui.add_enabled(
+                    proxy_enabled,
+                    egui::Checkbox::new(&mut draft.proxy_use_auth, "Proxy requires authentication"),
+                );
+                ui.end_row();
 
-            ui.label("Username:");
-            ui.add_enabled(
-                auth_enabled,
-                egui::TextEdit::singleline(&mut draft.proxy_username).desired_width(280.0),
-            );
-            ui.end_row();
+                ui.label("Username:");
+                ui.add_enabled(
+                    auth_enabled,
+                    egui::TextEdit::singleline(&mut draft.proxy_username).desired_width(260.0),
+                );
+                ui.end_row();
 
-            ui.label("Password:");
-            ui.add_enabled(
-                auth_enabled,
-                egui::TextEdit::singleline(&mut draft.proxy_password)
-                    .password(true)
-                    .desired_width(280.0),
-            );
-            ui.end_row();
-        });
+                ui.label("Password:");
+                ui.add_enabled(
+                    auth_enabled,
+                    egui::TextEdit::singleline(&mut draft.proxy_password)
+                        .password(true)
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+            });
+    });
 }
 
 fn render_settings_passwords_tab(
@@ -1334,75 +1351,77 @@ fn render_settings_passwords_tab(
     draft: &mut SettingsDraft,
     palette: &ThemePalette,
 ) {
-    section_heading(ui, "Saved Site Logins");
-    ui.label(
-        egui::RichText::new("Matched automatically by domain during downloads.")
-            .color(palette.text_muted.to_color32()),
-    );
-    ui.add_space(6.0);
-
     let mut remove_domain: Option<String> = None;
-    if draft.passwords.entries.is_empty() {
+    section_card(ui, "Saved Site Logins", palette, |ui| {
         ui.label(
-            egui::RichText::new("No saved domain credentials.")
+            egui::RichText::new("Matched automatically by domain during downloads.")
                 .color(palette.text_muted.to_color32()),
         );
-    } else {
-        for (idx, entry) in draft.passwords.entries.iter().enumerate() {
-            if idx > 0 {
-                ui.separator();
-            }
-            ui.push_id(&entry.domain, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&entry.domain).strong());
-                    ui.label(
-                        egui::RichText::new(&entry.username).color(palette.text_muted.to_color32()),
-                    );
-                    ui.label(
-                        egui::RichText::new("******")
-                            .monospace()
-                            .color(palette.text_muted.to_color32()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if add_toolbar_button(ui, "Remove", false, palette).clicked() {
-                            remove_domain = Some(entry.domain.clone());
-                        }
+        ui.add_space(6.0);
+
+        if draft.passwords.entries.is_empty() {
+            ui.label(
+                egui::RichText::new("No saved domain credentials.")
+                    .color(palette.text_muted.to_color32()),
+            );
+        } else {
+            for (idx, entry) in draft.passwords.entries.iter().enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                ui.push_id(&entry.domain, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&entry.domain).strong());
+                        ui.label(
+                            egui::RichText::new(&entry.username)
+                                .color(palette.text_muted.to_color32()),
+                        );
+                        ui.label(
+                            egui::RichText::new("******")
+                                .monospace()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if add_toolbar_button(ui, "Remove", false, palette).clicked() {
+                                remove_domain = Some(entry.domain.clone());
+                            }
+                        });
                     });
                 });
-            });
+            }
         }
-    }
+    });
 
     if let Some(domain) = remove_domain {
         draft.remove_credential(&domain);
     }
 
-    section_divider(ui);
-    section_heading(ui, "Add Credential");
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.new_cred_domain)
-                .desired_width(220.0)
-                .hint_text(hint_text("Domain (e.g. files.example.com)", palette)),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.new_cred_username)
-                .desired_width(140.0)
-                .hint_text(hint_text("Username", palette)),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.new_cred_password)
-                .password(true)
-                .desired_width(140.0)
-                .hint_text(hint_text("Password", palette)),
-        );
-        let can_add = !draft.new_cred_domain.trim().is_empty();
-        if add_primary_button_enabled(ui, can_add, "Add", palette)
-            .on_disabled_hover_text("Enter a domain to add credentials")
-            .clicked()
-        {
-            draft.add_credential();
-        }
+    section_card(ui, "Add Credential", palette, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.new_cred_domain)
+                    .desired_width(200.0)
+                    .hint_text(hint_text("Domain (e.g. files.example.com)", palette)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.new_cred_username)
+                    .desired_width(130.0)
+                    .hint_text(hint_text("Username", palette)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.new_cred_password)
+                    .password(true)
+                    .desired_width(130.0)
+                    .hint_text(hint_text("Password", palette)),
+            );
+            let can_add = !draft.new_cred_domain.trim().is_empty();
+            if add_primary_button_enabled(ui, can_add, "Add", palette)
+                .on_disabled_hover_text("Enter a domain to add credentials")
+                .clicked()
+            {
+                draft.add_credential();
+            }
+        });
     });
 }
 
@@ -1412,71 +1431,78 @@ fn render_settings_about_tab(
     actions: &mut SettingsViewActions,
 ) {
     let palette = state.palette;
-    section_heading(ui, "LinDM");
-    ui.label(
-        egui::RichText::new("Open-source desktop download manager for Linux and Windows")
-            .color(palette.text_muted.to_color32()),
-    );
-    ui.add_space(8.0);
-
     let daemon_ver = match state.daemon_version {
         Some(v) => format!("v{v}"),
         None if state.connected => "Checking...".to_string(),
         None => "Unavailable".to_string(),
     };
 
-    egui::Grid::new("about_info_grid")
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new("App version:").color(palette.text_muted.to_color32()));
-            ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).monospace());
-            ui.end_row();
+    section_card(ui, "LinDM", &palette, |ui| {
+        ui.label(
+            egui::RichText::new("Open-source desktop download manager for Linux and Windows")
+                .color(palette.text_muted.to_color32()),
+        );
+        ui.add_space(8.0);
 
-            ui.label(egui::RichText::new("Daemon version:").color(palette.text_muted.to_color32()));
-            ui.label(egui::RichText::new(daemon_ver).monospace());
-            ui.end_row();
+        egui::Grid::new("about_info_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("App version:").color(palette.text_muted.to_color32()),
+                );
+                ui.label(
+                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).monospace(),
+                );
+                ui.end_row();
 
-            ui.label(egui::RichText::new("Platform:").color(palette.text_muted.to_color32()));
-            ui.label("Windows (egui)");
-            ui.end_row();
+                ui.label(
+                    egui::RichText::new("Daemon version:").color(palette.text_muted.to_color32()),
+                );
+                ui.label(egui::RichText::new(daemon_ver).monospace());
+                ui.end_row();
 
-            ui.label(egui::RichText::new("License:").color(palette.text_muted.to_color32()));
-            ui.label("MIT License");
-            ui.end_row();
-        });
+                ui.label(egui::RichText::new("Platform:").color(palette.text_muted.to_color32()));
+                ui.label("Windows (egui)");
+                ui.end_row();
 
-    section_divider(ui);
-    section_heading(ui, "Updates");
-    ui.horizontal(|ui| {
-        let can_check = !state.update_checking && state.can_check_updates;
-        if ui
-            .add_enabled(can_check, secondary_button("Check Now"))
-            .on_disabled_hover_text(if state.update_checking {
-                "Update check in progress"
-            } else {
-                "Connect to LinDM to check for updates"
-            })
-            .clicked()
-        {
-            actions.check_updates = true;
-        }
-        if let Some(status) = state.update_status_text {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(status).color(palette.text_muted.to_color32()));
-        }
+                ui.label(egui::RichText::new("License:").color(palette.text_muted.to_color32()));
+                ui.label("MIT License");
+                ui.end_row();
+            });
     });
 
-    section_divider(ui);
-    section_heading(ui, "Links");
-    for (idx, &(label, url)) in ABOUT_LINKS.iter().enumerate() {
-        if idx > 0 {
-            ui.add_space(4.0);
+    section_card(ui, "Updates", &palette, |ui| {
+        ui.horizontal(|ui| {
+            let can_check = !state.update_checking && state.can_check_updates;
+            if ui
+                .add_enabled(can_check, secondary_button("Check Now"))
+                .on_disabled_hover_text(if state.update_checking {
+                    "Update check in progress"
+                } else {
+                    "Connect to LinDM to check for updates"
+                })
+                .clicked()
+            {
+                actions.check_updates = true;
+            }
+            if let Some(status) = state.update_status_text {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(status).color(palette.text_muted.to_color32()));
+            }
+        });
+    });
+
+    section_card(ui, "Links", &palette, |ui| {
+        for (idx, &(label, url)) in ABOUT_LINKS.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(4.0);
+            }
+            if styled_link(ui, label, &palette).clicked() {
+                actions.open_link = Some(url);
+            }
         }
-        if styled_link(ui, label, &palette).clicked() {
-            actions.open_link = Some(url);
-        }
-    }
+    });
 }
 
 pub fn render_properties_modal(
@@ -1839,18 +1865,20 @@ pub fn render_pairing_banner(
     palette: &ThemePalette,
 ) -> Option<bool> {
     let mut decision = None;
-    egui::TopBottomPanel::top("pairing_banner")
+    let panel_resp = egui::TopBottomPanel::top("pairing_banner")
         .frame(banner_frame(palette))
         .show_separator_line(true)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format_pairing_banner_label(req));
-                ui.label(
-                    egui::RichText::new(&req.code)
-                        .monospace()
-                        .strong()
-                        .color(palette.accent_link.to_color32()),
-                );
+                pill_frame(palette.surface.to_color32()).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(&req.code)
+                            .monospace()
+                            .strong()
+                            .color(palette.accent_link.to_color32()),
+                    );
+                });
                 ui.add_space(8.0);
                 if ui
                     .add_enabled(!in_flight, secondary_button("Deny"))
@@ -1866,6 +1894,11 @@ pub fn render_pairing_banner(
                 }
             });
         });
+    paint_left_signal_rail(
+        ctx.layer_painter(panel_resp.response.layer_id),
+        panel_resp.response.rect,
+        palette.info_border.to_color32(),
+    );
     decision
 }
 
@@ -1875,7 +1908,7 @@ pub fn render_update_banner(
     palette: &ThemePalette,
 ) -> UpdateBannerAction {
     let mut action = UpdateBannerAction::None;
-    egui::TopBottomPanel::top("update_banner")
+    let panel_resp = egui::TopBottomPanel::top("update_banner")
         .frame(banner_frame(palette))
         .show_separator_line(true)
         .show(ctx, |ui| {
@@ -1891,7 +1924,17 @@ pub fn render_update_banner(
                 });
             });
         });
+    paint_left_signal_rail(
+        ctx.layer_painter(panel_resp.response.layer_id),
+        panel_resp.response.rect,
+        palette.info_border.to_color32(),
+    );
     action
+}
+
+fn paint_left_signal_rail(painter: egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let rail = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+    painter.rect_filled(rail, 0.0, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1924,11 +1967,14 @@ pub fn render_status_bar(
                 );
                 if aggregate_speed_bps > 0 {
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!("↓ {}", format_speed(aggregate_speed_bps)))
-                            .monospace()
-                            .color(palette.accent_link.to_color32()),
-                    );
+                    pill_frame(palette.info_bg.to_color32()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("↓ {}", format_speed(aggregate_speed_bps)))
+                                .monospace()
+                                .strong()
+                                .color(palette.accent_link.to_color32()),
+                        );
+                    });
                 }
                 if selected > 0 && !show_settings {
                     ui.separator();
@@ -2041,102 +2087,90 @@ pub fn render_downloads_table(
         )
         .show(ctx, |ui| {
             if visible_ids.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
-                        if total_downloads == 0 {
-                            match connection_state {
-                                ConnectionState::Disconnected(reason) => {
-                                    ui.label(
-                                        egui::RichText::new("Cannot reach LinDM service")
-                                            .heading()
-                                            .strong(),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(reason)
-                                            .color(palette.text_muted.to_color32()),
-                                    );
-                                }
-                                ConnectionState::Connecting => {
-                                    ui.label(
-                                        egui::RichText::new("Connecting to LinDM...")
-                                            .heading()
-                                            .strong(),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Loading your download list from the background service.",
-                                        )
-                                        .color(palette.text_muted.to_color32()),
-                                    );
-                                }
-                                ConnectionState::Connected if !model.is_initialized() => {
-                                    ui.label(
-                                        egui::RichText::new("Connecting to LinDM...")
-                                            .heading()
-                                            .strong(),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Loading your download list from the background service.",
-                                        )
-                                        .color(palette.text_muted.to_color32()),
-                                    );
-                                }
-                                ConnectionState::Connected if table_state.search_active => {
-                                    ui.label(
-                                        egui::RichText::new("No matching downloads")
-                                            .heading()
-                                            .strong(),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "No downloads match your search query.",
-                                        )
-                                        .color(palette.text_muted.to_color32()),
-                                    );
-                                    ui.add_space(12.0);
-                                    if ui.add(secondary_button("Clear Search")).clicked() {
-                                        actions.reset_search_clicked = true;
-                                    }
-                                }
-                                ConnectionState::Connected => {
-                                    ui.label(
-                                        egui::RichText::new("No downloads yet").heading().strong(),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Add a link to start downloading, or press Ctrl+N.",
-                                        )
-                                        .color(palette.text_muted.to_color32()),
-                                    );
-                                    ui.add_space(12.0);
-                                    if ui.add(secondary_button("Add Download URL")).clicked() {
-                                        actions.open_add_clicked = true;
-                                    }
-                                }
-                            }
-                        } else {
-                            ui.label(
-                                egui::RichText::new("No matching downloads")
-                                    .heading()
-                                    .strong(),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("No downloads match your search query.")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.add_space(12.0);
-                            if ui.add(secondary_button("Clear Search")).clicked() {
-                                actions.reset_search_clicked = true;
-                            }
+                let (badge_kind, title, subtitle, show_add_cta, show_clear_cta) =
+                    if total_downloads == 0 {
+                        match connection_state {
+                            ConnectionState::Disconnected(reason) => (
+                                EmptyBadgeKind::Offline,
+                                "Cannot reach LinDM service",
+                                reason.as_str(),
+                                false,
+                                false,
+                            ),
+                            ConnectionState::Connecting => (
+                                EmptyBadgeKind::Download,
+                                "Connecting to LinDM...",
+                                "Loading your download list from the background service.",
+                                false,
+                                false,
+                            ),
+                            ConnectionState::Connected if !model.is_initialized() => (
+                                EmptyBadgeKind::Download,
+                                "Connecting to LinDM...",
+                                "Loading your download list from the background service.",
+                                false,
+                                false,
+                            ),
+                            ConnectionState::Connected if table_state.search_active => (
+                                EmptyBadgeKind::Search,
+                                "No matching downloads",
+                                "No downloads match your search query.",
+                                false,
+                                true,
+                            ),
+                            ConnectionState::Connected => (
+                                EmptyBadgeKind::Download,
+                                "No downloads yet",
+                                "Add a link to start downloading, or press Ctrl+N.",
+                                true,
+                                false,
+                            ),
                         }
+                    } else {
+                        (
+                            EmptyBadgeKind::Search,
+                            "No matching downloads",
+                            "No downloads match your search query.",
+                            false,
+                            true,
+                        )
+                    };
+
+                ui.centered_and_justified(|ui| {
+                    let card_w = (ui.available_width() - 48.0).clamp(280.0, 420.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(32.0);
+                        section_card_frame(palette)
+                            .inner_margin(egui::Margin::symmetric(28, 24))
+                            .show(ui, |ui| {
+                                ui.set_max_width(card_w);
+                                ui.vertical_centered(|ui| {
+                                    paint_empty_state_badge(ui, badge_kind, palette);
+                                    ui.add_space(10.0);
+                                    ui.label(egui::RichText::new(title).heading().strong());
+                                    if !subtitle.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(subtitle)
+                                                    .color(palette.text_muted.to_color32()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if show_add_cta {
+                                        ui.add_space(14.0);
+                                        if ui.add(secondary_button("Add Download URL")).clicked() {
+                                            actions.open_add_clicked = true;
+                                        }
+                                    } else if show_clear_cta {
+                                        ui.add_space(14.0);
+                                        if ui.add(secondary_button("Clear Search")).clicked() {
+                                            actions.reset_search_clicked = true;
+                                        }
+                                    }
+                                });
+                            });
                     });
                 });
                 return;
@@ -2242,7 +2276,9 @@ pub fn render_downloads_table(
                     if div_resp.drag_started() {
                         let start_x = ctx
                             .input(|i| {
-                                i.pointer.press_origin().or_else(|| i.pointer.interact_pos())
+                                i.pointer
+                                    .press_origin()
+                                    .or_else(|| i.pointer.interact_pos())
                             })
                             .map_or(sep_x, |p| p.x);
                         table_state.drag_anchor =
@@ -2467,10 +2503,8 @@ pub fn render_downloads_table(
                         if let Some(target_idx) = visible_ids.iter().position(|id| id == target_id)
                         {
                             if !row_range.contains(&target_idx) {
-                                let offset_rows =
-                                    target_idx as f32 - row_range.start as f32;
-                                let target_y =
-                                    ui.cursor().top() + offset_rows * TABLE_ROW_HEIGHT;
+                                let offset_rows = target_idx as f32 - row_range.start as f32;
+                                let target_y = ui.cursor().top() + offset_rows * TABLE_ROW_HEIGHT;
                                 ui.scroll_to_rect(
                                     egui::Rect::from_x_y_ranges(
                                         ui.clip_rect().x_range(),
@@ -2520,7 +2554,7 @@ pub fn render_downloads_table(
                             if is_selected {
                                 let accent_bar = egui::Rect::from_min_size(
                                     row_rect.min,
-                                    egui::vec2(2.0, row_rect.height()),
+                                    egui::vec2(3.0, row_rect.height()),
                                 );
                                 ui.painter().rect_filled(
                                     accent_bar,
@@ -2532,10 +2566,7 @@ pub fn render_downloads_table(
                                 ui.painter().rect_stroke(
                                     row_rect.shrink(1.0),
                                     0.0,
-                                    egui::Stroke::new(
-                                        1.5_f32,
-                                        ui.visuals().selection.stroke.color,
-                                    ),
+                                    egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color),
                                     egui::StrokeKind::Inside,
                                 );
                             }
@@ -2547,23 +2578,47 @@ pub fn render_downloads_table(
                                 egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
                             );
 
-                            let filename_rect = padded_cell_rect(
-                                column_rect(row_rect, final_layout.span(SortColumn::FileName)),
-                            );
+                            let filename_cell = padded_cell_rect(column_rect(
+                                row_rect,
+                                final_layout.span(SortColumn::FileName),
+                            ));
+                            let filename_rect = if filename_cell.width() >= 36.0 {
+                                let glyph_rect = egui::Rect::from_center_size(
+                                    egui::pos2(
+                                        filename_cell.left() + 6.5,
+                                        filename_cell.center().y,
+                                    ),
+                                    egui::vec2(13.0, 13.0),
+                                );
+                                paint_file_type_glyph(
+                                    ui.painter(),
+                                    glyph_rect,
+                                    &view.item.filename,
+                                    palette.text_muted.to_color32(),
+                                );
+                                egui::Rect::from_min_max(
+                                    egui::pos2(filename_cell.left() + 19.0, filename_cell.top()),
+                                    filename_cell.max,
+                                )
+                            } else {
+                                filename_cell
+                            };
                             aligned_cell(
                                 ui,
                                 filename_rect,
                                 egui::Align::Min,
                                 egui::RichText::new(&view.item.filename)
+                                    .strong()
                                     .color(palette.text.to_color32()),
                             );
 
                             let size_text = format_table_size(view);
                             mono_cell(
                                 ui,
-                                padded_cell_rect(
-                                    column_rect(row_rect, final_layout.span(SortColumn::Size)),
-                                ),
+                                padded_cell_rect(column_rect(
+                                    row_rect,
+                                    final_layout.span(SortColumn::Size),
+                                )),
                                 &size_text,
                                 egui::Align::Center,
                                 palette.text.to_color32(),
@@ -2581,6 +2636,18 @@ pub fn render_downloads_table(
                                     palette.text_muted.to_color32()
                                 }
                             };
+                            let status_strong = !matches!(
+                                view.item.status,
+                                PersistedStatus::Queued | PersistedStatus::Paused
+                            );
+                            let status_rich = |txt: &str| {
+                                let rich = egui::RichText::new(txt).color(status_color);
+                                if status_strong {
+                                    rich.strong()
+                                } else {
+                                    rich
+                                }
+                            };
                             let status_col_rect =
                                 column_rect(row_rect, final_layout.span(SortColumn::Status));
                             let status_cell_rect = padded_cell_rect(status_col_rect);
@@ -2588,12 +2655,12 @@ pub fn render_downloads_table(
                                 .inline_progress_fraction()
                                 .filter(|_| status_col_rect.width() >= 64.0)
                             {
-                                let bar_h = 3.0_f32;
+                                let bar_h = 4.0_f32;
                                 let text_rect = egui::Rect::from_min_max(
                                     status_cell_rect.min,
                                     egui::pos2(
                                         status_cell_rect.max.x,
-                                        (status_cell_rect.max.y - (bar_h + 2.0))
+                                        (status_cell_rect.max.y - (bar_h + 3.0))
                                             .max(status_cell_rect.min.y),
                                     ),
                                 );
@@ -2601,14 +2668,17 @@ pub fn render_downloads_table(
                                     ui,
                                     text_rect,
                                     egui::Align::Center,
-                                    egui::RichText::new(&status_text).color(status_color),
+                                    status_rich(&status_text),
                                 );
                                 let bar_rect = egui::Rect::from_min_max(
                                     egui::pos2(
                                         status_cell_rect.left(),
-                                        status_cell_rect.bottom() - bar_h,
+                                        status_cell_rect.bottom() - bar_h - 1.0,
                                     ),
-                                    egui::pos2(status_cell_rect.right(), status_cell_rect.bottom()),
+                                    egui::pos2(
+                                        status_cell_rect.right(),
+                                        status_cell_rect.bottom() - 1.0,
+                                    ),
                                 )
                                 .intersect(ui.clip_rect());
                                 if bar_rect.width() > 1.0 && bar_rect.height() > 0.5 {
@@ -2640,19 +2710,17 @@ pub fn render_downloads_table(
                                     ui,
                                     status_cell_rect,
                                     egui::Align::Center,
-                                    egui::RichText::new(&status_text).color(status_color),
+                                    status_rich(&status_text),
                                 );
                             }
 
                             let bandwidth_text = format_bandwidth(view);
                             mono_cell(
                                 ui,
-                                padded_cell_rect(
-                                    column_rect(
-                                        row_rect,
-                                        final_layout.span(SortColumn::Bandwidth),
-                                    ),
-                                ),
+                                padded_cell_rect(column_rect(
+                                    row_rect,
+                                    final_layout.span(SortColumn::Bandwidth),
+                                )),
                                 &bandwidth_text,
                                 egui::Align::Center,
                                 palette.text.to_color32(),
@@ -2673,9 +2741,10 @@ pub fn render_downloads_table(
                             let last_try_text = format_last_try(last_try_timestamp(&view.item));
                             mono_cell(
                                 ui,
-                                padded_cell_rect(
-                                    column_rect(row_rect, final_layout.span(SortColumn::LastTry)),
-                                ),
+                                padded_cell_rect(column_rect(
+                                    row_rect,
+                                    final_layout.span(SortColumn::LastTry),
+                                )),
                                 &last_try_text,
                                 egui::Align::Center,
                                 palette.text_muted.to_color32(),
@@ -2958,9 +3027,145 @@ fn paint_header_label(
         };
         painter.add(egui::Shape::convex_polygon(
             points,
-            text_color,
+            palette.accent_link.to_color32(),
             egui::Stroke::NONE,
         ));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EmptyBadgeKind {
+    Download,
+    Search,
+    Offline,
+}
+
+fn paint_empty_state_badge(ui: &mut egui::Ui, kind: EmptyBadgeKind, palette: &ThemePalette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+    let (bg, fg) = match kind {
+        EmptyBadgeKind::Offline => (palette.chrome.to_color32(), palette.error.to_color32()),
+        EmptyBadgeKind::Download | EmptyBadgeKind::Search => (
+            palette.info_bg.to_color32(),
+            palette.accent_link.to_color32(),
+        ),
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(10), bg);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(10),
+        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let stroke = egui::Stroke::new(2.0_f32, fg);
+    match kind {
+        EmptyBadgeKind::Download => {
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 9.0), egui::pos2(c.x, c.y + 4.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 5.0, c.y - 1.0), egui::pos2(c.x, c.y + 4.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + 5.0, c.y - 1.0), egui::pos2(c.x, c.y + 4.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 8.0, c.y + 9.0),
+                    egui::pos2(c.x + 8.0, c.y + 9.0),
+                ],
+                stroke,
+            );
+        }
+        EmptyBadgeKind::Search => {
+            painter.circle_stroke(egui::pos2(c.x - 2.0, c.y - 2.0), 6.5, stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 3.0, c.y + 3.0),
+                    egui::pos2(c.x + 8.5, c.y + 8.5),
+                ],
+                stroke,
+            );
+        }
+        EmptyBadgeKind::Offline => {
+            painter.circle_stroke(c, 8.5, stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.5, c.y - 5.5),
+                    egui::pos2(c.x + 5.5, c.y + 5.5),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+fn paint_file_type_glyph(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    filename: &str,
+    color: egui::Color32,
+) {
+    let ext = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let stroke = egui::Stroke::new(1.2_f32, color);
+    let c = rect.center();
+    if ext.eq_ignore_ascii_case("iso")
+        || ext.eq_ignore_ascii_case("img")
+        || ext.eq_ignore_ascii_case("dmg")
+    {
+        painter.circle_stroke(c, 5.2, stroke);
+        painter.circle_stroke(c, 1.8, stroke);
+    } else if ext.eq_ignore_ascii_case("zip")
+        || ext.eq_ignore_ascii_case("tar")
+        || ext.eq_ignore_ascii_case("gz")
+        || ext.eq_ignore_ascii_case("xz")
+        || ext.eq_ignore_ascii_case("bz2")
+        || ext.eq_ignore_ascii_case("zst")
+        || ext.eq_ignore_ascii_case("7z")
+        || ext.eq_ignore_ascii_case("rar")
+        || ext.eq_ignore_ascii_case("deb")
+        || ext.eq_ignore_ascii_case("rpm")
+    {
+        let box_rect = rect.shrink(1.5);
+        painter.rect_stroke(
+            box_rect,
+            egui::CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(box_rect.left(), box_rect.top() + 3.5),
+                egui::pos2(box_rect.right(), box_rect.top() + 3.5),
+            ],
+            stroke,
+        );
+    } else {
+        let doc = egui::Rect::from_center_size(c, egui::vec2(9.0, 11.0));
+        painter.rect_stroke(
+            doc,
+            egui::CornerRadius::same(1),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(doc.left() + 2.0, c.y - 1.5),
+                egui::pos2(doc.right() - 2.0, c.y - 1.5),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(doc.left() + 2.0, c.y + 2.0),
+                egui::pos2(doc.right() - 3.0, c.y + 2.0),
+            ],
+            stroke,
+        );
     }
 }
 

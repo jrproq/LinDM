@@ -898,8 +898,8 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
 
 #[test]
 fn table_column_layout_viewport_locks_and_splits_neighbors() -> anyhow::Result<()> {
-    assert_eq!(TABLE_ROW_HEIGHT, 30.0);
-    assert_eq!(TABLE_HEADER_HEIGHT, 30.0);
+    assert_eq!(TABLE_ROW_HEIGHT, 34.0);
+    assert_eq!(TABLE_HEADER_HEIGHT, 32.0);
     assert_eq!(TABLE_CELL_PAD_X, 10.0);
 
     // Default unmaximized window fits all 6 columns with File Name absorbing remaining space.

@@ -16,7 +16,7 @@ use gtk4::{
     CheckButton, ColumnView, ColumnViewColumn, ColumnViewSorter, CssProvider, CustomFilter,
     CustomSorter, DrawingArea, Entry, EventControllerKey, EventControllerMotion,
     EventSequenceState, FilterChange, FilterListModel, GestureClick, GestureDrag, Grid, HeaderBar,
-    Label, ListItem, MultiSelection, Orientation, PolicyType, PopoverMenu, ProgressBar,
+    Image, Label, ListItem, MultiSelection, Orientation, PolicyType, PopoverMenu, ProgressBar,
     PropagationPhase, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry, Separator,
     Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SignalListItemFactory,
     SortListModel, SortType, SorterChange, Stack, StringObject, ToggleButton, Window, WindowGroup,
@@ -155,53 +155,160 @@ fn should_send_completion_notification(show_dialog: bool, app_active: bool) -> b
 }
 
 const COMPACT_CSS: &str = r#"
+/* LinDM Precision Transfer Workbench (theme-aware GTK4 CSS) */
 .lindm-headerbar {
-    border-bottom: 1px solid alpha(currentColor, 0.14);
-}
-.lindm-search-bar {
-    padding: 5px 10px;
-    border-bottom: 1px solid alpha(currentColor, 0.16);
-}
-.lindm-column-view header {
     background-color: alpha(currentColor, 0.035);
-    border-bottom: 1px solid alpha(currentColor, 0.14);
+    border-bottom: 1px solid alpha(currentColor, 0.16);
+    padding-top: 3px;
+    padding-bottom: 3px;
 }
-.lindm-column-view header button {
+.lindm-brand-title {
+    font-weight: 700;
+    font-size: 1.02em;
+    letter-spacing: -0.01em;
+}
+.lindm-tool-group {
+    background-color: alpha(currentColor, 0.045);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 6px;
+    padding: 2px;
+}
+.lindm-tool-group button,
+.lindm-tool-group togglebutton {
+    border-radius: 4px;
+    min-height: 24px;
+    padding: 2px 8px;
+}
+.lindm-tool-group togglebutton:checked {
+    background-color: rgba(29, 78, 216, 0.14);
+    color: #1D4ED8;
+}
+.lindm-dark .lindm-tool-group togglebutton:checked {
+    background-color: rgba(110, 180, 255, 0.18);
+    color: #6EB4FF;
+}
+.lindm-icon-btn {
+    min-width: 28px;
+    padding: 2px 6px;
+}
+button.suggested-action.lindm-primary-btn {
+    background-image: none;
+    background-color: #1D4ED8;
+    color: #FFFFFF;
+    border: 1px solid #1E40AF;
+    border-radius: 6px;
     font-weight: 600;
-    font-size: 0.90em;
-}
-.lindm-column-view row {
+    padding: 3px 12px;
     min-height: 28px;
 }
+button.suggested-action.lindm-primary-btn:hover {
+    background-color: #1E40AF;
+}
+button.suggested-action.lindm-primary-btn:active {
+    background-color: #1E3A8A;
+}
+.lindm-dark button.suggested-action.lindm-primary-btn {
+    background-color: #266AE6;
+    border-color: #1E58C7;
+    color: #FFFFFF;
+}
+.lindm-dark button.suggested-action.lindm-primary-btn:hover {
+    background-color: #2C6EE6;
+}
+.lindm-dark button.suggested-action.lindm-primary-btn:active {
+    background-color: #1E58C7;
+}
+button.suggested-action.lindm-primary-btn:disabled,
+.lindm-dark button.suggested-action.lindm-primary-btn:disabled {
+    background-image: none;
+    background-color: alpha(currentColor, 0.08);
+    color: alpha(currentColor, 0.45);
+    border-color: alpha(currentColor, 0.14);
+}
+.lindm-search-bar {
+    background-color: alpha(currentColor, 0.03);
+    padding: 7px 12px;
+    border-bottom: 1px solid alpha(currentColor, 0.16);
+}
+.lindm-count-pill {
+    background-color: alpha(currentColor, 0.08);
+    border-radius: 4px;
+    padding: 2px 7px;
+    font-size: 0.85em;
+}
+.lindm-column-view header {
+    background-color: alpha(currentColor, 0.045);
+    border-bottom: 1px solid alpha(currentColor, 0.16);
+}
+.lindm-column-view header button {
+    font-weight: 700;
+    font-size: 0.85em;
+    letter-spacing: 0.015em;
+    padding: 5px 8px;
+    min-height: 28px;
+}
+.lindm-column-view row {
+    min-height: 36px;
+}
+.lindm-column-view row cell {
+    padding-left: 0;
+    padding-right: 0;
+}
+.lindm-column-view row:not(:selected):nth-child(even) {
+    background-color: alpha(currentColor, 0.02);
+}
+.lindm-column-view row:not(:selected):hover {
+    background-color: alpha(currentColor, 0.055);
+}
+.lindm-column-view row:selected {
+    box-shadow: inset 3px 0 0 currentColor;
+}
 .lindm-col-cell {
-    padding: 3px 10px;
+    padding: 4px 8px;
+    font-size: 0.92em;
+}
+.lindm-filename-cell {
+    padding: 4px 8px 4px 10px;
+}
+.lindm-filename-icon {
+    opacity: 0.72;
+}
+.lindm-filename-label {
+    font-weight: 600;
+    font-size: 0.95em;
 }
 .lindm-status-cell {
-    padding: 2px 10px;
+    padding: 3px 2px;
     min-width: 0;
 }
 .lindm-status-cell-label {
     padding: 0;
     min-width: 0;
+    font-size: 0.82em;
+    font-weight: 600;
 }
 .lindm-inline-progress {
     min-width: 0;
-    min-height: 3px;
+    min-height: 4px;
     margin: 0;
     padding: 0;
 }
 .lindm-inline-progress trough {
     min-width: 0;
-    min-height: 3px;
+    min-height: 4px;
+    margin: 0;
+    padding: 0;
     border-radius: 2px;
     background-color: alpha(currentColor, 0.16);
     border: none;
 }
 .lindm-inline-progress progress {
     min-width: 0;
-    min-height: 3px;
+    min-height: 4px;
+    margin: 0;
+    padding: 0;
     border-radius: 2px;
-    background-color: #1650C4;
+    background-color: #1D4ED8;
     border: none;
 }
 .lindm-dark .lindm-inline-progress progress {
@@ -211,13 +318,13 @@ const COMPACT_CSS: &str = r#"
     background-color: alpha(currentColor, 0.52);
 }
 .lindm-column-view row:selected .lindm-inline-progress trough {
-    background-color: alpha(currentColor, 0.24);
+    background-color: rgba(255, 255, 255, 0.28);
 }
 .lindm-column-view row:selected .lindm-inline-progress progress {
-    background-color: currentColor;
+    background-color: #FFFFFF;
 }
 .lindm-column-view row:selected .lindm-inline-progress.lindm-inline-paused progress {
-    background-color: alpha(currentColor, 0.78);
+    background-color: rgba(255, 255, 255, 0.78);
 }
 .lindm-numeric {
     font-variant-numeric: tabular-nums;
@@ -229,7 +336,7 @@ const COMPACT_CSS: &str = r#"
     color: #5AD488;
 }
 .lindm-status-downloading {
-    color: #1650C4;
+    color: #1D4ED8;
 }
 .lindm-dark .lindm-status-downloading {
     color: #6EB4FF;
@@ -249,7 +356,8 @@ const COMPACT_CSS: &str = r#"
 .lindm-dark button.destructive-action.flat {
     color: #F6867E;
 }
-.lindm-column-view row:selected .dim-label {
+.lindm-column-view row:selected .dim-label,
+.lindm-column-view row:selected .lindm-filename-icon {
     opacity: 0.92;
 }
 .lindm-column-view row:selected .lindm-status-complete,
@@ -260,7 +368,7 @@ const COMPACT_CSS: &str = r#"
 }
 .lindm-boxed-list {
     background-color: alpha(currentColor, 0.03);
-    border: 1px solid alpha(currentColor, 0.18);
+    border: 1px solid alpha(currentColor, 0.16);
     border-radius: 6px;
 }
 .lindm-boxed-list > row {
@@ -269,6 +377,12 @@ const COMPACT_CSS: &str = r#"
 .lindm-boxed-list > row:last-child {
     border-bottom: none;
 }
+.lindm-settings-card {
+    background-color: alpha(currentColor, 0.028);
+    border: 1px solid alpha(currentColor, 0.13);
+    border-radius: 8px;
+    padding: 12px 14px;
+}
 .lindm-link {
     padding: 2px 0;
     min-height: 24px;
@@ -276,18 +390,28 @@ const COMPACT_CSS: &str = r#"
 .lindm-seg-progress trough,
 .lindm-seg-progress progress {
     min-height: 8px;
+    margin: 0;
     border-radius: 3px;
 }
 .lindm-drawer {
-    background-color: alpha(currentColor, 0.03);
+    background-color: alpha(currentColor, 0.038);
     border-top: 1px solid alpha(currentColor, 0.16);
-    padding: 8px 12px;
+    padding: 10px 14px;
 }
 .lindm-status-bar {
-    background-color: alpha(currentColor, 0.03);
-    padding: 4px 10px;
+    background-color: alpha(currentColor, 0.045);
+    padding: 6px 12px;
     border-top: 1px solid alpha(currentColor, 0.16);
-    font-size: 0.85em;
+    font-size: 0.86em;
+}
+.lindm-speed-pill {
+    background-color: rgba(29, 78, 216, 0.10);
+    border-radius: 4px;
+    padding: 1px 7px;
+    font-weight: 600;
+}
+.lindm-dark .lindm-speed-pill {
+    background-color: rgba(110, 180, 255, 0.16);
 }
 .lindm-status-dot {
     min-width: 8px;
@@ -312,31 +436,64 @@ const COMPACT_CSS: &str = r#"
 .lindm-dark .lindm-dot-error {
     background-color: #F6867E;
 }
+.lindm-empty-card {
+    background-color: alpha(currentColor, 0.03);
+    border: 1px solid alpha(currentColor, 0.14);
+    border-radius: 10px;
+    padding: 28px 36px;
+}
+.lindm-empty-icon-badge {
+    background-color: rgba(29, 78, 216, 0.10);
+    color: #1D4ED8;
+    border-radius: 12px;
+    min-width: 48px;
+    min-height: 48px;
+}
+.lindm-dark .lindm-empty-icon-badge {
+    background-color: rgba(110, 180, 255, 0.15);
+    color: #6EB4FF;
+}
+.lindm-empty-icon-badge.lindm-empty-badge-error {
+    background-color: rgba(185, 28, 28, 0.10);
+    color: #B91C1C;
+}
+.lindm-dark .lindm-empty-icon-badge.lindm-empty-badge-error {
+    background-color: rgba(246, 134, 126, 0.16);
+    color: #F6867E;
+}
 .lindm-empty-title {
     font-weight: 700;
-    font-size: 1.15em;
+    font-size: 1.18em;
+    letter-spacing: -0.01em;
 }
 .lindm-pair-bar {
-    padding: 8px 12px;
+    padding: 8px 14px;
     border-bottom: 1px solid alpha(currentColor, 0.16);
-    background-color: rgba(26, 86, 219, 0.10);
+    background-color: rgba(29, 78, 216, 0.09);
+    box-shadow: inset 3px 0 0 #1D4ED8;
 }
 .lindm-dark .lindm-pair-bar {
-    background-color: rgba(76, 141, 246, 0.16);
+    background-color: rgba(110, 180, 255, 0.14);
+    box-shadow: inset 3px 0 0 #6EB4FF;
 }
 .lindm-update-bar {
-    padding: 8px 12px;
+    padding: 8px 14px;
     border-bottom: 1px solid alpha(currentColor, 0.16);
-    background-color: rgba(26, 86, 219, 0.07);
+    background-color: rgba(29, 78, 216, 0.06);
+    box-shadow: inset 3px 0 0 #1D4ED8;
 }
 .lindm-dark .lindm-update-bar {
-    background-color: rgba(76, 141, 246, 0.12);
+    background-color: rgba(110, 180, 255, 0.11);
+    box-shadow: inset 3px 0 0 #6EB4FF;
 }
 .lindm-pair-code {
     font-family: monospace;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.10em;
+    background-color: alpha(currentColor, 0.08);
+    border-radius: 4px;
+    padding: 2px 8px;
 }
 .lindm-kv-key {
     font-weight: 600;
@@ -347,11 +504,17 @@ const COMPACT_CSS: &str = r#"
 }
 .lindm-prop-title {
     font-weight: 700;
-    font-size: 1.05em;
+    font-size: 1.10em;
+    letter-spacing: -0.01em;
 }
 .lindm-section-heading {
-    font-weight: 600;
-    font-size: 0.95em;
+    font-weight: 700;
+    font-size: 0.94em;
+}
+.lindm-dialog-footer {
+    border-top: 1px solid alpha(currentColor, 0.14);
+    padding-top: 10px;
+    margin-top: 4px;
 }
 "#;
 
@@ -635,6 +798,12 @@ enum FooterConnection {
 }
 
 #[derive(Clone)]
+struct BoundFilenameCell {
+    icon: Image,
+    label: Label,
+}
+
+#[derive(Clone)]
 struct BoundStatusCell {
     label: Label,
     bar: ProgressBar,
@@ -642,7 +811,7 @@ struct BoundStatusCell {
 
 #[derive(Default)]
 struct BoundRowLabels {
-    filename: Option<Label>,
+    filename: Option<BoundFilenameCell>,
     size: Option<Label>,
     status: Option<BoundStatusCell>,
     bandwidth: Option<Label>,
@@ -653,9 +822,8 @@ struct BoundRowLabels {
 impl BoundRowLabels {
     fn label_slot_mut(&mut self, col: SortColumn) -> Option<&mut Option<Label>> {
         match col {
-            SortColumn::FileName => Some(&mut self.filename),
+            SortColumn::FileName | SortColumn::Status => None,
             SortColumn::Size => Some(&mut self.size),
-            SortColumn::Status => None,
             SortColumn::Bandwidth => Some(&mut self.bandwidth),
             SortColumn::RemainingTime => Some(&mut self.remaining_time),
             SortColumn::LastTry => Some(&mut self.last_try),
@@ -672,8 +840,10 @@ impl BoundRowLabels {
     }
 
     fn apply_view(&self, view: &DownloadView, show_inline_bar: bool) {
+        if let Some(fname) = &self.filename {
+            apply_filename_cell(fname, view);
+        }
         for (col, slot) in [
-            (SortColumn::FileName, &self.filename),
             (SortColumn::Size, &self.size),
             (SortColumn::Bandwidth, &self.bandwidth),
             (SortColumn::RemainingTime, &self.remaining_time),
@@ -765,6 +935,8 @@ struct UiController {
     column_view: ColumnView,
     columns: [ColumnViewColumn; TABLE_COLUMN_COUNT],
     table_stack: Stack,
+    empty_badge: GtkBox,
+    empty_icon: Image,
     empty_label: Label,
     empty_subtitle_label: Label,
     empty_add_btn: Button,
@@ -778,8 +950,11 @@ struct UiController {
 
     add_btn: Button,
     pause_btn: Button,
+    pause_btn_label: Label,
     resume_btn: Button,
+    resume_btn_label: Label,
     delete_btn: Button,
+    delete_btn_label: Label,
     search_btn: ToggleButton,
     details_btn: ToggleButton,
     settings_btn: Button,
@@ -844,48 +1019,80 @@ impl UiController {
         header.set_show_title_buttons(true);
         header.add_css_class("lindm-headerbar");
 
-        let add_btn = Button::with_label("+ Add URL");
+        let brand_box = GtkBox::new(Orientation::Horizontal, 6);
+        brand_box.set_valign(Align::Center);
+        let brand_icon = Image::from_icon_name(APP_ICON_NAME);
+        brand_icon.set_pixel_size(18);
+        brand_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        let brand_label = Label::new(Some("LinDM"));
+        brand_label.add_css_class("lindm-brand-title");
+        brand_box.append(&brand_icon);
+        brand_box.append(&brand_label);
+        header.set_title_widget(Some(&brand_box));
+
+        let (add_btn, _) = make_icon_text_button("list-add-symbolic", "Add URL");
         add_btn.add_css_class("suggested-action");
+        add_btn.add_css_class("lindm-primary-btn");
         add_btn.set_tooltip_text(Some("Add download URL (Ctrl+N)"));
-        let pause_btn = Button::with_label("Pause");
+        add_btn.update_property(&[gtk4::accessible::Property::Label("Add URL")]);
+
+        let (pause_btn, pause_btn_label) =
+            make_icon_text_button("media-playback-pause-symbolic", "Pause");
         pause_btn.add_css_class("flat");
-        let resume_btn = Button::with_label("Resume");
+        pause_btn.set_tooltip_text(Some("Pause selected downloads (Space)"));
+        let (resume_btn, resume_btn_label) =
+            make_icon_text_button("media-playback-start-symbolic", "Resume");
         resume_btn.add_css_class("flat");
-        let delete_btn = Button::with_label("Delete");
+        resume_btn.set_tooltip_text(Some("Resume selected downloads (Space)"));
+        let (delete_btn, delete_btn_label) = make_icon_text_button("user-trash-symbolic", "Delete");
         delete_btn.add_css_class("flat");
+        delete_btn.set_tooltip_text(Some("Remove selected downloads (Delete / Shift+Delete)"));
 
         pause_btn.set_sensitive(false);
         resume_btn.set_sensitive(false);
         delete_btn.set_sensitive(false);
 
-        let left_tools = GtkBox::new(Orientation::Horizontal, 6);
-        let left_sep = Separator::new(Orientation::Vertical);
-        left_sep.set_margin_start(2);
-        left_sep.set_margin_end(2);
+        let transfer_group = GtkBox::new(Orientation::Horizontal, 2);
+        transfer_group.set_valign(Align::Center);
+        transfer_group.add_css_class("lindm-tool-group");
+        transfer_group.append(&pause_btn);
+        transfer_group.append(&resume_btn);
+        transfer_group.append(&delete_btn);
+
+        add_btn.set_valign(Align::Center);
+        let left_tools = GtkBox::new(Orientation::Horizontal, 8);
+        left_tools.set_valign(Align::Center);
         left_tools.append(&add_btn);
-        left_tools.append(&left_sep);
-        left_tools.append(&pause_btn);
-        left_tools.append(&resume_btn);
-        left_tools.append(&delete_btn);
+        left_tools.append(&transfer_group);
         header.pack_start(&left_tools);
 
-        let search_btn = ToggleButton::with_label("Search");
+        let search_btn = ToggleButton::new();
+        search_btn.set_icon_name("system-search-symbolic");
         search_btn.add_css_class("flat");
+        search_btn.add_css_class("lindm-icon-btn");
         search_btn.set_tooltip_text(Some("Filter downloads (Ctrl+F)"));
-        let details_btn = ToggleButton::with_label("Segments");
+        search_btn.update_property(&[gtk4::accessible::Property::Label("Search")]);
+
+        let details_btn = ToggleButton::new();
+        details_btn.set_icon_name("view-list-symbolic");
         details_btn.add_css_class("flat");
-        let settings_btn = Button::with_label("Settings");
+        details_btn.add_css_class("lindm-icon-btn");
+        details_btn.set_tooltip_text(Some("Toggle connection segments drawer"));
+        details_btn.update_property(&[gtk4::accessible::Property::Label("Segments")]);
+
+        let settings_btn = Button::from_icon_name("emblem-system-symbolic");
         settings_btn.add_css_class("flat");
+        settings_btn.add_css_class("lindm-icon-btn");
         settings_btn.set_tooltip_text(Some("Open Settings (Ctrl+,)"));
-        let right_tools = GtkBox::new(Orientation::Horizontal, 6);
-        let right_sep = Separator::new(Orientation::Vertical);
-        right_sep.set_margin_start(2);
-        right_sep.set_margin_end(2);
-        right_tools.append(&search_btn);
-        right_tools.append(&details_btn);
-        right_tools.append(&right_sep);
-        right_tools.append(&settings_btn);
-        header.pack_end(&right_tools);
+        settings_btn.update_property(&[gtk4::accessible::Property::Label("Settings")]);
+
+        let right_group = GtkBox::new(Orientation::Horizontal, 2);
+        right_group.set_valign(Align::Center);
+        right_group.add_css_class("lindm-tool-group");
+        right_group.append(&search_btn);
+        right_group.append(&details_btn);
+        right_group.append(&settings_btn);
+        header.pack_end(&right_group);
 
         window.set_titlebar(Some(&header));
 
@@ -961,6 +1168,7 @@ impl UiController {
         let search_count_label = Label::new(None);
         search_count_label.add_css_class("dim-label");
         search_count_label.add_css_class("lindm-numeric");
+        search_count_label.add_css_class("lindm-count-pill");
         search_count_label.set_visible(false);
         let search_close_btn = Button::with_label("Close");
         search_close_btn.add_css_class("flat");
@@ -1037,7 +1245,47 @@ impl UiController {
                     let item_w = list_item.downgrade();
                     let cv_w = view_w.clone();
                     let cb_ref = ctx_cb.clone();
-                    if sort_col == SortColumn::Status {
+                    if sort_col == SortColumn::FileName {
+                        let container = GtkBox::new(Orientation::Horizontal, 8);
+                        container.set_valign(Align::Center);
+                        container.set_hexpand(true);
+                        container.add_css_class("lindm-filename-cell");
+
+                        let icon = Image::from_icon_name("text-x-generic-symbolic");
+                        icon.set_pixel_size(15);
+                        icon.add_css_class("lindm-filename-icon");
+                        icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+
+                        let label = create_column_cell_label(sort_col);
+                        label.remove_css_class("lindm-col-cell");
+                        label.add_css_class("lindm-filename-label");
+                        label.set_hexpand(true);
+
+                        container.append(&icon);
+                        container.append(&label);
+
+                        let box_w = container.downgrade();
+                        click.connect_pressed(move |_, _, x, y| {
+                            let (Some(li), Some(w), Some(cv)) =
+                                (item_w.upgrade(), box_w.upgrade(), cv_w.upgrade())
+                            else {
+                                return;
+                            };
+                            let pos = li.position();
+                            if pos == INVALID_LIST_POSITION {
+                                return;
+                            }
+                            let pt = w
+                                .compute_point(&cv, &gtk4::graphene::Point::new(x as f32, y as f32))
+                                .unwrap_or_else(|| gtk4::graphene::Point::new(x as f32, y as f32));
+                            let handler = cb_ref.borrow().clone();
+                            if let Some(cb) = handler {
+                                cb(pos, pt.x() as i32, pt.y() as i32);
+                            }
+                        });
+                        container.add_controller(click);
+                        list_item.set_child(Some(&container));
+                    } else if sort_col == SortColumn::Status {
                         let container = GtkBox::new(Orientation::Vertical, 2);
                         container.set_valign(Align::Center);
                         container.set_hexpand(true);
@@ -1115,7 +1363,22 @@ impl UiController {
                         return;
                     };
                     let id = so.string().to_string();
-                    if sort_col == SortColumn::Status {
+                    if sort_col == SortColumn::FileName {
+                        let Some(container) = list_item.child().and_downcast::<GtkBox>() else {
+                            return;
+                        };
+                        let Some(icon) = container.first_child().and_downcast::<Image>() else {
+                            return;
+                        };
+                        let Some(label) = icon.next_sibling().and_downcast::<Label>() else {
+                            return;
+                        };
+                        let cell = BoundFilenameCell { icon, label };
+                        if let Some(view) = model_b.borrow().get(&id) {
+                            apply_filename_cell(&cell, view);
+                        }
+                        bound_b.borrow_mut().entry(id).or_default().filename = Some(cell);
+                    } else if sort_col == SortColumn::Status {
                         let Some(container) = list_item.child().and_downcast::<GtkBox>() else {
                             return;
                         };
@@ -1161,7 +1424,24 @@ impl UiController {
                     };
                     let id = so.string();
                     let mut map = bound_u.borrow_mut();
-                    let should_remove = if sort_col == SortColumn::Status {
+                    let should_remove = if sort_col == SortColumn::FileName {
+                        let unbound_label = list_item
+                            .child()
+                            .and_downcast::<GtkBox>()
+                            .and_then(|c| c.first_child())
+                            .and_then(|ic| ic.next_sibling())
+                            .and_downcast::<Label>();
+                        if let Some(entry) = map.get_mut(id.as_str()) {
+                            if unbound_label.as_ref().is_none_or(|l| {
+                                entry.filename.as_ref().is_some_and(|f| &f.label == l)
+                            }) {
+                                entry.filename = None;
+                            }
+                            entry.is_empty()
+                        } else {
+                            false
+                        }
+                    } else if sort_col == SortColumn::Status {
                         let unbound_label = list_item
                             .child()
                             .and_downcast::<GtkBox>()
@@ -1260,10 +1540,25 @@ impl UiController {
             .child(&column_view)
             .build();
 
-        let empty_box = GtkBox::new(Orientation::Vertical, 8);
+        let empty_box = GtkBox::new(Orientation::Vertical, 10);
         empty_box.set_valign(Align::Center);
         empty_box.set_halign(Align::Center);
-        set_margins(&empty_box, 28);
+        empty_box.add_css_class("lindm-empty-card");
+
+        let empty_badge = GtkBox::new(Orientation::Horizontal, 0);
+        empty_badge.set_halign(Align::Center);
+        empty_badge.set_valign(Align::Center);
+        empty_badge.add_css_class("lindm-empty-icon-badge");
+        empty_badge.set_accessible_role(gtk4::AccessibleRole::Presentation);
+
+        let empty_icon = Image::from_icon_name("folder-download-symbolic");
+        empty_icon.set_pixel_size(24);
+        empty_icon.set_hexpand(true);
+        empty_icon.set_halign(Align::Center);
+        empty_icon.set_valign(Align::Center);
+        empty_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        empty_badge.append(&empty_icon);
+
         let empty_label = Label::new(Some("Connecting to LinDM..."));
         empty_label.add_css_class("lindm-empty-title");
         empty_label.set_wrap(true);
@@ -1271,7 +1566,7 @@ impl UiController {
         let empty_subtitle_label = Label::new(None);
         empty_subtitle_label.add_css_class("dim-label");
         empty_subtitle_label.set_wrap(true);
-        empty_subtitle_label.set_max_width_chars(56);
+        empty_subtitle_label.set_max_width_chars(48);
         empty_subtitle_label.set_justify(gtk4::Justification::Center);
         empty_subtitle_label.set_visible(false);
         let empty_add_btn = Button::with_label("Add Download URL");
@@ -1282,6 +1577,7 @@ impl UiController {
         empty_clear_btn.set_halign(Align::Center);
         empty_clear_btn.set_margin_top(6);
         empty_clear_btn.set_visible(false);
+        empty_box.append(&empty_badge);
         empty_box.append(&empty_label);
         empty_box.append(&empty_subtitle_label);
         empty_box.append(&empty_add_btn);
@@ -1358,6 +1654,7 @@ impl UiController {
         let speed_label = Label::new(None);
         speed_label.add_css_class("lindm-mono");
         speed_label.add_css_class("lindm-status-downloading");
+        speed_label.add_css_class("lindm-speed-pill");
         speed_label.set_visible(false);
         let speed_sep = Separator::new(Orientation::Vertical);
         speed_sep.set_visible(false);
@@ -1406,6 +1703,8 @@ impl UiController {
             column_view,
             columns,
             table_stack,
+            empty_badge,
+            empty_icon,
             empty_label,
             empty_subtitle_label,
             empty_add_btn,
@@ -1418,8 +1717,11 @@ impl UiController {
             suppress_sort_save,
             add_btn,
             pause_btn,
+            pause_btn_label,
             resume_btn,
+            resume_btn_label,
             delete_btn,
+            delete_btn_label,
             search_btn,
             details_btn: details_btn.clone(),
             settings_btn,
@@ -2704,18 +3006,27 @@ impl UiController {
         }
         if total == 0 {
             if let Some(reason) = self.disconnected_reason.borrow().as_deref() {
+                self.empty_icon
+                    .set_icon_name(Some("network-offline-symbolic"));
+                self.empty_badge.add_css_class("lindm-empty-badge-error");
                 self.empty_label.set_text("Cannot reach LinDM service");
                 self.empty_subtitle_label.set_text(reason);
                 self.empty_subtitle_label.set_visible(!reason.is_empty());
                 self.empty_add_btn.set_visible(false);
                 self.empty_clear_btn.set_visible(false);
             } else if !self.model.borrow().is_initialized() {
+                self.empty_icon
+                    .set_icon_name(Some("folder-download-symbolic"));
+                self.empty_badge.remove_css_class("lindm-empty-badge-error");
                 self.empty_label.set_text("Connecting to LinDM...");
-                self.empty_subtitle_label.set_text("");
-                self.empty_subtitle_label.set_visible(false);
+                self.empty_subtitle_label
+                    .set_text("Loading your download list from the background service.");
+                self.empty_subtitle_label.set_visible(true);
                 self.empty_add_btn.set_visible(false);
                 self.empty_clear_btn.set_visible(false);
             } else if has_query {
+                self.empty_icon.set_icon_name(Some("edit-find-symbolic"));
+                self.empty_badge.remove_css_class("lindm-empty-badge-error");
                 self.empty_label.set_text("No matching downloads");
                 self.empty_subtitle_label
                     .set_text("No downloads match your search query.");
@@ -2723,6 +3034,9 @@ impl UiController {
                 self.empty_add_btn.set_visible(false);
                 self.empty_clear_btn.set_visible(true);
             } else {
+                self.empty_icon
+                    .set_icon_name(Some("folder-download-symbolic"));
+                self.empty_badge.remove_css_class("lindm-empty-badge-error");
                 self.empty_label.set_text("No downloads yet");
                 self.empty_subtitle_label
                     .set_text("Add a link to start downloading, or press Ctrl+N.");
@@ -2732,6 +3046,8 @@ impl UiController {
             }
             self.table_stack.set_visible_child_name("empty");
         } else if visible == 0 {
+            self.empty_icon.set_icon_name(Some("edit-find-symbolic"));
+            self.empty_badge.remove_css_class("lindm-empty-badge-error");
             self.empty_label.set_text("No matching downloads");
             self.empty_subtitle_label
                 .set_text("No downloads match your search query.");
@@ -3294,12 +3610,18 @@ impl UiController {
 
     fn refresh_toolbar_sensitivity(&self) {
         let s = self.selection_summary();
+        let pause_txt = count_label("Pause", s.pausable, s.total);
+        let resume_txt = count_label("Resume", s.resumable, s.total);
+        let delete_txt = count_label("Delete", s.total, s.total);
+        self.pause_btn_label.set_text(&pause_txt);
+        self.resume_btn_label.set_text(&resume_txt);
+        self.delete_btn_label.set_text(&delete_txt);
         self.pause_btn
-            .set_label(&count_label("Pause", s.pausable, s.total));
+            .update_property(&[gtk4::accessible::Property::Label(&pause_txt)]);
         self.resume_btn
-            .set_label(&count_label("Resume", s.resumable, s.total));
+            .update_property(&[gtk4::accessible::Property::Label(&resume_txt)]);
         self.delete_btn
-            .set_label(&count_label("Delete", s.total, s.total));
+            .update_property(&[gtk4::accessible::Property::Label(&delete_txt)]);
         self.pause_btn.set_sensitive(s.pausable > 0);
         self.resume_btn.set_sensitive(s.resumable > 0);
         self.delete_btn.set_sensitive(s.total > 0);
@@ -3398,12 +3720,17 @@ impl UiController {
             .build();
         attach_dark_class_sync(&dialog);
 
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        set_margins(&root, 12);
+        let root = GtkBox::new(Orientation::Vertical, 12);
+        set_margins(&root, 16);
+
+        let title_lbl = Label::new(Some("Add Download URL"));
+        title_lbl.set_halign(Align::Start);
+        title_lbl.add_css_class("lindm-prop-title");
+        root.append(&title_lbl);
 
         let grid = Grid::new();
-        grid.set_row_spacing(8);
-        grid.set_column_spacing(10);
+        grid.set_row_spacing(10);
+        grid.set_column_spacing(12);
 
         let url_entry = Entry::builder()
             .placeholder_text("https://example.com/file.iso")
@@ -3464,11 +3791,14 @@ impl UiController {
         err_label.add_css_class("lindm-status-error");
         root.append(&err_label);
 
+        root.append(&Separator::new(Orientation::Horizontal));
+
         let buttons = GtkBox::new(Orientation::Horizontal, 8);
         buttons.set_halign(Align::End);
         let cancel_btn = Button::with_label("Cancel");
         let start_btn = Button::with_label("Download");
         start_btn.add_css_class("suggested-action");
+        start_btn.add_css_class("lindm-primary-btn");
         buttons.append(&cancel_btn);
         buttons.append(&start_btn);
         root.append(&buttons);
@@ -3654,8 +3984,8 @@ impl UiController {
             .build();
         attach_dark_class_sync(&dialog);
 
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        set_margins(&root, 14);
+        let root = GtkBox::new(Orientation::Vertical, 12);
+        set_margins(&root, 16);
 
         let (heading_text, heading_tooltip) = match single_name {
             Some(name) => {
@@ -3745,11 +4075,13 @@ impl UiController {
         let apply_confirm_style = |btn: &Button, mode: RemoveMode| match mode {
             RemoveMode::DeleteFileKeepHistory | RemoveMode::RemoveAndDeleteFile => {
                 btn.remove_css_class("suggested-action");
+                btn.remove_css_class("lindm-primary-btn");
                 btn.add_css_class("destructive-action");
             }
             RemoveMode::RemoveFromList => {
                 btn.remove_css_class("destructive-action");
                 btn.add_css_class("suggested-action");
+                btn.add_css_class("lindm-primary-btn");
             }
         };
 
@@ -3764,6 +4096,8 @@ impl UiController {
             .build();
         warn_lbl.add_css_class("lindm-status-error");
         root.append(&warn_lbl);
+
+        root.append(&Separator::new(Orientation::Horizontal));
 
         let buttons = GtkBox::builder()
             .orientation(Orientation::Horizontal)
@@ -4205,8 +4539,8 @@ impl UiController {
         attach_dark_class_sync(&win);
         let window_group = isolate_window_in_group(&win);
 
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        set_margins(&root, 14);
+        let root = GtkBox::new(Orientation::Vertical, 12);
+        set_margins(&root, 16);
 
         let body = GtkBox::new(Orientation::Vertical, 10);
 
@@ -4661,8 +4995,8 @@ impl UiController {
             .build();
         attach_dark_class_sync(&dialog);
 
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        set_margins(&root, 14);
+        let root = GtkBox::new(Orientation::Vertical, 12);
+        set_margins(&root, 16);
 
         let header_lbl = Label::new(Some(&item.filename));
         header_lbl.set_halign(Align::Start);
@@ -4856,6 +5190,7 @@ impl UiController {
 
         let save_btn = Button::with_label("Save");
         save_btn.add_css_class("suggested-action");
+        save_btn.add_css_class("lindm-primary-btn");
         if url_editable {
             save_btn.set_sensitive(false);
             footer.append(&save_btn);
@@ -5087,6 +5422,90 @@ fn middle_truncate_chars(text: &str, max_chars: usize) -> String {
     let prefix: String = text.chars().take(head).collect();
     let suffix: String = text.chars().skip(count - tail).collect();
     format!("{prefix}…{suffix}")
+}
+
+fn make_icon_text_button(icon_name: &str, text: &str) -> (Button, Label) {
+    let content = GtkBox::new(Orientation::Horizontal, 5);
+    content.set_valign(Align::Center);
+    let icon = Image::from_icon_name(icon_name);
+    icon.set_pixel_size(14);
+    icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    let label = Label::new(Some(text));
+    content.append(&icon);
+    content.append(&label);
+    let btn = Button::new();
+    btn.set_child(Some(&content));
+    (btn, label)
+}
+
+fn icon_name_for_filename(filename: &str) -> &'static str {
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return "text-x-generic-symbolic";
+    };
+    if ext.eq_ignore_ascii_case("iso")
+        || ext.eq_ignore_ascii_case("img")
+        || ext.eq_ignore_ascii_case("dmg")
+    {
+        "media-optical-symbolic"
+    } else if ext.eq_ignore_ascii_case("zip")
+        || ext.eq_ignore_ascii_case("tar")
+        || ext.eq_ignore_ascii_case("gz")
+        || ext.eq_ignore_ascii_case("xz")
+        || ext.eq_ignore_ascii_case("bz2")
+        || ext.eq_ignore_ascii_case("zst")
+        || ext.eq_ignore_ascii_case("7z")
+        || ext.eq_ignore_ascii_case("rar")
+        || ext.eq_ignore_ascii_case("deb")
+        || ext.eq_ignore_ascii_case("rpm")
+    {
+        "package-x-generic-symbolic"
+    } else if ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("mkv")
+        || ext.eq_ignore_ascii_case("webm")
+        || ext.eq_ignore_ascii_case("mov")
+        || ext.eq_ignore_ascii_case("avi")
+    {
+        "video-x-generic-symbolic"
+    } else if ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("m4a")
+    {
+        "audio-x-generic-symbolic"
+    } else if ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("svg")
+        || ext.eq_ignore_ascii_case("gif")
+    {
+        "image-x-generic-symbolic"
+    } else if ext.eq_ignore_ascii_case("pdf")
+        || ext.eq_ignore_ascii_case("doc")
+        || ext.eq_ignore_ascii_case("docx")
+        || ext.eq_ignore_ascii_case("odt")
+        || ext.eq_ignore_ascii_case("epub")
+    {
+        "x-office-document-symbolic"
+    } else if ext.eq_ignore_ascii_case("exe")
+        || ext.eq_ignore_ascii_case("msi")
+        || ext.eq_ignore_ascii_case("appimage")
+        || ext.eq_ignore_ascii_case("bin")
+        || ext.eq_ignore_ascii_case("sh")
+    {
+        "application-x-executable-symbolic"
+    } else {
+        "text-x-generic-symbolic"
+    }
+}
+
+fn apply_filename_cell(cell: &BoundFilenameCell, view: &DownloadView) {
+    let icon_name = icon_name_for_filename(&view.item.filename);
+    if cell.icon.icon_name().as_deref() != Some(icon_name) {
+        cell.icon.set_icon_name(Some(icon_name));
+    }
+    apply_column_cell(SortColumn::FileName, &cell.label, view);
 }
 
 fn create_column_cell_label(col: SortColumn) -> Label {
@@ -5354,6 +5773,7 @@ where
     let open_folder_btn = Button::with_label("Open Folder");
     let open_file_btn = Button::with_label("Open File");
     open_file_btn.add_css_class("suggested-action");
+    open_file_btn.add_css_class("lindm-primary-btn");
 
     actions.append(&close_btn);
     actions.append(&open_folder_btn);

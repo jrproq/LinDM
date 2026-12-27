@@ -167,8 +167,8 @@ impl ProgressWindowLayout {
     }
 }
 
-pub const TABLE_HEADER_HEIGHT: f32 = 30.0;
-pub const TABLE_ROW_HEIGHT: f32 = 30.0;
+pub const TABLE_HEADER_HEIGHT: f32 = 32.0;
+pub const TABLE_ROW_HEIGHT: f32 = 34.0;
 pub const TABLE_CELL_PAD_X: f32 = 10.0;
 pub const TABLE_DIVIDER_HIT_W: f32 = 12.0;
 pub const TABLE_AUTO_FIT_PAD_X: f32 = 24.0;
