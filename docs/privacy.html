@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Privacy Policy | LinDM</title>
-  <meta name="description" content="Privacy Policy for the LinDM Companion browser extension. All download data stays on your local machine.">
+  <meta name="description" content="Privacy Policy for LinDM v0.6.0 and the LinDM Companion browser extension. All download data stays on your local machine.">
   <link rel="icon" type="image/svg+xml" href="assets/lindm_light.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
@@ -17,15 +17,25 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="index.html">
-        <img class="brand-mark logo-light" src="assets/lindm_light.svg" alt="" width="24" height="24">
-        <img class="brand-mark logo-dark" src="assets/lindm_dark.svg" alt="" width="24" height="24">
-        <span>LinDM</span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="index.html#download">Install</a>
-        <a href="https://github.com/jrproq/LinDM">GitHub</a>
-        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
+      <div class="brand-group">
+        <a class="brand" href="index.html">
+          <img class="brand-mark theme-light-only" src="assets/lindm_light.svg" alt="" width="26" height="26">
+          <img class="brand-mark theme-dark-only" src="assets/lindm_dark.svg" alt="" width="26" height="26">
+          <span>LinDM</span>
+        </a>
+        <span class="brand-version">v0.6.0</span>
+      </div>
+
+      <div class="header-controls">
+        <nav class="site-nav" id="primary-nav" aria-label="Primary">
+          <a href="index.html#download">Install</a>
+          <a href="index.html#features">Features</a>
+          <a href="index.html#guides">Guides</a>
+          <a href="privacy.html" aria-current="page">Privacy</a>
+          <a href="https://github.com/jrproq/LinDM">GitHub</a>
+        </nav>
+
+        <button type="button" class="icon-btn theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
           <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
@@ -34,94 +44,117 @@
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
           </svg>
         </button>
-      </nav>
+
+        <button type="button" class="icon-btn menu-toggle" id="menu-toggle" aria-label="Open navigation menu" aria-expanded="false" aria-controls="primary-nav">
+          <svg class="icon-menu" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+          <svg class="icon-close" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6l-12 12"/>
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 
   <main id="main" class="policy-page">
-    <article class="container policy-inner">
-      <h1>Privacy Policy</h1>
-      <p class="policy-meta">Effective and last updated: December 9, 2026</p>
-      <p>
-        LinDM Companion is a browser extension for the LinDM desktop download manager.
-        It sends browser downloads, right-click links, and detected media streams to the
-        LinDM app running on your computer.
-      </p>
-
-      <section class="policy-section" aria-labelledby="data-accessed">
-        <h2 id="data-accessed">Data the extension accesses</h2>
-        <p>When you use LinDM Companion, it accesses only the data needed to send a download to LinDM:</p>
-        <ul class="policy-list">
-          <li>Download URLs and filenames for downloads caught by your rules or sent from the popup or right-click menu.</li>
-          <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
-          <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for that download.</li>
-          <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on active tabs.</li>
-          <li>Your local extension settings and connection token.</li>
+    <div class="container docs-layout">
+      <aside class="docs-sidebar" aria-label="Privacy policy sections">
+        <p class="docs-sidebar-title">On this page</p>
+        <ul class="docs-nav">
+          <li><a href="#data-accessed">Data accessed</a></li>
+          <li><a href="#local-transmission">Local-only transmission</a></li>
+          <li><a href="#storage-retention">Storage &amp; retention</a></li>
+          <li><a href="#limited-use">Chrome Web Store Limited Use</a></li>
+          <li><a href="#contact">Contact</a></li>
         </ul>
-      </section>
+      </aside>
 
-      <section class="policy-section" aria-labelledby="local-transmission">
-        <h2 id="local-transmission">Local-only transmission</h2>
+      <article class="policy-inner">
+        <h1>Privacy Policy</h1>
+        <p class="policy-meta">Effective and last updated: December 9, 2026</p>
         <p>
-          LinDM Companion sends download data only to the local LinDM app
-          at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>).
-          On Firefox, if you installed the optional local native messaging host (<code>com.lindm.host</code>),
-          the extension also talks to that local process to read the connection token.
+          LinDM Companion is the browser extension for the LinDM desktop download manager.
+          It forwards browser downloads, right-click links, and detected media streams to the
+          LinDM daemon running on your computer.
         </p>
-        <p>
-          The extension never sends data to the developer or any third-party server.
-          It has no analytics, telemetry, crash reporting, or advertising code.
-          The optional desktop update check in the LinDM desktop app only fetches public release metadata from GitHub with no user identifiers and can be disabled in Settings.
-        </p>
-      </section>
 
-      <section class="policy-section" aria-labelledby="storage-retention">
-        <h2 id="storage-retention">Storage and retention</h2>
-        <ul class="policy-list">
-          <li>
-            <code>storage.local</code> stores your settings (download catching toggle, local port,
-            connection token, file type filter, and minimum file size) until you clear extension
-            data or uninstall the extension.
-          </li>
-          <li>
-            <code>storage.session</code> holds per-tab detected media links, recent download summaries,
-            temporary connection state, and whether LinDM is reachable. Your browser clears this data when you
-            navigate away, close the tab, or close the browser.
-          </li>
-          <li>
-            Session cookies stay in memory only while sending a download and are never written
-            to browser storage or disk.
-          </li>
-        </ul>
-      </section>
+        <section class="policy-section" aria-labelledby="data-accessed">
+          <h2 id="data-accessed">Data the extension accesses</h2>
+          <p>When you use LinDM Companion, it accesses only the data needed to send a download to LinDM:</p>
+          <ul class="policy-list">
+            <li>Download URLs and filenames for downloads caught by your rules or sent from the popup or right-click menu.</li>
+            <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
+            <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for that download.</li>
+            <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on active tabs.</li>
+            <li>Your local extension settings and scoped connection token (<code>extension.token</code>).</li>
+          </ul>
+        </section>
 
-      <section class="policy-section" aria-labelledby="limited-use">
-        <h2 id="limited-use">Chrome Web Store Limited Use</h2>
-        <p>
-          LinDM Companion follows the Chrome Web Store User Data Policy, including the Limited Use
-          requirements. The extension uses data only to send downloads to your local LinDM desktop
-          app. We do not sell user data, transfer it to third parties, or use it for advertising,
-          profiling, or any unrelated purpose.
-        </p>
-      </section>
+        <section class="policy-section" aria-labelledby="local-transmission">
+          <h2 id="local-transmission">Local-only transmission</h2>
+          <p>
+            LinDM Companion sends download data only to the local LinDM daemon
+            at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>).
+            On Firefox, if you installed the optional local native messaging host (<code>com.lindm.host</code>),
+            the extension also talks to that local process to read <code>extension.token</code>.
+          </p>
+          <p>
+            The extension never sends data to the developer or any third-party server.
+            It contains no analytics, telemetry, crash reporting, or advertising code.
+            The optional desktop update check in LinDM fetches only public release metadata from GitHub with no user identifiers and can be disabled in Settings.
+          </p>
+        </section>
 
-      <section class="policy-section" aria-labelledby="contact">
-        <h2 id="contact">Contact</h2>
-        <p>
-          You can submit privacy questions or reports on the LinDM issue tracker at
-          <a href="https://github.com/jrproq/LinDM/issues">github.com/jrproq/LinDM/issues</a>.
-        </p>
-      </section>
-    </article>
+        <section class="policy-section" aria-labelledby="storage-retention">
+          <h2 id="storage-retention">Storage and retention</h2>
+          <ul class="policy-list">
+            <li>
+              <code>storage.local</code> stores your settings (download catching toggle, local port,
+              connection token, file type filter, and minimum file size) until you clear extension
+              data or uninstall the extension.
+            </li>
+            <li>
+              <code>storage.session</code> holds per-tab detected media links, recent download summaries,
+              temporary connection state, and whether LinDM is reachable. Your browser clears this data when you
+              navigate away, close the tab, or close the browser.
+            </li>
+            <li>
+              Session cookies stay in memory only while sending a download and are never written
+              to browser storage or disk.
+            </li>
+          </ul>
+        </section>
+
+        <section class="policy-section" aria-labelledby="limited-use">
+          <h2 id="limited-use">Chrome Web Store Limited Use</h2>
+          <p>
+            LinDM Companion follows the Chrome Web Store User Data Policy, including the Limited Use
+            requirements. The extension uses data only to send downloads to your local LinDM desktop
+            app. We do not sell user data, transfer it to third parties, or use it for advertising,
+            profiling, or any unrelated purpose.
+          </p>
+        </section>
+
+        <section class="policy-section" aria-labelledby="contact">
+          <h2 id="contact">Contact</h2>
+          <p>
+            You can submit privacy questions or reports on the LinDM issue tracker at
+            <a href="https://github.com/jrproq/LinDM/issues">github.com/jrproq/LinDM/issues</a>.
+          </p>
+        </section>
+      </article>
+    </div>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-note">LinDM, open-source under the MIT License.</p>
+      <p class="footer-note">LinDM v0.6.0, open-source under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="index.html">Home</a></li>
+        <li><a href="index.html#guides">Guides</a></li>
         <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
-        <li><a href="https://github.com/jrproq/LinDM/blob/main/LICENSE">MIT License</a></li>
+        <li><a href="https://github.com/jrproq/LinDM/issues">Issues</a></li>
         <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
       </ul>
     </div>
@@ -158,6 +191,29 @@
       if (mq && mq.addEventListener) mq.addEventListener("change", sync);
       window.addEventListener("pageshow", syncStoredTheme);
       syncStoredTheme();
+
+      var menuBtn = document.getElementById("menu-toggle");
+      var primaryNav = document.getElementById("primary-nav");
+      function setMenuOpen(open) {
+        if (!menuBtn || !primaryNav) return;
+        primaryNav.classList.toggle("is-open", open);
+        menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        menuBtn.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
+      }
+      if (menuBtn && primaryNav) {
+        menuBtn.addEventListener("click", function () {
+          setMenuOpen(!primaryNav.classList.contains("is-open"));
+        });
+        primaryNav.addEventListener("click", function (ev) {
+          if (ev.target && ev.target.tagName === "A") setMenuOpen(false);
+        });
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape" && primaryNav.classList.contains("is-open")) {
+            setMenuOpen(false);
+            menuBtn.focus();
+          }
+        });
+      }
     })();
   </script>
 </body>
