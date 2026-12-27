@@ -23,7 +23,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lindm-linux-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/lindm-linux-light.png" />
-    <img alt="LinDM desktop window on Linux showing an active segmented download, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" src="docs/assets/lindm-linux-light.png" width="980" height="560" />
+    <img alt="LinDM desktop window on Linux showing an active segmented download, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" src="docs/assets/lindm-linux-light.png" width="980" height="360" />
   </picture>
 </p>
 
