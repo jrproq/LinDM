@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LinDM | Native download manager for Linux and Windows</title>
-  <meta name="description" content="LinDM is an open-source native download manager for Linux (GTK4) and Windows (egui) with segmented HTTP transfers, a local Rust daemon, and Firefox and Chromium extensions.">
+  <meta name="description" content="LinDM is a free, open-source download manager for Linux and Windows that splits large files across multiple connections, resumes interrupted transfers, and catches downloads from Firefox and Chrome.">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
@@ -26,7 +26,7 @@
 
       <div class="header-controls">
         <nav class="site-nav" id="primary-nav" aria-label="Primary">
-          <a href="#install">Install</a>
+          <a href="#install">Download</a>
           <a href="#features">Features</a>
           <a href="./guide.html">Guides</a>
           <a href="./privacy.html">Privacy</a>
@@ -59,62 +59,72 @@
     <section class="hero-stage" aria-labelledby="hero-title">
       <div class="container">
         <div class="hero-top">
-          <h1 id="hero-title">Native downloads for Linux and Windows.</h1>
+          <h1 id="hero-title">A native download manager for Linux and Windows.</h1>
           <div class="hero-aside">
             <p class="hero-lead">
-              LinDM splits HTTP downloads across multiple connections using a local Rust daemon, native GTK4 and <code>egui</code> desktop apps, and Firefox and Chromium extensions.
+              LinDM splits large files across multiple connections, pauses and resumes cleanly, and catches downloads from Firefox and Chrome. Free, open source, and everything stays on your computer.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="https://github.com/jrproq/LinDM/releases/latest">Download Latest Release</a>
-              <a class="btn btn-secondary" href="./guide.html#install">Install Guide</a>
+              <a class="btn btn-primary" href="#install">Download LinDM</a>
+              <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">All Releases</a>
             </div>
           </div>
         </div>
 
         <figure class="showcase-frame">
           <div class="showcase-media">
-            <img class="showcase-shot theme-light-only" src="./assets/lindm-linux-light.png" alt="LinDM desktop window on Linux in light mode showing an active segmented download, a paused transfer with inline progress bar, completed files, and a Ready status footer" width="1040" height="372" fetchpriority="high">
-            <img class="showcase-shot theme-dark-only" src="./assets/lindm-linux-dark.png" alt="LinDM desktop window on Linux in dark mode showing an active segmented download, a paused transfer with inline progress bar, completed files, and a Ready status footer" width="1040" height="372" fetchpriority="high">
+            <img class="showcase-shot theme-light-only" src="./assets/lindm-linux-light.png" alt="LinDM desktop window on Linux in light mode showing an active download with live speed, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" width="980" height="560" fetchpriority="high">
+            <img class="showcase-shot theme-dark-only" src="./assets/lindm-linux-dark.png" alt="LinDM desktop window on Linux in dark mode showing an active download with live speed, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" width="980" height="560" fetchpriority="high">
           </div>
         </figure>
 
         <div id="install" class="install-dock os-switcher" data-os="linux">
-          <div class="os-tabs" role="tablist" aria-label="Choose platform">
-            <button type="button" class="os-tab is-active" id="tab-linux" role="tab" aria-selected="true" aria-controls="panel-linux" data-os="linux" tabindex="0">Linux (.deb)</button>
-            <button type="button" class="os-tab" id="tab-windows" role="tab" aria-selected="false" aria-controls="panel-windows" data-os="windows" tabindex="-1">Windows (x64)</button>
+          <div class="install-bar">
+            <div class="os-tabs" role="tablist" aria-label="Choose platform">
+              <button type="button" class="os-tab is-active" id="tab-linux" role="tab" aria-selected="true" aria-controls="panel-linux" data-os="linux" tabindex="0">
+                <i class="fab fa-linux os-icon" aria-hidden="true"></i>
+                <span>Linux (.deb)</span>
+              </button>
+              <button type="button" class="os-tab" id="tab-windows" role="tab" aria-selected="false" aria-controls="panel-windows" data-os="windows" tabindex="-1">
+                <i class="fab fa-windows os-icon" aria-hidden="true"></i>
+                <span>Windows (64-bit)</span>
+              </button>
+            </div>
+            <p class="install-verify-note">Both install scripts verify file checksums before installing.</p>
           </div>
 
           <div class="install-body">
             <div class="os-panel is-active" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux">
               <div class="cmd-row">
+                <span class="cmd-os-mark" aria-hidden="true"><i class="fab fa-linux"></i></span>
                 <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">$</span><code id="linux-install-cmd">curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
-                <button type="button" class="dock-copy-btn" id="copy-cmd-btn" aria-label="Copy Linux install command" title="Copy to clipboard">
-                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-                  </svg>
-                  <svg class="icon-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polyline points="20 6 9 17 4 12"/>
-                  </svg>
-                </button>
+                <button type="button" class="dock-copy-btn" id="copy-cmd-btn" aria-label="Copy Linux install command">Copy</button>
               </div>
               <span class="sr-only" id="copy-status" role="status" aria-live="polite"></span>
+              <div class="install-links">
+                <span>For 64-bit Debian-based Linux (Ubuntu, Debian, Zorin OS, Kali).</span>
+                <div class="install-link-group">
+                  <a href="https://github.com/jrproq/LinDM/releases/latest">Download .deb manually</a>
+                  <a href="./guide.html#install">Install guide</a>
+                </div>
+              </div>
             </div>
 
             <div class="os-panel" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows" hidden>
               <div class="cmd-row">
+                <span class="cmd-os-mark" aria-hidden="true"><i class="fab fa-windows"></i></span>
                 <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">PS&gt;</span><code id="win-install-cmd">irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex</code></pre>
-                <button type="button" class="dock-copy-btn" id="win-copy-cmd-btn" aria-label="Copy Windows install command" title="Copy to clipboard">
-                  <svg class="icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-                  </svg>
-                  <svg class="icon-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polyline points="20 6 9 17 4 12"/>
-                  </svg>
-                </button>
+                <button type="button" class="dock-copy-btn" id="win-copy-cmd-btn" aria-label="Copy Windows install command">Copy</button>
               </div>
               <span class="sr-only" id="win-copy-status" role="status" aria-live="polite"></span>
+              <div class="install-links">
+                <span>For Windows 10 and 11 (64-bit). Installs for your user with no admin prompt.</span>
+                <div class="install-link-group">
+                  <a id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">Download Windows installer (.exe)</a>
+                  <a href="https://github.com/jrproq/LinDM/releases/latest">Portable ZIP</a>
+                  <a href="./guide.html#install">Install guide</a>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -124,52 +134,59 @@
     <section id="features" class="features-section" aria-labelledby="features-title">
       <div class="container editorial-split">
         <div class="editorial-lead">
-          <h2 id="features-title" class="section-heading">How it works</h2>
+          <h2 id="features-title" class="section-heading">Built to stay out of your way.</h2>
           <p>
-            Downloads run in a background Rust daemon, so closing the window leaves active transfers running in the system tray.
+            Closing the LinDM window leaves active downloads running quietly in your system tray, so big files finish while you do other work.
           </p>
           <p>
-            Progress is saved to a local SQLite database so active and paused downloads pick up where they left off after a reboot.
+            No browser engine bundled inside the app, no account wall, and no ads.
           </p>
         </div>
 
         <dl class="feature-list">
           <div class="feature-item">
-            <dt>Segmented downloads</dt>
-            <dd>Splits range-capable HTTP files across parallel connections, with pause, resume, speed limits, HTTP/SOCKS5 proxies, and optional category folders.</dd>
+            <dt>Faster large downloads</dt>
+            <dd>Splits supported files across multiple connections at once. Pause, resume, cap your download speed, route through a proxy, or sort files into category folders automatically.</dd>
           </div>
           <div class="feature-item">
-            <dt>Linux and Windows apps</dt>
-            <dd>Ships a GTK4 app with StatusNotifier tray and <code>systemd</code> user unit on Linux, and an <code>eframe</code>/<code>egui</code> app with system tray and NTFS Mark of the Web tagging on Windows 10 and 11. Both follow Light, Dark, or System themes.</dd>
+            <dt>Picks up after a restart</dt>
+            <dd>Your queue and partial progress are saved safely on disk, so a reboot or dropped connection does not send a multi-gigabyte file back to zero.</dd>
           </div>
           <div class="feature-item">
-            <dt>Runs locally on <code>127.0.0.1:47291</code></dt>
-            <dd>Uses separate scoped tokens for desktop apps and browser extensions, with no telemetry and an optional GitHub release check you can disable in Settings.</dd>
+            <dt>Feels native on your desktop</dt>
+            <dd>Matches Light, Dark, or System themes on both Linux and Windows, with system tray controls, completion alerts, and familiar keyboard shortcuts.</dd>
+          </div>
+          <div class="feature-item">
+            <dt>Private by default</dt>
+            <dd>All download history and settings stay on your computer. LinDM collects zero analytics or telemetry, and the optional update check can be switched off in Settings.</dd>
           </div>
         </dl>
       </div>
     </section>
 
-    <section id="extensions" class="extensions-section" aria-label="Browser extensions">
-      <div class="container extensions-row">
-        <div class="extension-track">
-          <div>
-            <h3>Firefox and Gecko-based browsers</h3>
-            <p>Pairs automatically through the <code>com.lindm.host</code> native messaging host registered when you install LinDM.</p>
+    <section id="extensions" class="extensions-section" aria-labelledby="extensions-title">
+      <div class="container">
+        <h2 id="extensions-title" class="section-heading">Send downloads straight from your browser</h2>
+        <div class="extensions-row">
+          <div class="extension-track">
+            <div>
+              <h3>Firefox and Zen Browser</h3>
+              <p>Install the companion add-on from Mozilla Add-ons. It connects to LinDM automatically once the desktop app is installed.</p>
+            </div>
+            <div class="handoff-actions">
+              <a class="btn btn-primary" href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">Install Firefox Add-on</a>
+            </div>
           </div>
-          <div class="handoff-actions">
-            <a class="btn btn-primary" href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">Install Firefox Add-on</a>
-          </div>
-        </div>
 
-        <div class="extension-track">
-          <div>
-            <h3>Chromium-based browsers</h3>
-            <p>For Chrome, Brave, Chromium, and Edge: load the unpacked extension from Releases, then approve a 6-digit pairing code inside the LinDM window.</p>
-          </div>
-          <div class="handoff-actions">
-            <a class="btn btn-secondary" data-chrome-zip href="https://github.com/jrproq/LinDM/releases/latest">Download Chromium ZIP</a>
-            <a class="inline-guide-link" href="./guide.html#browser-extension">Read pairing guide</a>
+          <div class="extension-track">
+            <div>
+              <h3>Chrome, Brave, Edge, and Chromium</h3>
+              <p>Download the Chromium extension package from Releases, load it in your browser, and confirm a quick 6-digit pairing code in LinDM.</p>
+            </div>
+            <div class="handoff-actions">
+              <a class="btn btn-secondary" data-chrome-zip href="https://github.com/jrproq/LinDM/releases/latest">Download Chromium ZIP</a>
+              <a class="inline-guide-link" href="./guide.html#browser-extension">Setup guide</a>
+            </div>
           </div>
         </div>
       </div>
@@ -178,7 +195,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-note">LinDM is open-source under the MIT License.</p>
+      <p class="footer-note">LinDM is open-source software under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="./guide.html">Guides</a></li>
         <li><a href="./privacy.html">Privacy</a></li>

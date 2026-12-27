@@ -5,7 +5,7 @@
     <img alt="LinDM logo" src="docs/assets/lindm_light.svg" width="128" height="128" />
   </picture>
   <h1>LinDM</h1>
-  <p>A fast, native download manager for Linux and Windows built in Rust with GTK4 and <code>egui</code>, paired with Firefox and Chromium browser extensions.</p>
+  <p>Native download manager for Linux and Windows written in Rust (GTK4 and <code>egui</code>), with companion extensions for Firefox and Chromium browsers.</p>
   <p>
     <a href="https://jrproq.github.io/LinDM/">Website</a>
     &middot;
@@ -23,27 +23,28 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lindm-linux-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/lindm-linux-light.png" />
-    <img alt="LinDM desktop window on Linux showing an active transfer, a paused download, and a completed file" src="docs/assets/lindm-linux-light.png" width="980" height="560" />
+    <img alt="LinDM desktop window on Linux showing an active segmented download, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" src="docs/assets/lindm-linux-light.png" width="980" height="560" />
   </picture>
 </p>
 
-## Features
+## Overview
 
-- Multi-connection HTTP downloads with pause, resume, speed limits, HTTP/SOCKS5 proxy support, and optional category folders.
-- Crash-safe local queue backed by SQLite so interrupted transfers pick up where they left off after a reboot.
-- Native desktop apps with Light, Dark, and System themes: GTK4 with a system tray on Linux, and `egui` with a tray companion on Windows 10 and 11.
-- Browser handoff for Firefox (including Zen) and Chromium-based browsers (Chrome, Brave, Chromium, Edge), preserving session cookies and referers.
-- Runs on pure-Rust `rustls` with no Electron or Node.js runtime required.
+LinDM separates download execution from the desktop window. A background Rust daemon (`lindm-daemon`) manages segmented HTTP transfers and persists queue state in SQLite, while native desktop clients (`lindm-ui` on Linux GTK4, `lindm-ui-win` on Windows `eframe`/`egui`) and browser extensions talk to it over localhost. Closing the window leaves transfers running in the system tray, and active or paused jobs resume after a reboot.
+
+- Segmented HTTP downloads for range-capable servers, with pause, resume, bandwidth limits, HTTP/SOCKS5 proxy support, and optional category folders.
+- Native desktop interfaces with Light, Dark, and System themes: GTK4 with a system tray on Linux, and `egui` with a tray companion on Windows 10 and 11.
+- Browser handoff for Firefox (including Zen Browser) and Chromium-based browsers (Chrome, Brave, Chromium, Edge), forwarding session cookies and referers in memory.
+- Pure-Rust TLS via `rustls` with `#![forbid(unsafe_code)]` across workspace crates and no Electron or Node.js runtime dependency.
 
 ## Installation
 
-### Linux (.deb)
+### Linux (64-bit `.deb`)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash
 ```
 
-Supports 64-bit Debian-based distributions. The script verifies the `.deb` against `SHA256SUMS.txt`, installs it, registers the Firefox native messaging host (and Zen Browser if `~/.zen` exists), and enables `lindm.service`.
+Supports 64-bit Debian-based distributions (tested on Ubuntu, Debian, Zorin OS, and Kali Linux). The script downloads the latest `.deb` from GitHub Releases, verifies it against `SHA256SUMS.txt`, installs the package, registers the Firefox native messaging host (plus Zen Browser if `~/.zen` exists), and enables `lindm.service`.
 
 ### Windows (64-bit)
 
@@ -51,21 +52,31 @@ Supports 64-bit Debian-based distributions. The script verifies the `.deb` again
 irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex
 ```
 
-Verifies the setup executable against `SHA256SUMS.txt` and runs a per-user Inno Setup install (no admin prompt required). For portable copies, extract the ZIP from Releases and run `.\register-native-host.ps1` if you want automatic Firefox pairing.
+Verifies `LinDM-Setup-<version>-x64.exe` against `SHA256SUMS.txt` and runs a per-user Inno Setup install (no UAC admin prompt). For portable use, extract `LinDM-portable-<version>-x64.zip` from Releases and run `.\register-native-host.ps1` if you want automatic Firefox pairing.
 
-For manual `.deb` packages, portable ZIPs, and checksum verification, download from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) or see the [Install Guide](docs/guide.html#install).
+Manual `.deb` packages, Windows installers, portable ZIPs, and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest). See the [Install Guide](https://jrproq.github.io/LinDM/guide.html#install) for manual checksum verification.
 
 ## Browser Extension
 
-- **Firefox (including Zen):** Install [LinDM Companion from Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/). It pairs automatically through the `com.lindm.host` native messaging host registered during install. For temporary loading, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and pick `/usr/share/lindm/extensions/firefox/manifest.json` on Linux or `lindm-firefox.zip` from Releases.
-- **Chromium (Chrome, Brave, Chromium, Edge):** Unzip `lindm-chrome.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) (already unpacked at `/usr/share/lindm/extensions/chrome/` on Linux), open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked**. Then open LinDM, click the toolbar icon, select **Connect to LinDM**, confirm the 6-digit code, and click **Approve**.
-- **Manual token fallback:** Copy the scoped token from **Settings > Copy Extension Token** in LinDM and paste it into the extension Options page. When `lindm-daemon` is stopped, browser downloads fall back to normal browser handling.
+### Firefox and Zen Browser
 
-See [docs/guide.html](docs/guide.html#browser-extension) for the full extension setup guide.
+Install [LinDM Companion from Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/). It pairs automatically through the `com.lindm.host` native messaging host registered during installation.
 
-## Usage & Shortcuts
+To load the extension temporarily for local testing, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `/usr/share/lindm/extensions/firefox/manifest.json` on Linux or `lindm-firefox.zip` from Releases.
 
-Both Linux and Windows desktop apps share the same keyboard shortcuts:
+### Chrome, Brave, Edge, and Chromium
+
+1. Download and unzip `lindm-chrome.zip` from [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest) (on Linux, the `.deb` already unpacks it to `/usr/share/lindm/extensions/chrome/`).
+2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked**.
+3. Open the LinDM desktop window, click the LinDM toolbar icon, select **Connect to LinDM**, confirm the 6-digit code, and click **Approve**.
+
+If automatic or code pairing is unavailable, copy the scoped token from **Settings > Copy Extension Token** in LinDM and paste it into the extension Options page. When `lindm-daemon` is stopped, browser downloads fall back to normal browser handling. Full steps are in the [Browser Extension Guide](https://jrproq.github.io/LinDM/guide.html#browser-extension).
+
+## Usage
+
+### Keyboard Shortcuts
+
+Linux and Windows desktop clients share the same bindings:
 
 | Action | Shortcut |
 | --- | --- |
@@ -78,22 +89,24 @@ Both Linux and Windows desktop apps share the same keyboard shortcuts:
 | Open Settings | `Ctrl+,` |
 | Close search, selection, or dialog | `Escape` |
 
-**CLI options** (accepted by `lindm-daemon` and the desktop apps):
+### CLI Options
+
+Accepted by `lindm-daemon` and the desktop apps:
 
 - `--check`: Test connectivity to the running daemon (`lindm-ui --check` on Linux, `lindm-ui-win.exe --check` on Windows).
-- `--port <port>` / `LINDM_PORT`: Override the default localhost port (`47291`).
-- `--config-dir <path>` / `LINDM_CONFIG_DIR`: Override the config, database, and token directory.
+- `--port <port>` or `LINDM_PORT`: Override the default loopback port (`47291`).
+- `--config-dir <path>` or `LINDM_CONFIG_DIR`: Override the config, SQLite database, and token directory.
 
-## Security & Privacy
+## Security and Privacy
 
-- `lindm-daemon` binds exclusively to `127.0.0.1` (default port `47291`).
-- Full desktop authentication is kept separate from the scoped browser extension token.
-- Finished Windows downloads are tagged with NTFS Mark of the Web.
-- Zero telemetry, analytics, or accounts. The optional startup update check fetches only public GitHub release metadata and can be turned off in Settings.
+- `lindm-daemon` binds only to `127.0.0.1` (default port `47291`).
+- Desktop clients authenticate with a full local token (`auth.token`), separate from the scoped browser extension token (`extension.token`).
+- Completed Windows downloads are tagged with NTFS Mark of the Web (`Zone.Identifier`).
+- No telemetry, analytics, or user accounts. The optional startup update check requests public GitHub Releases metadata and can be disabled in Settings.
 
-Read the full [Privacy Policy](docs/privacy.html).
+See the [Privacy Policy](https://jrproq.github.io/LinDM/privacy.html) for details on extension data handling.
 
-## Architecture, Build & Testing
+## Architecture and Development
 
 ```text
 crates/
@@ -109,9 +122,9 @@ install.sh        Linux installer script
 install.ps1       Windows PowerShell installer script
 ```
 
-**Prerequisites:** Rust `1.89+` and Node.js `22` (or `20+`) for the extension. Linux also needs `libgtk-4-dev`, `pkg-config`, and `xvfb` (for headless GTK4 tests). Windows packaging needs the MSVC toolchain and Inno Setup 6 (`ISCC.exe`). See [packaging/README.md](packaging/README.md) for packaging details.
+**Prerequisites:** Rust `1.89+` and Node.js `20+` (CI uses `22`) for the browser extension. Linux builds also require `libgtk-4-dev`, `pkg-config`, and `xvfb` (for headless GTK4 tests). Windows packaging requires the MSVC toolchain and Inno Setup 6 (`ISCC.exe`). See [packaging/README.md](packaging/README.md) for packaging layout.
 
-### Build & Package
+### Build and Package
 
 Linux (extensions and `.deb` package):
 
@@ -121,7 +134,7 @@ npm --prefix extension run build:all
 ./packaging/build-deb.sh
 ```
 
-Windows (PowerShell; outputs installer, portable ZIP, and `SHA256SUMS.txt` into `dist\windows`):
+Windows (PowerShell; outputs installer, portable ZIP, and `SHA256SUMS.txt` under `dist\windows`):
 
 ```powershell
 pwsh -File packaging/windows/build-windows.ps1
@@ -146,24 +159,24 @@ npm --prefix extension run lint
 npm --prefix extension test
 ```
 
-## Troubleshooting & Uninstall
+## Troubleshooting and Uninstall
 
-- **Extension reports LinDM unreachable:** Check `systemctl --user status lindm.service` on Linux (or open LinDM on Windows), and run `lindm-ui --check` or `lindm-ui-win.exe --check` to test port `47291`.
-- **No `systemd` user session during Linux install:** Run `systemctl --user daemon-reload && systemctl --user enable --now lindm.service` inside your desktop session.
-- **Chromium pairing popup does not appear:** Open the LinDM desktop window first, or paste the scoped token from **Settings > Copy Extension Token** into the extension Options page.
+- If the extension reports LinDM as unreachable, check `systemctl --user status lindm.service` on Linux (or launch LinDM on Windows), then run `lindm-ui --check` or `lindm-ui-win.exe --check` to verify port `47291`.
+- If `install.sh` ran without an active `systemd` user session, enable the service inside your desktop session: `systemctl --user daemon-reload && systemctl --user enable --now lindm.service`.
+- If the Chromium pairing popup does not appear, open the LinDM desktop window first, or paste the scoped token from **Settings > Copy Extension Token** into the extension Options page.
 
-**Uninstall on Linux:**
+### Uninstall on Linux
 
 ```bash
 systemctl --user disable --now lindm.service
 sudo apt remove lindm
 ```
 
-Delete `~/.config/lindm` to clear saved settings, history, and tokens. If you used Zen Browser, also remove `~/.zen/native-messaging-hosts/com.lindm.host.json`.
+Delete `~/.config/lindm` to remove saved settings, history, and tokens. If you used Zen Browser, also delete `~/.zen/native-messaging-hosts/com.lindm.host.json`.
 
-**Uninstall on Windows:**
+### Uninstall on Windows
 
-Remove LinDM from **Settings > Apps > Installed apps** (or run `unins000.exe` in the install folder). For portable copies where you registered Firefox pairing, run `.\register-native-host.ps1 -Uninstall` before deleting the folder. Delete `%LOCALAPPDATA%\lindm` to clear saved settings, history, and tokens.
+Remove LinDM from **Settings > Apps > Installed apps** or run `unins000.exe` in the install folder. For portable copies where you registered Firefox pairing, run `.\register-native-host.ps1 -Uninstall` before deleting the folder. Delete `%LOCALAPPDATA%\lindm` to clear saved settings, history, and tokens.
 
 ## License
 
