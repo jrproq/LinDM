@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guides | LinDM</title>
+  <meta name="description" content="Installation, checksum verification, browser extension pairing, keyboard shortcuts, and troubleshooting for LinDM on Linux and Windows.">
+  <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
+  <script>
+    try { var t = localStorage.getItem("lindm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./site.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
+        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
+        <span>LinDM</span>
+      </a>
+
+      <div class="header-controls">
+        <nav class="site-nav" id="primary-nav" aria-label="Primary">
+          <a href="./index.html#install">Install</a>
+          <a href="./index.html#features">Features</a>
+          <a href="./guide.html" aria-current="page">Guides</a>
+          <a href="./privacy.html">Privacy</a>
+          <a href="https://github.com/jrproq/LinDM">GitHub</a>
+        </nav>
+
+        <button type="button" class="icon-btn theme-toggle" id="theme-toggle" aria-label="Switch to dark mode">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+
+        <button type="button" class="icon-btn menu-toggle" id="menu-toggle" aria-label="Open navigation menu" aria-expanded="false" aria-controls="primary-nav">
+          <svg class="icon-menu" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+          <svg class="icon-close" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6l-12 12"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="doc-page">
+    <div class="container docs-layout">
+      <aside class="docs-sidebar" aria-label="Documentation sections">
+        <p class="docs-sidebar-title">On this page</p>
+        <ul class="docs-nav">
+          <li><a href="#install">Install &amp; Checksums</a></li>
+          <li><a href="#browser-extension">Browser Extension</a></li>
+          <li><a href="#shortcuts">Keyboard Shortcuts</a></li>
+          <li><a href="#troubleshooting">Troubleshooting &amp; Uninstall</a></li>
+          <li><a href="./privacy.html">Privacy Policy</a></li>
+        </ul>
+      </aside>
+
+      <div class="docs-content">
+        <h1>LinDM Guides</h1>
+        <p class="doc-lead">
+          Manual package installation, checksum verification, browser extension pairing, keyboard shortcuts, and troubleshooting for Linux and Windows.
+        </p>
+
+        <article id="install" class="docs-block">
+          <h2>Install &amp; Checksums</h2>
+          <p>
+            Both official install scripts fetch the latest release from <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a> and verify the downloaded artifact against <code>SHA256SUMS.txt</code> before installing.
+          </p>
+
+          <h3>Linux (.deb)</h3>
+          <p>
+            Works on Debian-based 64-bit Linux distributions. The install script installs the <code>.deb</code> package, registers the Firefox native messaging host (<code>com.lindm.host</code>, plus Zen Browser if <code>~/.zen</code> exists), and enables the <code>lindm.service</code> user unit.
+          </p>
+          <pre class="code-block"><code>curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
+          <p>
+            For manual installation, download <code>lindm_&lt;version&gt;_amd64.deb</code> and <code>SHA256SUMS.txt</code> from <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a>, verify with <code>sha256sum -c --ignore-missing SHA256SUMS.txt</code>, and install with <code>sudo apt install ./lindm_*.deb</code>.
+          </p>
+
+          <h3>Windows (64-bit Installer or Portable ZIP)</h3>
+          <p>
+            The PowerShell script downloads <code>LinDM-Setup-&lt;version&gt;-x64.exe</code>, checks its SHA-256 hash, and launches a per-user installer that requires no administrator prompt.
+          </p>
+          <pre class="code-block"><code>irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex</code></pre>
+          <p>
+            If you prefer <code>LinDM-portable-&lt;version&gt;-x64.zip</code>, extract all files into one folder and launch <code>lindm-daemon.exe</code> and <code>lindm-tray.exe</code> (or open <code>lindm-ui-win.exe</code> directly). Finished Windows downloads are tagged with NTFS Mark of the Web (<code>Zone.Identifier</code>). To register Firefox auto-pairing for a portable copy, run:
+          </p>
+          <pre class="code-block"><code>.\register-native-host.ps1</code></pre>
+        </article>
+
+        <article id="browser-extension" class="docs-block">
+          <h2>Browser Extension &amp; Pairing</h2>
+
+          <h3>Firefox (140+) and Zen Browser</h3>
+          <ol>
+            <li>Install <a href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">LinDM Companion on Firefox Add-ons</a>.</li>
+            <li>For temporary local loading, open <code>about:debugging#/runtime/this-firefox</code>, click <strong>Load Temporary Add-on...</strong>, and select <code>/usr/share/lindm/extensions/firefox/manifest.json</code> on Linux or <code>lindm-firefox.zip</code> from Releases.</li>
+            <li>Firefox connects automatically through the <code>com.lindm.host</code> native messaging host registered during installation.</li>
+          </ol>
+
+          <h3>Chromium-based Browsers (Chrome 123+, Brave, Chromium, Edge)</h3>
+          <ol>
+            <li>Download and unzip <code>lindm-chrome.zip</code> from <a href="https://github.com/jrproq/LinDM/releases/latest">GitHub Releases</a> (already unpacked at <code>/usr/share/lindm/extensions/chrome/</code> on Linux).</li>
+            <li>Open <code>chrome://extensions</code>, enable <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>.</li>
+            <li>Open the LinDM desktop window, click the LinDM toolbar icon, select <strong>Connect to LinDM</strong>, verify the 6-digit code, and click <strong>Approve</strong> in LinDM.</li>
+          </ol>
+
+          <div class="info-note">
+            <p><strong>Manual token fallback:</strong> Copy the scoped token from <strong>Settings &gt; Copy Extension Token</strong> in LinDM and paste it into the extension Options page. When <code>lindm-daemon</code> is stopped, browser downloads fall back to normal browser handling.</p>
+          </div>
+        </article>
+
+        <article id="shortcuts" class="docs-block">
+          <h2>Keyboard Shortcuts</h2>
+          <p>
+            Both desktop apps share the same keyboard shortcuts for queue management.
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Action</th>
+                  <th scope="col">Linux (GTK4)</th>
+                  <th scope="col">Windows (egui)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Add download URL</td>
+                  <td><kbd>Ctrl</kbd> + <kbd>N</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>N</kbd></td>
+                </tr>
+                <tr>
+                  <td>Paste URL from clipboard</td>
+                  <td><kbd>Ctrl</kbd> + <kbd>V</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>V</kbd></td>
+                </tr>
+                <tr>
+                  <td>Search downloads</td>
+                  <td><kbd>Ctrl</kbd> + <kbd>F</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>F</kbd></td>
+                </tr>
+                <tr>
+                  <td>Pause or resume selected</td>
+                  <td><kbd>Space</kbd></td>
+                  <td><kbd>Space</kbd></td>
+                </tr>
+                <tr>
+                  <td>Select all / clear selection</td>
+                  <td><kbd>Ctrl</kbd> + <kbd>A</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>A</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd></td>
+                </tr>
+                <tr>
+                  <td>Remove from list / delete file</td>
+                  <td><kbd>Delete</kbd> / <kbd>Shift</kbd> + <kbd>Delete</kbd></td>
+                  <td><kbd>Delete</kbd> / <kbd>Shift</kbd> + <kbd>Delete</kbd></td>
+                </tr>
+                <tr>
+                  <td>Open Settings</td>
+                  <td><kbd>Ctrl</kbd> + <kbd>,</kbd></td>
+                  <td><kbd>Ctrl</kbd> + <kbd>,</kbd></td>
+                </tr>
+                <tr>
+                  <td>Close search, selection, or dialog</td>
+                  <td><kbd>Escape</kbd></td>
+                  <td><kbd>Escape</kbd></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article id="troubleshooting" class="docs-block">
+          <h2>Troubleshooting &amp; Uninstall</h2>
+          <ul>
+            <li><strong>Extension says LinDM is unreachable:</strong> Confirm the daemon is running (<code>systemctl --user status lindm.service</code> on Linux, or open LinDM on Windows) and run <code>lindm-ui --check</code> or <code>lindm-ui-win.exe --check</code> to verify local connectivity on port <code>47291</code>.</li>
+            <li><strong>No systemd user session during Linux install:</strong> Run <code>systemctl --user daemon-reload &amp;&amp; systemctl --user enable --now lindm.service</code> from inside your desktop session.</li>
+            <li><strong>Chromium pairing popup does not appear:</strong> Open the LinDM desktop window first, or use <strong>Settings &gt; Copy Extension Token</strong> and paste it into the extension Options page.</li>
+            <li><strong>Custom port or config directory:</strong> Pass <code>--port</code> / <code>LINDM_PORT</code> and <code>--config-dir</code> / <code>LINDM_CONFIG_DIR</code> to <code>lindm-daemon</code> and the desktop apps.</li>
+          </ul>
+
+          <h3>Uninstall on Linux</h3>
+          <pre class="code-block"><code>systemctl --user disable --now lindm.service
+sudo apt remove lindm</code></pre>
+          <p>
+            Delete <code>~/.config/lindm</code> to remove saved settings, download history, and tokens (<code>auth.token</code>, <code>extension.token</code>). If you used Zen Browser, also remove <code>~/.zen/native-messaging-hosts/com.lindm.host.json</code>.
+          </p>
+
+          <h3>Uninstall on Windows</h3>
+          <p>
+            Remove LinDM from <strong>Settings &gt; Apps &gt; Installed apps</strong> or run <code>unins000.exe</code>. For portable copies where you registered Firefox pairing, run <code>.\register-native-host.ps1 -Uninstall</code> before deleting the folder. Delete <code>%LOCALAPPDATA%\lindm</code> to clear saved settings and history.
+          </p>
+        </article>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p class="footer-note">LinDM is open-source under the MIT License.</p>
+      <ul class="footer-links">
+        <li><a href="./index.html">Home</a></li>
+        <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
+        <li><a href="./privacy.html">Privacy</a></li>
+        <li><a href="https://github.com/jrproq/LinDM/issues">Issues</a></li>
+        <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

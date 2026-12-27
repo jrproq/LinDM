@@ -4,34 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Privacy Policy | LinDM</title>
-  <meta name="description" content="Privacy Policy for LinDM v0.6.0 and the LinDM Companion browser extension. All download data stays on your local machine.">
-  <link rel="icon" type="image/svg+xml" href="assets/lindm_light.svg" media="(prefers-color-scheme: light)">
-  <link rel="icon" type="image/svg+xml" href="assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
+  <meta name="description" content="Privacy Policy for LinDM and the LinDM Companion browser extension. All download data stays on your local machine.">
+  <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
     try { var t = localStorage.getItem("lindm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
   </script>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./site.js" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to main content</a>
 
   <header class="site-header">
     <div class="container header-inner">
-      <div class="brand-group">
-        <a class="brand" href="index.html">
-          <img class="brand-mark theme-light-only" src="assets/lindm_light.svg" alt="" width="26" height="26">
-          <img class="brand-mark theme-dark-only" src="assets/lindm_dark.svg" alt="" width="26" height="26">
-          <span>LinDM</span>
-        </a>
-        <span class="brand-version">v0.6.0</span>
-      </div>
+      <a class="brand" href="./index.html">
+        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
+        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
+        <span>LinDM</span>
+      </a>
 
       <div class="header-controls">
         <nav class="site-nav" id="primary-nav" aria-label="Primary">
-          <a href="index.html#download">Install</a>
-          <a href="index.html#features">Features</a>
-          <a href="index.html#guides">Guides</a>
-          <a href="privacy.html" aria-current="page">Privacy</a>
+          <a href="./index.html#install">Install</a>
+          <a href="./index.html#features">Features</a>
+          <a href="./guide.html">Guides</a>
+          <a href="./privacy.html" aria-current="page">Privacy</a>
           <a href="https://github.com/jrproq/LinDM">GitHub</a>
         </nav>
 
@@ -57,7 +55,7 @@
     </div>
   </header>
 
-  <main id="main" class="policy-page">
+  <main id="main" class="doc-page">
     <div class="container docs-layout">
       <aside class="docs-sidebar" aria-label="Privacy policy sections">
         <p class="docs-sidebar-title">On this page</p>
@@ -70,7 +68,7 @@
         </ul>
       </aside>
 
-      <article class="policy-inner">
+      <article class="docs-content">
         <h1>Privacy Policy</h1>
         <p class="policy-meta">Effective and last updated: December 9, 2026</p>
         <p>
@@ -79,10 +77,10 @@
           LinDM daemon running on your computer.
         </p>
 
-        <section class="policy-section" aria-labelledby="data-accessed">
+        <section class="docs-block" aria-labelledby="data-accessed">
           <h2 id="data-accessed">Data the extension accesses</h2>
           <p>When you use LinDM Companion, it accesses only the data needed to send a download to LinDM:</p>
-          <ul class="policy-list">
+          <ul>
             <li>Download URLs and filenames for downloads caught by your rules or sent from the popup or right-click menu.</li>
             <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
             <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for that download.</li>
@@ -91,7 +89,7 @@
           </ul>
         </section>
 
-        <section class="policy-section" aria-labelledby="local-transmission">
+        <section class="docs-block" aria-labelledby="local-transmission">
           <h2 id="local-transmission">Local-only transmission</h2>
           <p>
             LinDM Companion sends download data only to the local LinDM daemon
@@ -106,9 +104,9 @@
           </p>
         </section>
 
-        <section class="policy-section" aria-labelledby="storage-retention">
+        <section class="docs-block" aria-labelledby="storage-retention">
           <h2 id="storage-retention">Storage and retention</h2>
-          <ul class="policy-list">
+          <ul>
             <li>
               <code>storage.local</code> stores your settings (download catching toggle, local port,
               connection token, file type filter, and minimum file size) until you clear extension
@@ -126,7 +124,7 @@
           </ul>
         </section>
 
-        <section class="policy-section" aria-labelledby="limited-use">
+        <section class="docs-block" aria-labelledby="limited-use">
           <h2 id="limited-use">Chrome Web Store Limited Use</h2>
           <p>
             LinDM Companion follows the Chrome Web Store User Data Policy, including the Limited Use
@@ -136,7 +134,7 @@
           </p>
         </section>
 
-        <section class="policy-section" aria-labelledby="contact">
+        <section class="docs-block" aria-labelledby="contact">
           <h2 id="contact">Contact</h2>
           <p>
             You can submit privacy questions or reports on the LinDM issue tracker at
@@ -149,72 +147,15 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-note">LinDM v0.6.0, open-source under the MIT License.</p>
+      <p class="footer-note">LinDM is open-source under the MIT License.</p>
       <ul class="footer-links">
-        <li><a href="index.html">Home</a></li>
-        <li><a href="index.html#guides">Guides</a></li>
+        <li><a href="./index.html">Home</a></li>
+        <li><a href="./guide.html">Guides</a></li>
         <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
         <li><a href="https://github.com/jrproq/LinDM/issues">Issues</a></li>
         <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
       </ul>
     </div>
   </footer>
-
-  <script>
-    (function () {
-      var btn = document.getElementById("theme-toggle");
-      var root = document.documentElement;
-      var mq = window.matchMedia("(prefers-color-scheme: dark)");
-      var isDark = function () { return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark"; };
-      var sync = function () {
-        if (btn) btn.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
-      };
-      var syncStoredTheme = function () {
-        try {
-          var saved = localStorage.getItem("lindm-theme");
-          if (saved === "light" || saved === "dark") {
-            root.dataset.theme = saved;
-          } else {
-            delete root.dataset.theme;
-          }
-        } catch (e) {}
-        sync();
-      };
-      if (btn) {
-        btn.addEventListener("click", function () {
-          var next = isDark() ? "light" : "dark";
-          root.dataset.theme = next;
-          try { localStorage.setItem("lindm-theme", next); } catch (e) {}
-          sync();
-        });
-      }
-      if (mq && mq.addEventListener) mq.addEventListener("change", sync);
-      window.addEventListener("pageshow", syncStoredTheme);
-      syncStoredTheme();
-
-      var menuBtn = document.getElementById("menu-toggle");
-      var primaryNav = document.getElementById("primary-nav");
-      function setMenuOpen(open) {
-        if (!menuBtn || !primaryNav) return;
-        primaryNav.classList.toggle("is-open", open);
-        menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
-        menuBtn.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
-      }
-      if (menuBtn && primaryNav) {
-        menuBtn.addEventListener("click", function () {
-          setMenuOpen(!primaryNav.classList.contains("is-open"));
-        });
-        primaryNav.addEventListener("click", function (ev) {
-          if (ev.target && ev.target.tagName === "A") setMenuOpen(false);
-        });
-        document.addEventListener("keydown", function (ev) {
-          if (ev.key === "Escape" && primaryNav.classList.contains("is-open")) {
-            setMenuOpen(false);
-            menuBtn.focus();
-          }
-        });
-      }
-    })();
-  </script>
 </body>
 </html>
