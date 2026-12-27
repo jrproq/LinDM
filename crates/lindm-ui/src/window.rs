@@ -167,23 +167,17 @@ const COMPACT_CSS: &str = r#"
     font-size: 1.02em;
     letter-spacing: -0.01em;
 }
-.lindm-tool-group {
-    background-color: alpha(currentColor, 0.045);
-    border: 1px solid alpha(currentColor, 0.12);
-    border-radius: 6px;
-    padding: 2px;
-}
-.lindm-tool-group button,
-.lindm-tool-group togglebutton {
-    border-radius: 4px;
-    min-height: 24px;
+.lindm-headerbar button.flat,
+.lindm-headerbar togglebutton.flat {
+    border-radius: 5px;
+    min-height: 26px;
     padding: 2px 8px;
 }
-.lindm-tool-group togglebutton:checked {
-    background-color: rgba(29, 78, 216, 0.14);
-    color: #1D4ED8;
+.lindm-headerbar togglebutton.flat:checked {
+    background-color: rgba(37, 88, 168, 0.14);
+    color: #2558A8;
 }
-.lindm-dark .lindm-tool-group togglebutton:checked {
+.lindm-dark .lindm-headerbar togglebutton.flat:checked {
     background-color: rgba(110, 180, 255, 0.18);
     color: #6EB4FF;
 }
@@ -193,30 +187,30 @@ const COMPACT_CSS: &str = r#"
 }
 button.suggested-action.lindm-primary-btn {
     background-image: none;
-    background-color: #1D4ED8;
+    background-color: #2558A8;
     color: #FFFFFF;
-    border: 1px solid #1E40AF;
-    border-radius: 6px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    border-radius: 5px;
     font-weight: 600;
-    padding: 3px 12px;
-    min-height: 28px;
+    padding: 2px 10px;
+    min-height: 26px;
 }
 button.suggested-action.lindm-primary-btn:hover {
-    background-color: #1E40AF;
+    background-color: #1E4B92;
 }
 button.suggested-action.lindm-primary-btn:active {
-    background-color: #1E3A8A;
+    background-color: #183F7D;
 }
 .lindm-dark button.suggested-action.lindm-primary-btn {
-    background-color: #266AE6;
-    border-color: #1E58C7;
+    background-color: #3670BE;
+    border-color: rgba(255, 255, 255, 0.12);
     color: #FFFFFF;
 }
 .lindm-dark button.suggested-action.lindm-primary-btn:hover {
-    background-color: #2C6EE6;
+    background-color: #3A74C2;
 }
 .lindm-dark button.suggested-action.lindm-primary-btn:active {
-    background-color: #1E58C7;
+    background-color: #2C5FA6;
 }
 button.suggested-action.lindm-primary-btn:disabled,
 .lindm-dark button.suggested-action.lindm-primary-btn:disabled {
@@ -253,6 +247,8 @@ button.suggested-action.lindm-primary-btn:disabled,
 .lindm-column-view row cell {
     padding-left: 0;
     padding-right: 0;
+    border-left: none;
+    border-right: none;
 }
 .lindm-column-view row:not(:selected):nth-child(even) {
     background-color: alpha(currentColor, 0.02);
@@ -376,12 +372,6 @@ button.suggested-action.lindm-primary-btn:disabled,
 }
 .lindm-boxed-list > row:last-child {
     border-bottom: none;
-}
-.lindm-settings-card {
-    background-color: alpha(currentColor, 0.028);
-    border: 1px solid alpha(currentColor, 0.13);
-    border-radius: 8px;
-    padding: 12px 14px;
 }
 .lindm-link {
     padding: 2px 0;
@@ -1019,16 +1009,9 @@ impl UiController {
         header.set_show_title_buttons(true);
         header.add_css_class("lindm-headerbar");
 
-        let brand_box = GtkBox::new(Orientation::Horizontal, 6);
-        brand_box.set_valign(Align::Center);
-        let brand_icon = Image::from_icon_name(APP_ICON_NAME);
-        brand_icon.set_pixel_size(18);
-        brand_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
         let brand_label = Label::new(Some("LinDM"));
         brand_label.add_css_class("lindm-brand-title");
-        brand_box.append(&brand_icon);
-        brand_box.append(&brand_label);
-        header.set_title_widget(Some(&brand_box));
+        header.set_title_widget(Some(&brand_label));
 
         let (add_btn, _) = make_icon_text_button("list-add-symbolic", "Add URL");
         add_btn.add_css_class("suggested-action");
@@ -1052,9 +1035,12 @@ impl UiController {
         resume_btn.set_sensitive(false);
         delete_btn.set_sensitive(false);
 
+        let left_sep = Separator::new(Orientation::Vertical);
+        left_sep.set_margin_top(5);
+        left_sep.set_margin_bottom(5);
+
         let transfer_group = GtkBox::new(Orientation::Horizontal, 2);
         transfer_group.set_valign(Align::Center);
-        transfer_group.add_css_class("lindm-tool-group");
         transfer_group.append(&pause_btn);
         transfer_group.append(&resume_btn);
         transfer_group.append(&delete_btn);
@@ -1063,6 +1049,7 @@ impl UiController {
         let left_tools = GtkBox::new(Orientation::Horizontal, 8);
         left_tools.set_valign(Align::Center);
         left_tools.append(&add_btn);
+        left_tools.append(&left_sep);
         left_tools.append(&transfer_group);
         header.pack_start(&left_tools);
 
@@ -1086,9 +1073,8 @@ impl UiController {
         settings_btn.set_tooltip_text(Some("Open Settings (Ctrl+,)"));
         settings_btn.update_property(&[gtk4::accessible::Property::Label("Settings")]);
 
-        let right_group = GtkBox::new(Orientation::Horizontal, 2);
+        let right_group = GtkBox::new(Orientation::Horizontal, 4);
         right_group.set_valign(Align::Center);
-        right_group.add_css_class("lindm-tool-group");
         right_group.append(&search_btn);
         right_group.append(&details_btn);
         right_group.append(&settings_btn);

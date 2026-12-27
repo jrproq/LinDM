@@ -154,9 +154,9 @@ impl ThemePalette {
         border_subtle: Rgb(0x2B, 0x33, 0x40),
         text: Rgb(0xEE, 0xF1, 0xF6),
         text_muted: Rgb(0x9F, 0xA9, 0xBA),
-        accent: Rgb(0x26, 0x6A, 0xE6),
-        accent_hover: Rgb(0x2C, 0x6E, 0xE6),
-        accent_active: Rgb(0x1E, 0x58, 0xC7),
+        accent: Rgb(0x36, 0x70, 0xBE),
+        accent_hover: Rgb(0x3A, 0x74, 0xC2),
+        accent_active: Rgb(0x2C, 0x5F, 0xA6),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
         accent_link: Rgb(0x6E, 0xB4, 0xFF),
         progress_track: Rgb(0x29, 0x31, 0x40),
@@ -186,9 +186,9 @@ impl ThemePalette {
         border_subtle: Rgb(0xD6, 0xD2, 0xC8),
         text: Rgb(0x15, 0x17, 0x1A),
         text_muted: Rgb(0x4F, 0x54, 0x5E),
-        accent: Rgb(0x1D, 0x4E, 0xD8),
-        accent_hover: Rgb(0x1E, 0x40, 0xAF),
-        accent_active: Rgb(0x1E, 0x3A, 0x8A),
+        accent: Rgb(0x25, 0x58, 0xA8),
+        accent_hover: Rgb(0x1E, 0x4B, 0x92),
+        accent_active: Rgb(0x18, 0x3F, 0x7D),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
         accent_link: Rgb(0x1D, 0x4E, 0xD8),
         progress_track: Rgb(0xDC, 0xD8, 0xCE),
@@ -224,7 +224,6 @@ pub mod egui_theme {
 
     const CONTROL_RADIUS: u8 = 5;
     const MODAL_RADIUS: u8 = 8;
-    const CARD_RADIUS: u8 = 8;
     const BUTTON_MIN_HEIGHT: f32 = 28.0;
 
     fn load_first_font(windir: Option<&str>, names: &[&str]) -> Option<Vec<u8>> {
@@ -485,22 +484,6 @@ pub mod egui_theme {
             .inner_margin(Margin::symmetric(14, 8))
     }
 
-    pub fn section_card_frame(palette: &ThemePalette) -> egui::Frame {
-        egui::Frame::NONE
-            .fill(palette.surface.to_color32())
-            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
-            .corner_radius(CornerRadius::same(CARD_RADIUS))
-            .inner_margin(Margin::symmetric(14, 12))
-    }
-
-    pub fn tool_group_frame(palette: &ThemePalette) -> egui::Frame {
-        egui::Frame::NONE
-            .fill(palette.table_header.to_color32())
-            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
-            .corner_radius(CornerRadius::same(CONTROL_RADIUS + 1))
-            .inner_margin(Margin::same(2))
-    }
-
     pub fn pill_frame(fill: Color32) -> egui::Frame {
         egui::Frame::NONE
             .fill(fill)
@@ -536,6 +519,7 @@ pub mod egui_theme {
         let is_dark = ui.visuals().dark_mode;
         ui.scope(|ui| {
             let radius = CornerRadius::same(CONTROL_RADIUS);
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
             let text = palette.accent_text.to_color32();
             let disabled_fill = if is_dark {
                 palette.surface.to_color32()
@@ -543,10 +527,15 @@ pub mod egui_theme {
                 palette.surface_hover.to_color32()
             };
             let disabled_text = palette.text_muted.to_color32();
+            let rest_stroke = if is_dark {
+                Stroke::new(1.0_f32, Color32::from_white_alpha(28))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_black_alpha(32))
+            };
             let hover_stroke = if is_dark {
                 Stroke::new(1.0_f32, palette.accent_link.to_color32())
             } else {
-                Stroke::NONE
+                rest_stroke
             };
             let w = &mut ui.visuals_mut().widgets;
             w.noninteractive.weak_bg_fill = disabled_fill;
@@ -557,7 +546,7 @@ pub mod egui_theme {
 
             w.inactive.weak_bg_fill = palette.accent.to_color32();
             w.inactive.bg_fill = palette.accent.to_color32();
-            w.inactive.bg_stroke = Stroke::NONE;
+            w.inactive.bg_stroke = rest_stroke;
             w.inactive.fg_stroke = Stroke::new(1.0_f32, text);
             w.inactive.corner_radius = radius;
 

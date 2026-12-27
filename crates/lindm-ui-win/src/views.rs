@@ -27,8 +27,8 @@ use crate::state::{
 use crate::theme::egui_theme::{
     add_destructive_button, add_primary_button, add_primary_button_enabled,
     add_settings_tab_button, add_toolbar_button, add_toolbar_button_enabled, banner_frame,
-    chrome_frame, hint_text, modal_width, pill_frame, secondary_button, section_card_frame,
-    status_bar_frame, styled_link, tool_group_frame,
+    chrome_frame, hint_text, modal_width, pill_frame, secondary_button, status_bar_frame,
+    styled_link,
 };
 use crate::theme::{ThemePalette, ThemePreference};
 
@@ -209,83 +209,76 @@ pub fn render_top_bar(ctx: &egui::Context, state: &TopBarState) -> TopBarActions
                 }
 
                 if !state.show_settings && state.summary.total > 0 {
-                    ui.add_space(10.0);
-                    tool_group_frame(palette).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
 
-                            let pause_lbl =
-                                count_label("Pause", state.summary.pausable, state.summary.total);
-                            if add_toolbar_button_enabled(
-                                ui,
-                                state.summary.pausable > 0,
-                                &pause_lbl,
-                                false,
-                                palette,
-                            )
-                            .on_hover_text("Pause selected downloads (Space)")
-                            .on_disabled_hover_text("No selected downloads can be paused")
-                            .clicked()
-                            {
-                                actions.pause_clicked = true;
-                            }
+                    let pause_lbl =
+                        count_label("Pause", state.summary.pausable, state.summary.total);
+                    if add_toolbar_button_enabled(
+                        ui,
+                        state.summary.pausable > 0,
+                        &pause_lbl,
+                        false,
+                        palette,
+                    )
+                    .on_hover_text("Pause selected downloads (Space)")
+                    .on_disabled_hover_text("No selected downloads can be paused")
+                    .clicked()
+                    {
+                        actions.pause_clicked = true;
+                    }
 
-                            let resume_lbl =
-                                count_label("Resume", state.summary.resumable, state.summary.total);
-                            if add_toolbar_button_enabled(
-                                ui,
-                                state.summary.resumable > 0,
-                                &resume_lbl,
-                                false,
-                                palette,
-                            )
-                            .on_hover_text("Resume selected downloads (Space)")
-                            .on_disabled_hover_text("No selected downloads can be resumed")
-                            .clicked()
-                            {
-                                actions.resume_clicked = true;
-                            }
+                    let resume_lbl =
+                        count_label("Resume", state.summary.resumable, state.summary.total);
+                    if add_toolbar_button_enabled(
+                        ui,
+                        state.summary.resumable > 0,
+                        &resume_lbl,
+                        false,
+                        palette,
+                    )
+                    .on_hover_text("Resume selected downloads (Space)")
+                    .on_disabled_hover_text("No selected downloads can be resumed")
+                    .clicked()
+                    {
+                        actions.resume_clicked = true;
+                    }
 
-                            let delete_lbl =
-                                count_label("Delete", state.summary.total, state.summary.total);
-                            if add_toolbar_button(ui, &delete_lbl, false, palette)
-                                .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
-                                .clicked()
-                            {
-                                actions.delete_clicked = true;
-                            }
-                        });
-                    });
+                    let delete_lbl =
+                        count_label("Delete", state.summary.total, state.summary.total);
+                    if add_toolbar_button(ui, &delete_lbl, false, palette)
+                        .on_hover_text("Remove selected downloads (Delete / Shift+Delete)")
+                        .clicked()
+                    {
+                        actions.delete_clicked = true;
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    tool_group_frame(palette).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if state.show_settings {
-                                if add_toolbar_button(ui, "Back to Downloads", false, palette)
-                                    .on_hover_text("Return to Downloads (Ctrl+, or Esc)")
-                                    .clicked()
-                                {
-                                    actions.toggle_settings = true;
-                                }
-                            } else {
-                                if add_toolbar_button(ui, "Settings", false, palette)
-                                    .on_hover_text("Open Settings (Ctrl+,)")
-                                    .clicked()
-                                {
-                                    actions.toggle_settings = true;
-                                }
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if state.show_settings {
+                        if add_toolbar_button(ui, "Back to Downloads", false, palette)
+                            .on_hover_text("Return to Downloads (Ctrl+, or Esc)")
+                            .clicked()
+                        {
+                            actions.toggle_settings = true;
+                        }
+                    } else {
+                        if add_toolbar_button(ui, "Settings", false, palette)
+                            .on_hover_text("Open Settings (Ctrl+,)")
+                            .clicked()
+                        {
+                            actions.toggle_settings = true;
+                        }
 
-                                if add_toolbar_button(ui, "Search", state.search_open, palette)
-                                    .on_hover_text("Filter downloads (Ctrl+F)")
-                                    .clicked()
-                                {
-                                    actions.toggle_search = true;
-                                }
-                            }
-                        });
-                    });
+                        if add_toolbar_button(ui, "Search", state.search_open, palette)
+                            .on_hover_text("Filter downloads (Ctrl+F)")
+                            .clicked()
+                        {
+                            actions.toggle_search = true;
+                        }
+                    }
                 });
             });
         });
@@ -952,18 +945,19 @@ fn section_heading(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
 }
 
-fn section_card(
+fn settings_section(
     ui: &mut egui::Ui,
     title: &str,
-    palette: &ThemePalette,
+    first: bool,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    section_card_frame(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        section_heading(ui, title);
-        add_contents(ui);
-    });
-    ui.add_space(10.0);
+    if !first {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
+    }
+    section_heading(ui, title);
+    add_contents(ui);
 }
 
 pub fn render_settings_panel(
@@ -1029,7 +1023,7 @@ pub fn render_settings_panel(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(palette.table_header.to_color32())
+                .fill(palette.canvas.to_color32())
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
@@ -1108,7 +1102,7 @@ fn render_settings_general_tab(
     let folder_input_w = (content_w - 296.0).clamp(160.0, 360.0);
     let ua_input_w = (content_w - 260.0).clamp(160.0, 360.0);
 
-    section_card(ui, "Appearance", &palette, |ui| {
+    settings_section(ui, "Appearance", true, |ui| {
         egui::Grid::new("settings_appearance_grid")
             .num_columns(2)
             .spacing([12.0, 8.0])
@@ -1130,7 +1124,7 @@ fn render_settings_general_tab(
             });
     });
 
-    section_card(ui, "Folders", &palette, |ui| {
+    settings_section(ui, "Folders", false, |ui| {
         egui::Grid::new("settings_folders_grid")
             .num_columns(2)
             .spacing([12.0, 8.0])
@@ -1169,7 +1163,7 @@ fn render_settings_general_tab(
             });
     });
 
-    section_card(ui, "Connections and Speed", &palette, |ui| {
+    settings_section(ui, "Connections and Speed", false, |ui| {
         egui::Grid::new("settings_connections_grid")
             .num_columns(2)
             .spacing([12.0, 8.0])
@@ -1225,7 +1219,7 @@ fn render_settings_general_tab(
             });
     });
 
-    section_card(ui, "Behavior", &palette, |ui| {
+    settings_section(ui, "Behavior", false, |ui| {
         ui.checkbox(
             &mut state.draft.create_category_folders,
             "Sort downloads into category subfolders",
@@ -1257,7 +1251,7 @@ fn render_settings_general_tab(
         );
     });
 
-    section_card(ui, "Browser Extension", &palette, |ui| {
+    settings_section(ui, "Browser Extension", false, |ui| {
         ui.horizontal(|ui| {
             if ui
                 .add(secondary_button("Copy Extension Token"))
@@ -1277,7 +1271,7 @@ fn render_settings_proxy_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, palet
     let proxy_enabled = draft.proxy_mode != ProxyMode::None;
     let auth_enabled = proxy_enabled && draft.proxy_use_auth;
 
-    section_card(ui, "Proxy Server", palette, |ui| {
+    settings_section(ui, "Proxy Server", true, |ui| {
         egui::Grid::new("settings_proxy_grid")
             .num_columns(2)
             .spacing([14.0, 8.0])
@@ -1315,7 +1309,7 @@ fn render_settings_proxy_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, palet
             });
     });
 
-    section_card(ui, "Authentication", palette, |ui| {
+    settings_section(ui, "Authentication", false, |ui| {
         egui::Grid::new("settings_proxy_auth_grid")
             .num_columns(2)
             .spacing([14.0, 8.0])
@@ -1352,7 +1346,7 @@ fn render_settings_passwords_tab(
     palette: &ThemePalette,
 ) {
     let mut remove_domain: Option<String> = None;
-    section_card(ui, "Saved Site Logins", palette, |ui| {
+    settings_section(ui, "Saved Site Logins", true, |ui| {
         ui.label(
             egui::RichText::new("Matched automatically by domain during downloads.")
                 .color(palette.text_muted.to_color32()),
@@ -1396,7 +1390,7 @@ fn render_settings_passwords_tab(
         draft.remove_credential(&domain);
     }
 
-    section_card(ui, "Add Credential", palette, |ui| {
+    settings_section(ui, "Add Credential", false, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut draft.new_cred_domain)
@@ -1437,7 +1431,7 @@ fn render_settings_about_tab(
         None => "Unavailable".to_string(),
     };
 
-    section_card(ui, "LinDM", &palette, |ui| {
+    settings_section(ui, "LinDM", true, |ui| {
         ui.label(
             egui::RichText::new("Open-source desktop download manager for Linux and Windows")
                 .color(palette.text_muted.to_color32()),
@@ -1472,7 +1466,7 @@ fn render_settings_about_tab(
             });
     });
 
-    section_card(ui, "Updates", &palette, |ui| {
+    settings_section(ui, "Updates", false, |ui| {
         ui.horizontal(|ui| {
             let can_check = !state.update_checking && state.can_check_updates;
             if ui
@@ -1493,7 +1487,7 @@ fn render_settings_about_tab(
         });
     });
 
-    section_card(ui, "Links", &palette, |ui| {
+    settings_section(ui, "Links", false, |ui| {
         for (idx, &(label, url)) in ABOUT_LINKS.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(4.0);
@@ -2140,7 +2134,13 @@ pub fn render_downloads_table(
                     let card_w = (ui.available_width() - 48.0).clamp(280.0, 420.0);
                     ui.vertical_centered(|ui| {
                         ui.add_space(32.0);
-                        section_card_frame(palette)
+                        egui::Frame::NONE
+                            .fill(palette.surface.to_color32())
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                palette.border_subtle.to_color32(),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(28, 24))
                             .show(ui, |ui| {
                                 ui.set_max_width(card_w);
@@ -2902,22 +2902,17 @@ pub fn render_downloads_table(
 
             table_state.visible_row_range = rendered_range;
 
-            // Paint full-height 1px vertical column separators through the table body.
-            let body_rect = scroll_output.inner_rect;
-            for div_idx in 0..METRIC_COLUMN_COUNT {
+            // Paint a vertical guide through the table body only while actively dragging a divider.
+            if let Some(div_idx) = table_state.dragging_divider() {
+                let body_rect = scroll_output.inner_rect;
                 let sep_x = header_rect.left() + final_layout.divider_x(div_idx);
                 if sep_x >= body_rect.left() && sep_x <= body_rect.right() {
-                    let color = if table_state.dragging_divider() == Some(div_idx) {
-                        palette.accent_link.to_color32()
-                    } else {
-                        palette.border_subtle.to_color32()
-                    };
                     ui.painter().line_segment(
                         [
                             egui::pos2(sep_x, header_rect.bottom()),
                             egui::pos2(sep_x, body_rect.bottom()),
                         ],
-                        egui::Stroke::new(1.0_f32, color),
+                        egui::Stroke::new(1.0_f32, palette.accent_link.to_color32()),
                     );
                 }
             }

@@ -7,7 +7,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
     LinkButton, ListBox, Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode,
-    SizeGroup, SizeGroupMode, SpinButton, StringList, Window,
+    Separator, SizeGroup, SizeGroupMode, SpinButton, StringList, Window,
 };
 pub use lindm_client::SettingsTab;
 use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
@@ -51,16 +51,17 @@ where
         .title("LinDM Settings")
         .transient_for(parent)
         .modal(true)
-        .default_width(580)
-        .default_height(480)
+        .default_width(660)
+        .default_height(580)
         .resizable(true)
         .build();
     attach_dark_class_sync(&dialog);
 
-    let root = GtkBox::new(Orientation::Vertical, 12);
+    let root = GtkBox::new(Orientation::Vertical, 10);
     set_margins(&root, 14);
 
     let notebook = Notebook::new();
+    notebook.set_show_border(false);
     notebook.set_vexpand(true);
 
     let dirty = Rc::new(Cell::new(false));
@@ -435,6 +436,8 @@ impl GeneralTab {
     }
 }
 
+const SETTINGS_CONTENT_WIDTH: i32 = 620;
+
 fn make_section_heading(text: &str) -> Label {
     let lbl = Label::new(Some(text));
     lbl.set_halign(Align::Start);
@@ -442,12 +445,29 @@ fn make_section_heading(text: &str) -> Label {
     lbl
 }
 
-fn make_section_card(title: &str, body: &impl IsA<gtk4::Widget>) -> GtkBox {
-    let card = GtkBox::new(Orientation::Vertical, 10);
-    card.add_css_class("lindm-settings-card");
-    card.append(&make_section_heading(title));
-    card.append(body);
-    card
+fn make_tab_content_box(spacing: i32) -> GtkBox {
+    let content = GtkBox::new(Orientation::Vertical, spacing);
+    content.set_halign(Align::Center);
+    content.set_hexpand(false);
+    content.set_width_request(SETTINGS_CONTENT_WIDTH);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    content
+}
+
+fn append_section(parent: &GtkBox, title: &str, body: &impl IsA<gtk4::Widget>, first: bool) {
+    if !first {
+        let sep = Separator::new(Orientation::Horizontal);
+        sep.set_margin_top(6);
+        sep.set_margin_bottom(4);
+        parent.append(&sep);
+    }
+    let section = GtkBox::new(Orientation::Vertical, 8);
+    section.append(&make_section_heading(title));
+    section.append(body);
+    parent.append(&section);
 }
 
 fn build_general_tab(
@@ -456,8 +476,7 @@ fn build_general_tab(
     endpoint: DaemonEndpoint,
     initial_theme: UiTheme,
 ) -> GeneralTab {
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    set_margins(&content, 14);
+    let content = make_tab_content_box(10);
 
     let theme_choices = StringList::new(&["Light", "Dark", "System"]);
     let theme_dropdown = DropDown::new(Some(theme_choices), gtk4::Expression::NONE);
@@ -570,7 +589,7 @@ fn build_general_tab(
         &theme_dropdown,
         Some(&label_group),
     );
-    content.append(&make_section_card("Appearance", &appearance_grid));
+    append_section(&content, "Appearance", &appearance_grid, true);
 
     let folders_grid = make_section_grid();
     attach_row_grouped(
@@ -587,7 +606,7 @@ fn build_general_tab(
         &temp_dir_row,
         Some(&label_group),
     );
-    content.append(&make_section_card("Folders", &folders_grid));
+    append_section(&content, "Folders", &folders_grid, false);
 
     let conn_grid = make_section_grid();
     attach_row_grouped(
@@ -625,7 +644,7 @@ fn build_general_tab(
         &default_ua,
         Some(&label_group),
     );
-    content.append(&make_section_card("Connections and Speed", &conn_grid));
+    append_section(&content, "Connections and Speed", &conn_grid, false);
 
     let behavior_box = GtkBox::new(Orientation::Vertical, 6);
     behavior_box.append(&create_category_folders);
@@ -635,9 +654,9 @@ fn build_general_tab(
     behavior_box.append(&show_completion_dialog);
     behavior_box.append(&autostart);
     behavior_box.append(&check_updates_on_startup);
-    content.append(&make_section_card("Behavior", &behavior_box));
+    append_section(&content, "Behavior", &behavior_box, false);
 
-    content.append(&make_section_card("Browser Extension", &token_row));
+    append_section(&content, "Browser Extension", &token_row, false);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -762,8 +781,7 @@ impl ProxyTab {
 }
 
 fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    set_margins(&content, 14);
+    let content = make_tab_content_box(10);
     let label_group = SizeGroup::new(SizeGroupMode::Horizontal);
 
     let server_grid = make_section_grid();
@@ -781,7 +799,7 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
     attach_row_grouped(&server_grid, 0, "Proxy type:", &mode, Some(&label_group));
     attach_row_grouped(&server_grid, 1, "Host:", &host, Some(&label_group));
     attach_row_grouped(&server_grid, 2, "Port:", &port, Some(&label_group));
-    content.append(&make_section_card("Proxy Server", &server_grid));
+    append_section(&content, "Proxy Server", &server_grid, true);
 
     let auth_grid = make_section_grid();
     let use_auth = CheckButton::with_label("Proxy requires authentication");
@@ -796,7 +814,7 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
     auth_grid.attach(&use_auth, 1, 0, 1, 1);
     attach_row_grouped(&auth_grid, 1, "Username:", &username, Some(&label_group));
     attach_row_grouped(&auth_grid, 2, "Password:", &password, Some(&label_group));
-    content.append(&make_section_card("Authentication", &auth_grid));
+    append_section(&content, "Authentication", &auth_grid, false);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -968,8 +986,8 @@ fn rebuild_passwords_list(
 }
 
 fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> PasswordsTab {
-    let container = GtkBox::new(Orientation::Vertical, 10);
-    set_margins(&container, 12);
+    let container = make_tab_content_box(10);
+    container.set_vexpand(true);
 
     let hint = Label::new(Some("Saved site logins (matched automatically by domain):"));
     hint.set_halign(Align::Start);
@@ -1101,10 +1119,9 @@ fn build_about_tab(
     rt: Arc<tokio::runtime::Runtime>,
     on_update_available: Rc<dyn Fn(String, String)>,
 ) -> AboutTab {
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    set_margins(&content, 14);
+    let content = make_tab_content_box(10);
 
-    let about_box = GtkBox::new(Orientation::Vertical, 10);
+    let about_box = GtkBox::new(Orientation::Vertical, 8);
     let title = Label::new(Some("LinDM"));
     title.set_halign(Align::Start);
     title.add_css_class("lindm-prop-title");
@@ -1141,7 +1158,6 @@ fn build_about_tab(
     attach_row(&info_grid, 2, "Platform:", &platform);
     attach_row(&info_grid, 3, "License:", &license);
     about_box.append(&info_grid);
-    about_box.add_css_class("lindm-settings-card");
     content.append(&about_box);
 
     {
@@ -1170,7 +1186,7 @@ fn build_about_tab(
     update_result_lbl.add_css_class("dim-label");
     update_row.append(&check_now_btn);
     update_row.append(&update_result_lbl);
-    content.append(&make_section_card("Updates", &update_row));
+    append_section(&content, "Updates", &update_row, false);
 
     {
         let btn_weak = check_now_btn.downgrade();
@@ -1227,7 +1243,7 @@ fn build_about_tab(
         link.add_css_class("lindm-link");
         links_box.append(&link);
     }
-    content.append(&make_section_card("Links", &links_box));
+    append_section(&content, "Links", &links_box, false);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
