@@ -650,12 +650,23 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
         for (pair, fg, bg) in [
             ("text/canvas", palette.text, palette.canvas),
             ("text/chrome", palette.text, palette.chrome),
+            ("text/table_header", palette.text, palette.table_header),
             ("text/surface", palette.text, palette.surface),
             ("text/row_selected", palette.text, palette.row_selected),
             ("text/row_hover", palette.text, palette.row_hover),
             ("text_muted/canvas", palette.text_muted, palette.canvas),
             ("text_muted/chrome", palette.text_muted, palette.chrome),
+            (
+                "text_muted/table_header",
+                palette.text_muted,
+                palette.table_header,
+            ),
             ("text_muted/surface", palette.text_muted, palette.surface),
+            (
+                "text_muted/surface_hover",
+                palette.text_muted,
+                palette.surface_hover,
+            ),
             (
                 "text_muted/surface_active",
                 palette.text_muted,
@@ -679,6 +690,7 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
                 palette.accent_active,
             ),
             ("accent_link/canvas", palette.accent_link, palette.canvas),
+            ("accent_link/chrome", palette.accent_link, palette.chrome),
             ("accent_link/surface", palette.accent_link, palette.surface),
             (
                 "accent_link/row_selected",
@@ -687,15 +699,18 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
             ),
             ("accent_link/info_bg", palette.accent_link, palette.info_bg),
             ("error/canvas", palette.error, palette.canvas),
+            ("error/chrome", palette.error, palette.chrome),
             ("error/surface", palette.error, palette.surface),
             ("error/row_selected", palette.error, palette.row_selected),
             ("success/canvas", palette.success, palette.canvas),
+            ("success/chrome", palette.success, palette.chrome),
             (
                 "success/row_selected",
                 palette.success,
                 palette.row_selected,
             ),
             ("warning_text/canvas", palette.warning_text, palette.canvas),
+            ("warning_text/chrome", palette.warning_text, palette.chrome),
             (
                 "warning_text/row_selected",
                 palette.warning_text,
@@ -723,6 +738,11 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
                 palette.progress_track,
             ),
             (
+                "accent_link/progress_track_selected",
+                palette.accent_link,
+                palette.progress_track_selected,
+            ),
+            (
                 "accent_link/row_selected",
                 palette.accent_link,
                 palette.row_selected,
@@ -732,6 +752,33 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
                 palette.accent_link,
                 palette.surface_active,
             ),
+            (
+                "progress_paused/progress_track",
+                palette.progress_paused,
+                palette.progress_track,
+            ),
+            (
+                "progress_paused/progress_track_selected",
+                palette.progress_paused,
+                palette.progress_track_selected,
+            ),
+            (
+                "progress_paused/canvas",
+                palette.progress_paused,
+                palette.canvas,
+            ),
+            (
+                "progress_paused/row_selected",
+                palette.progress_paused,
+                palette.row_selected,
+            ),
+            ("success_dot/chrome", palette.success, palette.chrome),
+            (
+                "connecting_dot/chrome",
+                palette.warning_text,
+                palette.chrome,
+            ),
+            ("error_dot/chrome", palette.error, palette.chrome),
             ("border/surface", palette.border, palette.surface),
             ("border/input_bg", palette.border, palette.input_bg),
             ("border/chrome", palette.border, palette.chrome),
@@ -1147,6 +1194,36 @@ fn concurrent_bind_instance_with_commands_allows_exactly_one_winner() -> anyhow:
     drop(guards);
     assert!(!is_instance_running(dir.path(), UI_INSTANCE_FILE));
     let _next = bind_instance_with_commands(dir.path(), UI_INSTANCE_FILE, |_| {})?;
+    assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
+    Ok(())
+}
+
+#[test]
+fn stale_instance_file_is_recovered_immediately_by_lock_first_bind() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    // Simulate a crash leaving behind a stale ui.instance pointing at a closed port.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let dead_port = closed_listener.local_addr()?.port();
+    drop(closed_listener);
+    std::fs::write(
+        dir.path().join(UI_INSTANCE_FILE),
+        format!("{dead_port} deadbeefdeadbeefdeadbeefdeadbeef\n"),
+    )?;
+
+    let started = std::time::Instant::now();
+    let guard = lindm_ui_win::instance::try_bind_instance_with_commands(
+        dir.path(),
+        UI_INSTANCE_FILE,
+        |_| {},
+    )?;
+    assert!(
+        guard.is_some(),
+        "lock-first bind must immediately reclaim a stale post-crash instance file"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(100),
+        "lock-first bind should not stall waiting on a stale port"
+    );
     assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
     Ok(())
 }

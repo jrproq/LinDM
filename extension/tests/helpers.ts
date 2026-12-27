@@ -114,13 +114,15 @@ export interface TestContext {
 function createRouteFetch(routes: Record<string, RouteValue>): FetchLike {
   return async (url, init) => {
     const method = (init?.method ?? "GET").toUpperCase();
+    const urlNoQuery = url.split("?", 1)[0] ?? url;
     for (const [pattern, handler] of Object.entries(routes)) {
       const spaceIdx = pattern.indexOf(" ");
+      const target = spaceIdx > 0 ? pattern.slice(spaceIdx + 1) : pattern;
+      const candidate = target.includes("?") ? url : urlNoQuery;
       const matches =
         spaceIdx > 0
-          ? method === pattern.slice(0, spaceIdx).toUpperCase() &&
-            url.endsWith(pattern.slice(spaceIdx + 1))
-          : url.endsWith(pattern);
+          ? method === pattern.slice(0, spaceIdx).toUpperCase() && candidate.endsWith(target)
+          : candidate.endsWith(target);
       if (matches) {
         return typeof handler === "function" ? await handler(url, init) : handler.clone();
       }

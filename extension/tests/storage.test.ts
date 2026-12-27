@@ -5,6 +5,7 @@ import {
   BackgroundDependencies,
   CONTEXT_MENU_ID,
   ExtensionCookie,
+  handleBlockingHeadersReceived,
   handleContextMenuClick,
   handleDownloadCreated,
   handleExtensionMessage,
@@ -1285,5 +1286,55 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     assert.ok("ok" in res && !res.ok);
     assert.equal(rt.cookieQueries.length, 0);
     assert.equal(rt.requests.length, 0);
+  });
+
+  test("skips redundant session writes and badge updates for duplicate media and skips storage reads on HTML navigations", async () => {
+    const rt = await createTestContext({
+      install: true,
+      settings: { authToken: "paired-token" },
+    });
+
+    let localGets = 0;
+    const origLocalGet = rt.storage.local.get.bind(rt.storage.local);
+    rt.storage.local.get = async (keys) => {
+      localGets += 1;
+      return origLocalGet(keys);
+    };
+    let sessionSets = 0;
+    const origSessionSet = rt.storage.session.set.bind(rt.storage.session);
+    rt.storage.session.set = async (items) => {
+      sessionSets += 1;
+      return origSessionSet(items);
+    };
+
+    const htmlRes = await handleBlockingHeadersReceived(rt.deps, {
+      url: "https://news.example.net/article",
+      tabId: 11,
+      method: "GET",
+      statusCode: 200,
+      type: "main_frame",
+      responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+    });
+    assert.deepEqual(htmlRes, {});
+    assert.equal(localGets, 0);
+
+    const mediaReq = {
+      tabId: 11,
+      url: "https://cdn.example.net/stream.mp4",
+      responseHeaders: [
+        { name: "Content-Type", value: "video/mp4" },
+        { name: "Content-Length", value: "1048576" },
+      ],
+    };
+    await handleHeadersReceived(rt.deps, mediaReq);
+    assert.equal(localGets, 0);
+    assert.equal(sessionSets, 1);
+    assert.equal(rt.badges.length, 1);
+
+    // Identical repeat must not rewrite storage.session or re-invoke setBadge.
+    await handleHeadersReceived(rt.deps, mediaReq);
+    assert.equal(localGets, 0);
+    assert.equal(sessionSets, 1);
+    assert.equal(rt.badges.length, 1);
   });
 });

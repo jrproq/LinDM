@@ -31,7 +31,7 @@ use crate::auth::{
     constant_time_eq, default_config_dir, enforce_private_permissions, ensure_private_dir,
     extract_bearer_token, load_or_create_token, AUTH_TOKEN_FILENAME, EXTENSION_TOKEN_FILENAME,
 };
-use crate::autostart::{default_autostart_path, DEFAULT_DAEMON_EXEC};
+use crate::autostart::{default_autostart_path, detect_session_autostart, DEFAULT_DAEMON_EXEC};
 
 use downloads::{
     build_download_item, cancel_download, create_download, delete_download_file, list_downloads,
@@ -463,19 +463,46 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
         )
     })?;
 
-    let token_path = config.config_dir.join(AUTH_TOKEN_FILENAME);
-    let token = load_or_create_token(&token_path)?;
-    let extension_token_path = config.config_dir.join(EXTENSION_TOKEN_FILENAME);
-    let extension_token = load_or_create_token(&extension_token_path)?;
-
     let settings_path = config.config_dir.join(SETTINGS_FILENAME);
     if settings_path.exists() {
         enforce_private_permissions(&settings_path)?;
     }
-    let settings = load_settings(&settings_path, config.initial_settings)?;
+    let has_initial_override = config.initial_settings.is_some();
+    let mut settings = load_settings(&settings_path, config.initial_settings)?;
     settings
         .validate()
         .context("invalid lindm-daemon settings")?;
+
+    // Claim the loopback listener BEFORE creating tokens or mutating SQLite so a duplicate
+    // daemon launch fails on bind without resetting a live daemon's active downloads to paused.
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.port));
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind lindm-daemon to {bind_addr}"))?;
+    let local_addr = listener
+        .local_addr()
+        .context("failed to determine bound socket address")?;
+
+    if !has_initial_override {
+        if let Some(autostart_path) = config.autostart_path.as_deref() {
+            if default_autostart_path()
+                .ok()
+                .is_some_and(|p| p == autostart_path)
+            {
+                let path_owned = autostart_path.to_path_buf();
+                if let Ok(Some(os_enabled)) =
+                    tokio::task::spawn_blocking(move || detect_session_autostart(&path_owned)).await
+                {
+                    settings.general.autostart = os_enabled;
+                }
+            }
+        }
+    }
+
+    let token_path = config.config_dir.join(AUTH_TOKEN_FILENAME);
+    let token = load_or_create_token(&token_path)?;
+    let extension_token_path = config.config_dir.join(EXTENSION_TOKEN_FILENAME);
+    let extension_token = load_or_create_token(&extension_token_path)?;
 
     let db_path = config.config_dir.join(DATABASE_FILENAME);
     create_private_file_if_missing(&db_path)?;
@@ -525,14 +552,6 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
     };
-
-    let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.port));
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("failed to bind lindm-daemon to {bind_addr}"))?;
-    let local_addr = listener
-        .local_addr()
-        .context("failed to determine bound socket address")?;
 
     promote_queued(&state);
 

@@ -319,18 +319,40 @@ export function formatCookieHeader(cookies: readonly BrowserCookie[]): string | 
   return joined.length > 0 ? joined : undefined;
 }
 
-function getHeaderValue(headers: readonly HttpHeader[] | undefined, targetName: string): string | undefined {
-  const needle = targetName.toLowerCase();
-  return headers?.find((h) => h.name.toLowerCase() === needle && typeof h.value === "string")?.value;
+interface ParsedResponseHeaders {
+  contentType: string;
+  contentDisposition: string | undefined;
+  contentLength: string | undefined;
 }
 
-function parseMimeType(headers: readonly HttpHeader[] | undefined): string {
-  const rawContentType = getHeaderValue(headers, "content-type") ?? "";
-  return rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+function scanResponseHeaders(
+  headers: readonly HttpHeader[] | undefined
+): ParsedResponseHeaders {
+  let contentType = "";
+  let contentDisposition: string | undefined;
+  let contentLength: string | undefined;
+  if (!headers) {
+    return { contentType, contentDisposition, contentLength };
+  }
+  for (let i = 0; i < headers.length; i += 1) {
+    const h = headers[i];
+    if (!h || typeof h.value !== "string") {
+      continue;
+    }
+    const lower = h.name.toLowerCase();
+    if (contentType === "" && lower === "content-type") {
+      const semi = h.value.indexOf(";");
+      contentType = (semi >= 0 ? h.value.slice(0, semi) : h.value).trim().toLowerCase();
+    } else if (contentDisposition === undefined && lower === "content-disposition") {
+      contentDisposition = h.value;
+    } else if (contentLength === undefined && lower === "content-length") {
+      contentLength = h.value;
+    }
+  }
+  return { contentType, contentDisposition, contentLength };
 }
 
-function parseContentLength(headers: readonly HttpHeader[] | undefined): number | null {
-  const raw = getHeaderValue(headers, "content-length");
+function parseContentLengthValue(raw: string | undefined): number | null {
   const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
@@ -343,6 +365,13 @@ const NON_DOWNLOAD_CONTENT_TYPES = new Set([
   "text/css",
   "application/javascript",
 ]);
+
+export function isNonDownloadNavigationResponse(
+  responseHeaders: readonly HttpHeader[] | undefined
+): boolean {
+  const { contentType, contentDisposition } = scanResponseHeaders(responseHeaders);
+  return !isAttachmentDisposition(contentDisposition) && NON_DOWNLOAD_CONTENT_TYPES.has(contentType);
+}
 
 export function filenameFromContentDisposition(rawHeader: string | undefined): string | undefined {
   if (!rawHeader) {
@@ -383,22 +412,22 @@ export function detectDownloadFromHeaders(
     return null;
   }
 
-  const disposition = getHeaderValue(responseHeaders, "content-disposition");
-  const dispositionFilename = filenameFromContentDisposition(disposition);
-  const mimeType = parseMimeType(responseHeaders);
-  const ext = extractExtension(dispositionFilename, rawUrl);
-
+  const { contentType: mimeType, contentDisposition: disposition, contentLength } =
+    scanResponseHeaders(responseHeaders);
   const isAttachment = isAttachmentDisposition(disposition);
-  if (ext === null || !extensions.includes(ext)) {
+  if (!isAttachment && NON_DOWNLOAD_CONTENT_TYPES.has(mimeType)) {
     return null;
   }
-  if (!isAttachment && NON_DOWNLOAD_CONTENT_TYPES.has(mimeType)) {
+
+  const dispositionFilename = filenameFromContentDisposition(disposition);
+  const ext = extractExtension(dispositionFilename, rawUrl);
+  if (ext === null || !extensions.includes(ext)) {
     return null;
   }
 
   return {
     filename: dispositionFilename ?? filenameFromUrl(rawUrl),
-    sizeBytes: parseContentLength(responseHeaders),
+    sizeBytes: parseContentLengthValue(contentLength),
   };
 }
 
@@ -414,33 +443,43 @@ export function detectMediaFromResponse(
   rawUrl: string,
   responseHeaders: readonly HttpHeader[] | undefined
 ): Omit<DetectedMediaItem, "detectedAtIso"> | null {
-  if (!isSupportedDownloadUrl(rawUrl)) {
+  const { contentType: mimeType, contentDisposition, contentLength } =
+    scanResponseHeaders(responseHeaders);
+  if (IGNORED_MEDIA_SEGMENT_MIMES.has(mimeType)) {
     return null;
   }
 
-  let pathname = "";
+  const isHlsMime = HLS_MIME_TYPES.has(mimeType);
+  const isVideoMime = mimeType.startsWith("video/");
+  const isAudioMime = mimeType.startsWith("audio/");
+  const maybeM3u8 = rawUrl.includes(".m3u8") || rawUrl.includes(".M3U8") || /\.m3u8/i.test(rawUrl);
+
+  if (!isHlsMime && !isVideoMime && !isAudioMime && !maybeM3u8) {
+    return null;
+  }
+
+  let parsed: URL;
   try {
-    pathname = new URL(rawUrl).pathname.toLowerCase();
+    parsed = new URL(rawUrl);
   } catch {
     return null;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
 
-  const mimeType = parseMimeType(responseHeaders);
-  if (
-    IGNORED_MEDIA_SEGMENT_MIMES.has(mimeType) ||
-    IGNORED_MEDIA_SEGMENT_EXTS.some((ext) => pathname.endsWith(ext))
-  ) {
+  const pathname = parsed.pathname.toLowerCase();
+  if (IGNORED_MEDIA_SEGMENT_EXTS.some((ext) => pathname.endsWith(ext))) {
     return null;
   }
   const isM3u8Url = pathname.endsWith(".m3u8");
-  const isHlsMime = HLS_MIME_TYPES.has(mimeType);
 
   let kind: MediaKind | null = null;
   if (isM3u8Url || isHlsMime) {
     kind = "hls";
-  } else if (mimeType.startsWith("video/")) {
+  } else if (isVideoMime) {
     kind = "video";
-  } else if (mimeType.startsWith("audio/")) {
+  } else if (isAudioMime) {
     kind = "audio";
   }
 
@@ -448,16 +487,14 @@ export function detectMediaFromResponse(
     return null;
   }
 
-  const dispositionName = filenameFromContentDisposition(
-    getHeaderValue(responseHeaders, "content-disposition")
-  );
+  const dispositionName = filenameFromContentDisposition(contentDisposition);
 
   return {
     url: rawUrl,
     mimeType: mimeType || (isM3u8Url ? "application/vnd.apple.mpegurl" : "application/octet-stream"),
     kind,
     filename: dispositionName ?? filenameFromUrl(rawUrl),
-    sizeBytes: parseContentLength(responseHeaders),
+    sizeBytes: parseContentLengthValue(contentLength),
   };
 }
 
@@ -585,9 +622,11 @@ export async function fetchDaemonDownloads(
   fetchFn: FetchLike,
   port: number,
   authToken: string,
-  timeoutMs: number = ENQUEUE_TIMEOUT_MS
+  timeoutMs: number = ENQUEUE_TIMEOUT_MS,
+  activeOnly = false
 ): Promise<DaemonListResult> {
-  const res = await daemonJsonRequest<DownloadItemResponse[]>(fetchFn, port, "/api/v1/downloads", {
+  const path = activeOnly ? "/api/v1/downloads?active_only=true" : "/api/v1/downloads";
+  const res = await daemonJsonRequest<DownloadItemResponse[]>(fetchFn, port, path, {
     method: "GET",
     authToken,
     timeoutMs,

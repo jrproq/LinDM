@@ -14,7 +14,9 @@ fn main() -> anyhow::Result<()> {
             &mut std::io::stdout().lock(),
         );
     }
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()
         .context("failed to initialize daemon async runtime")?;

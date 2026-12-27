@@ -178,6 +178,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                             true,
                             1,
                             3,
+                            0,
                             &palette,
                         );
                         let mut view_state = SettingsViewState {
@@ -1083,6 +1084,7 @@ fn status_toast_auto_clears_after_ttl_and_disconnect_stays_sticky() {
             false,
             0,
             2,
+            0,
             &palette,
         );
         egui::CentralPanel::default().show(ctx, |_| {});
@@ -1826,6 +1828,7 @@ fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long
             false,
             1,
             5,
+            0,
             &palette,
         );
     });
@@ -2570,5 +2573,620 @@ fn standalone_progress_cancel_in_flight_close_request_keeps_ui_painted() {
         add_harness.state().1,
         AddUrlModalAction::None,
         "Escape while add_modal.submitting must not emit Cancel"
+    );
+}
+
+#[test]
+fn settings_about_tab_keeps_save_cancel_footer_when_dirty() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    struct State {
+        tab: SettingsTab,
+        draft: SettingsDraft,
+        dirty: bool,
+    }
+    let state = State {
+        tab: SettingsTab::About,
+        draft: SettingsDraft::from_settings(&Settings::default()),
+        dirty: true,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: ThemePreference::Light,
+                palette,
+                loading: false,
+                saving: false,
+                picking_folder: false,
+                error: None,
+                token_copy_feedback: None,
+                daemon_version: Some("0.5.2"),
+                connected: true,
+                update_checking: false,
+                can_check_updates: true,
+                update_status_text: None,
+            };
+            let _ = render_settings_panel(ctx, &mut view_state);
+        },
+        state,
+    );
+    harness.run();
+
+    assert!(harness.query_by_label("GitHub Repository").is_some());
+    assert!(
+        harness.query_by_label("Save").is_some(),
+        "Save button must stay visible on About tab when unsaved changes exist"
+    );
+    assert!(
+        harness.query_by_label("Cancel").is_some(),
+        "Cancel button must stay visible on About tab when unsaved changes exist"
+    );
+}
+
+#[test]
+fn multi_select_context_menu_exposes_actions_for_entire_selection() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        sample_download("dl-active", PersistedStatus::Downloading),
+        sample_download("dl-paused", PersistedStatus::Paused),
+    ]);
+    let visible_ids = vec!["dl-active".to_string(), "dl-paused".to_string()];
+    let mut selection = SelectionState::default();
+    selection.select_all(&visible_ids);
+
+    struct State {
+        model: DownloadTableModel,
+        visible_ids: Vec<String>,
+        selection: SelectionState,
+        table_state: TableViewState,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_downloads_table(
+                ctx,
+                &st.model,
+                &st.visible_ids,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+        },
+        State {
+            model,
+            visible_ids,
+            selection,
+            table_state: TableViewState::default(),
+        },
+    );
+    harness.run();
+
+    // Right-click the Paused row while both Downloading and Paused rows are selected.
+    let bounds = harness
+        .get_by_label("dl-paused.tar.gz, 1.0 MB, Paused (50%)")
+        .raw_bounds()
+        .expect("paused row bounds");
+    let click_pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(click_pos));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+
+    assert!(
+        harness.query_by_label("Pause").is_some(),
+        "Pause must appear in multi-select context menu when another selected row is downloading"
+    );
+    assert!(
+        harness.query_by_label("Resume").is_some(),
+        "Resume must appear in multi-select context menu when a selected row is paused"
+    );
+    assert!(
+        harness.query_by_label("Properties").is_none(),
+        "Single-row Properties action must be hidden when multiple rows are selected"
+    );
+}
+
+#[test]
+fn large_list_settles_with_zero_idle_repaints() {
+    let mut model = DownloadTableModel::default();
+    let items: Vec<DownloadItem> = (0..1_000)
+        .map(|i| {
+            let status = match i % 4 {
+                0 => PersistedStatus::Completed,
+                1 => PersistedStatus::Paused,
+                2 => PersistedStatus::Failed,
+                _ => PersistedStatus::Queued,
+            };
+            sample_download(&format!("dl-{i:04}"), status)
+        })
+        .collect();
+    model.sync_downloads(items);
+    let visible_ids: Vec<String> = model.iter().map(|v| v.item.id.clone()).collect();
+
+    struct State {
+        model: DownloadTableModel,
+        visible_ids: Vec<String>,
+        selection: SelectionState,
+        table_state: TableViewState,
+    }
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1040.0, 620.0))
+        .build_state(
+            |ctx, st: &mut State| {
+                let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                let _ = render_downloads_table(
+                    ctx,
+                    &st.model,
+                    &st.visible_ids,
+                    &mut st.selection,
+                    &mut st.table_state,
+                    &ConnectionState::Connected,
+                    &palette,
+                    true,
+                );
+            },
+            State {
+                model,
+                visible_ids,
+                selection: SelectionState::default(),
+                table_state: TableViewState::default(),
+            },
+        );
+    harness.run();
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "1,000-row table must not request idle repaints once settled"
+    );
+}
+
+#[test]
+fn inline_progress_bar_rules_and_selected_row_paint_geometry() {
+    use lindm_client::{sanitize_progress_fraction, ProgressFrame};
+
+    assert_eq!(sanitize_progress_fraction(f64::NAN), None);
+    assert_eq!(sanitize_progress_fraction(f64::INFINITY), None);
+    assert_eq!(sanitize_progress_fraction(f64::NEG_INFINITY), None);
+    assert_eq!(sanitize_progress_fraction(-0.25), Some(0.0));
+    assert_eq!(sanitize_progress_fraction(1.75), Some(1.0));
+    assert_eq!(sanitize_progress_fraction(0.4), Some(0.4));
+
+    let make_row = |id: &str, status: PersistedStatus, dl: u64, total: Option<u64>| {
+        let mut item = sample_download(id, status);
+        item.downloaded_bytes = dl;
+        item.total_bytes = total;
+        item
+    };
+
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        make_row("dl-active", PersistedStatus::Downloading, 500, Some(1000)),
+        make_row("dl-paused", PersistedStatus::Paused, 250, Some(1000)),
+        make_row("dl-verify", PersistedStatus::Downloading, 1000, Some(1000)),
+        make_row("dl-done", PersistedStatus::Completed, 1000, Some(1000)),
+        make_row("dl-fail", PersistedStatus::Failed, 100, Some(1000)),
+        make_row("dl-queued", PersistedStatus::Queued, 0, Some(1000)),
+        make_row("dl-unknown", PersistedStatus::Downloading, 500, None),
+    ]);
+    let _ = model.apply_progress(&ProgressFrame {
+        download_id: "dl-verify".to_string(),
+        status: "verifying".to_string(),
+        downloaded_bytes: 1000,
+        total_bytes: Some(1000),
+        total_speed_bps: 0,
+        eta_seconds: None,
+        segments: Vec::new(),
+        last_error: None,
+        file_missing: false,
+    });
+
+    assert_eq!(
+        model
+            .get("dl-active")
+            .and_then(|v| v.inline_progress_fraction()),
+        Some(0.5)
+    );
+    assert_eq!(
+        model
+            .get("dl-paused")
+            .and_then(|v| v.inline_progress_fraction()),
+        Some(0.25)
+    );
+    for id in ["dl-verify", "dl-done", "dl-fail", "dl-queued", "dl-unknown"] {
+        assert_eq!(
+            model.get(id).and_then(|v| v.inline_progress_fraction()),
+            None,
+            "{id} must not expose an inline progress meter"
+        );
+    }
+
+    // Verify painted 3px progress tracks/fills in Light and Dark (selected and unselected),
+    // and verify hiding when Status column width is dragged below 64px.
+    for theme in THEMES {
+        let mut selection = SelectionState::default();
+        selection.select_single("dl-active");
+        let visible_ids: Vec<String> = vec![
+            "dl-active".into(),
+            "dl-paused".into(),
+            "dl-verify".into(),
+            "dl-done".into(),
+            "dl-fail".into(),
+            "dl-queued".into(),
+            "dl-unknown".into(),
+        ];
+
+        struct State {
+            model: DownloadTableModel,
+            visible_ids: Vec<String>,
+            selection: SelectionState,
+            table_state: TableViewState,
+            theme: ThemePreference,
+            thin_rect_count: usize,
+            has_selected_track: bool,
+            has_paused_fill: bool,
+        }
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(980.0, 440.0))
+            .build_state(
+                |ctx, st: &mut State| {
+                    let (_resolved, palette) = apply_theme(ctx, st.theme);
+                    let _ = render_downloads_table(
+                        ctx,
+                        &st.model,
+                        &st.visible_ids,
+                        &mut st.selection,
+                        &mut st.table_state,
+                        &ConnectionState::Connected,
+                        &palette,
+                        true,
+                    );
+                },
+                State {
+                    model: {
+                        let mut m = DownloadTableModel::default();
+                        m.sync_downloads(vec![
+                            make_row("dl-active", PersistedStatus::Downloading, 500, Some(1000)),
+                            make_row("dl-paused", PersistedStatus::Paused, 250, Some(1000)),
+                            make_row("dl-verify", PersistedStatus::Downloading, 1000, Some(1000)),
+                            make_row("dl-done", PersistedStatus::Completed, 1000, Some(1000)),
+                            make_row("dl-fail", PersistedStatus::Failed, 100, Some(1000)),
+                            make_row("dl-queued", PersistedStatus::Queued, 0, Some(1000)),
+                            make_row("dl-unknown", PersistedStatus::Downloading, 500, None),
+                        ]);
+                        let _ = m.apply_progress(&ProgressFrame {
+                            download_id: "dl-verify".to_string(),
+                            status: "verifying".to_string(),
+                            downloaded_bytes: 1000,
+                            total_bytes: Some(1000),
+                            total_speed_bps: 0,
+                            eta_seconds: None,
+                            segments: Vec::new(),
+                            last_error: None,
+                            file_missing: false,
+                        });
+                        m
+                    },
+                    visible_ids,
+                    selection,
+                    table_state: TableViewState::default(),
+                    theme,
+                    thin_rect_count: 0,
+                    has_selected_track: false,
+                    has_paused_fill: false,
+                },
+            );
+        harness.run();
+        let palette = ThemePalette::for_theme(theme.resolve());
+        let selected_track_color = palette.progress_track_selected.to_color32();
+        let paused_fill_color = palette.progress_paused.to_color32();
+        let mut count_thin = 0usize;
+        let mut found_sel_track = false;
+        let mut found_paused_fill = false;
+        let ctx_copy = harness.ctx.clone();
+        let shapes = ctx_copy.run(egui::RawInput::default(), |ctx| {
+            let st = harness.state_mut();
+            let (_resolved, p) = apply_theme(ctx, st.theme);
+            let _ = render_downloads_table(
+                ctx,
+                &st.model,
+                &st.visible_ids,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &p,
+                true,
+            );
+        });
+        for clipped in &shapes.shapes {
+            if let egui::Shape::Rect(r) = &clipped.shape {
+                if (r.rect.height() - 3.0).abs() <= 0.25 && r.rect.width() > 4.0 {
+                    count_thin += 1;
+                    if r.fill == selected_track_color {
+                        found_sel_track = true;
+                    }
+                    if r.fill == paused_fill_color {
+                        found_paused_fill = true;
+                    }
+                }
+            }
+        }
+        harness.state_mut().thin_rect_count = count_thin;
+        harness.state_mut().has_selected_track = found_sel_track;
+        harness.state_mut().has_paused_fill = found_paused_fill;
+        // 2 eligible rows (dl-active + dl-paused) x (1 track + 1 fill) = 4 thin rects.
+        assert_eq!(
+            harness.state().thin_rect_count,
+            4,
+            "{theme:?}: expected exactly 4 inline progress rects (2 tracks + 2 fills)"
+        );
+        assert!(
+            harness.state().has_selected_track,
+            "{theme:?}: selected downloading row must paint distinct progress_track_selected"
+        );
+        assert!(
+            harness.state().has_paused_fill,
+            "{theme:?}: paused row must paint progress_paused fill"
+        );
+        assert!(
+            !harness.ctx.has_requested_repaint(),
+            "{theme:?}: inline progress bars must not trigger idle repaints"
+        );
+
+        // Shrink Status column below 64px (56px min): inline progress bars must hide cleanly.
+        harness.state_mut().table_state.metric_widths[1] = 56.0;
+        let ctx_copy2 = harness.ctx.clone();
+        let narrow_shapes = ctx_copy2.run(egui::RawInput::default(), |ctx| {
+            let st = harness.state_mut();
+            let (_resolved, p) = apply_theme(ctx, st.theme);
+            let _ = render_downloads_table(
+                ctx,
+                &st.model,
+                &st.visible_ids,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &p,
+                true,
+            );
+        });
+        let narrow_thin = narrow_shapes
+            .shapes
+            .iter()
+            .filter(|cs| {
+                matches!(&cs.shape, egui::Shape::Rect(r) if (r.rect.height() - 3.0).abs() <= 0.25 && r.rect.width() > 4.0)
+            })
+            .count();
+        assert_eq!(
+            narrow_thin, 0,
+            "{theme:?}: inline progress bar must hide when Status column is 56px (<64px)"
+        );
+    }
+}
+
+#[test]
+fn footer_telemetry_states_speed_visibility_and_idle_repaints() {
+    let mut model = DownloadTableModel::default();
+    let mut dl1 = sample_download("dl-1", PersistedStatus::Downloading);
+    dl1.speed_bps = 1_500_000;
+    let mut dl2 = sample_download("dl-2", PersistedStatus::Downloading);
+    dl2.speed_bps = 500_000;
+    let mut paused = sample_download("dl-3", PersistedStatus::Paused);
+    paused.speed_bps = 999_999;
+    model.sync_downloads(vec![dl1, dl2, paused]);
+    assert_eq!(model.aggregate_speed_bps(), 2_000_000);
+
+    // 1) Connecting state
+    let size = egui::vec2(768.0, 440.0);
+    let mut conn_harness = Harness::builder().with_size(size).build(|ctx| {
+        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+        render_status_bar(
+            ctx,
+            "",
+            &ConnectionState::Connecting,
+            0,
+            false,
+            0,
+            0,
+            0,
+            &palette,
+        );
+        egui::CentralPanel::default().show(ctx, |_| {});
+    });
+    conn_harness.run();
+    assert!(conn_harness
+        .query_by_label("Connecting to LinDM...")
+        .is_some());
+    assert!(conn_harness.query_by_label_contains("↓").is_none());
+    assert!(!conn_harness.ctx.has_requested_repaint());
+
+    // 2) Ready + active aggregate speed at 768x440 @ 150% zoom
+    let speed = model.aggregate_speed_bps();
+    let active = model.active_count();
+    let total = model.len();
+    let mut active_harness = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(1.5)
+        .build(move |ctx| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            render_status_bar(
+                ctx,
+                "",
+                &ConnectionState::Connected,
+                0,
+                false,
+                active,
+                total,
+                speed,
+                &palette,
+            );
+            egui::CentralPanel::default().show(ctx, |_| {});
+        });
+    active_harness.run();
+    assert!(active_harness.query_by_label("Ready").is_some());
+    let speed_node = active_harness.get_by_label_contains("↓ ");
+    assert_node_within_viewport(&speed_node, size, "aggregate speed @ 1.5x");
+    let summary_node = active_harness.get_by_label("2 active / 3 total");
+    assert_node_within_viewport(&summary_node, size, "summary @ 1.5x");
+    assert!(!active_harness.ctx.has_requested_repaint());
+
+    // 3) Ready + idle (speed == 0) hides speed and shows transient toast without obscuring it
+    let mut idle_harness = Harness::builder().with_size(size).build(|ctx| {
+        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+        render_status_bar(
+            ctx,
+            "URL copied to clipboard",
+            &ConnectionState::Connected,
+            0,
+            false,
+            0,
+            3,
+            0,
+            &palette,
+        );
+        egui::CentralPanel::default().show(ctx, |_| {});
+    });
+    idle_harness.run();
+    assert!(idle_harness
+        .query_by_label("URL copied to clipboard")
+        .is_some());
+    assert!(idle_harness.query_by_label_contains("↓").is_none());
+    assert!(!idle_harness.ctx.has_requested_repaint());
+}
+
+#[test]
+fn empty_state_cta_isolation_and_toolbar_label_uniqueness() {
+    let size = egui::vec2(980.0, 560.0);
+
+    struct EmptyCase {
+        model: DownloadTableModel,
+        visible_ids: Vec<String>,
+        selection: SelectionState,
+        table_state: TableViewState,
+        conn: ConnectionState,
+        open_add_clicked: bool,
+    }
+
+    let build_case =
+        |initialized: bool, has_item: bool, search_active: bool, conn: ConnectionState| {
+            let mut model = DownloadTableModel::default();
+            if initialized {
+                if has_item {
+                    model.sync_downloads(vec![sample_download("dl-1", PersistedStatus::Completed)]);
+                } else {
+                    model.sync_downloads(Vec::new());
+                }
+            }
+            let table_state = TableViewState {
+                search_active,
+                ..TableViewState::default()
+            };
+            Harness::builder().with_size(size).build_state(
+                |ctx, st: &mut EmptyCase| {
+                    let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                    let _ = render_top_bar(
+                        ctx,
+                        &TopBarState {
+                            show_settings: false,
+                            search_open: st.table_state.search_active,
+                            summary: SelectionSummary::default(),
+                            palette,
+                        },
+                    );
+                    let actions = render_downloads_table(
+                        ctx,
+                        &st.model,
+                        &st.visible_ids,
+                        &mut st.selection,
+                        &mut st.table_state,
+                        &st.conn,
+                        &palette,
+                        true,
+                    );
+                    if actions.open_add_clicked {
+                        st.open_add_clicked = true;
+                    }
+                },
+                EmptyCase {
+                    model,
+                    visible_ids: Vec::new(),
+                    selection: SelectionState::default(),
+                    table_state,
+                    conn,
+                    open_add_clicked: false,
+                },
+            )
+        };
+
+    // 1) Connecting (uninitialized): no empty CTA
+    let mut h_connecting = build_case(false, false, false, ConnectionState::Connecting);
+    h_connecting.run();
+    assert!(h_connecting
+        .query_by_label("Connecting to LinDM...")
+        .is_some());
+    assert!(h_connecting.query_by_label("Add Download URL").is_none());
+
+    // 2) Disconnected (even if initialized): no empty CTA
+    let mut h_disc = build_case(
+        true,
+        false,
+        false,
+        ConnectionState::Disconnected("Service offline".to_string()),
+    );
+    h_disc.run();
+    assert!(h_disc
+        .query_by_label("Cannot reach LinDM service")
+        .is_some());
+    assert!(h_disc.query_by_label("Add Download URL").is_none());
+
+    // 3) Filtered empty (with items): no empty CTA, Clear Search shown
+    let mut h_filtered = build_case(true, true, true, ConnectionState::Connected);
+    h_filtered.run();
+    assert!(h_filtered.query_by_label("No matching downloads").is_some());
+    assert!(h_filtered.query_by_label("Clear Search").is_some());
+    assert!(h_filtered.query_by_label("Add Download URL").is_none());
+
+    // 4) Zero downloads + active search query: no empty CTA
+    let mut h_empty_search = build_case(true, false, true, ConnectionState::Connected);
+    h_empty_search.run();
+    assert!(h_empty_search
+        .query_by_label("No matching downloads")
+        .is_some());
+    assert!(h_empty_search.query_by_label("Add Download URL").is_none());
+
+    // 5) Truly empty (connected + initialized + 0 downloads + empty search):
+    //    CTA appears with distinct label (no collision with toolbar "+ Add URL") and opens Add modal.
+    let mut h_truly_empty = build_case(true, false, false, ConnectionState::Connected);
+    h_truly_empty.run();
+    assert!(h_truly_empty.query_by_label("No downloads yet").is_some());
+    let _toolbar_add = h_truly_empty.get_by_label("+ Add URL");
+    let empty_cta = h_truly_empty.get_by_label("Add Download URL");
+    empty_cta.click();
+    h_truly_empty.run();
+    assert!(
+        h_truly_empty.state().open_add_clicked,
+        "clicking empty-state Add Download URL CTA must trigger open_add_clicked"
     );
 }

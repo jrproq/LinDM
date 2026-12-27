@@ -14,7 +14,6 @@ pub const TRAY_INSTANCE_FILE: &str = "tray.instance";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const RETRY_NOTIFY_ATTEMPTS: usize = 20;
 const RETRY_NOTIFY_DELAY: Duration = Duration::from_millis(25);
 const MAX_REQUEST_LINE_BYTES: u64 = 256;
@@ -50,6 +49,7 @@ impl InstanceCommand {
 }
 
 pub struct InstanceGuard {
+    addr: SocketAddr,
     path: PathBuf,
     expected_content: String,
     stop: Arc<AtomicBool>,
@@ -61,6 +61,8 @@ pub struct InstanceGuard {
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Wake the blocking `accept()` immediately without idle polling.
+        let _ = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -124,8 +126,6 @@ pub fn send_ui_command_with_retry(config_dir: &Path, cmd: InstanceCommand) -> bo
     false
 }
 
-// std::fs::File::try_lock requires Rust 1.89+; workspace MSRV bump is deferred to Batch 4 (P2-8).
-#[allow(clippy::incompatible_msrv)]
 fn try_acquire_instance_lock(config_dir: &Path, filename: &str) -> anyhow::Result<Option<File>> {
     let lock_path = config_dir.join(format!("{filename}.lock"));
     let mut options = OpenOptions::new();
@@ -167,13 +167,10 @@ where
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .context("failed to bind local instance listener")?;
-    listener
-        .set_nonblocking(true)
-        .context("failed to configure non-blocking instance listener")?;
-    let port = listener
+    let addr = listener
         .local_addr()
-        .context("failed to determine instance listener address")?
-        .port();
+        .context("failed to determine instance listener address")?;
+    let port = addr.port();
     let nonce = random_hex_16()?;
     let expected_content = format!("{port} {nonce}\n");
     let path = config_dir.join(filename);
@@ -186,22 +183,18 @@ where
         while !stop_flag.load(Ordering::Acquire) {
             let mut conn = match listener.accept() {
                 Ok((stream, _)) => stream,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL_INTERVAL);
-                    continue;
-                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                    thread::sleep(Duration::from_millis(50));
                     continue;
                 }
             };
             if stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            let _ = conn.set_nonblocking(false);
             let _ = conn.set_read_timeout(Some(IO_TIMEOUT));
             let _ = conn.set_write_timeout(Some(IO_TIMEOUT));
             let mut line = String::new();
@@ -234,6 +227,7 @@ where
     });
 
     Ok(Some(InstanceGuard {
+        addr,
         path,
         expected_content,
         stop,

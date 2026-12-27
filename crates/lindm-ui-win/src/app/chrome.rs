@@ -2,13 +2,7 @@ use super::*;
 use crate::views::{render_search_bar, render_top_bar, TopBarState};
 
 impl MainWindowApp {
-    pub(super) fn render_top_bar(&mut self, ctx: &egui::Context) {
-        let selected_views = self.selected_views();
-        let summary = SelectionSummary::from_views(&selected_views);
-        let pause_ids = filter_view_ids(selected_views.iter().copied(), is_pausable_status);
-        let resume_ids = filter_view_ids(selected_views.iter().copied(), is_resumable_status);
-        let visible_selected_ids = self.selection.ids_in_order(&self.visible_ids());
-
+    pub(super) fn render_top_bar(&mut self, ctx: &egui::Context, summary: SelectionSummary) {
         let actions = render_top_bar(
             ctx,
             &TopBarState {
@@ -24,10 +18,7 @@ impl MainWindowApp {
         }
         if actions.toggle_settings {
             if self.show_settings {
-                self.settings_draft = SettingsDraft::from_settings(&self.settings);
-                self.settings_dirty = false;
-                self.settings_error = None;
-                self.show_settings = false;
+                self.discard_settings(ctx);
             } else {
                 self.open_settings_view(ctx);
             }
@@ -41,12 +32,16 @@ impl MainWindowApp {
             }
         }
         if actions.pause_clicked {
+            let pause_ids = filter_view_ids(self.selected_views(), is_pausable_status);
             self.run_batch_pause(ctx, pause_ids);
         }
         if actions.resume_clicked {
+            let resume_ids = filter_view_ids(self.selected_views(), is_resumable_status);
             self.run_batch_resume(ctx, resume_ids);
         }
         if actions.delete_clicked {
+            self.ensure_visible_ids();
+            let visible_selected_ids = self.selection.ids_in_order(&self.cached_visible_ids);
             self.open_remove_modal_for_ids(visible_selected_ids, RemoveMode::RemoveFromList);
         }
     }
@@ -55,7 +50,8 @@ impl MainWindowApp {
         if !self.search_open || self.show_settings {
             return;
         }
-        let matched = self.visible_ids().len();
+        self.ensure_visible_ids();
+        let matched = self.cached_visible_ids.len();
         let total = self.model.len();
         let palette = self.palette;
         let actions = render_search_bar(
@@ -106,15 +102,16 @@ impl MainWindowApp {
         }
     }
 
-    pub(super) fn render_status_bar(&self, ctx: &egui::Context) {
+    pub(super) fn render_status_bar(&self, ctx: &egui::Context, selected_count: usize) {
         crate::views::render_status_bar(
             ctx,
             self.status_toast.text(),
             &self.connection_state,
-            self.selected_views().len(),
+            selected_count,
             self.show_settings,
             self.model.active_count(),
             self.model.len(),
+            self.model.aggregate_speed_bps(),
             &self.palette,
         );
     }

@@ -541,12 +541,23 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
             ".lindm-status-error",
             ".lindm-boxed-list",
             ".lindm-link",
+            ".lindm-inline-progress",
+            ".lindm-status-dot",
+            ".lindm-dot-ready",
+            ".lindm-dot-connecting",
+            ".lindm-dot-error",
+            ".lindm-empty-title",
+            ".lindm-column-view row:selected .lindm-inline-progress progress",
         ] {
             assert!(
                 css.contains(required_class),
                 "COMPACT_CSS missing required class {required_class}"
             );
         }
+        assert!(
+            css.contains("min-width: 0;"),
+            "COMPACT_CSS must set min-width: 0 on inline progress bar so 56px column drag is never blocked"
+        );
 
         let warnings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let warnings_cb = warnings.clone();
@@ -893,8 +904,8 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
         gtk_settings.set_gtk_theme_name(Some("Kali-Dark"));
         lindm_ui::window::apply_gtk_theme(UiTheme::Light);
         assert!(
-            !gtk_settings.is_gtk_application_prefer_dark_theme(),
-            "Light theme must disable gtk-application-prefer-dark-theme"
+            !lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
+            "Light theme must not request dark color scheme"
         );
         let light_name = gtk_settings
             .gtk_theme_name()
@@ -907,7 +918,7 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
 
         // Start from persisted Light theme.
         lindm_ui::window::apply_gtk_theme(UiTheme::Light);
-        assert!(!gtk_settings.is_gtk_application_prefer_dark_theme());
+        assert!(!lindm_ui::window::is_gtk_dark_requested(&gtk_settings));
 
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -984,7 +995,7 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
             "changing Theme dropdown must mark Settings dirty and enable Save"
         );
         assert!(
-            gtk_settings.is_gtk_application_prefer_dark_theme(),
+            lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
             "changing Theme dropdown to Dark must live-preview dark theme"
         );
         assert_eq!(
@@ -1001,12 +1012,12 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
             "About tab must keep Save visible when Settings has unsaved changes"
         );
 
-        // Closing via Cancel / Escape must revert gtk-application-prefer-dark-theme and keep ui-theme.txt Light.
+        // Closing via Cancel / Escape must revert dark color scheme and keep ui-theme.txt Light.
         dialog.close();
         while ctx.iteration(false) {}
         assert!(
-            !gtk_settings.is_gtk_application_prefer_dark_theme(),
-            "closing Settings without Save must revert gtk-application-prefer-dark-theme"
+            !lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
+            "closing Settings without Save must revert dark color scheme"
         );
         assert_eq!(
             load_ui_theme(&config_dir),

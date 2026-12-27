@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -839,13 +839,30 @@ impl DaemonClient {
         let health_url = format!("{}/health", endpoint.base_url());
 
         if !check_health(&probe_http, &health_url).await {
-            spawn_daemon(&endpoint)?;
-            poll_until(
-                SPAWN_WAIT_TIMEOUT,
-                || format!("timed out waiting for lindm-daemon at {health_url}"),
-                || async { check_health(&probe_http, &health_url).await.then_some(()) },
-            )
-            .await?;
+            let mut child = spawn_daemon(&endpoint)?;
+            let deadline = Instant::now() + SPAWN_WAIT_TIMEOUT;
+            loop {
+                if check_health(&probe_http, &health_url).await {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Re-check once in case a peer daemon (e.g. systemd) just won the bind race.
+                    if check_health(&probe_http, &health_url).await {
+                        break;
+                    }
+                    bail!("lindm-daemon exited early ({status}) before becoming ready at {health_url}");
+                }
+                if Instant::now() >= deadline {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                    bail!("timed out waiting for lindm-daemon at {health_url}");
+                }
+                tokio::time::sleep(SPAWN_POLL_INTERVAL).await;
+            }
         }
 
         let token_path = endpoint.token_path();
@@ -1268,7 +1285,23 @@ impl DownloadView {
         if total == 0 {
             return Some(0.0);
         }
-        Some((self.item.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0))
+        sanitize_progress_fraction(self.item.downloaded_bytes as f64 / total as f64)
+    }
+
+    /// Determinate progress fraction for the inline Status column meter.
+    /// Shown only for Downloading/Paused rows with a known non-zero size, never while verifying.
+    pub fn inline_progress_fraction(&self) -> Option<f64> {
+        if self.verifying {
+            return None;
+        }
+        if !matches!(
+            self.item.status,
+            PersistedStatus::Downloading | PersistedStatus::Paused
+        ) {
+            return None;
+        }
+        let total = self.item.total_bytes.filter(|&t| t > 0)?;
+        sanitize_progress_fraction(self.item.downloaded_bytes as f64 / total as f64)
     }
 
     pub fn active_connections(&self) -> usize {
@@ -1287,18 +1320,51 @@ impl DownloadView {
 #[derive(Debug, Default)]
 pub struct DownloadTableModel {
     order: Vec<String>,
-    items: BTreeMap<String, DownloadView>,
+    items: HashMap<String, DownloadView>,
     pending_refresh_ids: BTreeSet<String>,
     initialized: bool,
     sort_column: SortColumn,
     sort_direction: SortDirection,
+    active_count: usize,
+    queued_count: usize,
+    order_revision: u64,
 }
 
 impl DownloadTableModel {
+    fn adjust_status_counts(
+        &mut self,
+        prev: Option<PersistedStatus>,
+        next: Option<PersistedStatus>,
+    ) {
+        if prev == next {
+            return;
+        }
+        match prev {
+            Some(PersistedStatus::Downloading) => {
+                self.active_count = self.active_count.saturating_sub(1);
+            }
+            Some(PersistedStatus::Queued) => {
+                self.queued_count = self.queued_count.saturating_sub(1);
+            }
+            _ => {}
+        }
+        match next {
+            Some(PersistedStatus::Downloading) => {
+                self.active_count += 1;
+            }
+            Some(PersistedStatus::Queued) => {
+                self.queued_count += 1;
+            }
+            _ => {}
+        }
+    }
+
     pub fn sync_downloads(&mut self, incoming: Vec<DownloadItem>) -> Vec<DownloadItem> {
         let mut newly_completed = Vec::new();
         let mut next_order = Vec::with_capacity(incoming.len());
-        let mut next_items = BTreeMap::new();
+        let mut next_items = HashMap::with_capacity(incoming.len());
+        let mut active_count = 0usize;
+        let mut queued_count = 0usize;
 
         for item in incoming {
             let prev = self.items.get(&item.id);
@@ -1311,6 +1377,12 @@ impl DownloadTableModel {
                     || was_pending_unseen)
             {
                 newly_completed.push(item.clone());
+            }
+
+            match item.status {
+                PersistedStatus::Downloading => active_count += 1,
+                PersistedStatus::Queued => queued_count += 1,
+                _ => {}
             }
 
             let (speed_bps, eta_seconds) = match prev {
@@ -1328,50 +1400,86 @@ impl DownloadTableModel {
 
             let verifying = prev
                 .is_some_and(|old| old.verifying && item.status == PersistedStatus::Downloading);
-            next_order.push(item.id.clone());
-            next_items.insert(
-                item.id.clone(),
-                DownloadView {
-                    item,
-                    speed_bps,
-                    eta_seconds,
-                    verifying,
-                },
-            );
+            let id = item.id.clone();
+            let view = DownloadView {
+                item,
+                speed_bps,
+                eta_seconds,
+                verifying,
+            };
+            if let Some(replaced) = next_items.insert(id.clone(), view) {
+                match replaced.item.status {
+                    PersistedStatus::Downloading => active_count = active_count.saturating_sub(1),
+                    PersistedStatus::Queued => queued_count = queued_count.saturating_sub(1),
+                    _ => {}
+                }
+            } else {
+                next_order.push(id);
+            }
         }
 
         self.order = next_order;
         self.items = next_items;
+        self.active_count = active_count;
+        self.queued_count = queued_count;
         self.sort_order();
         self.initialized = true;
         newly_completed
     }
 
-    pub fn upsert_item(&mut self, item: DownloadItem) -> Option<DownloadItem> {
+    fn upsert_item_unsorted(&mut self, item: DownloadItem) -> Option<DownloadItem> {
         let mut newly_completed = None;
         self.pending_refresh_ids.remove(&item.id);
-        if let Some(existing) = self.items.get_mut(&item.id) {
+        let new_status = item.status;
+        let prev_status = if let Some(existing) = self.items.get_mut(&item.id) {
+            let old_status = existing.item.status;
             if self.initialized
-                && item.status == PersistedStatus::Completed
-                && existing.item.status != PersistedStatus::Completed
+                && new_status == PersistedStatus::Completed
+                && old_status != PersistedStatus::Completed
             {
                 newly_completed = Some(item.clone());
             }
-            if item.status != PersistedStatus::Downloading {
+            if new_status != PersistedStatus::Downloading {
                 existing.speed_bps = 0;
                 existing.eta_seconds = None;
                 existing.verifying = false;
             }
             existing.item = item;
+            Some(old_status)
         } else {
-            if self.initialized && item.status == PersistedStatus::Completed {
+            if self.initialized && new_status == PersistedStatus::Completed {
                 newly_completed = Some(item.clone());
             }
             let id = item.id.clone();
-            self.order.insert(0, id.clone());
+            self.order.push(id.clone());
             self.items.insert(id, DownloadView::from_item(item));
-        }
+            None
+        };
+        self.adjust_status_counts(prev_status, Some(new_status));
+        newly_completed
+    }
+
+    pub fn upsert_item(&mut self, item: DownloadItem) -> Option<DownloadItem> {
+        let newly_completed = self.upsert_item_unsorted(item);
         self.sort_order();
+        newly_completed
+    }
+
+    pub fn upsert_items(
+        &mut self,
+        incoming: impl IntoIterator<Item = DownloadItem>,
+    ) -> Vec<DownloadItem> {
+        let mut newly_completed = Vec::new();
+        let mut touched = false;
+        for item in incoming {
+            touched = true;
+            if let Some(done) = self.upsert_item_unsorted(item) {
+                newly_completed.push(done);
+            }
+        }
+        if touched {
+            self.sort_order();
+        }
         newly_completed
     }
 
@@ -1381,6 +1489,10 @@ impl DownloadTableModel {
 
     pub fn sort_direction(&self) -> SortDirection {
         self.sort_direction
+    }
+
+    pub fn order_revision(&self) -> u64 {
+        self.order_revision
     }
 
     pub fn set_sort(&mut self, column: SortColumn, direction: SortDirection) {
@@ -1401,26 +1513,60 @@ impl DownloadTableModel {
     }
 
     fn sort_order(&mut self) {
-        let items = &self.items;
+        self.order_revision = self.order_revision.wrapping_add(1);
+        if self.order.len() <= 1 {
+            return;
+        }
         let column = self.sort_column;
         let direction = self.sort_direction;
-        self.order.sort_by(|a, b| {
-            let va = items.get(a);
-            let vb = items.get(b);
-            match (va, vb) {
-                (Some(va), Some(vb)) => {
-                    compare_download_views(va, vb, column, direction).then_with(|| a.cmp(b))
-                }
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.cmp(b),
-            }
+        let mut keys: Vec<(usize, Option<&DownloadView>)> = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (idx, self.items.get(id)))
+            .collect();
+        keys.sort_by(|&(ia, va), &(ib, vb)| match (va, vb) {
+            (Some(va), Some(vb)) => compare_download_views(va, vb, column, direction)
+                .then_with(|| self.order[ia].cmp(&self.order[ib])),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => self.order[ia].cmp(&self.order[ib]),
         });
+        let mut slots: Vec<Option<String>> = self.order.drain(..).map(Some).collect();
+        for (idx, _) in keys {
+            if let Some(id) = slots[idx].take() {
+                self.order.push(id);
+            }
+        }
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
-        self.order.retain(|existing| existing != id);
-        self.items.remove(id).is_some()
+        if let Some(removed) = self.items.remove(id) {
+            self.adjust_status_counts(Some(removed.item.status), None);
+            self.order.retain(|existing| existing != id);
+            self.order_revision = self.order_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_many(&mut self, ids: &HashSet<String>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut removed_count = 0usize;
+        for id in ids {
+            if let Some(removed) = self.items.remove(id) {
+                self.adjust_status_counts(Some(removed.item.status), None);
+                removed_count += 1;
+            }
+        }
+        if removed_count > 0 {
+            self.order.retain(|existing| !ids.contains(existing));
+            self.order_revision = self.order_revision.wrapping_add(1);
+        }
+        removed_count
     }
 
     pub fn apply_progress(&mut self, frame: &ProgressFrame) -> (bool, Option<DownloadItem>) {
@@ -1447,6 +1593,7 @@ impl DownloadTableModel {
         if let Some(parsed) = parsed_status {
             view.item.status = parsed;
         }
+        let next_status = view.item.status;
         view.item.downloaded_bytes = frame.downloaded_bytes;
         if frame.total_bytes.is_some() {
             view.item.total_bytes = frame.total_bytes;
@@ -1454,14 +1601,14 @@ impl DownloadTableModel {
         if !frame.segments.is_empty() {
             view.item.segments = frame.segments.clone();
         }
-        if view.item.status == PersistedStatus::Completed {
+        if next_status == PersistedStatus::Completed {
             view.item.temp_path = None;
             view.item.file_missing = frame.file_missing;
         } else {
             view.item.file_missing = false;
         }
         view.item.active_workers = view.active_connections();
-        if view.item.status == PersistedStatus::Failed {
+        if next_status == PersistedStatus::Failed {
             if frame.last_error.is_some() {
                 view.item.last_error = frame.last_error.clone();
             }
@@ -1469,7 +1616,7 @@ impl DownloadTableModel {
             view.item.last_error = None;
         }
 
-        if view.item.status == PersistedStatus::Downloading && !view.verifying {
+        if next_status == PersistedStatus::Downloading && !view.verifying {
             view.speed_bps = frame.total_speed_bps;
             view.eta_seconds = frame.eta_seconds;
         } else {
@@ -1477,16 +1624,18 @@ impl DownloadTableModel {
             view.eta_seconds = None;
         }
 
-        let state_changed = (view.item.status, view.verifying, view.item.file_missing)
+        let state_changed = (next_status, view.verifying, view.item.file_missing)
             != (prev_status, prev_verifying, prev_file_missing);
         let completed = if self.initialized
-            && view.item.status == PersistedStatus::Completed
+            && next_status == PersistedStatus::Completed
             && prev_status != PersistedStatus::Completed
         {
             Some(view.item.clone())
         } else {
             None
         };
+
+        self.adjust_status_counts(Some(prev_status), Some(next_status));
 
         if state_changed {
             self.sort_order();
@@ -1504,22 +1653,19 @@ impl DownloadTableModel {
     }
 
     pub fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    /// Aggregate live download speed across active downloading rows (excluding verifying rows).
+    pub fn aggregate_speed_bps(&self) -> u64 {
         self.items
             .values()
-            .filter(|v| v.item.status == PersistedStatus::Downloading)
-            .count()
+            .filter(|v| v.item.status == PersistedStatus::Downloading && !v.verifying)
+            .fold(0u64, |acc, v| acc.saturating_add(v.speed_bps))
     }
 
     pub fn active_or_queued_count(&self) -> usize {
-        self.items
-            .values()
-            .filter(|v| {
-                matches!(
-                    v.item.status,
-                    PersistedStatus::Downloading | PersistedStatus::Queued
-                )
-            })
-            .count()
+        self.active_count + self.queued_count
     }
 
     pub fn len(&self) -> usize {
@@ -1623,10 +1769,36 @@ pub fn detect_newly_started_ids(
         .collect()
 }
 
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        let first_lo = n[0].to_ascii_lowercase();
+        let first_hi = first_lo.to_ascii_uppercase();
+        let limit = h.len() - n.len();
+        let mut i = 0;
+        while i <= limit {
+            let b = h[i];
+            if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 pub fn matches_search(view: &DownloadView, query_lower: &str) -> bool {
     query_lower.is_empty()
-        || view.item.filename.to_lowercase().contains(query_lower)
-        || view.item.url.to_lowercase().contains(query_lower)
+        || contains_ignore_case(&view.item.filename, query_lower)
+        || contains_ignore_case(&view.item.url, query_lower)
 }
 
 pub fn count_label(base: &str, count: usize, total: usize) -> String {
@@ -1741,6 +1913,10 @@ pub fn format_exact_bytes(bytes: u64) -> String {
     )
 }
 
+pub fn sanitize_progress_fraction(frac: f64) -> Option<f64> {
+    frac.is_finite().then(|| frac.clamp(0.0, 1.0))
+}
+
 pub fn format_speed(bps: u64) -> String {
     if bps == 0 {
         "-".to_string()
@@ -1833,6 +2009,15 @@ pub fn format_timestamp_local(unix_secs: i64) -> String {
 }
 
 fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            match ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase()) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        return a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+    }
     let mut ia = a.chars().flat_map(char::to_lowercase);
     let mut ib = b.chars().flat_map(char::to_lowercase);
     loop {
@@ -1883,7 +2068,7 @@ fn effective_eta_seconds(view: &DownloadView) -> Option<u64> {
     }
 }
 
-fn compare_download_views(
+pub fn compare_download_views(
     va: &DownloadView,
     vb: &DownloadView,
     column: SortColumn,
@@ -2162,7 +2347,15 @@ fn build_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
 }
 
 async fn check_health(http: &reqwest::Client, health_url: &str) -> bool {
-    matches!(http.get(health_url).send().await, Ok(resp) if resp.status().is_success())
+    let Ok(resp) = http.get(health_url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<HealthResponse>()
+        .await
+        .is_ok_and(|body| body.status == "ok")
 }
 
 fn daemon_binary_name() -> &'static str {
@@ -2221,7 +2414,7 @@ fn resolve_daemon_binary(override_path: Option<&Path>) -> anyhow::Result<PathBuf
     })
 }
 
-fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
+fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<tokio::process::Child> {
     let bin = resolve_daemon_binary(endpoint.daemon_bin.as_deref())?;
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--port")
@@ -2237,13 +2430,8 @@ fn spawn_daemon(endpoint: &DaemonEndpoint) -> anyhow::Result<()> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to auto-spawn lindm-daemon from `{}`", bin.display()))?;
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
-    Ok(())
+    cmd.spawn()
+        .with_context(|| format!("failed to auto-spawn lindm-daemon from `{}`", bin.display()))
 }
 
 async fn poll_until<T, Fut>(
@@ -2493,5 +2681,68 @@ mod tests {
             assert_eq!(layout.hit_test_divider(dx + 5.9, 6.0), Some(idx));
         }
         assert_eq!(layout.hit_test_divider(200.0, 6.0), None);
+    }
+
+    #[test]
+    fn batch_mutations_track_counts_revisions_and_case_insensitive_search() {
+        let mk = |id: &str, filename: &str, status: PersistedStatus| DownloadItem {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}.bin"),
+            filename: filename.to_string(),
+            dest_path: PathBuf::from(format!("/tmp/{id}.bin")),
+            category: None,
+            referer: None,
+            resumable: true,
+            temp_path: None,
+            created_at: 100,
+            updated_at: 100,
+            status,
+            downloaded_bytes: 500,
+            total_bytes: Some(1000),
+            speed_bps: 0,
+            active_workers: 0,
+            segments: Vec::new(),
+            last_error: None,
+            file_missing: false,
+        };
+
+        let mut model = DownloadTableModel::default();
+        let rev0 = model.order_revision();
+        let dl_a = mk(
+            "dl-a",
+            "Release_Café_2026.TAR.GZ",
+            PersistedStatus::Downloading,
+        );
+        let dl_b = mk("dl-b", "archive-beta.iso", PersistedStatus::Queued);
+        let dl_c = mk("dl-c", "done.zip", PersistedStatus::Completed);
+        let dl_d = mk("dl-d", "paused.bin", PersistedStatus::Paused);
+
+        model.upsert_items(vec![dl_a, dl_b, dl_c, dl_d]);
+        let rev1 = model.order_revision();
+        assert!(rev1 > rev0);
+        assert_eq!(model.len(), 4);
+        assert_eq!(model.active_count(), 1);
+        assert_eq!(model.active_or_queued_count(), 2);
+
+        // ASCII and Unicode case-insensitive search match (query_lower contract).
+        let view_a = model.get("dl-a").expect("dl-a present");
+        assert!(matches_search(view_a, "release_café"));
+        assert!(matches_search(view_a, "tar.gz"));
+        assert!(matches_search(view_a, "café_2026"));
+        assert!(!matches_search(view_a, "missing-token"));
+        let view_b = model.get("dl-b").expect("dl-b present");
+        assert!(matches_search(view_b, "archive-beta"));
+        assert!(matches_search(view_b, ".iso"));
+        assert!(!matches_search(view_b, "café"));
+
+        let mut to_remove = HashSet::new();
+        to_remove.insert("dl-a".to_string());
+        to_remove.insert("dl-b".to_string());
+        let removed = model.remove_many(&to_remove);
+        assert_eq!(removed, 2);
+        assert!(model.order_revision() > rev1);
+        assert_eq!(model.len(), 2);
+        assert_eq!(model.active_count(), 0);
+        assert_eq!(model.active_or_queued_count(), 0);
     }
 }

@@ -6,8 +6,8 @@ use lindm_client::{
     completion_dialog_subtitle, count_label, format_bandwidth, format_eta_verbose, format_last_try,
     format_pairing_banner_label, format_progress_downloaded, format_progress_file_size,
     format_progress_status, format_properties_file_size, format_properties_status,
-    format_remaining_time, format_speed_precise, format_table_size, format_table_status,
-    format_timestamp_local, is_pausable_status, is_resumable_status, last_try_timestamp,
+    format_remaining_time, format_speed, format_speed_precise, format_table_size,
+    format_table_status, format_timestamp_local, is_pausable_status, last_try_timestamp,
     middle_truncate, segment_bar_slices, DownloadItem, DownloadTableModel, DownloadView,
     PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
     ABOUT_LINKS, METRIC_COLUMN_COUNT, TABLE_COLUMN_COUNT,
@@ -290,7 +290,6 @@ pub fn render_top_bar(ctx: &egui::Context, state: &TopBarState) -> TopBarActions
     actions
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_search_bar(
     ctx: &egui::Context,
     search_query: &mut String,
@@ -888,6 +887,7 @@ pub fn render_progress_contents(
                     ui.label(
                         egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
                             .small()
+                            .monospace()
                             .color(palette.text_muted.to_color32()),
                     );
                     let (strip_rect, _) = ui.allocate_exact_size(
@@ -933,7 +933,7 @@ pub fn render_progress_contents(
                     ui.painter().rect_stroke(
                         strip_rect,
                         egui::CornerRadius::same(3),
-                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                        egui::Stroke::new(1.0_f32, palette.border.to_color32()),
                         egui::StrokeKind::Inside,
                     );
                 });
@@ -960,7 +960,7 @@ pub fn render_settings_panel(
     let mut actions = SettingsViewActions::default();
     let palette = state.palette;
 
-    if *state.tab != SettingsTab::About {
+    if *state.tab != SettingsTab::About || *state.dirty {
         egui::TopBottomPanel::bottom("settings_footer")
             .frame(
                 egui::Frame::NONE
@@ -1903,22 +1903,17 @@ pub fn render_status_bar(
     show_settings: bool,
     active: usize,
     total: usize,
+    aggregate_speed_bps: u64,
     palette: &ThemePalette,
 ) {
     egui::TopBottomPanel::bottom("status_bar")
         .frame(status_bar_frame(palette))
         .show_separator_line(true)
         .show(ctx, |ui| {
-            let left_text = match connection_state {
-                ConnectionState::Connecting => {
-                    if status_text.is_empty() {
-                        "Connecting to LinDM..."
-                    } else {
-                        status_text
-                    }
-                }
-                ConnectionState::Disconnected(reason) => reason.as_str(),
-                ConnectionState::Connected => status_text,
+            let dot_color = match connection_state {
+                ConnectionState::Connected => palette.success.to_color32(),
+                ConnectionState::Connecting => palette.warning_text.to_color32(),
+                ConnectionState::Disconnected(_) => palette.error.to_color32(),
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let summary_text = format!("{active} active / {total} total");
@@ -1927,40 +1922,84 @@ pub fn render_status_bar(
                         .monospace()
                         .color(palette.text_muted.to_color32()),
                 );
-                match connection_state {
-                    ConnectionState::Disconnected(_) => {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new("Disconnected").color(palette.error.to_color32()),
-                        );
-                    }
-                    ConnectionState::Connecting => {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new("Connecting...")
-                                .color(palette.text_muted.to_color32()),
-                        );
-                    }
-                    ConnectionState::Connected => {}
+                if aggregate_speed_bps > 0 {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("↓ {}", format_speed(aggregate_speed_bps)))
+                            .monospace()
+                            .color(palette.accent_link.to_color32()),
+                    );
                 }
                 if selected > 0 && !show_settings {
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("{selected} selected"))
+                            .monospace()
                             .color(palette.text_muted.to_color32()),
                     );
                 }
-                if !left_text.is_empty() {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(left_text).truncate())
-                            .on_hover_text(left_text);
-                    });
-                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, dot_color);
+                    match connection_state {
+                        ConnectionState::Disconnected(reason) => {
+                            ui.label(
+                                egui::RichText::new("Disconnected")
+                                    .strong()
+                                    .color(palette.error.to_color32()),
+                            );
+                            if !reason.is_empty() {
+                                ui.separator();
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(reason)
+                                            .color(palette.error.to_color32()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(reason);
+                            }
+                        }
+                        ConnectionState::Connecting => {
+                            let text = if status_text.is_empty() {
+                                "Connecting to LinDM..."
+                            } else {
+                                status_text
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text)
+                                        .color(palette.text_muted.to_color32()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(text);
+                        }
+                        ConnectionState::Connected => {
+                            if !status_text.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(status_text)
+                                            .color(palette.text.to_color32()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(status_text);
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Ready")
+                                        .color(palette.text_muted.to_color32()),
+                                );
+                            }
+                        }
+                    }
+                });
             });
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn can_handle_global_activation_key(ctx: &egui::Context) -> bool {
     !ctx.wants_keyboard_input() && ctx.memory(|m| m.focused().is_none())
 }
@@ -2005,34 +2044,82 @@ pub fn render_downloads_table(
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(40.0);
-                        if total_downloads == 0 && !model.is_initialized() {
-                            let (heading, subtext) = match connection_state {
+                        if total_downloads == 0 {
+                            match connection_state {
                                 ConnectionState::Disconnected(reason) => {
-                                    ("Cannot reach LinDM service", reason.as_str())
+                                    ui.label(
+                                        egui::RichText::new("Cannot reach LinDM service")
+                                            .heading()
+                                            .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(reason)
+                                            .color(palette.text_muted.to_color32()),
+                                    );
                                 }
-                                _ => (
-                                    "Connecting to LinDM...",
-                                    "Loading your download list from the background service.",
-                                ),
-                            };
-                            ui.label(egui::RichText::new(heading).heading().strong());
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(subtext)
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                        } else if total_downloads == 0 {
-                            ui.label(egui::RichText::new("No downloads yet").heading().strong());
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Click + Add URL or press Ctrl+N to start a download, or press Ctrl+V with a URL copied.",
-                                )
-                                .color(palette.text_muted.to_color32()),
-                            );
-                            ui.add_space(12.0);
-                            if add_primary_button(ui, "+ Add URL", palette).clicked() {
-                                actions.open_add_clicked = true;
+                                ConnectionState::Connecting => {
+                                    ui.label(
+                                        egui::RichText::new("Connecting to LinDM...")
+                                            .heading()
+                                            .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Loading your download list from the background service.",
+                                        )
+                                        .color(palette.text_muted.to_color32()),
+                                    );
+                                }
+                                ConnectionState::Connected if !model.is_initialized() => {
+                                    ui.label(
+                                        egui::RichText::new("Connecting to LinDM...")
+                                            .heading()
+                                            .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Loading your download list from the background service.",
+                                        )
+                                        .color(palette.text_muted.to_color32()),
+                                    );
+                                }
+                                ConnectionState::Connected if table_state.search_active => {
+                                    ui.label(
+                                        egui::RichText::new("No matching downloads")
+                                            .heading()
+                                            .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No downloads match your search query.",
+                                        )
+                                        .color(palette.text_muted.to_color32()),
+                                    );
+                                    ui.add_space(12.0);
+                                    if ui.add(secondary_button("Clear Search")).clicked() {
+                                        actions.reset_search_clicked = true;
+                                    }
+                                }
+                                ConnectionState::Connected => {
+                                    ui.label(
+                                        egui::RichText::new("No downloads yet").heading().strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Add a link to start downloading, or press Ctrl+N.",
+                                        )
+                                        .color(palette.text_muted.to_color32()),
+                                    );
+                                    ui.add_space(12.0);
+                                    if ui.add(secondary_button("Add Download URL")).clicked() {
+                                        actions.open_add_clicked = true;
+                                    }
+                                }
                             }
                         } else {
                             ui.label(
@@ -2076,7 +2163,7 @@ pub fn render_downloads_table(
                 egui::Sense::hover(),
             );
             ui.painter()
-                .rect_filled(header_rect, 0.0, palette.chrome.to_color32());
+                .rect_filled(header_rect, 0.0, palette.table_header.to_color32());
             ui.painter().line_segment(
                 [
                     egui::pos2(header_rect.left(), header_rect.bottom()),
@@ -2494,14 +2581,68 @@ pub fn render_downloads_table(
                                     palette.text_muted.to_color32()
                                 }
                             };
-                            aligned_cell(
-                                ui,
-                                padded_cell_rect(
-                                    column_rect(row_rect, final_layout.span(SortColumn::Status)),
-                                ),
-                                egui::Align::Center,
-                                egui::RichText::new(&status_text).color(status_color),
-                            );
+                            let status_col_rect =
+                                column_rect(row_rect, final_layout.span(SortColumn::Status));
+                            let status_cell_rect = padded_cell_rect(status_col_rect);
+                            if let Some(frac) = view
+                                .inline_progress_fraction()
+                                .filter(|_| status_col_rect.width() >= 64.0)
+                            {
+                                let bar_h = 3.0_f32;
+                                let text_rect = egui::Rect::from_min_max(
+                                    status_cell_rect.min,
+                                    egui::pos2(
+                                        status_cell_rect.max.x,
+                                        (status_cell_rect.max.y - (bar_h + 2.0))
+                                            .max(status_cell_rect.min.y),
+                                    ),
+                                );
+                                aligned_cell(
+                                    ui,
+                                    text_rect,
+                                    egui::Align::Center,
+                                    egui::RichText::new(&status_text).color(status_color),
+                                );
+                                let bar_rect = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        status_cell_rect.left(),
+                                        status_cell_rect.bottom() - bar_h,
+                                    ),
+                                    egui::pos2(status_cell_rect.right(), status_cell_rect.bottom()),
+                                )
+                                .intersect(ui.clip_rect());
+                                if bar_rect.width() > 1.0 && bar_rect.height() > 0.5 {
+                                    let track_color = if is_selected {
+                                        palette.progress_track_selected.to_color32()
+                                    } else {
+                                        palette.progress_track.to_color32()
+                                    };
+                                    let fill_color = if view.item.status == PersistedStatus::Paused
+                                    {
+                                        palette.progress_paused.to_color32()
+                                    } else {
+                                        palette.accent_link.to_color32()
+                                    };
+                                    let radius = egui::CornerRadius::same(2);
+                                    ui.painter().rect_filled(bar_rect, radius, track_color);
+                                    let fill_w = (bar_rect.width() * frac as f32)
+                                        .clamp(0.0, bar_rect.width());
+                                    if fill_w > 0.5 {
+                                        let fill_rect = egui::Rect::from_min_size(
+                                            bar_rect.min,
+                                            egui::vec2(fill_w, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(fill_rect, radius, fill_color);
+                                    }
+                                }
+                            } else {
+                                aligned_cell(
+                                    ui,
+                                    status_cell_rect,
+                                    egui::Align::Center,
+                                    egui::RichText::new(&status_text).color(status_color),
+                                );
+                            }
 
                             let bandwidth_text = format_bandwidth(view);
                             mono_cell(
@@ -2540,16 +2681,15 @@ pub fn render_downloads_table(
                                 palette.text_muted.to_color32(),
                             );
 
-                            let row_a11y_label = format!(
-                                "{}, {}, {}",
-                                view.item.filename, size_text, status_text
-                            );
                             row_resp.widget_info(|| {
                                 egui::WidgetInfo::selected(
                                     egui::WidgetType::SelectableLabel,
                                     true,
                                     is_selected,
-                                    row_a11y_label.clone(),
+                                    format!(
+                                        "{}, {}, {}",
+                                        view.item.filename, size_text, status_text
+                                    ),
                                 )
                             });
 
@@ -2575,18 +2715,18 @@ pub fn render_downloads_table(
                                 actions.click_event = Some((id.clone(), ctrl, shift));
                             }
 
-                            let hover_tip = if view.item.status == PersistedStatus::Failed {
+                            let hover_tip = if !row_resp.hovered() {
+                                None
+                            } else if view.item.status == PersistedStatus::Failed {
                                 view.item
                                     .last_error
                                     .as_ref()
                                     .map(|err| format!("Error: {err}"))
-                            } else if row_resp.hovered()
-                                && ctx.input(|i| {
-                                    i.pointer
-                                        .hover_pos()
-                                        .is_some_and(|pos| filename_rect.contains(pos))
-                                })
-                            {
+                            } else if ctx.input(|i| {
+                                i.pointer
+                                    .hover_pos()
+                                    .is_some_and(|pos| filename_rect.contains(pos))
+                            }) {
                                 let font_id = egui::TextStyle::Body.resolve(ui.style());
                                 let full_w = ui.fonts(|f| {
                                     f.layout_no_wrap(
@@ -2602,11 +2742,6 @@ pub fn render_downloads_table(
                             } else {
                                 None
                             };
-                            let status = view.item.status;
-                            let file_missing = view.item.file_missing;
-                            let url = view.item.url.clone();
-                            let dest_path = view.item.dest_path.clone();
-                            let row_id = id.clone();
 
                             let row_resp = if let Some(tip) = hover_tip {
                                 row_resp.on_hover_text(tip)
@@ -2614,15 +2749,33 @@ pub fn render_downloads_table(
                                 row_resp
                             };
                             row_resp.context_menu(|ui| {
-                                if is_pausable_status(status) && ui.button("Pause").clicked() {
-                                    actions.context_pause = Some(vec![row_id.clone()]);
+                                let menu_summary = if is_selected && selection.len() > 1 {
+                                    let views: Vec<&DownloadView> = visible_ids
+                                        .iter()
+                                        .filter(|vid| selection.is_selected(vid))
+                                        .filter_map(|vid| model.get(vid))
+                                        .collect();
+                                    if views.is_empty() {
+                                        SelectionSummary::from_views(&[view])
+                                    } else {
+                                        SelectionSummary::from_views(&views)
+                                    }
+                                } else {
+                                    SelectionSummary::from_views(&[view])
+                                };
+                                let single_row = menu_summary.total == 1;
+                                let status = view.item.status;
+                                let file_missing = view.item.file_missing;
+                                if menu_summary.pausable > 0 && ui.button("Pause").clicked() {
+                                    actions.context_pause = Some(vec![id.clone()]);
                                     ui.close_menu();
                                 }
-                                if is_resumable_status(status) && ui.button("Resume").clicked() {
-                                    actions.context_resume = Some(vec![row_id.clone()]);
+                                if menu_summary.resumable > 0 && ui.button("Resume").clicked() {
+                                    actions.context_resume = Some(vec![id.clone()]);
                                     ui.close_menu();
                                 }
-                                if status == PersistedStatus::Completed
+                                if single_row
+                                    && status == PersistedStatus::Completed
                                     && ui
                                         .add_enabled(!file_missing, egui::Button::new("Open File"))
                                         .on_disabled_hover_text(
@@ -2630,44 +2783,44 @@ pub fn render_downloads_table(
                                         )
                                         .clicked()
                                 {
-                                    actions.open_file = Some(dest_path.clone());
+                                    actions.open_file = Some(view.item.dest_path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("Open Folder").clicked() {
-                                    actions.open_folder = Some(dest_path.clone());
+                                if single_row && ui.button("Open Folder").clicked() {
+                                    actions.open_folder = Some(view.item.dest_path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("Copy URL").clicked() {
-                                    actions.copied_url = Some(url.clone());
+                                if single_row && ui.button("Copy URL").clicked() {
+                                    actions.copied_url = Some(view.item.url.clone());
                                     ui.close_menu();
                                 }
-                                if status == PersistedStatus::Completed
+                                if menu_summary.single_redownloadable
                                     && ui.button("Redownload").clicked()
                                 {
-                                    actions.context_redownload = Some(row_id.clone());
+                                    actions.context_redownload = Some(id.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button("Properties").clicked() {
-                                    actions.context_properties = Some(row_id.clone());
+                                if single_row && ui.button("Properties").clicked() {
+                                    actions.context_properties = Some(id.clone());
                                     ui.close_menu();
                                 }
                                 ui.separator();
                                 if ui.button("Remove from list").clicked() {
                                     actions.context_delete =
-                                        Some((vec![row_id.clone()], RemoveMode::RemoveFromList));
+                                        Some((vec![id.clone()], RemoveMode::RemoveFromList));
                                     ui.close_menu();
                                 }
-                                if status == PersistedStatus::Completed && !file_missing {
+                                if menu_summary.completed_present > 0 {
                                     if ui.button("Delete file (keep in history)").clicked() {
                                         actions.context_delete = Some((
-                                            vec![row_id.clone()],
+                                            vec![id.clone()],
                                             RemoveMode::DeleteFileKeepHistory,
                                         ));
                                         ui.close_menu();
                                     }
                                     if ui.button("Remove from list & delete file").clicked() {
                                         actions.context_delete = Some((
-                                            vec![row_id.clone()],
+                                            vec![id.clone()],
                                             RemoveMode::RemoveAndDeleteFile,
                                         ));
                                         ui.close_menu();

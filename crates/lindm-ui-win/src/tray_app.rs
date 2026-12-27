@@ -44,9 +44,6 @@ enum TrayUserEvent {
 }
 
 pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
-    if is_instance_running(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE) {
-        return Ok(());
-    }
     let Some(_instance_guard): Option<InstanceGuard> =
         try_bind_instance_with_commands(&opts.endpoint.config_dir, TRAY_INSTANCE_FILE, |_| {})?
     else {

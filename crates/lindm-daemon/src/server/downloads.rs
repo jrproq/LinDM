@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -146,11 +146,23 @@ pub(super) async fn create_download(
     .await
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct ListDownloadsQuery {
+    #[serde(default)]
+    active_only: bool,
+}
+
 pub(super) async fn list_downloads(
     State(state): State<AppState>,
+    Query(query): Query<ListDownloadsQuery>,
 ) -> Result<Json<Vec<DownloadItem>>, ApiError> {
-    let records = run_store(&state.store, |store| {
-        let rows = store.list_downloads()?;
+    let active_only = query.active_only;
+    let records = run_store(&state.store, move |store| {
+        let rows = if active_only {
+            store.list_active_downloads()?
+        } else {
+            store.list_downloads()?
+        };
         Ok(rows
             .into_iter()
             .map(|rec| {

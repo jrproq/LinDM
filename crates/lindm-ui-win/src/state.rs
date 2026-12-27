@@ -180,6 +180,7 @@ pub struct TableViewState {
     pub metric_widths: [f32; METRIC_COLUMN_COUNT],
     pub drag_anchor: Option<(usize, f32, [f32; METRIC_COLUMN_COUNT])>,
     pub visible_row_range: std::ops::Range<usize>,
+    pub search_active: bool,
 }
 
 impl Default for TableViewState {
@@ -188,6 +189,7 @@ impl Default for TableViewState {
             metric_widths: TABLE_METRIC_DEFAULTS,
             drag_anchor: None,
             visible_row_range: 0..0,
+            search_active: false,
         }
     }
 }
@@ -199,6 +201,7 @@ impl TableViewState {
             metric_widths: clamped.metric_widths,
             drag_anchor: None,
             visible_row_range: 0..0,
+            search_active: false,
         }
     }
 
@@ -659,6 +662,9 @@ pub fn visible_selected_views<'a>(
     selection: &SelectionState,
     search_query: &str,
 ) -> Vec<&'a DownloadView> {
+    if selection.is_empty() {
+        return Vec::new();
+    }
     let query_lower = search_query.trim().to_lowercase();
     model
         .iter()

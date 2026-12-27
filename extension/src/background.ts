@@ -18,6 +18,7 @@ import {
   HttpHeader,
   isLoopbackDaemonUrl,
   isLoopbackUrl,
+  isNonDownloadNavigationResponse,
   isRestrictedMediaUrl,
   isSupportedDownloadUrl,
   matchesExtensionWhitelist,
@@ -29,7 +30,7 @@ import {
   SendNativeMessageLike,
 } from "./messaging.js";
 import {
-  addTabMedia,
+  addTabMediaDetailed,
   clearTabMedia,
   DEFAULT_SESSION_STATE,
   DEFAULT_SETTINGS,
@@ -724,7 +725,7 @@ async function buildPopupSnapshot(
 
   if (session.daemonReachable && effectiveSettings.authToken.length > 0) {
     const { res: listRes, token } = await withAuthRetry(deps, effectiveSettings.authToken, (t) =>
-      fetchDaemonDownloads(deps.fetchFn, effectiveSettings.daemonPort, t)
+      fetchDaemonDownloads(deps.fetchFn, effectiveSettings.daemonPort, t, undefined, true)
     );
     if (token !== effectiveSettings.authToken) {
       effectiveSettings = { ...effectiveSettings, authToken: token };
@@ -882,6 +883,9 @@ export async function handleBlockingHeadersReceived(
   if (details.method.toUpperCase() !== "GET" || details.statusCode !== 200) {
     return {};
   }
+  if (isNonDownloadNavigationResponse(details.responseHeaders)) {
+    return {};
+  }
   if (!isEligibleDownloadUrl(details.url) || isLoopbackUrl(details.url)) {
     return {};
   }
@@ -941,26 +945,34 @@ export async function handleHeadersReceived(
   deps: BackgroundDependencies,
   details: HeadersReceivedDetails
 ): Promise<DetectedMediaItem[] | null> {
-  if (details.tabId < 0 || isRestrictedMediaUrl(details.url)) {
+  if (details.tabId < 0) {
     return null;
   }
 
   const detected = detectMediaFromResponse(details.url, details.responseHeaders);
-  if (!detected) {
+  if (!detected || isRestrictedMediaUrl(details.url)) {
     return null;
   }
 
-  const settings = await loadSettings(deps.storage);
-  if (isLoopbackDaemonUrl(details.url, settings.daemonPort)) {
-    return null;
+  if (isLoopbackUrl(details.url)) {
+    const settings = await loadSettings(deps.storage);
+    if (isLoopbackDaemonUrl(details.url, settings.daemonPort)) {
+      return null;
+    }
   }
 
   const mediaItem: DetectedMediaItem = {
     ...detected,
     detectedAtIso: nowDate(deps).toISOString(),
   };
-  const updated = await addTabMedia(deps.storage, details.tabId, mediaItem);
-  await deps.action.setBadge(details.tabId, updated.length);
+  const { items: updated, countChanged } = await addTabMediaDetailed(
+    deps.storage,
+    details.tabId,
+    mediaItem
+  );
+  if (countChanged) {
+    await deps.action.setBadge(details.tabId, updated.length);
+  }
   return updated;
 }
 

@@ -25,7 +25,7 @@ impl MainWindowApp {
         let actions = render_settings_panel(ctx, &mut view_state);
 
         if let Some(pref) = actions.next_theme {
-            self.set_theme(ctx, pref);
+            self.preview_theme(ctx, pref);
         }
         if actions.check_updates {
             self.check_updates_async(ctx, true);
@@ -51,10 +51,7 @@ impl MainWindowApp {
             self.save_settings(ctx);
         }
         if actions.cancel {
-            self.settings_draft = SettingsDraft::from_settings(&self.settings);
-            self.settings_dirty = false;
-            self.settings_error = None;
-            self.show_settings = false;
+            self.discard_settings(ctx);
         }
     }
 }

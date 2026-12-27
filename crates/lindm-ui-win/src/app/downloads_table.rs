@@ -3,14 +3,15 @@ use crate::views::render_downloads_table;
 
 impl MainWindowApp {
     pub(super) fn render_downloads_view(&mut self, ctx: &egui::Context) {
+        self.ensure_visible_ids();
+        self.table_state.search_active = !self.search_query.trim().is_empty();
         let palette = self.palette;
-        let visible_ids = self.visible_ids();
         let allow_keyboard_nav = !self.has_active_modal() && !self.show_settings;
 
         let actions = render_downloads_table(
             ctx,
             &self.model,
-            &visible_ids,
+            &self.cached_visible_ids,
             &mut self.selection,
             &mut self.table_state,
             &self.connection_state,
@@ -27,7 +28,8 @@ impl MainWindowApp {
         }
 
         if let Some((id, ctrl, shift)) = actions.click_event {
-            self.selection.click_row(&id, &visible_ids, ctrl, shift);
+            self.selection
+                .click_row(&id, &self.cached_visible_ids, ctrl, shift);
         }
         if let Some(id) = actions.activate_id.or(actions.context_properties) {
             self.selection.select_single(&id);
@@ -51,7 +53,7 @@ impl MainWindowApp {
             let target_ids = resolve_context_batch_ids(
                 &self.model,
                 &mut self.selection,
-                &visible_ids,
+                &self.cached_visible_ids,
                 &ids,
                 is_pausable_status,
             );
@@ -63,7 +65,7 @@ impl MainWindowApp {
             let target_ids = resolve_context_batch_ids(
                 &self.model,
                 &mut self.selection,
-                &visible_ids,
+                &self.cached_visible_ids,
                 &ids,
                 is_resumable_status,
             );
@@ -86,7 +88,7 @@ impl MainWindowApp {
                     self.selection.select_single(first);
                 }
             }
-            let target_ids = self.selection.ids_in_order(&visible_ids);
+            let target_ids = self.selection.ids_in_order(&self.cached_visible_ids);
             self.open_remove_modal_for_ids(
                 if target_ids.is_empty() {
                     ids

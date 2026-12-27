@@ -21,8 +21,8 @@ use tokio::sync::mpsc;
 use crate::cli::{StartupAction, UiCliOptions};
 use crate::icon::{generate_rgba_icon, ICON_SIZE};
 use crate::instance::{
-    send_ui_command, send_ui_command_with_retry, try_bind_instance_with_commands, InstanceCommand,
-    InstanceGuard, UI_INSTANCE_FILE,
+    send_ui_command_with_retry, try_bind_instance_with_commands, InstanceCommand, InstanceGuard,
+    UI_INSTANCE_FILE,
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
@@ -115,16 +115,13 @@ pub fn run(opts: UiCliOptions) -> anyhow::Result<()> {
         Some(StartupAction::Settings) => InstanceCommand::OpenSettings,
         None => InstanceCommand::Focus,
     };
-    if send_ui_command(&opts.endpoint.config_dir, instance_cmd) {
-        return Ok(());
-    }
 
     let rt = build_runtime(2)?;
     let endpoint = opts.endpoint;
     let startup_action = opts.startup_action;
 
-    // Bind the main UI instance lock before creating the window so lindm-tray
-    // never races and spawns standalone progress windows while MainWindowApp owns them.
+    // Acquire the OS instance lock first so cold launch never stalls 200ms on a stale
+    // post-crash ui.instance file and lindm-tray never races with MainWindowApp.
     let (tx, rx) = mpsc::unbounded_channel();
     let ipc_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let ipc_ctx_cb = Arc::clone(&ipc_ctx);
@@ -251,6 +248,9 @@ struct MainWindowApp {
     search_open: bool,
     focus_search: bool,
     search_query: String,
+    cached_visible_ids: Vec<String>,
+    cached_visible_rev: u64,
+    cached_visible_query: String,
     add_modal: AddUrlModalState,
     remove_modal: Option<RemoveModalState>,
     properties_modal: Option<PropertiesDraft>,
@@ -269,6 +269,7 @@ struct MainWindowApp {
     connection_state: ConnectionState,
     status_toast: StatusToast,
     theme_pref: ThemePreference,
+    committed_theme_pref: ThemePreference,
     resolved_theme: ResolvedTheme,
     palette: ThemePalette,
 }
@@ -347,6 +348,9 @@ impl MainWindowApp {
             search_open: false,
             focus_search: false,
             search_query: String::new(),
+            cached_visible_ids: Vec::new(),
+            cached_visible_rev: u64::MAX,
+            cached_visible_query: String::new(),
             add_modal,
             remove_modal: None,
             properties_modal: None,
@@ -365,6 +369,7 @@ impl MainWindowApp {
             connection_state: ConnectionState::Connecting,
             status_toast,
             theme_pref,
+            committed_theme_pref: theme_pref,
             resolved_theme,
             palette,
         }
@@ -384,7 +389,7 @@ impl MainWindowApp {
         let _ = save_ui_layout(&self.endpoint.config_dir, &prefs);
     }
 
-    pub(super) fn set_theme(&mut self, ctx: &egui::Context, pref: ThemePreference) {
+    pub(super) fn preview_theme(&mut self, ctx: &egui::Context, pref: ThemePreference) {
         if self.theme_pref == pref {
             return;
         }
@@ -392,8 +397,18 @@ impl MainWindowApp {
         let (resolved, palette) = apply_theme(ctx, pref);
         self.resolved_theme = resolved;
         self.palette = palette;
-        save_theme_preference(&self.endpoint.config_dir, pref);
+        if self.theme_pref != self.committed_theme_pref {
+            self.settings_dirty = true;
+        }
         ctx.request_repaint();
+    }
+
+    pub(super) fn discard_settings(&mut self, ctx: &egui::Context) {
+        self.settings_draft = SettingsDraft::from_settings(&self.settings);
+        self.settings_dirty = false;
+        self.settings_error = None;
+        self.show_settings = false;
+        self.preview_theme(ctx, self.committed_theme_pref);
     }
 
     fn open_add_url_modal(&mut self, prefill_url: Option<String>) {
@@ -499,6 +514,10 @@ impl MainWindowApp {
                     self.settings_saving = false;
                     match res {
                         Ok(saved) => {
+                            if self.theme_pref != self.committed_theme_pref {
+                                save_theme_preference(&self.endpoint.config_dir, self.theme_pref);
+                                self.committed_theme_pref = self.theme_pref;
+                            }
                             if saved.general.close_to_tray {
                                 self.spawn_tray_async();
                             }
@@ -709,13 +728,50 @@ impl MainWindowApp {
         }
     }
 
-    fn visible_ids(&self) -> Vec<String> {
+    pub(super) fn ensure_visible_ids(&mut self) {
+        let rev = self.model.order_revision();
+        if self.cached_visible_rev == rev && self.cached_visible_query == self.search_query {
+            return;
+        }
+        self.cached_visible_ids.clear();
         let query_lower = self.search_query.trim().to_lowercase();
-        self.model
-            .iter()
-            .filter(|v| matches_search(v, &query_lower))
-            .map(|v| v.item.id.clone())
-            .collect()
+        self.cached_visible_ids.extend(
+            self.model
+                .iter()
+                .filter(|v| matches_search(v, &query_lower))
+                .map(|v| v.item.id.clone()),
+        );
+        self.cached_visible_rev = rev;
+        self.cached_visible_query.clone_from(&self.search_query);
+    }
+
+    pub(super) fn selected_summary_for_cached_visible(&self) -> SelectionSummary {
+        if self.selection.is_empty() {
+            return SelectionSummary::default();
+        }
+        let mut s = SelectionSummary::default();
+        for id in &self.cached_visible_ids {
+            if !self.selection.is_selected(id) {
+                continue;
+            }
+            let Some(v) = self.model.get(id) else {
+                continue;
+            };
+            s.total += 1;
+            match v.item.status {
+                PersistedStatus::Downloading | PersistedStatus::Queued => s.pausable += 1,
+                PersistedStatus::Paused | PersistedStatus::Failed => s.resumable += 1,
+                PersistedStatus::Completed => {
+                    s.completed += 1;
+                    if !v.item.file_missing {
+                        s.completed_present += 1;
+                    }
+                }
+            }
+        }
+        s.single_openable = s.total == 1 && s.completed_present == 1;
+        s.single_redownloadable = s.total == 1 && s.completed == 1;
+        s
     }
 
     fn selected_views(&self) -> Vec<&DownloadView> {
@@ -827,10 +883,7 @@ impl MainWindowApp {
                     return;
                 }
                 EscapeTarget::Settings => {
-                    self.settings_draft = SettingsDraft::from_settings(&self.settings);
-                    self.settings_dirty = false;
-                    self.settings_error = None;
-                    self.show_settings = false;
+                    self.discard_settings(ctx);
                     return;
                 }
                 EscapeTarget::None => {}
@@ -843,10 +896,7 @@ impl MainWindowApp {
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             if self.show_settings {
-                self.settings_draft = SettingsDraft::from_settings(&self.settings);
-                self.settings_dirty = false;
-                self.settings_error = None;
-                self.show_settings = false;
+                self.discard_settings(ctx);
             } else {
                 self.open_settings_view(ctx);
             }
@@ -890,8 +940,8 @@ impl MainWindowApp {
         }
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
-            let visible = self.visible_ids();
-            self.selection.select_all(&visible);
+            self.ensure_visible_ids();
+            self.selection.select_all(&self.cached_visible_ids);
             return;
         }
 
@@ -915,8 +965,8 @@ impl MainWindowApp {
         let plain_delete = !shift_delete
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
         if shift_delete || plain_delete {
-            let visible = self.visible_ids();
-            let ids = self.selection.ids_in_order(&visible);
+            self.ensure_visible_ids();
+            let ids = self.selection.ids_in_order(&self.cached_visible_ids);
             if !ids.is_empty() {
                 let mode = if shift_delete {
                     RemoveMode::RemoveAndDeleteFile
@@ -962,11 +1012,13 @@ impl eframe::App for MainWindowApp {
         }
 
         self.handle_shortcuts(ctx);
-        self.render_top_bar(ctx);
+        self.ensure_visible_ids();
+        let selected_summary = self.selected_summary_for_cached_visible();
+        self.render_top_bar(ctx, selected_summary);
         self.render_search_bar(ctx);
         self.render_pairing_banner(ctx);
         self.render_update_banner(ctx);
-        self.render_status_bar(ctx);
+        self.render_status_bar(ctx, selected_summary.total);
         if self.show_settings {
             self.render_settings_view(ctx);
         } else {

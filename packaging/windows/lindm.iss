@@ -51,7 +51,7 @@ Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.lindm.host"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LinDM"; ValueData: """{app}\lindm-tray.exe"""; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\lindm-tray.exe"; Description: "Launch LinDM"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\lindm-ui-win.exe"; Description: "Launch LinDM"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function RequestDaemonShutdown: Boolean;

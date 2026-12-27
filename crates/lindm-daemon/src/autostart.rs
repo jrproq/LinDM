@@ -232,6 +232,49 @@ mod unix_impl {
         )
     }
 
+    fn query_systemd_unit_enabled() -> Option<bool> {
+        let output = Command::new("systemctl")
+            .args(["--user", "is-enabled", SYSTEMD_USER_UNIT])
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let state = stdout.trim();
+        if output.status.success() {
+            return Some(true);
+        }
+        if matches!(
+            state,
+            "disabled" | "masked" | "masked-runtime" | "not-found" | "indirect"
+        ) {
+            return Some(false);
+        }
+        None
+    }
+
+    fn detect_autostart_with<F>(
+        desktop_path: &Path,
+        unit_dirs: &[PathBuf],
+        systemd_running: bool,
+        query_systemd: F,
+    ) -> Option<bool>
+    where
+        F: FnOnce() -> Option<bool>,
+    {
+        if systemd_running && is_systemd_unit_installed_in(unit_dirs) {
+            return query_systemd();
+        }
+        Some(is_autostart_enabled_at(desktop_path))
+    }
+
+    pub fn detect_session_autostart(desktop_path: &Path) -> Option<bool> {
+        detect_autostart_with(
+            desktop_path,
+            &default_systemd_unit_dirs(),
+            is_systemd_running(),
+            query_systemd_unit_enabled,
+        )
+    }
+
     pub fn is_autostart_enabled_at(path: &Path) -> bool {
         path.exists()
     }
@@ -323,6 +366,53 @@ mod unix_impl {
             )?;
             assert!(!systemd_called.get());
             assert!(!is_autostart_enabled_at(&desktop_path));
+            Ok(())
+        }
+
+        #[test]
+        fn detect_autostart_checks_systemd_when_installed_and_falls_back_to_desktop(
+        ) -> anyhow::Result<()> {
+            let temp = TempDir::new()?;
+            let unit_dir = temp.path().join("systemd-user");
+            fs::create_dir_all(&unit_dir)?;
+            let desktop_path = temp.path().join("autostart").join(AUTOSTART_FILENAME);
+
+            // Without a systemd unit, detection reflects the XDG autostart desktop file.
+            assert_eq!(
+                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
+                    Some(true)
+                }),
+                Some(false)
+            );
+            set_autostart_at(&desktop_path, true, DEFAULT_DAEMON_EXEC)?;
+            assert_eq!(
+                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
+                    Some(false)
+                }),
+                Some(true)
+            );
+
+            // With a systemd unit and active systemd, detection delegates to systemd state
+            // and returns None if the user D-Bus session cannot be queried.
+            fs::write(unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
+            assert_eq!(
+                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
+                    Some(false)
+                }),
+                Some(false)
+            );
+            assert_eq!(
+                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
+                    Some(true)
+                }),
+                Some(true)
+            );
+            assert_eq!(
+                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
+                    None
+                }),
+                None
+            );
             Ok(())
         }
     }
@@ -425,6 +515,10 @@ mod windows_impl {
         set_autostart_at(path, enabled, exec_path)
     }
 
+    pub fn detect_session_autostart(path: &Path) -> Option<bool> {
+        Some(is_autostart_enabled_at(path))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -457,12 +551,14 @@ mod windows_impl {
 
 #[cfg(unix)]
 pub use unix_impl::{
-    default_autostart_path, is_autostart_enabled_at, set_autostart_at, set_autostart_for_session,
+    default_autostart_path, detect_session_autostart, is_autostart_enabled_at, set_autostart_at,
+    set_autostart_for_session,
 };
 
 #[cfg(windows)]
 pub use windows_impl::{
-    default_autostart_path, is_autostart_enabled_at, set_autostart_at, set_autostart_for_session,
+    default_autostart_path, detect_session_autostart, is_autostart_enabled_at, set_autostart_at,
+    set_autostart_for_session,
 };
 
 #[cfg(all(not(unix), not(windows)))]
@@ -473,6 +569,11 @@ pub fn default_autostart_path() -> anyhow::Result<std::path::PathBuf> {
 #[cfg(all(not(unix), not(windows)))]
 pub fn is_autostart_enabled_at(_path: &std::path::Path) -> bool {
     false
+}
+
+#[cfg(all(not(unix), not(windows)))]
+pub fn detect_session_autostart(_path: &std::path::Path) -> Option<bool> {
+    None
 }
 
 #[cfg(all(not(unix), not(windows)))]

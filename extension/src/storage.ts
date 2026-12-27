@@ -319,26 +319,49 @@ export async function loadTabMedia(
   }
 }
 
+export interface AddTabMediaResult {
+  items: DetectedMediaItem[];
+  countChanged: boolean;
+}
+
+export function addTabMediaDetailed(
+  storage: ExtensionStorageBackend,
+  tabId: number,
+  item: DetectedMediaItem
+): Promise<AddTabMediaResult> {
+  if (tabId < 0) {
+    return Promise.resolve({ items: [], countChanged: false });
+  }
+  const key = tabMediaKey(tabId);
+  return enqueueSessionMutation(storage, key, async () => {
+    const existing = await loadTabMedia(storage, tabId);
+    const same = existing.find((entry) => entry.url === item.url);
+    if (
+      same &&
+      same.mimeType === item.mimeType &&
+      same.kind === item.kind &&
+      same.filename === item.filename &&
+      same.sizeBytes === item.sizeBytes
+    ) {
+      return { items: existing, countChanged: false };
+    }
+    const deduped = same ? existing.filter((entry) => entry.url !== item.url) : existing;
+    const next = [item, ...deduped].slice(0, MAX_MEDIA_PER_TAB);
+    try {
+      await storage.session.set({ [key]: next });
+      return { items: next, countChanged: next.length !== existing.length };
+    } catch {
+      return { items: existing, countChanged: false };
+    }
+  });
+}
+
 export function addTabMedia(
   storage: ExtensionStorageBackend,
   tabId: number,
   item: DetectedMediaItem
 ): Promise<DetectedMediaItem[]> {
-  if (tabId < 0) {
-    return Promise.resolve([]);
-  }
-  const key = tabMediaKey(tabId);
-  return enqueueSessionMutation(storage, key, async () => {
-    const existing = await loadTabMedia(storage, tabId);
-    const deduped = existing.filter((entry) => entry.url !== item.url);
-    const next = [item, ...deduped].slice(0, MAX_MEDIA_PER_TAB);
-    try {
-      await storage.session.set({ [key]: next });
-      return next;
-    } catch {
-      return existing;
-    }
-  });
+  return addTabMediaDetailed(storage, tabId, item).then((res) => res.items);
 }
 
 export function clearTabMedia(

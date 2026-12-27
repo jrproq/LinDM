@@ -1339,3 +1339,68 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn try_connect_existing_rejects_non_lindm_http_200_and_connect_or_spawn_fails_fast(
+) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1) A foreign HTTP server answering 200 OK to /health without LinDM JSON must NOT pass health check.
+    let foreign_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let foreign_port = foreign_listener.local_addr()?.port();
+    let foreign_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = foreign_listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await;
+        }
+    });
+
+    let dir = TempDir::new()?;
+    std::fs::write(dir.path().join("auth.token"), "dummy-token\n")?;
+    let foreign_ep = DaemonEndpoint {
+        port: foreign_port,
+        config_dir: dir.path().to_path_buf(),
+        daemon_bin: None,
+    };
+    let connected = DaemonClient::try_connect_existing(foreign_ep).await?;
+    assert!(
+        connected.is_none(),
+        "non-LinDM HTTP 200 on /health must not be treated as a running lindm-daemon"
+    );
+    let _ = foreign_task.await;
+
+    // 2) connect_or_spawn must fail fast (< 2s) when the spawned daemon exits immediately.
+    let unused_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let unused_port = unused_listener.local_addr()?.port();
+    drop(unused_listener);
+
+    #[cfg(unix)]
+    let failing_bin = Path::new("/bin/false").to_path_buf();
+    #[cfg(not(unix))]
+    let failing_bin = Path::new("cmd.exe").to_path_buf();
+
+    if failing_bin.exists() {
+        let ep = DaemonEndpoint {
+            port: unused_port,
+            config_dir: dir.path().to_path_buf(),
+            daemon_bin: Some(failing_bin),
+        };
+        let started = Instant::now();
+        let err = DaemonClient::connect_or_spawn(ep)
+            .await
+            .expect_err("expected connect_or_spawn to fail when daemon exits immediately");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "connect_or_spawn stalled for {elapsed:?} instead of failing fast: {err}"
+        );
+    }
+
+    Ok(())
+}

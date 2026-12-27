@@ -2950,14 +2950,7 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
 
 #[tokio::test]
 async fn cross_origin_update_download_url_clears_cookies_and_extra_headers() -> anyhow::Result<()> {
-    use axum::body::Body;
-    use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, COOKIE};
-    use axum::http::{HeaderMap, HeaderValue};
-    use axum::response::Response;
-    use axum::routing::get;
-    use axum::Router;
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    use axum::http::header::AUTHORIZATION;
 
     let payload = Bytes::from(vec![b'B'; 32 * 1024]);
     let total_len = payload.len();
@@ -3218,13 +3211,7 @@ async fn startup_enforces_private_permissions_on_existing_settings_json() -> any
 
 #[tokio::test]
 async fn same_origin_retry_after_failure_preserves_extra_headers() -> anyhow::Result<()> {
-    use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH};
-    use axum::http::{HeaderMap, HeaderValue};
-    use axum::response::Response;
-    use axum::routing::get;
-    use axum::Router;
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    use axum::http::header::AUTHORIZATION;
 
     let payload = Bytes::from(vec![b'R'; 32 * 1024]);
     let total_len = payload.len();
@@ -3435,11 +3422,6 @@ async fn live_bandwidth_update_applies_to_starting_download() -> anyhow::Result<
 #[tokio::test]
 async fn mid_probe_pause_prevents_get_workers_and_allows_immediate_re_resume() -> anyhow::Result<()>
 {
-    use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH};
-    use axum::http::HeaderValue;
-    use axum::response::Response;
-    use axum::routing::get;
-    use axum::Router;
     use std::sync::atomic::AtomicUsize;
 
     let payload = make_payload(32 * 1024);
@@ -3597,10 +3579,7 @@ async fn mid_probe_pause_prevents_get_workers_and_allows_immediate_re_resume() -
 #[tokio::test]
 async fn update_metadata_clears_stale_version_on_prerelease_and_survives_put_settings(
 ) -> anyhow::Result<()> {
-    use axum::http::HeaderValue;
     use axum::response::IntoResponse;
-    use axum::routing::get;
-    use axum::Router;
     use std::sync::atomic::AtomicUsize;
 
     let mode = Arc::new(AtomicUsize::new(0));
@@ -3731,10 +3710,6 @@ async fn update_metadata_clears_stale_version_on_prerelease_and_survives_put_set
 #[tokio::test]
 async fn active_cancel_suppresses_paused_frame_and_rejects_malformed_json_bodies(
 ) -> anyhow::Result<()> {
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::Message as WsMessage;
-
     let payload = make_payload(1024 * 1024);
     let mock = start_mock_file_server(payload).await?;
     let temp = TempDir::new()?;
@@ -3884,5 +3859,107 @@ async fn active_cancel_suppresses_paused_frame_and_rejects_malformed_json_bodies
 
     daemon.shutdown().await?;
     let _ = mock.stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_daemon_bind_failure_does_not_reset_live_downloading_rows() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let cfg = ServerConfig {
+        port: 0,
+        config_dir: temp.path().to_path_buf(),
+        autostart_path: Some(temp.path().join("autostart.desktop")),
+        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        ..ServerConfig::default()
+    };
+    let daemon = start_server(cfg).await?;
+    let bound_port = daemon.addr.port();
+
+    let db_path = temp.path().join("state.sqlite");
+    let store = CheckpointStore::open(&db_path)?;
+    store.save_download(&seed_download(
+        "dl-live-active",
+        "https://example.com/live.bin".to_string(),
+        "live.bin",
+        temp.path().join("live.bin"),
+        temp.path().join("dl-live-active.part"),
+        PersistedStatus::Downloading,
+    ))?;
+    assert_eq!(
+        store.load_download("dl-live-active")?.status,
+        PersistedStatus::Downloading
+    );
+
+    // Launching a competing daemon on the same port and config dir must fail on bind
+    // BEFORE mutating state.sqlite via reset_stale_downloading().
+    let duplicate = start_server(ServerConfig {
+        port: bound_port,
+        config_dir: temp.path().to_path_buf(),
+        autostart_path: Some(temp.path().join("autostart.desktop")),
+        exec_path: Some("/usr/bin/lindm-daemon".to_string()),
+        ..ServerConfig::default()
+    })
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "duplicate daemon on occupied port must fail to bind"
+    );
+
+    let after = store.load_download("dl-live-active")?;
+    assert_eq!(
+        after.status,
+        PersistedStatus::Downloading,
+        "failed duplicate daemon startup must not reset active downloads in SQLite to paused"
+    );
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_downloads_active_only_filters_completed_and_failed_rows() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let db_path = cfg.config_dir.join("state.sqlite");
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let store = CheckpointStore::open(&db_path)?;
+    for (id, status) in [
+        ("dl-downloading", PersistedStatus::Downloading),
+        ("dl-queued", PersistedStatus::Queued),
+        ("dl-paused", PersistedStatus::Paused),
+        ("dl-completed", PersistedStatus::Completed),
+        ("dl-failed", PersistedStatus::Failed),
+    ] {
+        store.save_download(&seed_download(
+            id,
+            format!("https://example.com/{id}.bin"),
+            &format!("{id}.bin"),
+            temp.path().join(format!("{id}.bin")),
+            temp.path().join(format!("{id}.part")),
+            status,
+        ))?;
+    }
+
+    let all_resp = api.get("/api/v1/downloads").send().await?;
+    assert_eq!(all_resp.status(), StatusCode::OK);
+    let all_items: Vec<DownloadItem> = all_resp.json().await?;
+    assert_eq!(all_items.len(), 5);
+
+    let active_resp = api.get("/api/v1/downloads?active_only=true").send().await?;
+    assert_eq!(active_resp.status(), StatusCode::OK);
+    let active_items: Vec<DownloadItem> = active_resp.json().await?;
+    let active_ids: std::collections::HashSet<&str> =
+        active_items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(active_items.len(), 3);
+    assert!(active_ids.contains("dl-downloading"));
+    assert!(active_ids.contains("dl-queued"));
+    assert!(active_ids.contains("dl-paused"));
+    assert!(!active_ids.contains("dl-completed"));
+    assert!(!active_ids.contains("dl-failed"));
+
+    daemon.shutdown().await?;
     Ok(())
 }

@@ -3465,7 +3465,6 @@ async fn queued_redirect_uses_final_url_filename_and_sanitizes_category(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&db_path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "SQLite DB should be 0600 on Unix");
     }

@@ -21,7 +21,7 @@ getrandom.workspace = true
 lindm-client.workspace = true
 lindm-core.workspace = true
 png.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
