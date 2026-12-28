@@ -535,11 +535,13 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
             "COMPACT_CSS must not reference libadwaita-only @accent_bg_color"
         );
         for required_class in [
+            ".lindm-rail",
+            ".lindm-transfer-list",
             ".lindm-status-complete",
             ".lindm-status-downloading",
             ".lindm-status-warning",
             ".lindm-status-error",
-            ".lindm-boxed-list",
+            ".lindm-plain-list",
             ".lindm-link",
             ".lindm-inline-progress",
             ".lindm-status-dot",
@@ -547,16 +549,26 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
             ".lindm-dot-connecting",
             ".lindm-dot-error",
             ".lindm-empty-title",
-            ".lindm-column-view row:selected .lindm-inline-progress progress",
+            ".lindm-tab-btn",
+            "#0E162B",
+            "#F1892D",
+            "#C45A08",
+            "#5C6A79",
         ] {
             assert!(
                 css.contains(required_class),
-                "COMPACT_CSS missing required class {required_class}"
+                "COMPACT_CSS missing required class or palette token {required_class}"
+            );
+        }
+        for forbidden_blue in ["#1D4ED8", "#2558A8", "#3670BE", "#6EB4FF"] {
+            assert!(
+                !css.contains(forbidden_blue),
+                "COMPACT_CSS must drop generic blue {forbidden_blue}"
             );
         }
         assert!(
-            css.contains("min-width: 0;"),
-            "COMPACT_CSS must set min-width: 0 on inline progress bar so 56px column drag is never blocked"
+            !css.contains('\u{2014}'),
+            "COMPACT_CSS must not contain em dashes"
         );
 
         let warnings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -580,7 +592,7 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
 }
 
 #[test]
-fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<()> {
+fn transfer_list_split_rail_filters_sort_and_inline_settings() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
     let endpoint = DaemonEndpoint {
         port: 1,
@@ -588,20 +600,7 @@ fn column_view_sort_filter_selection_and_layout_persistence() -> anyhow::Result<
         daemon_bin: None,
     };
     run_on_gtk_thread(move || {
-        lindm_ui::window::exercise_column_view_and_progress_lifecycle(endpoint)
-    })
-}
-
-#[test]
-fn column_view_live_neighbor_drag_geometry_across_all_5_dividers() -> anyhow::Result<()> {
-    let dir = TempDir::new()?;
-    let endpoint = DaemonEndpoint {
-        port: 1,
-        config_dir: dir.path().to_path_buf(),
-        daemon_bin: None,
-    };
-    run_on_gtk_thread(move || {
-        lindm_ui::window::exercise_column_view_live_neighbor_drag_geometry(endpoint)
+        lindm_ui::window::exercise_transfer_list_and_redesign_lifecycle(endpoint)
     })
 }
 
@@ -859,23 +858,19 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
     use lindm_client::{load_ui_theme, save_ui_theme, SettingsTab, UiTheme};
     use std::sync::Arc;
 
-    // 1) Verify COMPACT_CSS includes the WCAG dark contrast rules (P0-9).
+    // 1) Verify COMPACT_CSS includes the WCAG dark contrast rules for the Midnight Navy & Signal Tangerine palette.
     let css = lindm_ui::window::app_css();
     assert!(
-        css.contains(".lindm-dark button.destructive-action.flat"),
-        "COMPACT_CSS must style .lindm-dark button.destructive-action.flat for WCAG AA contrast"
+        css.contains("window.lindm-dark:not(.lindm-hc) button.destructive-action.flat"),
+        "COMPACT_CSS must style dark flat destructive buttons for WCAG AA contrast"
     );
     assert!(
-        css.contains("#F6867E"),
-        "COMPACT_CSS must use readable #F6867E for dark flat destructive buttons"
+        css.contains("#F87171"),
+        "COMPACT_CSS must use readable #F87171 for dark flat destructive buttons"
     );
     assert!(
-        css.contains(".lindm-column-view row:selected .dim-label"),
-        "COMPACT_CSS must raise .dim-label opacity on selected table rows"
-    );
-    assert!(
-        css.contains("opacity: 0.92;"),
-        "COMPACT_CSS must set selected row .dim-label opacity to 0.92"
+        css.contains("window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn"),
+        "COMPACT_CSS must pair Signal Tangerine button fill with #0E162B dark navy text"
     );
 
     let dir = TempDir::new()?;
@@ -927,47 +922,47 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
         );
         let client = DaemonClient::with_token(endpoint.clone(), "test-token".to_string())?;
         let parent = gtk4::Window::builder().build();
-        let (dialog, notebook) = lindm_ui::settings_dialog::open_settings_dialog(
+        let settings_view = lindm_ui::settings_dialog::build_inline_settings_view(
             &parent,
             client,
             rt,
             Settings::default(),
             SettingsTab::General,
             |_| {},
+            || {},
             |_, _| {},
         );
+        parent.set_child(Some(&settings_view.root));
+        parent.present();
 
         let ctx = glib::MainContext::default();
         while ctx.iteration(false) {}
 
         let mut widgets = Vec::new();
-        collect_descendants(dialog.upcast_ref::<gtk4::Widget>(), &mut widgets);
+        collect_descendants(
+            settings_view.root.upcast_ref::<gtk4::Widget>(),
+            &mut widgets,
+        );
+        assert!(
+            !widgets.iter().any(|w| w.is::<gtk4::Notebook>()),
+            "inline Settings must not use a GtkNotebook outer frame"
+        );
 
-        let save_btn = widgets
-            .iter()
-            .filter_map(|w| w.downcast_ref::<gtk4::Button>())
-            .find(|b| b.label().as_deref() == Some("Save"))
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("expected Save button in Settings dialog"))?;
-        let close_btn = widgets
-            .iter()
-            .filter_map(|w| w.downcast_ref::<gtk4::Button>())
-            .find(|b| b.label().as_deref() == Some("Close"))
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("expected Close button in Settings dialog"))?;
+        let save_btn = settings_view.save_button().clone();
+        let close_btn = settings_view.close_button().clone();
         assert!(
             !save_btn.is_sensitive(),
             "Save button must start insensitive when clean"
         );
 
         // About tab while clean must show Close button instead of hiding the entire footer.
-        notebook.set_current_page(Some(SettingsTab::About.page_index()));
+        settings_view.set_tab(SettingsTab::About);
         while ctx.iteration(false) {}
         assert!(
             close_btn.is_visible(),
             "About tab must show Close button when clean"
         );
-        notebook.set_current_page(Some(SettingsTab::General.page_index()));
+        settings_view.set_tab(SettingsTab::General);
         while ctx.iteration(false) {}
 
         // Find the Theme DropDown (3 choices: Light, Dark, System) and switch to Dark (index 1).
@@ -1005,24 +1000,43 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
         );
 
         // Switching to About tab while dirty must keep Save/Cancel visible.
-        notebook.set_current_page(Some(SettingsTab::About.page_index()));
+        settings_view.set_tab(SettingsTab::About);
         while ctx.iteration(false) {}
         assert!(
             save_btn.is_visible(),
             "About tab must keep Save visible when Settings has unsaved changes"
         );
 
-        // Closing via Cancel / Escape must revert dark color scheme and keep ui-theme.txt Light.
-        dialog.close();
+        // Reverting inline Settings without Save must revert dark color scheme and keep ui-theme.txt Light.
+        settings_view.revert_preview_theme();
         while ctx.iteration(false) {}
         assert!(
             !lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
             "closing Settings without Save must revert dark color scheme"
         );
+        assert!(
+            parent.has_css_class("lindm-light") && !parent.has_css_class("lindm-dark"),
+            "reverting to Light must synchronize root window CSS classes immediately"
+        );
         assert_eq!(
             load_ui_theme(&config_dir),
             UiTheme::Light,
             "closing Settings without Save must not modify ui-theme.txt"
+        );
+
+        // Dark -> Light live preview under Kali-Dark must strip .lindm-dark and apply .lindm-light immediately.
+        gtk_settings.set_gtk_theme_name(Some("Kali-Dark"));
+        lindm_ui::window::apply_gtk_theme(UiTheme::Dark);
+        while ctx.iteration(false) {}
+        assert!(
+            parent.has_css_class("lindm-dark") && !parent.has_css_class("lindm-light"),
+            "Dark theme must apply .lindm-dark on toplevel window"
+        );
+        lindm_ui::window::apply_gtk_theme(UiTheme::Light);
+        while ctx.iteration(false) {}
+        assert!(
+            parent.has_css_class("lindm-light") && !parent.has_css_class("lindm-dark"),
+            "Dark -> Light live preview must remove .lindm-dark and apply .lindm-light"
         );
 
         // Restore System property cleanly before leaving the shared GTK thread.

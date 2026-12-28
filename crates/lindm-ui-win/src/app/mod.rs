@@ -9,7 +9,7 @@ use eframe::egui;
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, detect_newly_started_ids,
     filter_view_ids, format_batch_status, format_progress_window_title, is_pausable_status,
-    is_resumable_status, load_ui_layout, matches_search, middle_truncate, non_empty_trimmed,
+    is_resumable_status, load_ui_layout, middle_truncate, non_empty_trimmed,
     persist_disable_completion_dialog, redownload_request, save_ui_layout, should_delete_file_for,
     snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
     DownloadItem, DownloadTableModel, DownloadView, PairingQueue, RemoveMode, SelectionSummary,
@@ -26,15 +26,17 @@ use crate::instance::{
 };
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
-    apply_create_download_to_add_modal, decide_close_action, reset_on_disconnect,
-    resolve_context_batch_ids, resolve_escape_target, should_cancel_standalone_close,
-    should_standalone_progress_run, summarize_visible_selection, visible_selected_views,
-    AddUrlModalState, AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource,
-    EscapeContext, EscapeTarget, ProgressDispatchTracker, PropertiesDraft, RaiseAction, RaisePulse,
-    SelectionState, SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
-    COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
-    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_HEIGHT,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
+    apply_create_download_to_add_modal, decide_close_action, matches_queue_and_search,
+    reset_on_disconnect, resolve_context_batch_ids, resolve_escape_target,
+    should_cancel_standalone_close, should_standalone_progress_run,
+    summarize_visible_selection_for_filter, visible_selected_views_for_filter, AddUrlModalState,
+    AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource, EscapeContext,
+    EscapeTarget, ProgressDispatchTracker, PropertiesDraft, QueueCounts, QueueFilter, RaiseAction,
+    RaisePulse, SelectionState, SettingsDraft, StatusToast, TableViewState,
+    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
+    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
+    NARROW_RAIL_BREAKPOINT, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
 };
 use crate::theme::egui_theme::{apply_theme, install_windows_fonts, sync_system_theme_if_needed};
 use crate::theme::{
@@ -248,9 +250,14 @@ struct MainWindowApp {
     search_open: bool,
     focus_search: bool,
     search_query: String,
+    active_filter: QueueFilter,
+    rail_compact_override: Option<bool>,
+    cached_counts: QueueCounts,
+    cached_counts_rev: u64,
     cached_visible_ids: Vec<String>,
     cached_visible_rev: u64,
     cached_visible_query: String,
+    cached_visible_filter: QueueFilter,
     add_modal: AddUrlModalState,
     remove_modal: Option<RemoveModalState>,
     properties_modal: Option<PropertiesDraft>,
@@ -348,9 +355,14 @@ impl MainWindowApp {
             search_open: false,
             focus_search: false,
             search_query: String::new(),
+            active_filter: QueueFilter::All,
+            rail_compact_override: None,
+            cached_counts: QueueCounts::default(),
+            cached_counts_rev: u64::MAX,
             cached_visible_ids: Vec::new(),
             cached_visible_rev: u64::MAX,
             cached_visible_query: String::new(),
+            cached_visible_filter: QueueFilter::All,
             add_modal,
             remove_modal: None,
             properties_modal: None,
@@ -728,34 +740,54 @@ impl MainWindowApp {
         }
     }
 
+    pub(super) fn ensure_queue_counts(&mut self) -> QueueCounts {
+        let rev = self.model.order_revision();
+        if self.cached_counts_rev != rev {
+            self.cached_counts = QueueCounts::from_model(&self.model);
+            self.cached_counts_rev = rev;
+        }
+        self.cached_counts
+    }
+
     pub(super) fn ensure_visible_ids(&mut self) {
         let rev = self.model.order_revision();
-        if self.cached_visible_rev == rev && self.cached_visible_query == self.search_query {
+        if self.cached_visible_rev == rev
+            && self.cached_visible_query == self.search_query
+            && self.cached_visible_filter == self.active_filter
+        {
             return;
         }
         self.cached_visible_ids.clear();
         let query_lower = self.search_query.trim().to_lowercase();
+        let filter = self.active_filter;
         self.cached_visible_ids.extend(
             self.model
                 .iter()
-                .filter(|v| matches_search(v, &query_lower))
+                .filter(|v| matches_queue_and_search(v, filter, &query_lower))
                 .map(|v| v.item.id.clone()),
         );
         self.cached_visible_rev = rev;
         self.cached_visible_query.clone_from(&self.search_query);
+        self.cached_visible_filter = filter;
     }
 
     pub(super) fn selected_summary_for_cached_visible(&self) -> SelectionSummary {
-        summarize_visible_selection(
+        summarize_visible_selection_for_filter(
             &self.model,
             &self.cached_visible_ids,
             &self.selection,
+            self.active_filter,
             &self.search_query,
         )
     }
 
     fn selected_views(&self) -> Vec<&DownloadView> {
-        visible_selected_views(&self.model, &self.selection, &self.search_query)
+        visible_selected_views_for_filter(
+            &self.model,
+            &self.selection,
+            self.active_filter,
+            &self.search_query,
+        )
     }
 
     fn open_progress_window(&mut self, id: &str) {
@@ -994,11 +1026,16 @@ impl eframe::App for MainWindowApp {
         self.handle_shortcuts(ctx);
         self.ensure_visible_ids();
         let selected_summary = self.selected_summary_for_cached_visible();
-        self.render_top_bar(ctx, selected_summary);
-        self.render_search_bar(ctx);
+        self.render_left_rail(ctx);
+        if !self.show_settings {
+            self.render_workspace_header(ctx, selected_summary);
+            self.render_search_bar(ctx);
+        }
         self.render_pairing_banner(ctx);
         self.render_update_banner(ctx);
-        self.render_status_bar(ctx, selected_summary.total);
+        if !self.show_settings {
+            self.render_status_bar(ctx, selected_summary.total);
+        }
         if self.show_settings {
             self.render_settings_view(ctx);
         } else {

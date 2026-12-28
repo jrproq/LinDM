@@ -5,6 +5,7 @@ impl MainWindowApp {
     pub(super) fn render_downloads_view(&mut self, ctx: &egui::Context) {
         self.ensure_visible_ids();
         self.table_state.search_active = !self.search_query.trim().is_empty();
+        self.table_state.queue_filter = self.active_filter;
         let palette = self.palette;
         let allow_keyboard_nav = !self.has_active_modal() && !self.show_settings;
 
@@ -34,6 +35,12 @@ impl MainWindowApp {
         if let Some(id) = actions.activate_id.or(actions.context_properties) {
             self.selection.select_single(&id);
             self.open_properties_modal(&id);
+        }
+        if let Some(id) = actions.row_pause_id {
+            self.run_batch_pause(ctx, vec![id]);
+        }
+        if let Some(id) = actions.row_resume_id {
+            self.run_batch_resume(ctx, vec![id]);
         }
         if let Some(id) = actions.toggle_pause_id {
             if !self.selection.is_selected(&id) {
@@ -108,6 +115,9 @@ impl MainWindowApp {
         if actions.reset_search_clicked {
             self.search_query.clear();
             self.search_open = false;
+        }
+        if actions.reset_filter_clicked {
+            self.active_filter = QueueFilter::All;
         }
     }
 }

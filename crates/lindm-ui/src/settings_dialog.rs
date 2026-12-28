@@ -6,8 +6,9 @@ use std::sync::Arc;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
-    LinkButton, ListBox, Notebook, Orientation, PasswordEntry, ScrolledWindow, SelectionMode,
-    Separator, SizeGroup, SizeGroupMode, SpinButton, StringList, Window,
+    LinkButton, ListBox, Orientation, PasswordEntry, ScrolledWindow, SelectionMode, Separator,
+    SizeGroup, SizeGroupMode, SpinButton, Stack, StackTransitionType, StringList, ToggleButton,
+    Window,
 };
 pub use lindm_client::SettingsTab;
 use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
@@ -18,10 +19,18 @@ use lindm_core::{
 };
 
 use crate::client::{DaemonClient, DaemonEndpoint};
-use crate::window::{
-    apply_gtk_theme, attach_dark_class_sync, attach_escape_close, copy_to_clipboard, set_margins,
-    spawn_rt_local,
-};
+use crate::window::{apply_gtk_theme, copy_to_clipboard, spawn_rt_local};
+
+const SETTINGS_CONTENT_WIDTH: i32 = 640;
+
+fn tab_name(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "general",
+        SettingsTab::Proxy => "proxy",
+        SettingsTab::Passwords => "passwords",
+        SettingsTab::About => "about",
+    }
+}
 
 fn set_settings_status(lbl: &Label, text: &str, is_error: bool) {
     lbl.set_text(text);
@@ -34,50 +43,131 @@ fn set_settings_status(lbl: &Label, text: &str, is_error: bool) {
     }
 }
 
-pub fn open_settings_dialog<F, U>(
+#[derive(Clone)]
+pub struct InlineSettingsView {
+    pub root: GtkBox,
+    tab_stack: Stack,
+    tab_buttons: [ToggleButton; 4],
+    active_tab: Rc<Cell<SettingsTab>>,
+    committed_theme: Rc<Cell<UiTheme>>,
+    dirty: Rc<Cell<bool>>,
+    sync_footer: Rc<dyn Fn(SettingsTab)>,
+    close_btn: Button,
+    save_btn: Button,
+}
+
+impl InlineSettingsView {
+    pub fn set_tab(&self, tab: SettingsTab) {
+        self.active_tab.set(tab);
+        self.tab_stack.set_visible_child_name(tab_name(tab));
+        let idx = tab.page_index() as usize;
+        if let Some(btn) = self.tab_buttons.get(idx) {
+            if !btn.is_active() {
+                btn.set_active(true);
+            }
+        }
+        (self.sync_footer)(tab);
+    }
+
+    pub fn current_tab(&self) -> SettingsTab {
+        self.active_tab.get()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+
+    pub fn revert_preview_theme(&self) {
+        apply_gtk_theme(self.committed_theme.get());
+    }
+
+    pub fn save_button(&self) -> &Button {
+        &self.save_btn
+    }
+
+    pub fn close_button(&self) -> &Button {
+        &self.close_btn
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_inline_settings_view<F, C, U>(
     parent: &Window,
     client: DaemonClient,
     rt: Arc<tokio::runtime::Runtime>,
     initial: Settings,
     initial_tab: SettingsTab,
     on_saved: F,
+    on_close: C,
     on_update_available: U,
-) -> (Window, Notebook)
+) -> InlineSettingsView
 where
     F: Fn(Settings) + 'static,
+    C: Fn() + 'static,
     U: Fn(String, String) + 'static,
 {
-    let dialog = Window::builder()
-        .title("LinDM Settings")
-        .transient_for(parent)
-        .modal(true)
-        .default_width(660)
-        .default_height(580)
-        .resizable(true)
-        .build();
-    attach_dark_class_sync(&dialog);
+    let root = GtkBox::new(Orientation::Vertical, 0);
+    root.set_vexpand(true);
+    root.set_hexpand(true);
+    root.add_css_class("lindm-settings-view");
 
-    let root = GtkBox::new(Orientation::Vertical, 10);
-    set_margins(&root, 14);
+    let header_wrap = GtkBox::new(Orientation::Vertical, 0);
+    header_wrap.add_css_class("lindm-settings-header");
 
-    let notebook = Notebook::new();
-    notebook.set_show_border(false);
-    notebook.set_vexpand(true);
+    let header_inner = GtkBox::new(Orientation::Vertical, 0);
+    header_inner.set_halign(Align::Center);
+    header_inner.set_width_request(SETTINGS_CONTENT_WIDTH);
 
+    let tab_bar = GtkBox::new(Orientation::Horizontal, 6);
+    tab_bar.add_css_class("lindm-tab-bar");
+
+    let tab_specs = [
+        (SettingsTab::General, "General"),
+        (SettingsTab::Proxy, "Proxy / Socks"),
+        (SettingsTab::Passwords, "Passwords"),
+        (SettingsTab::About, "About"),
+    ];
+    let tab_buttons: [ToggleButton; 4] = tab_specs.map(|(_, label)| {
+        let btn = ToggleButton::with_label(label);
+        btn.add_css_class("flat");
+        btn.add_css_class("lindm-tab-btn");
+        btn
+    });
+    for i in 1..tab_buttons.len() {
+        tab_buttons[i].set_group(Some(&tab_buttons[0]));
+    }
+    for btn in &tab_buttons {
+        tab_bar.append(btn);
+    }
+    header_inner.append(&tab_bar);
+    header_wrap.append(&header_inner);
+    root.append(&header_wrap);
+
+    let tab_stack = Stack::new();
+    tab_stack.set_transition_type(StackTransitionType::None);
+    tab_stack.set_vexpand(true);
+    tab_stack.set_hexpand(true);
+
+    let active_tab = Rc::new(Cell::new(initial_tab));
     let dirty = Rc::new(Cell::new(false));
     let applying = Rc::new(Cell::new(false));
     let theme_cfg_dir = client.endpoint().config_dir.clone();
     let initial_theme = load_ui_theme(&theme_cfg_dir);
     let committed_theme = Rc::new(Cell::new(initial_theme));
 
-    let status_label = Label::new(Some("Loading current settings…"));
+    let status_label = Label::new(Some("Loading current settings..."));
     status_label.set_halign(Align::Start);
-    status_label.set_wrap(true);
+    status_label.set_hexpand(true);
+    status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     status_label.add_css_class("dim-label");
 
+    let footer_wrap = GtkBox::new(Orientation::Horizontal, 0);
+    footer_wrap.add_css_class("lindm-settings-footer");
+
     let footer = GtkBox::new(Orientation::Horizontal, 8);
-    footer.add_css_class("lindm-dialog-footer");
-    status_label.set_hexpand(true);
+    footer.set_halign(Align::Center);
+    footer.set_width_request(SETTINGS_CONTENT_WIDTH);
+
     let close_btn = Button::with_label("Close");
     let cancel_btn = Button::with_label("Cancel");
     let save_btn = Button::with_label("Save");
@@ -86,13 +176,13 @@ where
     save_btn.set_sensitive(false);
     save_btn.set_tooltip_text(Some("No unsaved changes"));
 
-    let sync_footer_for_page: Rc<dyn Fn(u32)> = {
+    let sync_footer_for_tab: Rc<dyn Fn(SettingsTab)> = {
         let dirty_ref = dirty.clone();
         let cancel_w = cancel_btn.downgrade();
         let save_w = save_btn.downgrade();
         let close_w = close_btn.downgrade();
-        Rc::new(move |page_num: u32| {
-            let is_about = page_num == SettingsTab::About.page_index();
+        Rc::new(move |tab: SettingsTab| {
+            let is_about = tab == SettingsTab::About;
             let show_save_cancel = !is_about || dirty_ref.get();
             if let Some(btn) = cancel_w.upgrade() {
                 btn.set_visible(show_save_cancel);
@@ -110,8 +200,8 @@ where
         let dirty_ref = dirty.clone();
         let applying_ref = applying.clone();
         let save_w = save_btn.downgrade();
-        let nb_w = notebook.downgrade();
-        let sync_footer = sync_footer_for_page.clone();
+        let active_ref = active_tab.clone();
+        let sync_footer = sync_footer_for_tab.clone();
         Rc::new(move || {
             if !applying_ref.get() {
                 dirty_ref.set(true);
@@ -119,77 +209,70 @@ where
                     btn.set_sensitive(true);
                     btn.set_tooltip_text(None);
                 }
-                if let Some(nb) = nb_w.upgrade() {
-                    if let Some(page) = nb.current_page() {
-                        sync_footer(page);
-                    }
-                }
+                sync_footer(active_ref.get());
             }
         })
     };
 
     let general_ui = build_general_tab(
-        &dialog,
+        parent,
         &initial.general,
         client.endpoint().clone(),
         initial_theme,
     );
     general_ui.connect_dirty(&mark_dirty);
-    notebook.append_page(&general_ui.container, Some(&Label::new(Some("General"))));
+    tab_stack.add_named(&general_ui.container, Some(tab_name(SettingsTab::General)));
 
     let proxy_ui = build_proxy_tab(&initial.proxy);
     proxy_ui.connect_dirty(&mark_dirty);
-    notebook.append_page(
-        &proxy_ui.container,
-        Some(&Label::new(Some("Proxy / Socks"))),
-    );
+    tab_stack.add_named(&proxy_ui.container, Some(tab_name(SettingsTab::Proxy)));
 
     let passwords_ui = build_passwords_tab(&initial.passwords, &mark_dirty);
-    notebook.append_page(
+    tab_stack.add_named(
         &passwords_ui.container,
-        Some(&Label::new(Some("Passwords"))),
+        Some(tab_name(SettingsTab::Passwords)),
     );
 
     let about_ui = build_about_tab(client.clone(), rt.clone(), Rc::new(on_update_available));
-    notebook.append_page(&about_ui.container, Some(&Label::new(Some("About"))));
-    notebook.set_current_page(Some(initial_tab.page_index()));
+    tab_stack.add_named(&about_ui.container, Some(tab_name(SettingsTab::About)));
 
-    root.append(&notebook);
+    root.append(&tab_stack);
 
     footer.append(&status_label);
     footer.append(&close_btn);
     footer.append(&cancel_btn);
     footer.append(&save_btn);
-    root.append(&footer);
+    footer_wrap.append(&footer);
+    root.append(&footer_wrap);
 
-    sync_footer_for_page(initial_tab.page_index());
-    {
-        let sync_page = sync_footer_for_page.clone();
-        notebook.connect_switch_page(move |_, _, page_num| {
-            sync_page(page_num);
+    for (idx, (tab, _)) in tab_specs.iter().enumerate() {
+        let tab = *tab;
+        let stack_w = tab_stack.downgrade();
+        let active_ref = active_tab.clone();
+        let sync_footer = sync_footer_for_tab.clone();
+        tab_buttons[idx].connect_toggled(move |btn| {
+            if btn.is_active() {
+                active_ref.set(tab);
+                if let Some(st) = stack_w.upgrade() {
+                    st.set_visible_child_name(tab_name(tab));
+                }
+                sync_footer(tab);
+            }
         });
     }
 
-    dialog.set_child(Some(&root));
+    let initial_idx = initial_tab.page_index() as usize;
+    tab_buttons[initial_idx].set_active(true);
+    tab_stack.set_visible_child_name(tab_name(initial_tab));
+    sync_footer_for_tab(initial_tab);
 
-    let cancel_dialog = dialog.downgrade();
-    cancel_btn.connect_clicked(move |_| {
-        if let Some(d) = cancel_dialog.upgrade() {
-            d.close();
-        }
-    });
-    let close_dialog = dialog.downgrade();
-    close_btn.connect_clicked(move |_| {
-        if let Some(d) = close_dialog.upgrade() {
-            d.close();
-        }
-    });
-
-    {
-        let committed_on_close = committed_theme.clone();
-        dialog.connect_close_request(move |_| {
-            apply_gtk_theme(committed_on_close.get());
-            gtk4::glib::Propagation::Proceed
+    let on_close = Rc::new(on_close);
+    for btn in [&cancel_btn, &close_btn] {
+        let on_close_cb = on_close.clone();
+        let committed = committed_theme.clone();
+        btn.connect_clicked(move |_| {
+            apply_gtk_theme(committed.get());
+            on_close_cb();
         });
     }
 
@@ -241,11 +324,12 @@ where
     }
 
     let on_saved = Rc::new(on_saved);
-    let save_dialog = dialog.downgrade();
     let save_status = status_label.downgrade();
     let save_btn_weak = save_btn.downgrade();
     let base_save = base_settings.clone();
     let committed_save = committed_theme.clone();
+    let dirty_save = dirty.clone();
+    let on_close_save = on_close.clone();
     save_btn.connect_clicked(move |_| {
         let mut candidate = base_save.borrow().clone();
         general_ui.apply_to(&mut candidate.general);
@@ -264,16 +348,17 @@ where
             btn.set_sensitive(false);
         }
         if let Some(lbl) = save_status.upgrade() {
-            set_settings_status(&lbl, "Saving…", false);
+            set_settings_status(&lbl, "Saving...", false);
         }
 
         let client_put = client.clone();
-        let dialog_put = save_dialog.clone();
         let status_put = save_status.clone();
         let btn_put = save_btn_weak.clone();
         let on_saved_put = on_saved.clone();
+        let on_close_put = on_close_save.clone();
         let theme_dir_put = theme_cfg_dir.clone();
         let committed_put = committed_save.clone();
+        let dirty_put = dirty_save.clone();
 
         spawn_rt_local(
             &rt,
@@ -282,11 +367,10 @@ where
                 Ok(Ok(saved)) => {
                     let _ = save_ui_theme(&theme_dir_put, chosen_theme);
                     committed_put.set(chosen_theme);
+                    dirty_put.set(false);
                     apply_gtk_theme(chosen_theme);
                     on_saved_put(saved);
-                    if let Some(d) = dialog_put.upgrade() {
-                        d.close();
-                    }
+                    on_close_put();
                 }
                 Ok(Err(err)) => {
                     if let Some(lbl) = status_put.upgrade() {
@@ -308,9 +392,17 @@ where
         );
     });
 
-    attach_escape_close(&dialog);
-    dialog.present();
-    (dialog, notebook)
+    InlineSettingsView {
+        root,
+        tab_stack,
+        tab_buttons,
+        active_tab,
+        committed_theme,
+        dirty,
+        sync_footer: sync_footer_for_tab,
+        close_btn,
+        save_btn,
+    }
 }
 
 #[derive(Clone)]
@@ -436,8 +528,6 @@ impl GeneralTab {
     }
 }
 
-const SETTINGS_CONTENT_WIDTH: i32 = 620;
-
 fn make_section_heading(text: &str) -> Label {
     let lbl = Label::new(Some(text));
     lbl.set_halign(Align::Start);
@@ -450,21 +540,22 @@ fn make_tab_content_box(spacing: i32) -> GtkBox {
     content.set_halign(Align::Center);
     content.set_hexpand(false);
     content.set_width_request(SETTINGS_CONTENT_WIDTH);
-    content.set_margin_top(14);
-    content.set_margin_bottom(14);
-    content.set_margin_start(12);
-    content.set_margin_end(12);
+    content.set_margin_top(20);
+    content.set_margin_bottom(34);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
     content
 }
 
 fn append_section(parent: &GtkBox, title: &str, body: &impl IsA<gtk4::Widget>, first: bool) {
     if !first {
         let sep = Separator::new(Orientation::Horizontal);
-        sep.set_margin_top(6);
-        sep.set_margin_bottom(4);
+        sep.add_css_class("lindm-hairline");
+        sep.set_margin_top(14);
+        sep.set_margin_bottom(6);
         parent.append(&sep);
     }
-    let section = GtkBox::new(Orientation::Vertical, 8);
+    let section = GtkBox::new(Orientation::Vertical, 10);
     section.append(&make_section_heading(title));
     section.append(body);
     parent.append(&section);
@@ -660,6 +751,7 @@ fn build_general_tab(
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
         .child(&content)
         .build();
 
@@ -818,6 +910,7 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
         .child(&content)
         .build();
 
@@ -868,7 +961,7 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
 
 #[derive(Clone)]
 struct PasswordsTab {
-    container: GtkBox,
+    container: ScrolledWindow,
     store: Rc<RefCell<PasswordStore>>,
     list: ListBox,
     domain_entry: Entry,
@@ -917,9 +1010,10 @@ fn rebuild_passwords_list(
     let entries = store.borrow().entries.clone();
     if entries.is_empty() {
         let empty = Label::new(Some("No saved site logins."));
+        empty.set_halign(Align::Start);
         empty.add_css_class("dim-label");
-        empty.set_margin_top(16);
-        empty.set_margin_bottom(16);
+        empty.set_margin_top(10);
+        empty.set_margin_bottom(10);
         list.append(&empty);
         if restore_focus {
             domain_entry.grab_focus();
@@ -930,15 +1024,14 @@ fn rebuild_passwords_list(
     let mut first_remove_btn: Option<Button> = None;
     for entry in entries {
         let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.set_margin_top(4);
-        row.set_margin_bottom(4);
-        row.set_margin_start(8);
-        row.set_margin_end(8);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
 
         let domain_lbl = Label::new(Some(&entry.domain));
         domain_lbl.set_halign(Align::Start);
         domain_lbl.set_hexpand(true);
         domain_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        domain_lbl.add_css_class("lindm-kv-key");
 
         let user_lbl = Label::new(Some(&entry.username));
         user_lbl.set_halign(Align::Start);
@@ -986,24 +1079,19 @@ fn rebuild_passwords_list(
 }
 
 fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> PasswordsTab {
-    let container = make_tab_content_box(10);
-    container.set_vexpand(true);
+    let content = make_tab_content_box(10);
 
-    let hint = Label::new(Some("Saved site logins (matched automatically by domain):"));
+    let saved_body = GtkBox::new(Orientation::Vertical, 6);
+    let hint = Label::new(Some("Matched automatically by domain during downloads."));
     hint.set_halign(Align::Start);
     hint.add_css_class("dim-label");
-    container.append(&hint);
+    saved_body.append(&hint);
 
     let list = ListBox::new();
     list.set_selection_mode(SelectionMode::None);
-    list.add_css_class("lindm-boxed-list");
-
-    let scroller = ScrolledWindow::builder()
-        .vexpand(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&list)
-        .build();
-    container.append(&scroller);
+    list.add_css_class("lindm-plain-list");
+    saved_body.append(&list);
+    append_section(&content, "Saved Site Logins", &saved_body, true);
 
     let form = GtkBox::new(Orientation::Horizontal, 6);
     let domain_entry = Entry::builder()
@@ -1021,6 +1109,8 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
     pass_entry.set_show_peek_icon(true);
     pass_entry.update_property(&[gtk4::accessible::Property::Label("Password")]);
     let add_btn = Button::with_label("Add");
+    add_btn.add_css_class("suggested-action");
+    add_btn.add_css_class("lindm-primary-btn");
     add_btn.set_sensitive(false);
     add_btn.set_tooltip_text(Some("Enter a domain to add credentials"));
 
@@ -1045,7 +1135,7 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
     form.append(&user_entry);
     form.append(&pass_entry);
     form.append(&add_btn);
-    container.append(&form);
+    append_section(&content, "Add Credential", &form, false);
 
     let store = Rc::new(RefCell::new(initial.clone()));
     rebuild_passwords_list(&store, &list, &domain_entry, mark_dirty, false);
@@ -1098,8 +1188,14 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
         pass_entry.connect_activate(move |_| act());
     }
 
+    let scroller = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .child(&content)
+        .build();
+
     PasswordsTab {
-        container,
+        container: scroller,
         store,
         list,
         domain_entry,
@@ -1122,11 +1218,6 @@ fn build_about_tab(
     let content = make_tab_content_box(10);
 
     let about_box = GtkBox::new(Orientation::Vertical, 8);
-    let title = Label::new(Some("LinDM"));
-    title.set_halign(Align::Start);
-    title.add_css_class("lindm-prop-title");
-    about_box.append(&title);
-
     let summary = Label::new(Some(
         "Open-source desktop download manager for Linux and Windows",
     ));
@@ -1143,7 +1234,7 @@ fn build_about_tab(
     app_ver.set_halign(Align::Start);
     app_ver.add_css_class("lindm-mono");
 
-    let daemon_ver = Label::new(Some("Checking…"));
+    let daemon_ver = Label::new(Some("Checking..."));
     daemon_ver.set_halign(Align::Start);
     daemon_ver.add_css_class("lindm-mono");
 
@@ -1158,7 +1249,7 @@ fn build_about_tab(
     attach_row(&info_grid, 2, "Platform:", &platform);
     attach_row(&info_grid, 3, "License:", &license);
     about_box.append(&info_grid);
-    content.append(&about_box);
+    append_section(&content, "LinDM", &about_box, true);
 
     {
         let client_health = client.clone();
@@ -1196,7 +1287,7 @@ fn build_about_tab(
                 btn.set_sensitive(false);
             }
             if let Some(lbl) = result_weak.upgrade() {
-                lbl.set_text("Checking for updates…");
+                lbl.set_text("Checking for updates...");
             }
             let client_chk = client.clone();
             let btn_done = btn_weak.clone();
@@ -1247,6 +1338,7 @@ fn build_about_tab(
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
         .child(&content)
         .build();
 
@@ -1298,7 +1390,7 @@ fn make_dir_picker_row(parent: &Window, entry: &Entry, title: &'static str) -> G
     row.set_hexpand(true);
     row.append(entry);
 
-    let browse = Button::with_label("Browse…");
+    let browse = Button::with_label("Browse...");
     let parent_weak = parent.downgrade();
     let entry_weak = entry.downgrade();
     browse.connect_clicked(move |_| {
@@ -1338,14 +1430,14 @@ mod tests {
     #[test]
     fn settings_status_styles_errors_with_error_class_not_dim_label() -> anyhow::Result<()> {
         crate::run_on_gtk_thread(|| {
-            let lbl = Label::new(Some("Loading…"));
+            let lbl = Label::new(Some("Loading..."));
             lbl.add_css_class("dim-label");
 
             set_settings_status(&lbl, "Invalid settings: proxy port must be > 0", true);
             assert!(lbl.has_css_class("lindm-status-error"));
             assert!(!lbl.has_css_class("dim-label"));
 
-            set_settings_status(&lbl, "Saving…", false);
+            set_settings_status(&lbl, "Saving...", false);
             assert!(!lbl.has_css_class("lindm-status-error"));
             assert!(lbl.has_css_class("dim-label"));
             Ok(())
@@ -1363,9 +1455,8 @@ mod tests {
 
             let mark_dirty: Rc<dyn Fn()> = Rc::new(|| {});
             let pw = build_passwords_tab(&PasswordStore::default(), &mark_dirty);
-            assert!(pw.container.first_child().is_some());
+            assert!(pw.container.child().is_some());
 
-            // P1-7: non-empty domain_entry auto-commits on collect() without clicking Add.
             pw.domain_entry.set_text("  cdn.example.com  ");
             pw.user_entry.set_text("alice");
             pw.pass_entry.set_text("s3cret");

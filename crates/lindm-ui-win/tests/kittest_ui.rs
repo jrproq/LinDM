@@ -5,18 +5,17 @@ use std::time::{Duration, Instant};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use lindm_client::{
-    load_ui_layout, sanitize_disconnect_message, save_ui_layout, DownloadItem, DownloadTableModel,
-    DownloadView, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn,
-    SortDirection,
+    sanitize_disconnect_message, DownloadItem, DownloadTableModel, DownloadView, PairingRequest,
+    RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
 };
 use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
 use lindm_ui_win::state::{
     reset_on_disconnect, resolve_escape_target, AddUrlModalState, ConnectionState, EscapeContext,
-    EscapeTarget, PropertiesDraft, SelectionState, SettingsDraft, StatusToast, TableViewState,
-    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_WIDTH,
-    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, STATUS_TOAST_TTL, TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS,
-    TABLE_METRIC_MINS,
+    EscapeTarget, PropertiesDraft, QueueCounts, QueueFilter, SelectionState, SettingsDraft,
+    StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
+    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH,
+    STATUS_TOAST_TTL,
 };
 use lindm_ui_win::theme::egui_theme::{
     add_primary_button_enabled, apply_theme, sync_system_theme_if_needed,
@@ -24,12 +23,12 @@ use lindm_ui_win::theme::egui_theme::{
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 use lindm_ui_win::views::{
     can_handle_global_activation_key, render_add_url_modal, render_completion_modal,
-    render_completion_window, render_downloads_table, render_pairing_banner,
+    render_completion_window, render_downloads_table, render_left_rail, render_pairing_banner,
     render_progress_contents, render_properties_modal, render_quit_modal, render_remove_modal,
-    render_search_bar, render_settings_panel, render_status_bar, render_top_bar,
-    render_update_banner, AddUrlModalAction, RemoveModalState, SettingsViewState, TopBarState,
+    render_search_bar, render_settings_panel, render_status_bar, render_update_banner,
+    render_workspace_header, AddUrlModalAction, LeftRailState, RemoveModalState, SettingsViewState,
+    WorkspaceHeaderState,
 };
-use tempfile::TempDir;
 
 const SCALE_FACTORS: [f32; 3] = [1.0, 1.25, 1.5];
 const THEMES: [ThemePreference; 2] = [ThemePreference::Light, ThemePreference::Dark];
@@ -236,7 +235,7 @@ fn properties_modal_worst_case_never_clips_footer_at_768x440() {
                 );
             harness.run();
 
-            for label in ["Save", "OK"] {
+            for label in ["Save", "Cancel"] {
                 let node = harness.get_by_label(label);
                 assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
@@ -658,8 +657,8 @@ fn settings_passwords_bounded_to_720px_at_1920x1080() {
     let remove_rect = remove.raw_bounds().expect("remove bounds");
     let row_span = remove_rect.x1 - domain_rect.x0;
     assert!(
-        row_span <= 740.0,
-        "Settings Passwords row stretched to {row_span:.1}px at 1920px viewport; expected <= 720px"
+        row_span <= 680.0,
+        "Settings Passwords row stretched to {row_span:.1}px at 1920px viewport; expected <= 660px"
     );
 }
 
@@ -706,7 +705,7 @@ fn remove_and_properties_modals_stay_within_768x440_with_140_char_filename_at_15
         (item, draft),
     );
     props_harness.run();
-    for label in ["Copy", "Show Page", "OK"] {
+    for label in ["Copy", "Show Page", "Close"] {
         let node = props_harness.get_by_label(label);
         assert_node_within_viewport(
             &node,
@@ -930,80 +929,119 @@ fn all_five_modals_stay_within_768x440_at_150_zoom() {
 }
 
 #[test]
-fn top_bar_removes_duplicate_about_and_preserves_button_padding_and_clearance() {
-    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
-    let v1 = DownloadView::from_item(sample_download("dl-a", PersistedStatus::Downloading));
-    let v2 = DownloadView::from_item(sample_download("dl-b", PersistedStatus::Paused));
+fn left_rail_and_workspace_header_expose_filters_counts_sort_and_selection_actions() {
+    let size = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, 580.0);
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        sample_download("dl-a", PersistedStatus::Downloading),
+        sample_download("dl-b", PersistedStatus::Paused),
+        sample_download("dl-c", PersistedStatus::Completed),
+        sample_download("dl-d", PersistedStatus::Failed),
+    ]);
+    let counts = QueueCounts::from_model(&model);
+    let v1 = model.get("dl-a").cloned().expect("dl-a");
+    let v2 = model.get("dl-b").cloned().expect("dl-b");
     let summary = SelectionSummary::from_views(&[&v1, &v2]);
 
+    struct ChromeState {
+        active_filter: QueueFilter,
+        show_settings: bool,
+        sort_col: SortColumn,
+        sort_dir: SortDirection,
+        counts: QueueCounts,
+        summary: SelectionSummary,
+    }
+
     let mut harness = Harness::builder().with_size(size).build_state(
-        |ctx, show_settings: &mut bool| {
+        |ctx, st: &mut ChromeState| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let _ = render_top_bar(
+            let rail = render_left_rail(
                 ctx,
-                &TopBarState {
-                    show_settings: *show_settings,
-                    search_open: false,
-                    summary,
+                &LeftRailState {
+                    active_filter: st.active_filter,
+                    counts: st.counts,
+                    show_settings: st.show_settings,
+                    compact_override: None,
                     palette,
                 },
             );
+            if let Some(f) = rail.select_filter {
+                st.active_filter = f;
+                st.show_settings = false;
+            }
+            if rail.toggle_settings {
+                st.show_settings = !st.show_settings;
+            }
+            if !st.show_settings {
+                let hdr = render_workspace_header(
+                    ctx,
+                    &WorkspaceHeaderState {
+                        active_filter: st.active_filter,
+                        visible_count: st.counts.for_filter(st.active_filter),
+                        search_open: false,
+                        sort_column: st.sort_col,
+                        sort_direction: st.sort_dir,
+                        summary: st.summary,
+                        palette,
+                    },
+                );
+                if let Some(col) = hdr.sort_column_changed {
+                    st.sort_col = col;
+                }
+                if hdr.toggle_sort_direction {
+                    st.sort_dir = st.sort_dir.toggle();
+                }
+            }
             egui::CentralPanel::default().show(ctx, |_| {});
         },
-        false,
+        ChromeState {
+            active_filter: QueueFilter::All,
+            show_settings: false,
+            sort_col: SortColumn::LastTry,
+            sort_dir: SortDirection::Desc,
+            counts,
+            summary,
+        },
     );
     harness.run();
 
-    // Presence check before absence check.
-    assert!(harness.query_by_label("Settings").is_some());
-    assert!(
-        harness.query_by_label("About").is_none(),
-        "Top bar must not show a duplicate About button"
-    );
-
-    let add_rect = harness.get_by_label("+ Add URL").raw_bounds().unwrap();
-    let pause_rect = harness.get_by_label("Pause (1)").raw_bounds().unwrap();
-    let resume_rect = harness.get_by_label("Resume (1)").raw_bounds().unwrap();
-    let delete_rect = harness.get_by_label("Delete (2)").raw_bounds().unwrap();
-    let search_rect = harness.get_by_label("Search").raw_bounds().unwrap();
-    let settings_rect = harness.get_by_label("Settings").raw_bounds().unwrap();
-
-    for (name, rect) in [
-        ("+ Add URL", add_rect),
-        ("Pause", pause_rect),
-        ("Resume", resume_rect),
-        ("Delete", delete_rect),
-        ("Search", search_rect),
-        ("Settings", settings_rect),
+    for label in [
+        "+ Add URL",
+        "Active",
+        "Paused",
+        "Completed",
+        "Failed",
+        "Settings",
+        "Pause (1)",
+        "Resume (1)",
+        "Delete (2)",
+        "Search",
+        "Sort Descending",
     ] {
+        let node = harness.get_by_label(label);
+        let rect = node.raw_bounds().expect("bounds");
         assert!(
             rect.y1 - rect.y0 >= 28.0,
-            "toolbar button '{name}' height {:.1} must be >= 28px",
+            "control '{label}' height {:.1} must be >= 28px",
             rect.y1 - rect.y0
         );
     }
-    assert!(
-        pause_rect.x0 - add_rect.x1 >= 14.0,
-        "separator gap between + Add URL and Pause must provide clear separation"
-    );
-    assert!(
-        resume_rect.x0 - pause_rect.x1 >= 5.5,
-        "gap between Pause and Resume must be >= 6px"
-    );
-    assert!(
-        delete_rect.x0 - resume_rect.x1 >= 5.5,
-        "gap between Resume and Delete must be >= 6px"
-    );
-    assert!(
-        settings_rect.x0 - search_rect.x1 >= 5.5,
-        "gap between Search and Settings must be >= 6px"
-    );
 
-    // When Settings is active, top bar shows Back to Downloads (not a highlighted Downloads tab).
-    *harness.state_mut() = true;
+    // Switch queue filter via rail
+    harness.get_by_label("Active").click();
     harness.run();
-    assert!(harness.query_by_label("Back to Downloads").is_some());
-    assert!(harness.query_by_label("About").is_none());
+    assert_eq!(harness.state().active_filter, QueueFilter::Active);
+
+    // Toggle sort direction
+    harness.get_by_label("Sort Descending").click();
+    harness.run();
+    assert_eq!(harness.state().sort_dir, SortDirection::Asc);
+    assert!(harness.query_by_label("Sort Ascending").is_some());
+
+    // Switch to inline Settings via rail
+    harness.get_by_label("Settings").click();
+    harness.run();
+    assert!(harness.state().show_settings);
 }
 
 #[test]
@@ -1037,8 +1075,8 @@ fn search_bar_is_bounded_at_1920x1080_and_shows_match_count() {
         "Search bar controls must follow left-to-right reading order"
     );
     assert!(
-        bar_span <= 420.0,
-        "Search bar stretched to {bar_span:.1}px at 1920px; expected bounded <= 420px"
+        bar_span <= 440.0,
+        "Search bar stretched to {bar_span:.1}px at 1920px; expected bounded <= 440px"
     );
 
     // Also verify Search bar never clips at 768x440 @ 1.5x zoom.
@@ -1139,52 +1177,25 @@ fn system_theme_sync_reacts_to_os_theme_change() {
         .is_none());
 }
 
-fn simulate_pointer_drag<S>(harness: &mut Harness<'_, S>, from: egui::Pos2, to: egui::Pos2) {
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(from));
-    harness.step();
-    harness.input_mut().events.push(egui::Event::PointerButton {
-        pos: from,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.step();
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(to));
-    harness.step();
-    harness.input_mut().events.push(egui::Event::PointerButton {
-        pos: to,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.run();
-}
-
 #[test]
-fn table_column_drag_splits_neighbors_locks_viewport_and_persists_v2() -> anyhow::Result<()> {
-    let dir = TempDir::new()?;
-    let size = egui::vec2(1040.0, 480.0);
+fn transfer_rows_expose_direct_quick_actions_for_pause_resume_open_and_remove() {
+    let size = egui::vec2(1040.0, 520.0);
     let mut model = DownloadTableModel::default();
-    model.upsert_item(sample_download("dl-drag", PersistedStatus::Downloading));
+    model.sync_downloads(vec![
+        sample_download("dl-active", PersistedStatus::Downloading),
+        sample_download("dl-paused", PersistedStatus::Paused),
+        sample_download("dl-done", PersistedStatus::Completed),
+    ]);
 
     struct State {
         model: DownloadTableModel,
         selection: SelectionState,
         table_state: TableViewState,
-        config_dir: PathBuf,
+        paused_id: Option<String>,
+        resumed_id: Option<String>,
+        opened_folder: Option<PathBuf>,
+        deleted_id: Option<String>,
     }
-    let state = State {
-        model,
-        selection: SelectionState::default(),
-        table_state: TableViewState::default(),
-        config_dir: dir.path().to_path_buf(),
-    };
     let mut harness = Harness::builder().with_size(size).build_state(
         |ctx, st: &mut State| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
@@ -1199,367 +1210,51 @@ fn table_column_drag_splits_neighbors_locks_viewport_and_persists_v2() -> anyhow
                 &palette,
                 true,
             );
-            if actions.layout_changed {
-                let prefs = st
-                    .table_state
-                    .to_prefs(st.model.sort_column(), st.model.sort_direction());
-                let _ = save_ui_layout(&st.config_dir, &prefs);
+            if let Some(id) = actions.row_pause_id {
+                st.paused_id = Some(id);
+            }
+            if let Some(id) = actions.row_resume_id {
+                st.resumed_id = Some(id);
+            }
+            if let Some(path) = actions.open_folder {
+                st.opened_folder = Some(path);
+            }
+            if let Some((ids, _)) = actions.context_delete {
+                st.deleted_id = ids.into_iter().next();
             }
         },
-        state,
-    );
-    harness.run();
-
-    // Verify Last Try header extends flush to viewport right edge and has no trailing resize handle.
-    let last_try_bounds = harness
-        .get_by_label("Last Try")
-        .raw_bounds()
-        .expect("Last Try header bounds");
-    assert!(
-        (last_try_bounds.x1 - f64::from(size.x)).abs() <= 1.0,
-        "Last Try header must sit flush at viewport right edge ({}), got {:?}",
-        size.x,
-        last_try_bounds
-    );
-    assert!(
-        harness.query_by_label("Resize Last Try column").is_none(),
-        "Last Try must not have a trailing right-edge drag handle"
-    );
-
-    let initial_size_w = harness.state().table_state.metric_widths[0];
-    let initial_status_w = harness.state().table_state.metric_widths[1];
-    let header_y = TABLE_HEADER_HEIGHT * 0.5;
-
-    // 1) Drag divider 0 (File Name | Size) left by -40px: Size grows by +40px, File Name shrinks by -40px,
-    //    and total width stays pinned to viewport.
-    let layout0 = harness.state().table_state.layout(size.x);
-    let div0_x = layout0.divider_x(0);
-    simulate_pointer_drag(
-        &mut harness,
-        egui::pos2(div0_x, header_y),
-        egui::pos2(div0_x - 40.0, header_y),
-    );
-    let widened_size = harness.state().table_state.metric_widths[0];
-    assert!(
-        (widened_size - (initial_size_w + 40.0)).abs() <= 1.5,
-        "expected Size width ~{}, got {widened_size}",
-        initial_size_w + 40.0
-    );
-    assert_eq!(
-        harness.state().table_state.metric_widths[1],
-        initial_status_w,
-        "dragging File Name | Size must not alter Status width"
-    );
-    let after_div0 = harness.state().table_state.layout(size.x);
-    assert!((after_div0.total_width() - size.x).abs() < 0.01);
-    assert!((after_div0.columns[5].right() - size.x).abs() < 0.01);
-    assert_eq!(load_ui_layout(dir.path()).metric_widths[0], widened_size);
-
-    // 2) Drag divider 1 (Size | Status) right by +20px: transfers width between Size and Status,
-    //    keeping File Name and Last Try right edge invariant.
-    let div1_x = after_div0.divider_x(1);
-    let sum_before =
-        harness.state().table_state.metric_widths[0] + harness.state().table_state.metric_widths[1];
-    simulate_pointer_drag(
-        &mut harness,
-        egui::pos2(div1_x, header_y),
-        egui::pos2(div1_x + 20.0, header_y),
-    );
-    let size_after = harness.state().table_state.metric_widths[0];
-    let status_after = harness.state().table_state.metric_widths[1];
-    assert!(
-        ((size_after + status_after) - sum_before).abs() < 0.01,
-        "dragging Size | Status must conserve Size + Status width"
-    );
-    assert!(
-        size_after >= TABLE_METRIC_MINS[0] && status_after >= TABLE_METRIC_MINS[1],
-        "neighbor drag must respect column minimum bounds"
-    );
-    let after_div1 = harness.state().table_state.layout(size.x);
-    assert!((after_div1.total_width() - size.x).abs() < 0.01);
-    assert!((after_div1.columns[5].right() - size.x).abs() < 0.01);
-    assert!((after_div1.columns[0].width - after_div0.columns[0].width).abs() < 0.01);
-
-    // 3) Reload persisted v2 prefs and verify maximizing 980 -> 1920 -> 2560 -> 980 fills 100% width.
-    let reloaded = load_ui_layout(dir.path());
-    assert_eq!(reloaded.metric_widths[0], size_after);
-    assert_eq!(reloaded.metric_widths[1], status_after);
-    for vp_w in [
-        MAIN_WINDOW_DEFAULT_WIDTH,
-        1920.0_f32,
-        2560.0,
-        MAIN_WINDOW_DEFAULT_WIDTH,
-    ] {
-        let mut vp_model = DownloadTableModel::default();
-        vp_model.upsert_item(sample_download("dl-vp", PersistedStatus::Downloading));
-        let mut vp_harness = Harness::builder()
-            .with_size(egui::vec2(vp_w, 480.0))
-            .build_state(
-                |ctx, st: &mut (DownloadTableModel, SelectionState, TableViewState)| {
-                    let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-                    let visible: Vec<String> = st.0.iter().map(|v| v.item.id.clone()).collect();
-                    let _ = render_downloads_table(
-                        ctx,
-                        &st.0,
-                        &visible,
-                        &mut st.1,
-                        &mut st.2,
-                        &ConnectionState::Connected,
-                        &palette,
-                        true,
-                    );
-                },
-                (
-                    vp_model,
-                    SelectionState::default(),
-                    TableViewState::from_prefs(&reloaded),
-                ),
-            );
-        vp_harness.run();
-        let lt_bounds = vp_harness
-            .get_by_label("Last Try")
-            .raw_bounds()
-            .expect("Last Try bounds");
-        assert!(
-            (lt_bounds.x1 - f64::from(vp_w)).abs() <= 1.0,
-            "viewport {vp_w} left trailing dead space after reload: Last Try right={}",
-            lt_bounds.x1
-        );
-        let computed = vp_harness.state().2.layout(vp_w);
-        let sum: f32 = computed.columns.iter().map(|c| c.width).sum();
-        assert!((sum - vp_w).abs() < 0.01);
-    }
-
-    // Double-click reset restores adjacent defaults.
-    let mut reset_state = TableViewState::from_prefs(&reloaded);
-    assert!(reset_state.reset_divider(1));
-    assert_eq!(reset_state.metric_widths[0], TABLE_METRIC_DEFAULTS[0]);
-    assert_eq!(reset_state.metric_widths[1], TABLE_METRIC_DEFAULTS[1]);
-    Ok(())
-}
-
-#[test]
-fn table_header_click_sorts_ascending_and_descending() {
-    let size = egui::vec2(1040.0, 480.0);
-    let mut a = sample_download("dl-a", PersistedStatus::Completed);
-    a.filename = "alpha.iso".to_string();
-    a.total_bytes = Some(100 * 1024);
-    a.downloaded_bytes = 100 * 1024;
-    a.updated_at = 100;
-
-    let mut b = sample_download("dl-b", PersistedStatus::Completed);
-    b.filename = "beta.iso".to_string();
-    b.total_bytes = Some(5 * 1024 * 1024);
-    b.downloaded_bytes = 5 * 1024 * 1024;
-    b.updated_at = 300;
-
-    let mut c = sample_download("dl-c", PersistedStatus::Completed);
-    c.filename = "gamma.iso".to_string();
-    c.total_bytes = Some(1024 * 1024);
-    c.downloaded_bytes = 1024 * 1024;
-    c.updated_at = 200;
-
-    let mut model = DownloadTableModel::default();
-    model.sync_downloads(vec![a, b, c]);
-
-    struct State {
-        model: DownloadTableModel,
-        selection: SelectionState,
-        table_state: TableViewState,
-    }
-    let state = State {
-        model,
-        selection: SelectionState::default(),
-        table_state: TableViewState::default(),
-    };
-    let mut harness = Harness::builder().with_size(size).build_state(
-        |ctx, st: &mut State| {
-            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
-            let actions = render_downloads_table(
-                ctx,
-                &st.model,
-                &visible,
-                &mut st.selection,
-                &mut st.table_state,
-                &ConnectionState::Connected,
-                &palette,
-                true,
-            );
-            if let Some(col) = actions.sort_clicked {
-                st.model.toggle_sort(col);
-            }
-        },
-        state,
-    );
-    harness.run();
-
-    let y_of = |h: &Harness<'_, State>, label: &str| -> f64 {
-        h.get_by_label(label)
-            .raw_bounds()
-            .expect("row label bounds")
-            .y0
-    };
-
-    // Click File Name -> Ascending (alpha < beta < gamma).
-    harness.get_by_label("File Name").click();
-    harness.run();
-    assert_eq!(harness.state().model.sort_column(), SortColumn::FileName);
-    assert_eq!(harness.state().model.sort_direction(), SortDirection::Asc);
-    assert!(y_of(&harness, "alpha.iso") < y_of(&harness, "beta.iso"));
-    assert!(y_of(&harness, "beta.iso") < y_of(&harness, "gamma.iso"));
-
-    // Click File Name again -> Descending (gamma < beta < alpha).
-    harness.get_by_label("File Name").click();
-    harness.run();
-    assert_eq!(harness.state().model.sort_direction(), SortDirection::Desc);
-    assert!(y_of(&harness, "gamma.iso") < y_of(&harness, "beta.iso"));
-    assert!(y_of(&harness, "beta.iso") < y_of(&harness, "alpha.iso"));
-
-    // Click Size -> Ascending (100 KB alpha < 1 MB gamma < 5 MB beta).
-    harness.get_by_label("Size").click();
-    harness.run();
-    assert_eq!(harness.state().model.sort_column(), SortColumn::Size);
-    assert_eq!(harness.state().model.sort_direction(), SortDirection::Asc);
-    assert!(y_of(&harness, "alpha.iso") < y_of(&harness, "gamma.iso"));
-    assert!(y_of(&harness, "gamma.iso") < y_of(&harness, "beta.iso"));
-
-    // Click Size again -> Descending (5 MB beta < 1 MB gamma < 100 KB alpha).
-    harness.get_by_label("Size").click();
-    harness.run();
-    assert_eq!(harness.state().model.sort_direction(), SortDirection::Desc);
-    assert!(y_of(&harness, "beta.iso") < y_of(&harness, "gamma.iso"));
-    assert!(y_of(&harness, "gamma.iso") < y_of(&harness, "alpha.iso"));
-}
-
-#[test]
-fn size_and_status_cells_have_at_least_16px_visual_clearance() {
-    for viewport_w in [MAIN_WINDOW_MIN_WIDTH, 1040.0] {
-        let size = egui::vec2(viewport_w, MAIN_WINDOW_MIN_HEIGHT);
-        let mut model = DownloadTableModel::default();
-        model.upsert_item(sample_download("dl-gap", PersistedStatus::Downloading));
-
-        struct State {
-            model: DownloadTableModel,
-            selection: SelectionState,
-            table_state: TableViewState,
-        }
-        let state = State {
+        State {
             model,
             selection: SelectionState::default(),
             table_state: TableViewState::default(),
-        };
-        let mut harness = Harness::builder().with_size(size).build_state(
-            |ctx, st: &mut State| {
-                let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-                let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
-                let _ = render_downloads_table(
-                    ctx,
-                    &st.model,
-                    &visible,
-                    &mut st.selection,
-                    &mut st.table_state,
-                    &ConnectionState::Connected,
-                    &palette,
-                    true,
-                );
-            },
-            state,
-        );
-        harness.run();
-
-        let size_rect = harness
-            .get_by_label("1.0 MB")
-            .raw_bounds()
-            .expect("Size cell bounds");
-        let status_rect = harness
-            .get_by_label("Downloading (50.0%)")
-            .raw_bounds()
-            .expect("Status cell bounds");
-        let clearance = status_rect.x0 - size_rect.x1;
-        assert!(
-            clearance >= 16.0,
-            "Size | Status clearance at width {viewport_w} is {clearance:.1}px, expected >= 16px (size={size_rect:?}, status={status_rect:?})"
-        );
-        // Verify metric cells are horizontally centered within their column spans.
-        let layout = harness.state().table_state.layout(viewport_w);
-        let size_span = layout.span(SortColumn::Size);
-        let size_center = (size_rect.x0 + size_rect.x1) * 0.5;
-        assert!(
-            (size_center - f64::from(size_span.x + size_span.width * 0.5)).abs() <= 1.5,
-            "Size cell must be center-aligned inside its column span"
-        );
-    }
-}
-
-#[test]
-fn focused_column_header_enter_sorts_without_activating_selected_row() {
-    let size = egui::vec2(1040.0, 480.0);
-    let mut model = DownloadTableModel::default();
-    model.upsert_item(sample_download("dl-1", PersistedStatus::Downloading));
-    let mut selection = SelectionState::default();
-    selection.select_single("dl-1");
-
-    struct State {
-        model: DownloadTableModel,
-        selection: SelectionState,
-        table_state: TableViewState,
-        sort_clicked: Option<SortColumn>,
-        activated: Option<String>,
-    }
-    let state = State {
-        model,
-        selection,
-        table_state: TableViewState::default(),
-        sort_clicked: None,
-        activated: None,
-    };
-
-    let mut harness = Harness::builder().with_size(size).build_state(
-        |ctx, st: &mut State| {
-            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
-            let actions = render_downloads_table(
-                ctx,
-                &st.model,
-                &visible,
-                &mut st.selection,
-                &mut st.table_state,
-                &ConnectionState::Connected,
-                &palette,
-                true,
-            );
-            if let Some(col) = actions.sort_clicked {
-                st.sort_clicked = Some(col);
-            }
-            if let Some(id) = actions.activate_id {
-                st.activated = Some(id);
-            }
+            paused_id: None,
+            resumed_id: None,
+            opened_folder: None,
+            deleted_id: None,
         },
-        state,
     );
     harness.run();
 
-    harness.get_by_label("Size").focus();
+    harness.get_by_label("Pause dl-active.tar.gz").click();
     harness.run();
-    harness.press_key(egui::Key::Enter);
-    harness.run();
+    assert_eq!(harness.state().paused_id.as_deref(), Some("dl-active"));
 
-    assert_eq!(
-        harness.state().sort_clicked,
-        Some(SortColumn::Size),
-        "pressing Enter on focused Size header must sort by Size"
-    );
-    assert_eq!(
-        harness.state().activated,
-        None,
-        "pressing Enter on focused column header must not activate the selected row"
-    );
+    harness.get_by_label("Resume dl-paused.tar.gz").click();
+    harness.run();
+    assert_eq!(harness.state().resumed_id.as_deref(), Some("dl-paused"));
+
+    harness.get_by_label("Open Folder dl-done.tar.gz").click();
+    harness.run();
+    assert!(harness.state().opened_folder.is_some());
+
+    harness.get_by_label("Remove dl-done.tar.gz").click();
+    harness.run();
+    assert_eq!(harness.state().deleted_id.as_deref(), Some("dl-done"));
 }
 
 #[test]
 fn focused_add_url_button_space_opens_add_modal_instead_of_global_space_shortcut() {
-    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let size = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
     struct State {
         open_add: bool,
         global_space_fired: bool,
@@ -1572,12 +1267,13 @@ fn focused_add_url_button_space_opens_add_modal_instead_of_global_space_shortcut
             {
                 st.global_space_fired = true;
             }
-            let actions = render_top_bar(
+            let actions = render_left_rail(
                 ctx,
-                &TopBarState {
+                &LeftRailState {
+                    active_filter: QueueFilter::All,
+                    counts: QueueCounts::default(),
                     show_settings: false,
-                    search_open: false,
-                    summary: SelectionSummary::default(),
+                    compact_override: Some(false),
                     palette,
                 },
             );
@@ -1833,8 +1529,8 @@ fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long
         );
     });
     status_harness.run();
-    let summary_node = status_harness.get_by_label("1 active / 5 total");
-    assert_node_within_viewport(&summary_node, size, "1 active / 5 total");
+    let summary_node = status_harness.get_by_label("1 active · 5 total");
+    assert_node_within_viewport(&summary_node, size, "1 active · 5 total");
 }
 
 #[test]
@@ -1905,291 +1601,160 @@ fn quit_modal_zero_active_and_multi_select_context_and_standalone_close_guard() 
 }
 
 #[test]
-fn divider_overshoot_drag_does_not_rebound_until_cursor_returns() {
-    let size = egui::vec2(1040.0, 480.0);
-    let mut model = DownloadTableModel::default();
-    model.upsert_item(sample_download(
-        "dl-overshoot",
-        PersistedStatus::Downloading,
-    ));
+fn left_rail_collapses_at_narrow_width_and_expands_at_desktop_width() {
+    // 1) At narrow 768px width (<= 780px breakpoint), the rail auto-collapses to compact width
+    //    and still exposes accessible controls without clipping.
+    let narrow = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let mut compact_override: Option<bool> = None;
+    let mut narrow_harness = Harness::builder().with_size(narrow).build_state(
+        |ctx, ov: &mut Option<bool>| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            let actions = render_left_rail(
+                ctx,
+                &LeftRailState {
+                    active_filter: QueueFilter::All,
+                    counts: QueueCounts {
+                        all: 4,
+                        active: 1,
+                        paused: 1,
+                        completed: 1,
+                        failed: 1,
+                    },
+                    show_settings: false,
+                    compact_override: *ov,
+                    palette,
+                },
+            );
+            if actions.toggle_compact {
+                let is_compact = ov.unwrap_or(ctx.screen_rect().width() <= 780.0);
+                *ov = Some(!is_compact);
+            }
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        compact_override,
+    );
+    narrow_harness.run();
+    let add_bounds = narrow_harness
+        .get_by_label("+ Add URL")
+        .raw_bounds()
+        .expect("+ Add URL bounds");
+    assert!(
+        add_bounds.x1 <= f64::from(RAIL_COMPACT_WIDTH) + 4.0,
+        "narrow auto-collapsed rail should keep + Add URL inside compact rail ({RAIL_COMPACT_WIDTH}px), got {add_bounds:?}"
+    );
+    assert!(narrow_harness.query_by_label("Expand sidebar").is_some());
+    let expand_bounds = narrow_harness
+        .get_by_label("Expand sidebar")
+        .raw_bounds()
+        .expect("Expand sidebar bounds");
+    let expand_cx = (expand_bounds.x0 + expand_bounds.x1) * 0.5;
+    let add_cx = (add_bounds.x0 + add_bounds.x1) * 0.5;
+    assert!(
+        (expand_cx - add_cx).abs() <= 2.0,
+        "collapsed sidebar toggle should be centered with rail buttons (toggle cx={expand_cx:.1}, add cx={add_cx:.1})"
+    );
 
-    let mut table_state = TableViewState::default();
-    // Give Status extra room; rightward cascade can take 124 + 52 + 62 + 92 = 330px into Size (max 426px).
-    table_state.metric_widths[1] = 180.0;
-    let max_size_width = 96.0 + (180.0 - 56.0) + (100.0 - 48.0) + (118.0 - 56.0) + (148.0 - 56.0);
+    // Clicking Expand sidebar expands the rail manually.
+    narrow_harness.get_by_label("Expand sidebar").click();
+    narrow_harness.run();
+    assert_eq!(*narrow_harness.state(), Some(false));
+    let expanded_bounds = narrow_harness
+        .get_by_label("+ Add URL")
+        .raw_bounds()
+        .expect("expanded + Add URL bounds");
+    assert!(
+        expanded_bounds.x1 > f64::from(RAIL_COMPACT_WIDTH) + 20.0
+            && expanded_bounds.x1 <= f64::from(RAIL_EXPANDED_WIDTH) + 4.0,
+        "expanded rail should widen + Add URL inside {RAIL_EXPANDED_WIDTH}px, got {expanded_bounds:?}"
+    );
+    compact_override = *narrow_harness.state();
+    assert_eq!(compact_override, Some(false));
 
+    // 2) At desktop width (980px), the rail defaults to expanded (192px) and collapses cleanly.
+    let desktop = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, 560.0);
+    let mut wide_harness = Harness::builder().with_size(desktop).build_state(
+        |ctx, ov: &mut Option<bool>| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let actions = render_left_rail(
+                ctx,
+                &LeftRailState {
+                    active_filter: QueueFilter::All,
+                    counts: QueueCounts::default(),
+                    show_settings: false,
+                    compact_override: *ov,
+                    palette,
+                },
+            );
+            if actions.toggle_compact {
+                let is_compact = ov.unwrap_or(ctx.screen_rect().width() <= 780.0);
+                *ov = Some(!is_compact);
+            }
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        None,
+    );
+    wide_harness.run();
+    assert!(wide_harness.query_by_label("Collapse sidebar").is_some());
+    wide_harness.get_by_label("Collapse sidebar").click();
+    wide_harness.run();
+    assert_eq!(*wide_harness.state(), Some(true));
+}
+
+#[test]
+fn workspace_sort_selector_changes_column_and_direction() {
+    let size = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, 480.0);
     struct State {
-        model: DownloadTableModel,
-        selection: SelectionState,
-        table_state: TableViewState,
-        layout_changes: usize,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
     }
-    let state = State {
-        model,
-        selection: SelectionState::default(),
-        table_state,
-        layout_changes: 0,
-    };
     let mut harness = Harness::builder().with_size(size).build_state(
         |ctx, st: &mut State| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
-            let actions = render_downloads_table(
+            let actions = render_workspace_header(
                 ctx,
-                &st.model,
-                &visible,
-                &mut st.selection,
-                &mut st.table_state,
-                &ConnectionState::Connected,
-                &palette,
-                true,
+                &WorkspaceHeaderState {
+                    active_filter: QueueFilter::All,
+                    visible_count: 3,
+                    search_open: false,
+                    sort_column: st.sort_column,
+                    sort_direction: st.sort_direction,
+                    summary: SelectionSummary::default(),
+                    palette,
+                },
             );
-            if actions.layout_changed {
-                st.layout_changes += 1;
+            if let Some(col) = actions.sort_column_changed {
+                st.sort_column = col;
             }
+            if actions.toggle_sort_direction {
+                st.sort_direction = match st.sort_direction {
+                    SortDirection::Asc => SortDirection::Desc,
+                    SortDirection::Desc => SortDirection::Asc,
+                };
+            }
+            egui::CentralPanel::default().show(ctx, |_| {});
         },
-        state,
+        State {
+            sort_column: SortColumn::LastTry,
+            sort_direction: SortDirection::Desc,
+        },
     );
     harness.run();
 
-    let header_y = TABLE_HEADER_HEIGHT * 0.5;
-    let div1_x = harness.state().table_state.layout(size.x).divider_x(1);
-    let start = egui::pos2(div1_x, header_y);
-
-    // Hover and press on Size | Status divider.
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(start));
-    harness.step();
-    harness.input_mut().events.push(egui::Event::PointerButton {
-        pos: start,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.step();
-
-    // Drag +500px right (past all 330px of rightward slack -> +170px overshoot).
-    let overshoot = egui::pos2(div1_x + 500.0, header_y);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(overshoot));
-    harness.step();
-    assert!(
-        (harness.state().table_state.metric_widths[0] - max_size_width).abs() < 0.01,
-        "expected Size clamped at {max_size_width}, got {}",
-        harness.state().table_state.metric_widths[0]
-    );
-
-    // Reverse by -10px while still +160px past the clamped divider: must NOT rebound early.
-    let small_reverse = egui::pos2(div1_x + 490.0, header_y);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(small_reverse));
-    harness.step();
-    assert!(
-        (harness.state().table_state.metric_widths[0] - max_size_width).abs() < 0.01,
-        "overshoot reversal rebounded early: Size dropped to {}",
-        harness.state().table_state.metric_widths[0]
-    );
-
-    // Return cursor inside the valid drag range (+20px from start): divider resumes smoothly.
-    let returned = egui::pos2(div1_x + 20.0, header_y);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(returned));
-    harness.step();
-    assert!(
-        (harness.state().table_state.metric_widths[0] - (TABLE_METRIC_DEFAULTS[0] + 20.0)).abs()
-            < 0.5,
-        "expected Size ~{}, got {}",
-        TABLE_METRIC_DEFAULTS[0] + 20.0,
-        harness.state().table_state.metric_widths[0]
-    );
-
-    harness.input_mut().events.push(egui::Event::PointerButton {
-        pos: returned,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
+    // Open Sort ComboBox and choose Name.
+    harness.get_by_role(egui::accesskit::Role::ComboBox).click();
     harness.run();
-    assert_eq!(harness.state().layout_changes, 1);
+    harness.get_by_label("Name").click();
+    harness.run();
+    assert_eq!(harness.state().sort_column, SortColumn::FileName);
+
+    // Toggle sort direction button.
+    harness.get_by_label("Sort Descending").click();
+    harness.run();
+    assert_eq!(harness.state().sort_direction, SortDirection::Asc);
 }
 
 #[test]
-fn divider_drag_at_150_zoom_768px_and_zero_delta_click() {
-    // 1) Zero-delta click & release on a divider must NOT mark layout_changed.
-    let size = egui::vec2(1040.0, 480.0);
-    let mut model = DownloadTableModel::default();
-    model.upsert_item(sample_download("dl-zero", PersistedStatus::Downloading));
-
-    struct ZeroState {
-        model: DownloadTableModel,
-        selection: SelectionState,
-        table_state: TableViewState,
-        layout_changes: usize,
-    }
-    let mut zero_harness = Harness::builder().with_size(size).build_state(
-        |ctx, st: &mut ZeroState| {
-            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
-            let actions = render_downloads_table(
-                ctx,
-                &st.model,
-                &visible,
-                &mut st.selection,
-                &mut st.table_state,
-                &ConnectionState::Connected,
-                &palette,
-                true,
-            );
-            if actions.layout_changed {
-                st.layout_changes += 1;
-            }
-        },
-        ZeroState {
-            model,
-            selection: SelectionState::default(),
-            table_state: TableViewState::default(),
-            layout_changes: 0,
-        },
-    );
-    zero_harness.run();
-    let header_y = TABLE_HEADER_HEIGHT * 0.5;
-    let div1_x = zero_harness.state().table_state.layout(size.x).divider_x(1);
-    let pos = egui::pos2(div1_x, header_y);
-    simulate_pointer_drag(&mut zero_harness, pos, pos);
-    assert_eq!(
-        zero_harness.state().layout_changes,
-        0,
-        "zero-delta divider click/release must not trigger layout_changed disk write"
-    );
-    // Drag away and back to the exact start position before releasing: net change is 0.
-    zero_harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(pos));
-    zero_harness.step();
-    zero_harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-    zero_harness.step();
-    zero_harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(egui::pos2(
-            div1_x + 12.0,
-            header_y,
-        )));
-    zero_harness.step();
-    zero_harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(pos));
-    zero_harness.step();
-    zero_harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-    zero_harness.run();
-    assert_eq!(
-        zero_harness.state().layout_changes,
-        0,
-        "returning to start position before drag release must not trigger layout_changed"
-    );
-
-    // 2) At 768x440 with 250% zoom (307.2pt usable width < 344pt min), dividers must not
-    //    masquerade as active resize handles or mutate widths.
-    let narrow_size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
-    let mut narrow_model = DownloadTableModel::default();
-    narrow_model.upsert_item(sample_download("dl-zoom", PersistedStatus::Downloading));
-
-    struct ZoomState {
-        model: DownloadTableModel,
-        selection: SelectionState,
-        table_state: TableViewState,
-        layout_changes: usize,
-        last_cursor: egui::CursorIcon,
-    }
-    let mut zoom_harness = Harness::builder().with_size(narrow_size).build_state(
-        |ctx, st: &mut ZoomState| {
-            ctx.set_zoom_factor(2.5);
-            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let visible: Vec<String> = st.model.iter().map(|v| v.item.id.clone()).collect();
-            let actions = render_downloads_table(
-                ctx,
-                &st.model,
-                &visible,
-                &mut st.selection,
-                &mut st.table_state,
-                &ConnectionState::Connected,
-                &palette,
-                true,
-            );
-            st.last_cursor = ctx.output(|o| o.cursor_icon);
-            if actions.layout_changed {
-                st.layout_changes += 1;
-            }
-        },
-        ZoomState {
-            model: narrow_model,
-            selection: SelectionState::default(),
-            table_state: TableViewState::default(),
-            layout_changes: 0,
-            last_cursor: egui::CursorIcon::Default,
-        },
-    );
-    zoom_harness.run();
-
-    let zoomed_w = MAIN_WINDOW_MIN_WIDTH / 2.5;
-    let z_div1_x = zoom_harness
-        .state()
-        .table_state
-        .layout(zoomed_w)
-        .divider_x(1);
-    let z_start = egui::pos2(z_div1_x, header_y);
-    zoom_harness
-        .input_mut()
-        .events
-        .push(egui::Event::PointerMoved(z_start));
-    zoom_harness.step();
-    assert_ne!(
-        zoom_harness.state().last_cursor,
-        egui::CursorIcon::ResizeHorizontal,
-        "non-resizable narrow viewport (307.2pt @ 250% zoom) must not show ResizeHorizontal cursor"
-    );
-
-    let widths_before = zoom_harness.state().table_state.metric_widths;
-    simulate_pointer_drag(
-        &mut zoom_harness,
-        z_start,
-        egui::pos2(z_div1_x + 30.0, header_y),
-    );
-    assert_eq!(
-        zoom_harness.state().table_state.metric_widths,
-        widths_before
-    );
-    assert_eq!(zoom_harness.state().layout_changes, 0);
-}
-
-#[test]
-fn table_25_rows_reserves_non_floating_scrollbar_width() {
+fn transfer_list_25_rows_uses_non_floating_scrollbar() {
     let size = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
     let mut model = DownloadTableModel::default();
     let mut visible_ids = Vec::with_capacity(25);
@@ -2231,7 +1796,7 @@ fn table_25_rows_reserves_non_floating_scrollbar_width() {
     let scroll_style = harness.ctx.style().spacing.scroll;
     assert!(
         !scroll_style.floating,
-        "apply_theme must set style.spacing.scroll.floating = false so scrollbar does not overlap Last Try"
+        "apply_theme must set style.spacing.scroll.floating = false so scrollbar never overlaps row actions"
     );
     let reserve =
         scroll_style.bar_width + scroll_style.bar_inner_margin + scroll_style.bar_outer_margin;
@@ -2239,16 +1804,15 @@ fn table_25_rows_reserves_non_floating_scrollbar_width() {
         reserve > 0.0,
         "non-floating scrollbar must reserve positive horizontal width"
     );
-
-    let last_try_header = harness
-        .get_by_label("Last Try")
+    let action_btn = harness
+        .get_by_label("Remove dl-scroll-00.tar.gz")
         .raw_bounds()
-        .expect("Last Try header bounds");
+        .expect("first row remove button bounds");
     let expected_right = f64::from(size.x - reserve);
     assert!(
-        last_try_header.x1 <= expected_right + 1.0,
-        "Last Try right edge {:.1} overlapped vertical scrollbar track (expected <= {:.1})",
-        last_try_header.x1,
+        action_btn.x1 <= expected_right + 1.0,
+        "row quick-action right edge {:.1} overlapped vertical scrollbar track (expected <= {:.1})",
+        action_btn.x1,
         expected_right
     );
 }
@@ -2432,9 +1996,8 @@ fn focused_table_row_enter_opens_properties_and_space_toggles_pause() {
     harness.run();
 
     // Focus the row (simulating keyboard Tab navigation onto the row).
-    harness
-        .get_by_label("dl-row-kb.tar.gz, 1.0 MB, Downloading (50.0%)")
-        .focus();
+    let row_label = "dl-row-kb.tar.gz, 1.0 MB, 512.0 KB of 1.0 MB (50.0%) · Downloading";
+    harness.get_by_label(row_label).focus();
     harness.run();
 
     // Enter on focused row opens Properties (activate_id).
@@ -2448,9 +2011,7 @@ fn focused_table_row_enter_opens_properties_and_space_toggles_pause() {
     assert_eq!(harness.state().sort_clicked, None);
 
     // Space on focused row toggles Pause/Resume (toggle_pause_id).
-    harness
-        .get_by_label("dl-row-kb.tar.gz, 1.0 MB, Downloading (50.0%)")
-        .focus();
+    harness.get_by_label(row_label).focus();
     harness.run();
     harness.press_key(egui::Key::Space);
     harness.run();
@@ -2669,7 +2230,7 @@ fn multi_select_context_menu_exposes_actions_for_entire_selection() {
 
     // Right-click the Paused row while both Downloading and Paused rows are selected.
     let bounds = harness
-        .get_by_label("dl-paused.tar.gz, 1.0 MB, Paused (50%)")
+        .get_by_label("dl-paused.tar.gz, 1.0 MB, Paused · 50% · 512.0 KB of 1.0 MB")
         .raw_bounds()
         .expect("paused row bounds");
     let click_pos = egui::pos2(
@@ -2954,35 +2515,6 @@ fn inline_progress_bar_rules_and_selected_row_paint_geometry() {
             !harness.ctx.has_requested_repaint(),
             "{theme:?}: inline progress bars must not trigger idle repaints"
         );
-
-        // Shrink Status column below 64px (56px min): inline progress bars must hide cleanly.
-        harness.state_mut().table_state.metric_widths[1] = 56.0;
-        let ctx_copy2 = harness.ctx.clone();
-        let narrow_shapes = ctx_copy2.run(egui::RawInput::default(), |ctx| {
-            let st = harness.state_mut();
-            let (_resolved, p) = apply_theme(ctx, st.theme);
-            let _ = render_downloads_table(
-                ctx,
-                &st.model,
-                &st.visible_ids,
-                &mut st.selection,
-                &mut st.table_state,
-                &ConnectionState::Connected,
-                &p,
-                true,
-            );
-        });
-        let narrow_thin = narrow_shapes
-            .shapes
-            .iter()
-            .filter(|cs| {
-                matches!(&cs.shape, egui::Shape::Rect(r) if (r.rect.height() - 4.0).abs() <= 0.25 && r.rect.width() > 4.0)
-            })
-            .count();
-        assert_eq!(
-            narrow_thin, 0,
-            "{theme:?}: inline progress bar must hide when Status column is 56px (<64px)"
-        );
     }
 }
 
@@ -3048,7 +2580,7 @@ fn footer_telemetry_states_speed_visibility_and_idle_repaints() {
     assert!(active_harness.query_by_label("Ready").is_some());
     let speed_node = active_harness.get_by_label_contains("↓ ");
     assert_node_within_viewport(&speed_node, size, "aggregate speed @ 1.5x");
-    let summary_node = active_harness.get_by_label("2 active / 3 total");
+    let summary_node = active_harness.get_by_label("2 active · 3 total");
     assert_node_within_viewport(&summary_node, size, "summary @ 1.5x");
     assert!(!active_harness.ctx.has_requested_repaint());
 
@@ -3087,107 +2619,174 @@ fn empty_state_cta_isolation_and_toolbar_label_uniqueness() {
         table_state: TableViewState,
         conn: ConnectionState,
         open_add_clicked: bool,
+        reset_filter_clicked: bool,
     }
 
-    let build_case =
-        |initialized: bool, has_item: bool, search_active: bool, conn: ConnectionState| {
-            let mut model = DownloadTableModel::default();
-            if initialized {
-                if has_item {
-                    model.sync_downloads(vec![sample_download("dl-1", PersistedStatus::Completed)]);
-                } else {
-                    model.sync_downloads(Vec::new());
-                }
+    let build_case = |initialized: bool,
+                      has_item: bool,
+                      search_active: bool,
+                      active_filter: QueueFilter,
+                      conn: ConnectionState| {
+        let mut model = DownloadTableModel::default();
+        if initialized {
+            if has_item {
+                model.sync_downloads(vec![sample_download("dl-1", PersistedStatus::Completed)]);
+            } else {
+                model.sync_downloads(Vec::new());
             }
-            let table_state = TableViewState {
-                search_active,
-                ..TableViewState::default()
-            };
-            Harness::builder().with_size(size).build_state(
-                |ctx, st: &mut EmptyCase| {
-                    let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-                    let _ = render_top_bar(
-                        ctx,
-                        &TopBarState {
-                            show_settings: false,
-                            search_open: st.table_state.search_active,
-                            summary: SelectionSummary::default(),
-                            palette,
-                        },
-                    );
-                    let actions = render_downloads_table(
-                        ctx,
-                        &st.model,
-                        &st.visible_ids,
-                        &mut st.selection,
-                        &mut st.table_state,
-                        &st.conn,
-                        &palette,
-                        true,
-                    );
-                    if actions.open_add_clicked {
-                        st.open_add_clicked = true;
-                    }
-                },
-                EmptyCase {
-                    model,
-                    visible_ids: Vec::new(),
-                    selection: SelectionState::default(),
-                    table_state,
-                    conn,
-                    open_add_clicked: false,
-                },
-            )
+        }
+        let table_state = TableViewState {
+            search_active,
+            queue_filter: active_filter,
+            ..TableViewState::default()
         };
+        Harness::builder().with_size(size).build_state(
+            |ctx, st: &mut EmptyCase| {
+                let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                let _ = render_left_rail(
+                    ctx,
+                    &LeftRailState {
+                        active_filter: st.table_state.queue_filter,
+                        counts: QueueCounts::from_model(&st.model),
+                        show_settings: false,
+                        compact_override: Some(false),
+                        palette,
+                    },
+                );
+                let _ = render_workspace_header(
+                    ctx,
+                    &WorkspaceHeaderState {
+                        active_filter: st.table_state.queue_filter,
+                        visible_count: st.visible_ids.len(),
+                        search_open: st.table_state.search_active,
+                        sort_column: SortColumn::LastTry,
+                        sort_direction: SortDirection::Desc,
+                        summary: SelectionSummary::default(),
+                        palette,
+                    },
+                );
+                let actions = render_downloads_table(
+                    ctx,
+                    &st.model,
+                    &st.visible_ids,
+                    &mut st.selection,
+                    &mut st.table_state,
+                    &st.conn,
+                    &palette,
+                    true,
+                );
+                if actions.open_add_clicked {
+                    st.open_add_clicked = true;
+                }
+                if actions.reset_filter_clicked {
+                    st.reset_filter_clicked = true;
+                }
+            },
+            EmptyCase {
+                model,
+                visible_ids: Vec::new(),
+                selection: SelectionState::default(),
+                table_state,
+                conn,
+                open_add_clicked: false,
+                reset_filter_clicked: false,
+            },
+        )
+    };
 
     // 1) Connecting (uninitialized): no empty CTA
-    let mut h_connecting = build_case(false, false, false, ConnectionState::Connecting);
+    let mut h_connecting = build_case(
+        false,
+        false,
+        false,
+        QueueFilter::All,
+        ConnectionState::Connecting,
+    );
     h_connecting.run();
     assert!(h_connecting
         .query_by_label("Connecting to LinDM...")
         .is_some());
-    assert!(h_connecting.query_by_label("Add Download URL").is_none());
+    assert_eq!(h_connecting.query_all_by_label("+ Add URL").count(), 1);
 
     // 2) Disconnected (even if initialized): no empty CTA
     let mut h_disc = build_case(
         true,
         false,
         false,
+        QueueFilter::All,
         ConnectionState::Disconnected("Service offline".to_string()),
     );
     h_disc.run();
     assert!(h_disc
         .query_by_label("Cannot reach LinDM service")
         .is_some());
-    assert!(h_disc.query_by_label("Add Download URL").is_none());
+    assert_eq!(h_disc.query_all_by_label("+ Add URL").count(), 1);
 
-    // 3) Filtered empty (with items): no empty CTA, Clear Search shown
-    let mut h_filtered = build_case(true, true, true, ConnectionState::Connected);
+    // 3) Filtered empty by search (with items): no empty CTA, Clear Search shown
+    let mut h_filtered = build_case(
+        true,
+        true,
+        true,
+        QueueFilter::All,
+        ConnectionState::Connected,
+    );
     h_filtered.run();
     assert!(h_filtered.query_by_label("No matching downloads").is_some());
     assert!(h_filtered.query_by_label("Clear Search").is_some());
-    assert!(h_filtered.query_by_label("Add Download URL").is_none());
+    assert_eq!(h_filtered.query_all_by_label("+ Add URL").count(), 1);
 
-    // 4) Zero downloads + active search query: no empty CTA
-    let mut h_empty_search = build_case(true, false, true, ConnectionState::Connected);
+    // 4) Filtered empty by queue filter (with items): Show All Downloads CTA shown
+    let mut h_queue_empty = build_case(
+        true,
+        true,
+        false,
+        QueueFilter::Failed,
+        ConnectionState::Connected,
+    );
+    h_queue_empty.run();
+    assert!(h_queue_empty
+        .query_by_label("No failed downloads")
+        .is_some());
+    h_queue_empty.get_by_label("Show All Downloads").click();
+    h_queue_empty.run();
+    assert!(h_queue_empty.state().reset_filter_clicked);
+
+    // 5) Zero downloads + active search query: no empty CTA
+    let mut h_empty_search = build_case(
+        true,
+        false,
+        true,
+        QueueFilter::All,
+        ConnectionState::Connected,
+    );
     h_empty_search.run();
     assert!(h_empty_search
         .query_by_label("No matching downloads")
         .is_some());
-    assert!(h_empty_search.query_by_label("Add Download URL").is_none());
+    assert_eq!(h_empty_search.query_all_by_label("+ Add URL").count(), 1);
 
-    // 5) Truly empty (connected + initialized + 0 downloads + empty search):
-    //    CTA appears with distinct label (no collision with toolbar "+ Add URL") and opens Add modal.
-    let mut h_truly_empty = build_case(true, false, false, ConnectionState::Connected);
+    // 6) Truly empty (connected + initialized + 0 downloads + empty search):
+    //    Empty-state CTA matches rail "+ Add URL" label and opens Add modal.
+    let mut h_truly_empty = build_case(
+        true,
+        false,
+        false,
+        QueueFilter::All,
+        ConnectionState::Connected,
+    );
     h_truly_empty.run();
     assert!(h_truly_empty.query_by_label("No downloads yet").is_some());
-    let _toolbar_add = h_truly_empty.get_by_label("+ Add URL");
-    let empty_cta = h_truly_empty.get_by_label("Add Download URL");
-    empty_cta.click();
+    let add_buttons: Vec<_> = h_truly_empty.query_all_by_label("+ Add URL").collect();
+    assert_eq!(
+        add_buttons.len(),
+        2,
+        "truly empty state must show both rail and empty-state '+ Add URL' buttons"
+    );
+    add_buttons[1].click();
     h_truly_empty.run();
     assert!(
         h_truly_empty.state().open_add_clicked,
-        "clicking empty-state Add Download URL CTA must trigger open_add_clicked"
+        "clicking empty-state + Add URL CTA must trigger open_add_clicked"
     );
 }
 
@@ -3213,8 +2812,13 @@ fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
             ("accent/surface", palette.accent, palette.surface),
             ("accent/chrome", palette.accent, palette.chrome),
             (
-                "accent_link/progress_track_selected",
-                palette.accent_link,
+                "accent_indicator/progress_track",
+                palette.accent_indicator,
+                palette.progress_track,
+            ),
+            (
+                "accent_indicator/progress_track_selected",
+                palette.accent_indicator,
                 palette.progress_track_selected,
             ),
             (
@@ -3231,8 +2835,8 @@ fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
         }
     }
 
-    // 2) Full shell (top bar + table + status bar) at narrow 768x440 @ 100% and 150% zoom:
-    //    zero clipping on key interactive controls and zero idle repaints once settled.
+    // 2) Full shell (left rail + workspace header + transfer list + status bar) at narrow 768x440
+    //    @ 100% and 150% zoom: zero clipping on key interactive controls and zero idle repaints.
     let narrow = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
     for theme in THEMES {
         for ppp in [1.0_f32, 1.5] {
@@ -3267,11 +2871,24 @@ fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
                                 .filter_map(|id| st.model.get(id))
                                 .collect::<Vec<_>>(),
                         );
-                        let _ = render_top_bar(
+                        let _ = render_left_rail(
                             ctx,
-                            &TopBarState {
+                            &LeftRailState {
+                                active_filter: QueueFilter::All,
+                                counts: QueueCounts::from_model(&st.model),
                                 show_settings: false,
+                                compact_override: None,
+                                palette,
+                            },
+                        );
+                        let _ = render_workspace_header(
+                            ctx,
+                            &WorkspaceHeaderState {
+                                active_filter: QueueFilter::All,
+                                visible_count: st.visible_ids.len(),
                                 search_open: false,
+                                sort_column: SortColumn::LastTry,
+                                sort_direction: SortDirection::Desc,
                                 summary,
                                 palette,
                             },

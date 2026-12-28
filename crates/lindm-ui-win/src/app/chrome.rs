@@ -1,20 +1,34 @@
 use super::*;
-use crate::views::{render_search_bar, render_top_bar, TopBarState};
+use crate::views::{
+    render_left_rail, render_search_bar, render_workspace_header, LeftRailState,
+    WorkspaceHeaderState,
+};
 
 impl MainWindowApp {
-    pub(super) fn render_top_bar(&mut self, ctx: &egui::Context, summary: SelectionSummary) {
-        let actions = render_top_bar(
+    pub(super) fn render_left_rail(&mut self, ctx: &egui::Context) {
+        let counts = self.ensure_queue_counts();
+        let actions = render_left_rail(
             ctx,
-            &TopBarState {
+            &LeftRailState {
+                active_filter: self.active_filter,
+                counts,
                 show_settings: self.show_settings,
-                search_open: self.search_open,
-                summary,
+                compact_override: self.rail_compact_override,
                 palette: self.palette,
             },
         );
 
         if actions.open_add {
             self.open_add_url_modal(None);
+        }
+        if let Some(filter) = actions.select_filter {
+            if self.show_settings {
+                self.discard_settings(ctx);
+            }
+            if self.active_filter != filter {
+                self.active_filter = filter;
+                self.selection.clear();
+            }
         }
         if actions.toggle_settings {
             if self.show_settings {
@@ -23,6 +37,32 @@ impl MainWindowApp {
                 self.open_settings_view(ctx);
             }
         }
+        if actions.toggle_compact {
+            let auto_compact = ctx.screen_rect().width() <= NARROW_RAIL_BREAKPOINT;
+            let current = self.rail_compact_override.unwrap_or(auto_compact);
+            self.rail_compact_override = Some(!current);
+        }
+    }
+
+    pub(super) fn render_workspace_header(
+        &mut self,
+        ctx: &egui::Context,
+        summary: SelectionSummary,
+    ) {
+        self.ensure_visible_ids();
+        let actions = render_workspace_header(
+            ctx,
+            &WorkspaceHeaderState {
+                active_filter: self.active_filter,
+                visible_count: self.cached_visible_ids.len(),
+                search_open: self.search_open,
+                sort_column: self.model.sort_column(),
+                sort_direction: self.model.sort_direction(),
+                summary,
+                palette: self.palette,
+            },
+        );
+
         if actions.toggle_search {
             self.search_open = !self.search_open;
             if self.search_open {
@@ -30,6 +70,16 @@ impl MainWindowApp {
             } else {
                 self.search_query.clear();
             }
+        }
+        if let Some(col) = actions.sort_column_changed {
+            self.model.set_sort(col, col.default_direction());
+            self.persist_ui_layout();
+        }
+        if actions.toggle_sort_direction {
+            let col = self.model.sort_column();
+            let next_dir = self.model.sort_direction().toggle();
+            self.model.set_sort(col, next_dir);
+            self.persist_ui_layout();
         }
         if actions.pause_clicked {
             let pause_ids = filter_view_ids(self.selected_views(), is_pausable_status);

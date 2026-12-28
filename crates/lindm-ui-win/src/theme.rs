@@ -126,6 +126,7 @@ pub struct ThemePalette {
     pub accent_active: Rgb,
     pub accent_text: Rgb,
     pub accent_link: Rgb,
+    pub accent_indicator: Rgb,
     pub progress_track: Rgb,
     pub progress_track_selected: Rgb,
     pub progress_paused: Rgb,
@@ -139,68 +140,72 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    // Midnight Navy Workbench derived from LinDM's Tux-and-arrow icon palette (#FFFFFF, #0E162B, #5C6A79, #000000, #F1892D).
     pub const DARK: Self = Self {
-        canvas: Rgb(0x0E, 0x11, 0x16),
-        row_alt: Rgb(0x13, 0x17, 0x1E),
-        table_header: Rgb(0x16, 0x1B, 0x23),
-        chrome: Rgb(0x19, 0x1E, 0x27),
-        surface: Rgb(0x1D, 0x23, 0x2C),
-        surface_hover: Rgb(0x28, 0x30, 0x3E),
-        surface_active: Rgb(0x33, 0x3D, 0x4F),
-        input_bg: Rgb(0x0B, 0x0E, 0x12),
-        row_hover: Rgb(0x1B, 0x23, 0x30),
-        row_selected: Rgb(0x1A, 0x32, 0x54),
-        border: Rgb(0x73, 0x7D, 0x8F),
-        border_subtle: Rgb(0x2B, 0x33, 0x40),
-        text: Rgb(0xEE, 0xF1, 0xF6),
-        text_muted: Rgb(0x9F, 0xA9, 0xBA),
-        accent: Rgb(0x36, 0x70, 0xBE),
-        accent_hover: Rgb(0x3A, 0x74, 0xC2),
-        accent_active: Rgb(0x2C, 0x5F, 0xA6),
-        accent_text: Rgb(0xFF, 0xFF, 0xFF),
-        accent_link: Rgb(0x6E, 0xB4, 0xFF),
-        progress_track: Rgb(0x29, 0x31, 0x40),
-        progress_track_selected: Rgb(0x12, 0x23, 0x3B),
-        progress_paused: Rgb(0x99, 0xA5, 0xB8),
-        success: Rgb(0x5A, 0xD4, 0x88),
-        warning_text: Rgb(0xF2, 0xBA, 0x54),
-        error: Rgb(0xF6, 0x86, 0x7E),
-        destructive: Rgb(0xC4, 0x2E, 0x2E),
+        canvas: Rgb(0x0A, 0x10, 0x20),
+        row_alt: Rgb(0x0D, 0x14, 0x26),
+        table_header: Rgb(0x0E, 0x16, 0x2B),
+        chrome: Rgb(0x0E, 0x16, 0x2B),
+        surface: Rgb(0x15, 0x20, 0x3B),
+        surface_hover: Rgb(0x1B, 0x28, 0x47),
+        surface_active: Rgb(0x22, 0x32, 0x56),
+        input_bg: Rgb(0x08, 0x0D, 0x1B),
+        row_hover: Rgb(0x13, 0x1D, 0x36),
+        row_selected: Rgb(0x18, 0x26, 0x47),
+        border: Rgb(0x6F, 0x7F, 0x96),
+        border_subtle: Rgb(0x1E, 0x2B, 0x48),
+        text: Rgb(0xF3, 0xF6, 0xFA),
+        text_muted: Rgb(0x97, 0xA6, 0xB8),
+        accent: Rgb(0xF1, 0x89, 0x2D),
+        accent_hover: Rgb(0xF5, 0x9A, 0x47),
+        accent_active: Rgb(0xD9, 0x75, 0x1E),
+        accent_text: Rgb(0x0E, 0x16, 0x2B),
+        accent_link: Rgb(0xF1, 0x89, 0x2D),
+        accent_indicator: Rgb(0xF1, 0x89, 0x2D),
+        progress_track: Rgb(0x22, 0x30, 0x4F),
+        progress_track_selected: Rgb(0x0F, 0x1A, 0x33),
+        progress_paused: Rgb(0x8F, 0xA0, 0xB3),
+        success: Rgb(0x4A, 0xDE, 0x80),
+        warning_text: Rgb(0xFB, 0xBF, 0x24),
+        error: Rgb(0xF8, 0x71, 0x71),
+        destructive: Rgb(0xC8, 0x23, 0x33),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
-        info_bg: Rgb(0x18, 0x26, 0x3A),
-        info_border: Rgb(0x4C, 0x8D, 0xF6),
+        info_bg: Rgb(0x15, 0x21, 0x3C),
+        info_border: Rgb(0xF1, 0x89, 0x2D),
     };
 
+    // Arctic Paper & Midnight Ink derived from LinDM's Tux-and-arrow icon palette.
     pub const LIGHT: Self = Self {
         canvas: Rgb(0xFF, 0xFF, 0xFF),
-        row_alt: Rgb(0xF7, 0xF6, 0xF2),
-        table_header: Rgb(0xF2, 0xF0, 0xEA),
-        chrome: Rgb(0xEA, 0xE7, 0xDF),
+        row_alt: Rgb(0xFA, 0xFB, 0xFC),
+        table_header: Rgb(0xF3, 0xF5, 0xF9),
+        chrome: Rgb(0xF3, 0xF5, 0xF9),
         surface: Rgb(0xFF, 0xFF, 0xFF),
-        surface_hover: Rgb(0xE2, 0xDF, 0xD6),
-        surface_active: Rgb(0xD5, 0xD1, 0xC6),
+        surface_hover: Rgb(0xEC, 0xEF, 0xF4),
+        surface_active: Rgb(0xE4, 0xE9, 0xF0),
         input_bg: Rgb(0xFF, 0xFF, 0xFF),
-        row_hover: Rgb(0xED, 0xF2, 0xFA),
-        row_selected: Rgb(0xDC, 0xE8, 0xFC),
-        border: Rgb(0x6F, 0x6D, 0x66),
-        border_subtle: Rgb(0xD6, 0xD2, 0xC8),
-        text: Rgb(0x15, 0x17, 0x1A),
-        text_muted: Rgb(0x4F, 0x54, 0x5E),
-        accent: Rgb(0x25, 0x58, 0xA8),
-        accent_hover: Rgb(0x1E, 0x4B, 0x92),
-        accent_active: Rgb(0x18, 0x3F, 0x7D),
+        row_hover: Rgb(0xF5, 0xF7, 0xFA),
+        row_selected: Rgb(0xEF, 0xF2, 0xF7),
+        border: Rgb(0x5C, 0x6A, 0x79),
+        border_subtle: Rgb(0xDC, 0xE2, 0xEC),
+        text: Rgb(0x0E, 0x16, 0x2B),
+        text_muted: Rgb(0x5C, 0x6A, 0x79),
+        accent: Rgb(0x0E, 0x16, 0x2B),
+        accent_hover: Rgb(0x1A, 0x27, 0x48),
+        accent_active: Rgb(0x24, 0x35, 0x5E),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
-        accent_link: Rgb(0x1D, 0x4E, 0xD8),
-        progress_track: Rgb(0xDC, 0xD8, 0xCE),
-        progress_track_selected: Rgb(0xBD, 0xD2, 0xFA),
-        progress_paused: Rgb(0x52, 0x58, 0x64),
-        success: Rgb(0x15, 0x73, 0x47),
-        warning_text: Rgb(0x9A, 0x4D, 0x00),
+        accent_link: Rgb(0xAD, 0x4C, 0x05),
+        accent_indicator: Rgb(0xC4, 0x5A, 0x08),
+        progress_track: Rgb(0xDC, 0xE2, 0xEC),
+        progress_track_selected: Rgb(0xCF, 0xD8, 0xE6),
+        progress_paused: Rgb(0x5C, 0x6A, 0x79),
+        success: Rgb(0x13, 0x75, 0x38),
+        warning_text: Rgb(0xA3, 0x4A, 0x08),
         error: Rgb(0xB9, 0x1C, 0x1C),
         destructive: Rgb(0xB9, 0x1C, 0x1C),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
-        info_bg: Rgb(0xED, 0xF3, 0xFD),
-        info_border: Rgb(0x1D, 0x4E, 0xD8),
+        info_bg: Rgb(0xFF, 0xF6, 0xEE),
+        info_border: Rgb(0xC4, 0x5A, 0x08),
     };
 
     pub const fn for_theme(theme: ResolvedTheme) -> Self {
@@ -222,7 +227,7 @@ pub mod egui_theme {
 
     use super::{windows_font_candidates, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 
-    const CONTROL_RADIUS: u8 = 5;
+    const CONTROL_RADIUS: u8 = 6;
     const MODAL_RADIUS: u8 = 8;
     const BUTTON_MIN_HEIGHT: f32 = 28.0;
 
@@ -301,7 +306,6 @@ pub mod egui_theme {
         pref: ThemePreference,
     ) -> (ResolvedTheme, ThemePalette) {
         let resolved = pref.resolve_with_system(resolve_system_theme(ctx));
-        // Pin egui's active theme slot so OS theme flips never expose stock defaults under explicit Light/Dark.
         ctx.set_theme(match resolved {
             ResolvedTheme::Dark => egui::Theme::Dark,
             ResolvedTheme::Light => egui::Theme::Light,
@@ -315,15 +319,10 @@ pub mod egui_theme {
         let text = palette.text.to_color32();
         let border = palette.border.to_color32();
         let border_subtle = palette.border_subtle.to_color32();
-        let accent = palette.accent.to_color32();
-        let focus_color = match resolved {
-            ResolvedTheme::Dark => palette.accent_link.to_color32(),
-            ResolvedTheme::Light => accent,
-        };
+        let focus_color = palette.accent_indicator.to_color32();
         let radius_sm = CornerRadius::same(CONTROL_RADIUS);
         let radius_lg = CornerRadius::same(MODAL_RADIUS);
 
-        // Leave override_text_color unset so hyperlink_color and weak_text_color work natively.
         visuals.override_text_color = None;
         visuals.panel_fill = palette.canvas.to_color32();
         visuals.window_fill = palette.surface.to_color32();
@@ -341,8 +340,8 @@ pub mod egui_theme {
             blur: 10,
             spread: 0,
             color: match resolved {
-                ResolvedTheme::Dark => Color32::from_black_alpha(110),
-                ResolvedTheme::Light => Color32::from_black_alpha(26),
+                ResolvedTheme::Dark => Color32::from_black_alpha(120),
+                ResolvedTheme::Light => Color32::from_black_alpha(24),
             },
         };
         visuals.popup_shadow = Shadow {
@@ -350,8 +349,8 @@ pub mod egui_theme {
             blur: 8,
             spread: 0,
             color: match resolved {
-                ResolvedTheme::Dark => Color32::from_black_alpha(96),
-                ResolvedTheme::Light => Color32::from_black_alpha(20),
+                ResolvedTheme::Dark => Color32::from_black_alpha(104),
+                ResolvedTheme::Light => Color32::from_black_alpha(18),
             },
         };
 
@@ -362,7 +361,7 @@ pub mod egui_theme {
             &mut visuals.widgets.noninteractive,
             palette.chrome,
             palette.chrome,
-            1.0,
+            1.0_f32,
             border_subtle,
             text,
             radius_sm,
@@ -371,7 +370,7 @@ pub mod egui_theme {
             &mut visuals.widgets.inactive,
             palette.surface,
             palette.surface,
-            1.0,
+            1.0_f32,
             border,
             text,
             radius_sm,
@@ -380,7 +379,7 @@ pub mod egui_theme {
             &mut visuals.widgets.hovered,
             palette.surface_hover,
             palette.surface_hover,
-            1.0,
+            1.0_f32,
             focus_color,
             text,
             radius_sm,
@@ -390,7 +389,7 @@ pub mod egui_theme {
             &mut visuals.widgets.active,
             palette.surface_active,
             palette.surface_active,
-            1.5,
+            1.5_f32,
             focus_color,
             text,
             radius_sm,
@@ -400,7 +399,7 @@ pub mod egui_theme {
             &mut visuals.widgets.open,
             palette.surface_hover,
             palette.surface_hover,
-            1.0,
+            1.0_f32,
             focus_color,
             text,
             radius_sm,
@@ -432,7 +431,7 @@ pub mod egui_theme {
         style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.interact_size = egui::vec2(36.0, BUTTON_MIN_HEIGHT);
-        style.spacing.window_margin = Margin::same(12);
+        style.spacing.window_margin = Margin::same(14);
         style.spacing.menu_margin = Margin::same(4);
         style.spacing.indent = 16.0;
         style.spacing.scroll.floating = false;
@@ -465,33 +464,44 @@ pub mod egui_theme {
         (ctx.screen_rect().width() - 48.0).clamp(320.0, ideal_w)
     }
 
+    pub fn rail_frame(palette: &ThemePalette) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(palette.chrome.to_color32())
+            .inner_margin(Margin::symmetric(10, 12))
+    }
+
+    pub fn workspace_header_frame(palette: &ThemePalette) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(palette.canvas.to_color32())
+            .inner_margin(Margin::symmetric(16, 10))
+    }
+
     pub fn chrome_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
             .fill(palette.chrome.to_color32())
-            .inner_margin(Margin::symmetric(12, 8))
+            .inner_margin(Margin::symmetric(16, 8))
     }
 
     pub fn status_bar_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
-            .fill(palette.chrome.to_color32())
-            .inner_margin(Margin::symmetric(12, 6))
+            .fill(palette.canvas.to_color32())
+            .inner_margin(Margin::symmetric(16, 8))
     }
 
     pub fn banner_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
             .fill(palette.info_bg.to_color32())
-            .stroke(Stroke::new(1.0_f32, palette.info_border.to_color32()))
-            .inner_margin(Margin::symmetric(14, 8))
+            .inner_margin(Margin::symmetric(16, 8))
     }
 
     pub fn pill_frame(fill: Color32) -> egui::Frame {
         egui::Frame::NONE
             .fill(fill)
-            .corner_radius(CornerRadius::same(4))
+            .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(7, 2))
     }
 
-    fn paint_focus_ring(ui: &egui::Ui, resp: &egui::Response, radius: CornerRadius) {
+    pub fn paint_focus_ring(ui: &egui::Ui, resp: &egui::Response, radius: CornerRadius) {
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 resp.rect.expand(1.0),
@@ -516,10 +526,26 @@ pub mod egui_theme {
         label: &str,
         palette: &ThemePalette,
     ) -> egui::Response {
+        add_primary_button_sized(
+            ui,
+            enabled,
+            label,
+            egui::vec2(0.0, BUTTON_MIN_HEIGHT),
+            palette,
+        )
+    }
+
+    pub fn add_primary_button_sized(
+        ui: &mut egui::Ui,
+        enabled: bool,
+        label: &str,
+        min_size: egui::Vec2,
+        palette: &ThemePalette,
+    ) -> egui::Response {
         let is_dark = ui.visuals().dark_mode;
         ui.scope(|ui| {
             let radius = CornerRadius::same(CONTROL_RADIUS);
-            ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
             let text = palette.accent_text.to_color32();
             let disabled_fill = if is_dark {
                 palette.surface.to_color32()
@@ -527,16 +553,8 @@ pub mod egui_theme {
                 palette.surface_hover.to_color32()
             };
             let disabled_text = palette.text_muted.to_color32();
-            let rest_stroke = if is_dark {
-                Stroke::new(1.0_f32, Color32::from_white_alpha(28))
-            } else {
-                Stroke::new(1.0_f32, Color32::from_black_alpha(32))
-            };
-            let hover_stroke = if is_dark {
-                Stroke::new(1.0_f32, palette.accent_link.to_color32())
-            } else {
-                rest_stroke
-            };
+            let rest_stroke = Stroke::new(1.0_f32, palette.accent.to_color32());
+            let hover_stroke = Stroke::new(1.0_f32, palette.accent_hover.to_color32());
             let w = &mut ui.visuals_mut().widgets;
             w.noninteractive.weak_bg_fill = disabled_fill;
             w.noninteractive.bg_fill = disabled_fill;
@@ -571,7 +589,7 @@ pub mod egui_theme {
                 enabled,
                 egui::Button::new(rich)
                     .corner_radius(radius)
-                    .min_size(egui::vec2(0.0, BUTTON_MIN_HEIGHT)),
+                    .min_size(min_size),
             );
             paint_focus_ring(ui, &resp, radius);
             resp
@@ -586,12 +604,12 @@ pub mod egui_theme {
     ) -> egui::Response {
         let is_dark = ui.visuals().dark_mode;
         let hover_fill = if is_dark {
-            Color32::from_rgb(0xD2, 0x36, 0x36)
+            Color32::from_rgb(0xD8, 0x32, 0x42)
         } else {
             Color32::from_rgb(0xA6, 0x1E, 0x1E)
         };
         let active_fill = if is_dark {
-            Color32::from_rgb(0xA8, 0x24, 0x24)
+            Color32::from_rgb(0xAC, 0x1D, 0x2B)
         } else {
             Color32::from_rgb(0x8E, 0x19, 0x19)
         };
@@ -651,7 +669,7 @@ pub mod egui_theme {
     ) -> egui::Response {
         ui.scope(|ui| {
             let radius = CornerRadius::same(CONTROL_RADIUS);
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
             let text_color = if active {
                 palette.accent_link.to_color32()
             } else {
@@ -666,7 +684,7 @@ pub mod egui_theme {
             w.noninteractive.weak_bg_fill = rest_fill;
             w.noninteractive.bg_fill = rest_fill;
             w.noninteractive.bg_stroke = Stroke::NONE;
-            w.noninteractive.fg_stroke = Stroke::new(1.0_f32, text_color);
+            w.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_muted.to_color32());
             w.noninteractive.corner_radius = radius;
 
             w.inactive.weak_bg_fill = rest_fill;
@@ -719,7 +737,7 @@ pub mod egui_theme {
                     egui::pos2(resp.rect.left() + 4.0, y),
                     egui::pos2(resp.rect.right() - 4.0, y),
                 ],
-                Stroke::new(2.0_f32, palette.accent_link.to_color32()),
+                Stroke::new(2.0_f32, palette.accent_indicator.to_color32()),
             );
         }
         resp

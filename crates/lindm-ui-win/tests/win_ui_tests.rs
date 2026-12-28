@@ -764,23 +764,23 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
             ("accent/surface", palette.accent, palette.surface),
             ("accent/canvas", palette.accent, palette.canvas),
             (
-                "accent_link/progress_track",
-                palette.accent_link,
+                "accent_indicator/progress_track",
+                palette.accent_indicator,
                 palette.progress_track,
             ),
             (
-                "accent_link/progress_track_selected",
-                palette.accent_link,
+                "accent_indicator/progress_track_selected",
+                palette.accent_indicator,
                 palette.progress_track_selected,
             ),
             (
-                "accent_link/row_selected",
-                palette.accent_link,
+                "accent_indicator/row_selected",
+                palette.accent_indicator,
                 palette.row_selected,
             ),
             (
-                "accent_link/surface_active",
-                palette.accent_link,
+                "accent_indicator/surface_active",
+                palette.accent_indicator,
                 palette.surface_active,
             ),
             (
@@ -1257,4 +1257,61 @@ fn stale_instance_file_is_recovered_immediately_by_lock_first_bind() -> anyhow::
     );
     assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
     Ok(())
+}
+
+#[test]
+fn queue_filter_and_counts_track_statuses_cleanly() {
+    use lindm_ui_win::state::{matches_queue_and_search, QueueCounts, QueueFilter};
+
+    let make = |id: &str, name: &str, status: PersistedStatus| DownloadItem {
+        id: id.to_string(),
+        url: format!("https://example.com/{name}"),
+        filename: name.to_string(),
+        dest_path: PathBuf::from(format!("/tmp/{name}")),
+        category: None,
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        status,
+        downloaded_bytes: 0,
+        total_bytes: Some(1024),
+        speed_bps: 0,
+        active_workers: 0,
+        segments: vec![],
+        last_error: None,
+        file_missing: false,
+    };
+
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        make("1", "a.iso", PersistedStatus::Downloading),
+        make("2", "b.iso", PersistedStatus::Queued),
+        make("3", "c.zip", PersistedStatus::Paused),
+        make("4", "d.tar", PersistedStatus::Completed),
+        make("5", "e.bin", PersistedStatus::Failed),
+    ]);
+
+    let counts = QueueCounts::from_model(&model);
+    assert_eq!(counts.all, 5);
+    assert_eq!(counts.active, 2);
+    assert_eq!(counts.paused, 1);
+    assert_eq!(counts.completed, 1);
+    assert_eq!(counts.failed, 1);
+
+    let active_iso: Vec<&str> = model
+        .iter()
+        .filter(|v| matches_queue_and_search(v, QueueFilter::Active, "iso"))
+        .map(|v| v.item.id.as_str())
+        .collect();
+    assert_eq!(active_iso.len(), 2);
+    assert!(model.get("3").is_some_and(|v| matches_queue_and_search(
+        v,
+        QueueFilter::Paused,
+        "zip"
+    )));
+    assert!(model
+        .get("5")
+        .is_some_and(|v| matches_queue_and_search(v, QueueFilter::Failed, "")));
 }

@@ -98,11 +98,101 @@ pub enum ConnectionState {
 }
 
 pub const MAIN_WINDOW_DEFAULT_WIDTH: f32 = 980.0;
-pub const MAIN_WINDOW_DEFAULT_HEIGHT: f32 = 540.0;
+pub const MAIN_WINDOW_DEFAULT_HEIGHT: f32 = 560.0;
 pub const MAIN_WINDOW_MIN_WIDTH: f32 = 768.0;
 pub const MAIN_WINDOW_MIN_HEIGHT: f32 = 440.0;
+pub const RAIL_EXPANDED_WIDTH: f32 = 192.0;
+pub const RAIL_COMPACT_WIDTH: f32 = 56.0;
+pub const NARROW_RAIL_BREAKPOINT: f32 = 780.0;
+pub const TRANSFER_ROW_HEIGHT: f32 = 68.0;
 pub const COMPLETION_WINDOW_MIN_WIDTH: f32 = 480.0;
 pub const COMPLETION_WINDOW_MIN_HEIGHT: f32 = 235.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueueFilter {
+    #[default]
+    All,
+    Active,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl QueueFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Active,
+        Self::Paused,
+        Self::Completed,
+        Self::Failed,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Downloads",
+            Self::Active => "Active",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn matches(self, view: &DownloadView) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => matches!(
+                view.item.status,
+                PersistedStatus::Downloading | PersistedStatus::Queued
+            ),
+            Self::Paused => view.item.status == PersistedStatus::Paused,
+            Self::Completed => view.item.status == PersistedStatus::Completed,
+            Self::Failed => view.item.status == PersistedStatus::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueCounts {
+    pub all: usize,
+    pub active: usize,
+    pub paused: usize,
+    pub completed: usize,
+    pub failed: usize,
+}
+
+impl QueueCounts {
+    pub fn from_model(model: &DownloadTableModel) -> Self {
+        let mut counts = Self::default();
+        for view in model.iter() {
+            counts.all += 1;
+            match view.item.status {
+                PersistedStatus::Downloading | PersistedStatus::Queued => counts.active += 1,
+                PersistedStatus::Paused => counts.paused += 1,
+                PersistedStatus::Completed => counts.completed += 1,
+                PersistedStatus::Failed => counts.failed += 1,
+            }
+        }
+        counts
+    }
+
+    pub const fn for_filter(self, filter: QueueFilter) -> usize {
+        match filter {
+            QueueFilter::All => self.all,
+            QueueFilter::Active => self.active,
+            QueueFilter::Paused => self.paused,
+            QueueFilter::Completed => self.completed,
+            QueueFilter::Failed => self.failed,
+        }
+    }
+}
+
+pub fn matches_queue_and_search(
+    view: &DownloadView,
+    filter: QueueFilter,
+    query_lower: &str,
+) -> bool {
+    filter.matches(view) && matches_search(view, query_lower)
+}
 
 pub const PROGRESS_WINDOW_WIDTH: f32 = 540.0;
 pub const PROGRESS_WINDOW_HEIGHT: f32 = 436.0;
@@ -181,6 +271,7 @@ pub struct TableViewState {
     pub drag_anchor: Option<(usize, f32, [f32; METRIC_COLUMN_COUNT])>,
     pub visible_row_range: std::ops::Range<usize>,
     pub search_active: bool,
+    pub queue_filter: QueueFilter,
 }
 
 impl Default for TableViewState {
@@ -190,6 +281,7 @@ impl Default for TableViewState {
             drag_anchor: None,
             visible_row_range: 0..0,
             search_active: false,
+            queue_filter: QueueFilter::All,
         }
     }
 }
@@ -202,6 +294,7 @@ impl TableViewState {
             drag_anchor: None,
             visible_row_range: 0..0,
             search_active: false,
+            queue_filter: QueueFilter::All,
         }
     }
 
@@ -661,9 +754,10 @@ pub struct AddUrlModalState {
     pub submitting: bool,
 }
 
-pub fn visible_selected_views<'a>(
+pub fn visible_selected_views_for_filter<'a>(
     model: &'a DownloadTableModel,
     selection: &SelectionState,
+    filter: QueueFilter,
     search_query: &str,
 ) -> Vec<&'a DownloadView> {
     if selection.is_empty() {
@@ -672,8 +766,18 @@ pub fn visible_selected_views<'a>(
     let query_lower = search_query.trim().to_lowercase();
     model
         .iter()
-        .filter(|v| selection.is_selected(&v.item.id) && matches_search(v, &query_lower))
+        .filter(|v| {
+            selection.is_selected(&v.item.id) && matches_queue_and_search(v, filter, &query_lower)
+        })
         .collect()
+}
+
+pub fn visible_selected_views<'a>(
+    model: &'a DownloadTableModel,
+    selection: &SelectionState,
+    search_query: &str,
+) -> Vec<&'a DownloadView> {
+    visible_selected_views_for_filter(model, selection, QueueFilter::All, search_query)
 }
 
 fn accumulate_selection_summary(summary: &mut SelectionSummary, view: &DownloadView) {
@@ -696,12 +800,28 @@ pub fn summarize_visible_selection(
     selection: &SelectionState,
     search_query: &str,
 ) -> SelectionSummary {
+    summarize_visible_selection_for_filter(
+        model,
+        cached_visible_ids,
+        selection,
+        QueueFilter::All,
+        search_query,
+    )
+}
+
+pub fn summarize_visible_selection_for_filter(
+    model: &DownloadTableModel,
+    cached_visible_ids: &[String],
+    selection: &SelectionState,
+    filter: QueueFilter,
+    search_query: &str,
+) -> SelectionSummary {
     if selection.is_empty() || cached_visible_ids.is_empty() {
         return SelectionSummary::default();
     }
     let mut s = SelectionSummary::default();
     let trimmed = search_query.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && filter == QueueFilter::All {
         for id in selection.iter() {
             if let Some(v) = model.get(id) {
                 accumulate_selection_summary(&mut s, v);
@@ -711,7 +831,7 @@ pub fn summarize_visible_selection(
         let query_lower = trimmed.to_lowercase();
         for id in selection.iter() {
             if let Some(v) = model.get(id) {
-                if matches_search(v, &query_lower) {
+                if matches_queue_and_search(v, filter, &query_lower) {
                     accumulate_selection_summary(&mut s, v);
                 }
             }
