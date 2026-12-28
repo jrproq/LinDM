@@ -37,12 +37,8 @@
       var dark = currentScheme() === "dark";
       var label = dark ? "Switch to light mode" : "Switch to dark mode";
       toggles.forEach(function (el) {
-        if (el.hasAttribute("data-theme-toggle-text")) {
-          el.setAttribute("aria-pressed", dark ? "true" : "false");
-        } else {
-          el.setAttribute("aria-label", label);
-          el.setAttribute("aria-pressed", dark ? "true" : "false");
-        }
+        el.setAttribute("aria-label", label);
+        el.setAttribute("aria-pressed", dark ? "true" : "false");
       });
     }
 
@@ -255,22 +251,18 @@
       var timer = null;
       if (!copyBtn || !cmdCode) return;
       var defaultAria = copyBtn.getAttribute("aria-label") || "Copy to clipboard";
-      var defaultText = copyBtn.textContent || "Copy";
 
       function announce(copiedState, ariaLabel, msg) {
         if (copiedState) {
           copyBtn.setAttribute("data-copied", "true");
-          copyBtn.textContent = "Copied";
         } else {
           copyBtn.removeAttribute("data-copied");
-          copyBtn.textContent = defaultText;
         }
         copyBtn.setAttribute("aria-label", ariaLabel);
         if (copyStatus) copyStatus.textContent = msg;
         if (timer) clearTimeout(timer);
         timer = setTimeout(function () {
           copyBtn.removeAttribute("data-copied");
-          copyBtn.textContent = defaultText;
           copyBtn.setAttribute("aria-label", defaultAria);
           if (copyStatus) copyStatus.textContent = "";
         }, 2500);

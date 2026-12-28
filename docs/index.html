@@ -84,16 +84,6 @@
             <img class="showcase-shot theme-light-only" src="./assets/lindm-linux-light.png" alt="LinDM desktop window on Linux in Light mode showing the left navigation rail with download counts, an active file downloading with an orange progress bar and live speed, a paused transfer, completed files, and the Ready status bar" width="980" height="580" fetchpriority="high">
             <img class="showcase-shot theme-dark-only" src="./assets/lindm-linux-dark.png" alt="LinDM desktop window on Linux in Dark mode showing the Midnight Navy navigation rail, orange Add URL button, an active transfer with live speed and progress bar, a paused transfer, completed files, and the Ready status bar" width="980" height="580" fetchpriority="high">
           </div>
-          <figcaption class="showcase-caption">
-            <span>
-              <span class="theme-light-inline">LinDM on Linux (GTK4, Light theme)</span>
-              <span class="theme-dark-inline">LinDM on Linux (GTK4, Dark theme)</span>
-            </span>
-            <button type="button" class="caption-theme-btn" data-theme-toggle data-theme-toggle-text aria-pressed="false">
-              <span class="theme-light-inline">Preview Dark mode</span>
-              <span class="theme-dark-inline">Preview Light mode</span>
-            </button>
-          </figcaption>
         </figure>
 
         <div id="install" class="install-dock os-switcher" data-os="linux">
@@ -108,7 +98,6 @@
                 <span>Windows (64-bit)</span>
               </button>
             </div>
-            <p class="install-verify-note">Both install scripts verify SHA-256 checksums before installing.</p>
           </div>
 
           <div class="install-body">
@@ -116,7 +105,15 @@
               <div class="cmd-row">
                 <span class="cmd-os-mark" aria-hidden="true"><i class="fab fa-linux"></i></span>
                 <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">$</span><code id="linux-install-cmd">curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
-                <button type="button" class="dock-copy-btn" id="copy-cmd-btn" aria-label="Copy Linux install command">Copy</button>
+                <button type="button" class="dock-copy-btn" id="copy-cmd-btn" aria-label="Copy Linux install command">
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="8" y="8" width="11" height="13" rx="2"/>
+                    <path d="M5 15V6a2 2 0 0 1 2-2h7"/>
+                  </svg>
+                  <svg class="icon-check" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 13l4 4L19 7"/>
+                  </svg>
+                </button>
               </div>
               <span class="sr-only" id="copy-status" role="status" aria-live="polite"></span>
               <div class="install-links">
@@ -135,7 +132,15 @@
               <div class="cmd-row">
                 <span class="cmd-os-mark" aria-hidden="true"><i class="fab fa-windows"></i></span>
                 <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">PS&gt;</span><code id="win-install-cmd">irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex</code></pre>
-                <button type="button" class="dock-copy-btn" id="win-copy-cmd-btn" aria-label="Copy Windows install command">Copy</button>
+                <button type="button" class="dock-copy-btn" id="win-copy-cmd-btn" aria-label="Copy Windows install command">
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="8" y="8" width="11" height="13" rx="2"/>
+                    <path d="M5 15V6a2 2 0 0 1 2-2h7"/>
+                  </svg>
+                  <svg class="icon-check" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 13l4 4L19 7"/>
+                  </svg>
+                </button>
               </div>
               <span class="sr-only" id="win-copy-status" role="status" aria-live="polite"></span>
               <div class="install-links">
