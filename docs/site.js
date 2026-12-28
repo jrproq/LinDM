@@ -4,51 +4,75 @@
   var WIN_ASSET_RE = /^LinDM-Setup-.*-x64\.exe$/i;
   var CHROME_ASSET_RE = /^lindm-chrome\.zip$/i;
   var CACHE_KEY = "lindm-latest-release";
+  var THEME_KEY = "lindm-theme";
 
   function initThemeAndMenu() {
     var root = document.documentElement;
+    var schemeMeta = document.querySelector('meta[name="color-scheme"]');
     var toggles = Array.prototype.slice.call(document.querySelectorAll("[data-theme-toggle]"));
     var headerBtn = document.getElementById("theme-toggle");
     if (headerBtn && toggles.indexOf(headerBtn) === -1) toggles.push(headerBtn);
     var mq = window.matchMedia("(prefers-color-scheme: dark)");
 
-    function isDark() {
-      return (root.dataset.theme || (mq.matches ? "dark" : "light")) === "dark";
+    function systemScheme() {
+      return mq.matches ? "dark" : "light";
     }
 
-    function syncTheme() {
-      var dark = isDark();
+    function currentScheme() {
+      return root.dataset.theme || systemScheme();
+    }
+
+    function applyScheme(stored) {
+      if (stored === "light" || stored === "dark") {
+        root.dataset.theme = stored;
+        if (schemeMeta) schemeMeta.setAttribute("content", stored);
+      } else {
+        delete root.dataset.theme;
+        if (schemeMeta) schemeMeta.setAttribute("content", "light dark");
+      }
+      syncToggleState();
+    }
+
+    function syncToggleState() {
+      var dark = currentScheme() === "dark";
       var label = dark ? "Switch to light mode" : "Switch to dark mode";
       toggles.forEach(function (el) {
-        el.setAttribute("aria-label", label);
-        el.setAttribute("aria-pressed", dark ? "true" : "false");
+        if (el.hasAttribute("data-theme-toggle-text")) {
+          el.setAttribute("aria-pressed", dark ? "true" : "false");
+        } else {
+          el.setAttribute("aria-label", label);
+          el.setAttribute("aria-pressed", dark ? "true" : "false");
+        }
       });
     }
 
-    function syncStoredTheme() {
+    function syncFromStorage() {
+      var saved = null;
       try {
-        var saved = localStorage.getItem("lindm-theme");
-        if (saved === "light" || saved === "dark") {
-          root.dataset.theme = saved;
-        } else {
-          delete root.dataset.theme;
-        }
+        saved = localStorage.getItem(THEME_KEY);
       } catch (e) {}
-      syncTheme();
+      applyScheme(saved === "light" || saved === "dark" ? saved : null);
     }
 
     toggles.forEach(function (el) {
       el.addEventListener("click", function () {
-        var next = isDark() ? "light" : "dark";
-        root.dataset.theme = next;
-        try { localStorage.setItem("lindm-theme", next); } catch (e) {}
-        syncTheme();
+        var target = currentScheme() === "dark" ? "light" : "dark";
+        if (target === systemScheme()) {
+          try { localStorage.removeItem(THEME_KEY); } catch (e) {}
+          applyScheme(null);
+        } else {
+          try { localStorage.setItem(THEME_KEY, target); } catch (e) {}
+          applyScheme(target);
+        }
       });
     });
 
-    if (mq && mq.addEventListener) mq.addEventListener("change", syncTheme);
-    window.addEventListener("pageshow", syncStoredTheme);
-    syncStoredTheme();
+    if (mq && mq.addEventListener) mq.addEventListener("change", syncToggleState);
+    window.addEventListener("storage", function (ev) {
+      if (ev.key === THEME_KEY) syncFromStorage();
+    });
+    window.addEventListener("pageshow", syncFromStorage);
+    syncFromStorage();
 
     var menuBtn = document.getElementById("menu-toggle");
     var primaryNav = document.getElementById("primary-nav");

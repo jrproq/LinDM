@@ -3,12 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Privacy Policy | LinDM</title>
   <meta name="description" content="Privacy Policy for LinDM and the LinDM Companion browser extension. All download data stays on your local machine.">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
-    try { var t = localStorage.getItem("lindm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+    try {
+      var t = localStorage.getItem("lindm-theme");
+      if (t === "light" || t === "dark") {
+        document.documentElement.dataset.theme = t;
+        var m = document.querySelector('meta[name="color-scheme"]');
+        if (m) m.setAttribute("content", t);
+      }
+    } catch (e) {}
   </script>
   <link rel="stylesheet" href="./style.css">
   <script src="./site.js" defer></script>
@@ -19,14 +27,14 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./index.html">
-        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="24" height="24">
-        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="24" height="24">
+        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
+        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
         <span>LinDM</span>
       </a>
 
       <div class="header-controls">
         <nav class="site-nav" id="primary-nav" aria-label="Primary">
-          <a href="./index.html#install">Download</a>
+          <a href="./index.html#install">Install</a>
           <a href="./index.html#features">Features</a>
           <a href="./guide.html">Guides</a>
           <a href="./privacy.html" aria-current="page">Privacy</a>
@@ -147,7 +155,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-note">LinDM is open-source under the MIT License.</p>
+      <p class="footer-note">LinDM is open-source software under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="./index.html">Home</a></li>
         <li><a href="./guide.html">Guides</a></li>

@@ -23,18 +23,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lindm-linux-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/lindm-linux-light.png" />
-    <img alt="LinDM desktop window on Linux showing an active segmented download, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" src="docs/assets/lindm-linux-light.png" width="980" height="360" />
+    <img alt="LinDM desktop window on Linux showing the split navigation rail with queue filter counts, an active segmented download with progress bar and live speed, a paused transfer, completed files, and the Ready status bar" src="docs/assets/lindm-linux-light.png" width="980" height="580" />
   </picture>
 </p>
 
 ## Overview
 
-LinDM separates download execution from the desktop window. A background Rust daemon (`lindm-daemon`) manages segmented HTTP transfers and persists queue state in SQLite, while native desktop clients (`lindm-ui` on Linux GTK4, `lindm-ui-win` on Windows `eframe`/`egui`) and browser extensions talk to it over localhost. Closing the window leaves transfers running in the system tray, and active or paused jobs resume after a reboot.
+LinDM separates transfer execution from the desktop interface. A background Rust daemon (`lindm-daemon`) runs segmented HTTP downloads and stores queue and segment checkpoints in SQLite, while native desktop clients (`lindm-ui` on Linux GTK4, `lindm-ui-win` on Windows `eframe`/`egui`) and browser extensions talk to it over localhost. Closing the window leaves active transfers running in the system tray, and interrupted jobs resume after a restart.
 
-- Segmented HTTP downloads for range-capable servers, with pause, resume, bandwidth limits, HTTP/SOCKS5 proxy support, and optional category folders.
-- Native desktop interfaces with Light, Dark, and System themes: GTK4 with a system tray on Linux, and `egui` with a tray companion on Windows 10 and 11.
-- Browser handoff for Firefox (including Zen Browser) and Chromium-based browsers (Chrome, Brave, Chromium, Edge), forwarding session cookies and referers in memory.
-- Pure-Rust TLS via `rustls` with `#![forbid(unsafe_code)]` across workspace crates and no Electron or Node.js runtime dependency.
+- Segmented HTTP downloads for range-capable servers, with pause, resume, bandwidth caps, HTTP/SOCKS5 proxy support, and optional category folders.
+- Split-rail desktop interface with queue filters (`All Downloads`, `Active`, `Paused`, `Completed`, `Failed`), inline transfer rows, expandable per-segment details, inline Settings, and Light, Dark, and System themes on both Linux (GTK4) and Windows (`egui`).
+- Browser handoff for Firefox (including Zen Browser) and Chromium-based browsers (Chrome, Brave, Chromium, Edge), passing session cookies and referers in memory.
+- Pure-Rust TLS via `rustls` with `#![forbid(unsafe_code)]` across all workspace crates and no Electron or Node.js runtime dependency.
 
 ## Installation
 
@@ -44,7 +44,7 @@ LinDM separates download execution from the desktop window. A background Rust da
 curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash
 ```
 
-Supports 64-bit Debian-based distributions (tested on Ubuntu, Debian, Zorin OS, and Kali Linux). The script downloads the latest `.deb` from GitHub Releases, verifies it against `SHA256SUMS.txt`, installs the package, registers the Firefox native messaging host (plus Zen Browser if `~/.zen` exists), and enables `lindm.service`.
+Supports 64-bit Debian-based distributions (tested on Ubuntu, Debian, Zorin OS, and Kali Linux). The script fetches the latest `.deb` from GitHub Releases, verifies it against `SHA256SUMS.txt`, installs the package, registers the Firefox native messaging host (plus Zen Browser if `~/.zen` exists), and enables `lindm.service`.
 
 ### Windows (64-bit)
 
@@ -52,7 +52,7 @@ Supports 64-bit Debian-based distributions (tested on Ubuntu, Debian, Zorin OS, 
 irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex
 ```
 
-Verifies `LinDM-Setup-<version>-x64.exe` against `SHA256SUMS.txt` and runs a per-user Inno Setup install (no UAC admin prompt). For portable use, extract `LinDM-portable-<version>-x64.zip` from Releases and run `.\register-native-host.ps1` if you want automatic Firefox pairing.
+Downloads the latest `LinDM-Setup-<version>-x64.exe`, verifies it against `SHA256SUMS.txt`, and runs a per-user Inno Setup install (no UAC admin prompt). For portable use, extract `LinDM-portable-<version>-x64.zip` from Releases and run `.\register-native-host.ps1` if you want automatic Firefox pairing.
 
 Manual `.deb` packages, Windows installers, portable ZIPs, and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/jrproq/LinDM/releases/latest). See the [Install Guide](https://jrproq.github.io/LinDM/guide.html#install) for manual checksum verification.
 
@@ -76,7 +76,7 @@ If automatic or code pairing is unavailable, copy the scoped token from **Settin
 
 ### Keyboard Shortcuts
 
-Linux and Windows desktop clients share the same bindings:
+Shared bindings on Linux and Windows:
 
 | Action | Shortcut |
 | --- | --- |
@@ -86,8 +86,10 @@ Linux and Windows desktop clients share the same bindings:
 | Pause / resume selected | `Space` |
 | Select all / clear selection | `Ctrl+A` / `Ctrl+Shift+A` |
 | Remove from list / delete file | `Delete` / `Shift+Delete` |
-| Open Settings | `Ctrl+,` |
-| Close search, selection, or dialog | `Escape` |
+| Toggle Settings view | `Ctrl+,` |
+| Close settings, search, selection, or drawer | `Escape` |
+
+On Linux (`lindm-ui`), `Ctrl+I` toggles the details drawer, `Ctrl+O` opens the folder for a selected item, and `Ctrl+Q` quits the window.
 
 ### CLI Options
 
@@ -96,6 +98,8 @@ Accepted by `lindm-daemon` and the desktop apps:
 - `--check`: Test connectivity to the running daemon (`lindm-ui --check` on Linux, `lindm-ui-win.exe --check` on Windows).
 - `--port <port>` or `LINDM_PORT`: Override the default loopback port (`47291`).
 - `--config-dir <path>` or `LINDM_CONFIG_DIR`: Override the config, SQLite database, and token directory.
+
+On Windows, `lindm-ui-win.exe` also accepts `--add-url` and `--settings` to open directly on those actions.
 
 ## Security and Privacy
 
@@ -112,7 +116,7 @@ See the [Privacy Policy](https://jrproq.github.io/LinDM/privacy.html) for detail
 crates/
   lindm-core/     Segmented HTTP download engine, SQLite store, settings
   lindm-daemon/   Localhost HTTP/WebSocket daemon, auth, native messaging host
-  lindm-client/   Shared daemon client, queue model, formatting
+  lindm-client/   Shared daemon client, queue model, theme & layout prefs
   lindm-ui/       Linux GTK4 app and system tray
   lindm-ui-win/   Windows eframe/egui app and tray companion
 extension/        TypeScript browser extension (Firefox MV2 & Chrome MV3)

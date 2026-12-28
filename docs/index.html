@@ -3,12 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>LinDM | Native download manager for Linux and Windows</title>
-  <meta name="description" content="LinDM is a free, open-source download manager for Linux and Windows that splits large files across multiple connections, resumes interrupted transfers, and catches downloads from Firefox and Chrome.">
+  <meta name="description" content="LinDM is a free, open-source download manager for Linux and Windows that splits large files across multiple connections, resumes cleanly after restarts, and catches downloads from Firefox and Chrome.">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
   <script>
-    try { var t = localStorage.getItem("lindm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+    try {
+      var t = localStorage.getItem("lindm-theme");
+      if (t === "light" || t === "dark") {
+        document.documentElement.dataset.theme = t;
+        var m = document.querySelector('meta[name="color-scheme"]');
+        if (m) m.setAttribute("content", t);
+      }
+    } catch (e) {}
   </script>
   <link rel="stylesheet" href="./style.css">
   <script src="./site.js" defer></script>
@@ -19,14 +27,14 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./index.html" aria-current="page">
-        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="24" height="24">
-        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="24" height="24">
+        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
+        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
         <span>LinDM</span>
       </a>
 
       <div class="header-controls">
         <nav class="site-nav" id="primary-nav" aria-label="Primary">
-          <a href="#install">Download</a>
+          <a href="#install">Install</a>
           <a href="#features">Features</a>
           <a href="./guide.html">Guides</a>
           <a href="./privacy.html">Privacy</a>
@@ -58,24 +66,34 @@
   <main id="main">
     <section class="hero-stage" aria-labelledby="hero-title">
       <div class="container">
-        <div class="hero-top">
+        <div class="hero-header">
           <h1 id="hero-title">A native download manager for Linux and Windows.</h1>
           <div class="hero-aside">
             <p class="hero-lead">
-              LinDM splits large files across multiple connections, pauses and resumes cleanly, and catches downloads from Firefox and Chrome. Free, open source, and everything stays on your computer.
+              LinDM splits large files across multiple connections, resumes cleanly after pauses or reboots, and catches downloads from Firefox and Chrome. Free, open source, and stored locally on your machine.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#install">Download LinDM</a>
-              <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">All Releases</a>
+              <a class="btn btn-primary" href="#install">Install LinDM</a>
+              <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">Latest Releases</a>
             </div>
           </div>
         </div>
 
         <figure class="showcase-frame">
           <div class="showcase-media">
-            <img class="showcase-shot theme-light-only" src="./assets/lindm-linux-light.png" alt="LinDM desktop window on Linux in light mode showing an active download with live speed, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" width="980" height="360" fetchpriority="high">
-            <img class="showcase-shot theme-dark-only" src="./assets/lindm-linux-dark.png" alt="LinDM desktop window on Linux in dark mode showing an active download with live speed, a paused transfer, completed files, grouped toolbar controls, and the Ready status bar" width="980" height="360" fetchpriority="high">
+            <img class="showcase-shot theme-light-only" src="./assets/lindm-linux-light.png" alt="LinDM desktop window on Linux in Light mode showing the left navigation rail with download counts, an active file downloading with an orange progress bar and live speed, a paused transfer, completed files, and the Ready status bar" width="980" height="580" fetchpriority="high">
+            <img class="showcase-shot theme-dark-only" src="./assets/lindm-linux-dark.png" alt="LinDM desktop window on Linux in Dark mode showing the Midnight Navy navigation rail, orange Add URL button, an active transfer with live speed and progress bar, a paused transfer, completed files, and the Ready status bar" width="980" height="580" fetchpriority="high">
           </div>
+          <figcaption class="showcase-caption">
+            <span>
+              <span class="theme-light-inline">LinDM on Linux (GTK4, Light theme)</span>
+              <span class="theme-dark-inline">LinDM on Linux (GTK4, Dark theme)</span>
+            </span>
+            <button type="button" class="caption-theme-btn" data-theme-toggle data-theme-toggle-text aria-pressed="false">
+              <span class="theme-light-inline">Preview Dark mode</span>
+              <span class="theme-dark-inline">Preview Light mode</span>
+            </button>
+          </figcaption>
         </figure>
 
         <div id="install" class="install-dock os-switcher" data-os="linux">
@@ -90,7 +108,7 @@
                 <span>Windows (64-bit)</span>
               </button>
             </div>
-            <p class="install-verify-note">Both install scripts verify file checksums before installing.</p>
+            <p class="install-verify-note">Both install scripts verify SHA-256 checksums before installing.</p>
           </div>
 
           <div class="install-body">
@@ -104,7 +122,10 @@
               <div class="install-links">
                 <span>For 64-bit Debian-based Linux (Ubuntu, Debian, Zorin OS, Kali).</span>
                 <div class="install-link-group">
-                  <a href="https://github.com/jrproq/LinDM/releases/latest">Download .deb manually</a>
+                  <a href="https://github.com/jrproq/LinDM/releases/latest">
+                    <i class="fab fa-linux os-icon" aria-hidden="true"></i>
+                    <span>Download .deb manually</span>
+                  </a>
                   <a href="./guide.html#install">Install guide</a>
                 </div>
               </div>
@@ -118,9 +139,12 @@
               </div>
               <span class="sr-only" id="win-copy-status" role="status" aria-live="polite"></span>
               <div class="install-links">
-                <span>For Windows 10 and 11 (64-bit). Installs for your user with no admin prompt.</span>
+                <span>For Windows 10 and 11 (64-bit). Installs per user with no admin prompt.</span>
                 <div class="install-link-group">
-                  <a id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">Download Windows installer (.exe)</a>
+                  <a id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">
+                    <i class="fab fa-windows os-icon" aria-hidden="true"></i>
+                    <span>Download Windows installer (.exe)</span>
+                  </a>
                   <a href="https://github.com/jrproq/LinDM/releases/latest">Portable ZIP</a>
                   <a href="./guide.html#install">Install guide</a>
                 </div>
@@ -131,47 +155,51 @@
       </div>
     </section>
 
-    <section id="features" class="features-section" aria-labelledby="features-title">
-      <div class="container editorial-split">
-        <div class="editorial-lead">
+    <section id="features" class="features-band" aria-labelledby="features-title">
+      <div class="container features-split">
+        <div class="features-intro">
           <h2 id="features-title" class="section-heading">Built to stay out of your way.</h2>
           <p>
-            Closing the LinDM window leaves active downloads running quietly in your system tray, so big files finish while you do other work.
+            Closing the LinDM window leaves active transfers running quietly in your system tray, so large files finish while you work on other things.
           </p>
           <p>
-            No browser engine bundled inside the app, no account wall, and no ads.
+            Written in Rust with native desktop toolkits (GTK4 on Linux, egui on Windows), with no bundled browser engine, no account wall, and no ads.
           </p>
         </div>
 
-        <dl class="feature-list">
-          <div class="feature-item">
-            <dt>Faster large downloads</dt>
-            <dd>Splits supported files across multiple connections at once. Pause, resume, cap your download speed, route through a proxy, or sort files into category folders automatically.</dd>
+        <dl class="feature-specs">
+          <div class="feature-spec">
+            <dt>Faster multi-connection transfers</dt>
+            <dd>Splits range-capable downloads across parallel connections. Pause, resume, cap bandwidth, route through HTTP or SOCKS5 proxies, and sort finished files into category folders.</dd>
           </div>
-          <div class="feature-item">
-            <dt>Picks up after a restart</dt>
-            <dd>Your queue and partial progress are saved safely on disk, so a reboot or dropped connection does not send a multi-gigabyte file back to zero.</dd>
+          <div class="feature-spec">
+            <dt>Clean queue views and inspection</dt>
+            <dd>Filter by All, Active, Paused, Completed, or Failed from the side rail, search your history, and expand the details drawer when you want per-segment progress.</dd>
           </div>
-          <div class="feature-item">
-            <dt>Feels native on your desktop</dt>
-            <dd>Matches Light, Dark, or System themes on both Linux and Windows, with system tray controls, completion alerts, and familiar keyboard shortcuts.</dd>
+          <div class="feature-spec">
+            <dt>Resumes after restarts</dt>
+            <dd>Your queue and partial segment progress are stored in SQLite on disk, so a reboot or dropped network connection picks up where it stopped.</dd>
           </div>
-          <div class="feature-item">
-            <dt>Private by default</dt>
-            <dd>All download history and settings stay on your computer. LinDM collects zero analytics or telemetry, and the optional update check can be switched off in Settings.</dd>
+          <div class="feature-spec">
+            <dt>Private and local</dt>
+            <dd>Download history, settings, and tokens stay on your computer. LinDM sends zero analytics or telemetry, and the optional update check can be disabled in Settings.</dd>
           </div>
         </dl>
       </div>
     </section>
 
-    <section id="extensions" class="extensions-section" aria-labelledby="extensions-title">
+    <section id="extensions" class="extensions-band" aria-labelledby="extensions-title">
       <div class="container">
-        <h2 id="extensions-title" class="section-heading">Send downloads straight from your browser</h2>
-        <div class="extensions-row">
+        <div class="extensions-header">
+          <h2 id="extensions-title" class="section-heading">Catch downloads from your browser</h2>
+          <p class="extensions-sub">Forward links, session cookies, and detected media streams straight to your local LinDM daemon.</p>
+        </div>
+
+        <div class="extensions-panel">
           <div class="extension-track">
             <div>
               <h3>Firefox and Zen Browser</h3>
-              <p>Install the companion add-on from Mozilla Add-ons. It connects to LinDM automatically once the desktop app is installed.</p>
+              <p>Install LinDM Companion from Mozilla Add-ons. It connects automatically through the local native messaging host registered when you install LinDM.</p>
             </div>
             <div class="handoff-actions">
               <a class="btn btn-primary" href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">Install Firefox Add-on</a>
@@ -181,7 +209,7 @@
           <div class="extension-track">
             <div>
               <h3>Chrome, Brave, Edge, and Chromium</h3>
-              <p>Download the Chromium extension package from Releases, load it in your browser, and confirm a quick 6-digit pairing code in LinDM.</p>
+              <p>Download the Chromium extension ZIP from Releases, load it unpacked in your browser, and approve a quick 6-digit pairing code inside LinDM.</p>
             </div>
             <div class="handoff-actions">
               <a class="btn btn-secondary" data-chrome-zip href="https://github.com/jrproq/LinDM/releases/latest">Download Chromium ZIP</a>
