@@ -464,7 +464,17 @@ pub fn parse_retry_after(header_value: &str) -> Option<RetryAfter> {
 }
 
 pub(crate) fn is_rate_limit_status(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
+    matches!(
+        status,
+        StatusCode::PRECONDITION_REQUIRED
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+pub(crate) fn is_strong_etag(etag: &str) -> bool {
+    let trimmed = etag.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/")
 }
 
 pub(crate) fn retry_after_from_headers(

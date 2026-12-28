@@ -1041,7 +1041,7 @@ fn merge_download_item(
 }
 
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
+    match lindm_core::retry_transient_fs(|| fs::remove_file(path)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
@@ -1057,7 +1057,7 @@ fn remove_completed_regular_file(path: &Path) -> Result<bool, CoreError> {
     if !meta.file_type().is_file() {
         return Ok(false);
     }
-    match fs::remove_file(path) {
+    match lindm_core::retry_transient_fs(|| fs::remove_file(path)) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
         Err(err) => Err(CoreError::Io(err)),

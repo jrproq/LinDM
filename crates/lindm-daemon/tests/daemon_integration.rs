@@ -549,7 +549,15 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
     let put_resp = api.put("/api/v1/settings").json(&settings).send().await?;
     assert_eq!(put_resp.status(), StatusCode::OK);
     #[cfg(unix)]
-    assert!(is_autostart_enabled_at(&autostart_path));
+    {
+        assert!(is_autostart_enabled_at(&autostart_path));
+        // Saving with autostart=true must repair a removed or Hidden=true desktop entry.
+        std::fs::remove_file(&autostart_path)?;
+        assert!(!is_autostart_enabled_at(&autostart_path));
+        let repair_resp = api.put("/api/v1/settings").json(&settings).send().await?;
+        assert_eq!(repair_resp.status(), StatusCode::OK);
+        assert!(is_autostart_enabled_at(&autostart_path));
+    }
 
     let mut bad_settings = settings.clone();
     bad_settings.general.max_connections = 0;

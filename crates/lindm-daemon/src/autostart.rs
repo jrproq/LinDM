@@ -1,3 +1,6 @@
+#[cfg(any(unix, test))]
+use std::path::Path;
+
 use anyhow::bail;
 
 pub const AUTOSTART_FILENAME: &str = "lindm.desktop";
@@ -6,13 +9,59 @@ pub const SYSTEMD_USER_UNIT: &str = "lindm.service";
 
 pub const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
+pub const WINDOWS_STARTUP_APPROVED_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
 pub const WINDOWS_RUN_VALUE: &str = "LinDM";
 
 #[cfg(unix)]
 pub const DEFAULT_DAEMON_EXEC: &str = "/usr/bin/lindm-daemon";
 
+#[cfg(unix)]
+pub const DEFAULT_UI_EXEC: &str = "/usr/bin/lindm-ui";
+
 #[cfg(windows)]
 pub const DEFAULT_DAEMON_EXEC: &str = "lindm-tray.exe";
+
+#[cfg(any(unix, test))]
+pub fn resolve_unix_autostart_exec<F>(current_exe: Option<&Path>, ui_exists_at: F) -> String
+where
+    F: Fn(&Path) -> bool,
+{
+    if let Some(exe) = current_exe {
+        let sibling_ui = exe.with_file_name("lindm-ui");
+        if ui_exists_at(&sibling_ui) {
+            if let Some(s) = sibling_ui.to_str() {
+                return s.to_string();
+            }
+        }
+    }
+    for standard in ["/usr/bin/lindm-ui", "/usr/local/bin/lindm-ui"] {
+        if ui_exists_at(Path::new(standard)) {
+            return standard.to_string();
+        }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(s) = exe.to_str() {
+            return s.to_string();
+        }
+    }
+    #[cfg(unix)]
+    {
+        DEFAULT_DAEMON_EXEC.to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        "/usr/bin/lindm-daemon".to_string()
+    }
+}
+
+#[cfg(any(unix, test))]
+pub fn is_unix_ui_exec(exec_path: &str) -> bool {
+    Path::new(exec_path.trim())
+        .file_name()
+        .is_some_and(|name| name == "lindm-ui")
+}
 
 #[cfg(any(windows, test))]
 pub fn resolve_windows_autostart_exec(
@@ -37,14 +86,141 @@ pub fn resolve_windows_autostart_exec(
 pub const DEFAULT_DAEMON_EXEC: &str = "lindm-daemon";
 
 pub fn format_windows_run_command(exec_path: &str) -> anyhow::Result<String> {
-    let trimmed = exec_path.trim().trim_matches('"');
+    let raw = exec_path.trim().trim_matches('"');
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    };
+    let trimmed = normalized.trim();
     if trimmed.is_empty()
         || trimmed.ends_with('\\')
         || trimmed.chars().any(|c| c == '"' || c.is_control())
     {
-        bail!("invalid daemon executable path for Windows autostart");
+        bail!("invalid executable path for Windows autostart");
     }
     Ok(format!("\"{trimmed}\""))
+}
+
+pub fn parse_windows_reg_sz_value(reg_query_stdout: &str, value_name: &str) -> Option<String> {
+    for line in reg_query_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let name = tokens.next()?;
+        if !name.eq_ignore_ascii_case(value_name) {
+            continue;
+        }
+        let kind = tokens.next()?;
+        if !kind.eq_ignore_ascii_case("REG_SZ") && !kind.eq_ignore_ascii_case("REG_EXPAND_SZ") {
+            continue;
+        }
+        let after_name = trimmed[name.len()..].trim_start();
+        let after_kind = after_name[kind.len()..].trim_start();
+        if !after_kind.is_empty() {
+            return Some(after_kind.to_string());
+        }
+    }
+    None
+}
+
+pub fn extract_windows_run_exe(command: &str) -> Option<&str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        (!exe.is_empty()).then_some(exe)
+    } else {
+        let exe = trimmed.split_whitespace().next()?;
+        (!exe.is_empty()).then_some(exe)
+    }
+}
+
+pub fn is_windows_startup_approved_disabled(reg_query_stdout: &str, value_name: &str) -> bool {
+    for line in reg_query_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(value_name) {
+            continue;
+        }
+        let Some(kind) = tokens.next() else {
+            continue;
+        };
+        if !kind.eq_ignore_ascii_case("REG_BINARY") {
+            continue;
+        }
+        let Some(hex_data) = tokens.next() else {
+            continue;
+        };
+        if hex_data.len() >= 2 {
+            if let Ok(first_byte) = u8::from_str_radix(&hex_data[..2], 16) {
+                // Windows StartupApproved uses odd first byte (e.g. 0x03) for disabled entries.
+                return (first_byte & 1) == 1;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_desktop_entry_enabled(content: &str) -> bool {
+    let mut in_desktop_entry = false;
+    let mut saw_desktop_entry = false;
+    let mut hidden = false;
+    let mut gnome_autostart_enabled = true;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            if in_desktop_entry {
+                saw_desktop_entry = true;
+            }
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            if key == "Hidden" && val.eq_ignore_ascii_case("true") {
+                hidden = true;
+            } else if key == "X-GNOME-Autostart-enabled" && val.eq_ignore_ascii_case("false") {
+                gnome_autostart_enabled = false;
+            }
+        }
+    }
+
+    saw_desktop_entry && !hidden && gnome_autostart_enabled
+}
+
+pub fn format_unix_desktop_exec_command(exec_path: &str, args: &[&str]) -> anyhow::Result<String> {
+    let mut cmd = format_unix_desktop_exec(exec_path)?;
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("invalid desktop autostart argument");
+        }
+        cmd.push(' ');
+        cmd.push_str(trimmed);
+    }
+    Ok(cmd)
 }
 
 pub fn format_unix_desktop_exec(exec_path: &str) -> anyhow::Result<String> {
@@ -105,7 +281,8 @@ mod unix_impl {
     use anyhow::{bail, Context};
 
     use super::{
-        format_unix_desktop_exec, AUTOSTART_FILENAME, DEFAULT_DAEMON_EXEC, SYSTEMD_USER_UNIT,
+        format_unix_desktop_exec, format_unix_desktop_exec_command, is_desktop_entry_enabled,
+        is_unix_ui_exec, AUTOSTART_FILENAME, DEFAULT_DAEMON_EXEC, SYSTEMD_USER_UNIT,
     };
     use crate::auth::xdg_config_home;
 
@@ -141,15 +318,27 @@ mod unix_impl {
         } else {
             exec_path.trim()
         };
-        let exec = format_unix_desktop_exec(raw_exec)?;
+        let is_ui = is_unix_ui_exec(raw_exec);
+        let exec = if is_ui {
+            format_unix_desktop_exec_command(raw_exec, &["--minimized"])?
+        } else {
+            format_unix_desktop_exec(raw_exec)?
+        };
+        let comment = if is_ui {
+            "Pure-Rust Linux Download Manager"
+        } else {
+            "Pure-Rust Linux Download Manager Daemon"
+        };
 
         let content = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
-             Name=lindm\n\
-             Comment=Pure-Rust Linux Download Manager Daemon\n\
+             Name=LinDM\n\
+             Comment={comment}\n\
+             Icon=lindm\n\
              Exec={exec}\n\
              Terminal=false\n\
+             Hidden=false\n\
              X-GNOME-Autostart-enabled=true\n"
         );
 
@@ -208,13 +397,15 @@ mod unix_impl {
     where
         F: FnOnce(bool) -> anyhow::Result<()>,
     {
+        set_autostart_at(desktop_path, enabled, exec_path)?;
         if systemd_running && is_systemd_unit_installed_in(unit_dirs) {
-            toggle_systemd(enabled)?;
-
-            set_autostart_at(desktop_path, false, exec_path)?;
-            return Ok(());
+            if let Err(err) = toggle_systemd(enabled) {
+                eprintln!(
+                    "lindm-daemon: warning: failed to update systemd user unit {SYSTEMD_USER_UNIT}: {err}"
+                );
+            }
         }
-        set_autostart_at(desktop_path, enabled, exec_path)
+        Ok(())
     }
 
     pub fn set_autostart_for_session(
@@ -253,6 +444,7 @@ mod unix_impl {
 
     fn detect_autostart_with<F>(
         desktop_path: &Path,
+        has_ui_binary: bool,
         unit_dirs: &[PathBuf],
         systemd_running: bool,
         query_systemd: F,
@@ -260,15 +452,19 @@ mod unix_impl {
     where
         F: FnOnce() -> Option<bool>,
     {
+        if has_ui_binary {
+            return Some(is_autostart_enabled_at(desktop_path));
+        }
         if systemd_running && is_systemd_unit_installed_in(unit_dirs) {
             return query_systemd();
         }
         Some(is_autostart_enabled_at(desktop_path))
     }
 
-    pub fn detect_session_autostart(desktop_path: &Path) -> Option<bool> {
+    pub fn detect_session_autostart(desktop_path: &Path, exec_path: &str) -> Option<bool> {
         detect_autostart_with(
             desktop_path,
+            is_unix_ui_exec(exec_path),
             &default_systemd_unit_dirs(),
             is_systemd_running(),
             query_systemd_unit_enabled,
@@ -276,7 +472,9 @@ mod unix_impl {
     }
 
     pub fn is_autostart_enabled_at(path: &Path) -> bool {
-        path.exists()
+        fs::read_to_string(path)
+            .map(|content| is_desktop_entry_enabled(&content))
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -288,21 +486,19 @@ mod unix_impl {
         use super::*;
 
         #[test]
-        fn prefers_systemd_unit_and_removes_competing_desktop_entry() -> anyhow::Result<()> {
+        fn keeps_desktop_entry_alongside_systemd_unit_and_removes_both_when_disabled(
+        ) -> anyhow::Result<()> {
             let temp = TempDir::new()?;
             let unit_dir = temp.path().join("systemd-user");
             fs::create_dir_all(&unit_dir)?;
             fs::write(unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
 
             let desktop_path = temp.path().join("autostart").join(AUTOSTART_FILENAME);
-            set_autostart_at(&desktop_path, true, DEFAULT_DAEMON_EXEC)?;
-            assert!(is_autostart_enabled_at(&desktop_path));
-
             let toggled = Cell::new(None);
             apply_autostart_with(
                 &desktop_path,
                 true,
-                DEFAULT_DAEMON_EXEC,
+                "/usr/bin/lindm-ui",
                 std::slice::from_ref(&unit_dir),
                 true,
                 |enabled| {
@@ -311,12 +507,17 @@ mod unix_impl {
                 },
             )?;
             assert_eq!(toggled.get(), Some(true));
-            assert!(!is_autostart_enabled_at(&desktop_path));
+            assert!(is_autostart_enabled_at(&desktop_path));
+            let content = fs::read_to_string(&desktop_path)?;
+            assert!(content.contains("Exec=/usr/bin/lindm-ui --minimized\n"));
+            assert!(content.contains("Hidden=false\n"));
+            assert!(content.contains("X-GNOME-Autostart-enabled=true\n"));
+            assert!(!content.contains("OnlyShowIn="));
 
             apply_autostart_with(
                 &desktop_path,
                 false,
-                DEFAULT_DAEMON_EXEC,
+                "/usr/bin/lindm-ui",
                 std::slice::from_ref(&unit_dir),
                 true,
                 |enabled| {
@@ -325,22 +526,23 @@ mod unix_impl {
                 },
             )?;
             assert_eq!(toggled.get(), Some(false));
+            assert!(!is_autostart_enabled_at(&desktop_path));
             Ok(())
         }
 
         #[test]
-        fn falls_back_to_desktop_entry_when_systemd_unit_is_absent_or_inactive(
+        fn succeeds_with_desktop_entry_even_when_systemd_toggle_fails_or_is_absent(
         ) -> anyhow::Result<()> {
             let temp = TempDir::new()?;
-            let empty_unit_dir = temp.path().join("systemd-user");
+            let unit_dir = temp.path().join("systemd-user");
             let desktop_path = temp.path().join("autostart").join(AUTOSTART_FILENAME);
 
             let systemd_called = Cell::new(false);
             apply_autostart_with(
                 &desktop_path,
                 true,
-                DEFAULT_DAEMON_EXEC,
-                std::slice::from_ref(&empty_unit_dir),
+                "/usr/bin/lindm-ui",
+                std::slice::from_ref(&unit_dir),
                 true,
                 |_| {
                     systemd_called.set(true);
@@ -350,14 +552,24 @@ mod unix_impl {
             assert!(!systemd_called.get());
             assert!(is_autostart_enabled_at(&desktop_path));
 
-            // Even when the unit file exists, non-systemd environments fall back to XDG desktop.
-            fs::create_dir_all(&empty_unit_dir)?;
-            fs::write(empty_unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
+            // Even when systemd is present but user D-Bus fails, XDG desktop autostart still saves.
+            fs::create_dir_all(&unit_dir)?;
+            fs::write(unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
+            apply_autostart_with(
+                &desktop_path,
+                true,
+                "/usr/bin/lindm-ui",
+                std::slice::from_ref(&unit_dir),
+                true,
+                |_| anyhow::bail!("no user D-Bus session"),
+            )?;
+            assert!(is_autostart_enabled_at(&desktop_path));
+
             apply_autostart_with(
                 &desktop_path,
                 false,
-                DEFAULT_DAEMON_EXEC,
-                std::slice::from_ref(&empty_unit_dir),
+                "/usr/bin/lindm-ui",
+                std::slice::from_ref(&unit_dir),
                 false,
                 |_| {
                     systemd_called.set(true);
@@ -370,47 +582,73 @@ mod unix_impl {
         }
 
         #[test]
-        fn detect_autostart_checks_systemd_when_installed_and_falls_back_to_desktop(
+        fn detect_autostart_checks_desktop_entry_for_ui_and_respects_xfce_hidden_flag(
         ) -> anyhow::Result<()> {
             let temp = TempDir::new()?;
             let unit_dir = temp.path().join("systemd-user");
             fs::create_dir_all(&unit_dir)?;
+            fs::write(unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
             let desktop_path = temp.path().join("autostart").join(AUTOSTART_FILENAME);
 
-            // Without a systemd unit, detection reflects the XDG autostart desktop file.
+            // Desktop install with lindm-ui: systemd unit alone does NOT count as UI login autostart.
             assert_eq!(
-                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
-                    Some(true)
-                }),
+                detect_autostart_with(
+                    &desktop_path,
+                    true,
+                    std::slice::from_ref(&unit_dir),
+                    true,
+                    || Some(true)
+                ),
                 Some(false)
             );
-            set_autostart_at(&desktop_path, true, DEFAULT_DAEMON_EXEC)?;
+            set_autostart_at(&desktop_path, true, "/usr/bin/lindm-ui")?;
             assert_eq!(
-                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
-                    Some(false)
-                }),
+                detect_autostart_with(
+                    &desktop_path,
+                    true,
+                    std::slice::from_ref(&unit_dir),
+                    true,
+                    || Some(false)
+                ),
                 Some(true)
             );
 
-            // With a systemd unit and active systemd, detection delegates to systemd state
-            // and returns None if the user D-Bus session cannot be queried.
-            fs::write(unit_dir.join(SYSTEMD_USER_UNIT), "[Unit]\n")?;
+            // Xfce disables entries by writing Hidden=true instead of deleting the file.
+            fs::write(
+                &desktop_path,
+                "[Desktop Entry]\nType=Application\nExec=/usr/bin/lindm-ui --minimized\nHidden=true\n",
+            )?;
+            assert!(!is_autostart_enabled_at(&desktop_path));
             assert_eq!(
-                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
-                    Some(false)
-                }),
+                detect_autostart_with(
+                    &desktop_path,
+                    true,
+                    std::slice::from_ref(&unit_dir),
+                    true,
+                    || Some(true)
+                ),
                 Some(false)
             );
+
+            // Headless daemon-only install delegates to systemd when installed and running.
             assert_eq!(
-                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
-                    Some(true)
-                }),
+                detect_autostart_with(
+                    &desktop_path,
+                    false,
+                    std::slice::from_ref(&unit_dir),
+                    true,
+                    || Some(true)
+                ),
                 Some(true)
             );
             assert_eq!(
-                detect_autostart_with(&desktop_path, std::slice::from_ref(&unit_dir), true, || {
-                    None
-                }),
+                detect_autostart_with(
+                    &desktop_path,
+                    false,
+                    std::slice::from_ref(&unit_dir),
+                    true,
+                    || None
+                ),
                 None
             );
             Ok(())
@@ -427,7 +665,9 @@ mod windows_impl {
     use anyhow::{bail, Context};
 
     use super::{
-        format_windows_run_command, DEFAULT_DAEMON_EXEC, WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE,
+        extract_windows_run_exe, format_windows_run_command, is_windows_startup_approved_disabled,
+        parse_windows_reg_sz_value, DEFAULT_DAEMON_EXEC, WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE,
+        WINDOWS_STARTUP_APPROVED_KEY,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -504,6 +744,18 @@ mod windows_impl {
                 stderr.trim()
             );
         }
+        if key.eq_ignore_ascii_case(WINDOWS_RUN_KEY) {
+            // Clear any Task Manager StartupApproved disabled flag so sign-in launch succeeds.
+            let _ = reg_command()
+                .args([
+                    "delete",
+                    WINDOWS_STARTUP_APPROVED_KEY,
+                    "/v",
+                    WINDOWS_RUN_VALUE,
+                    "/f",
+                ])
+                .output();
+        }
         Ok(())
     }
 
@@ -515,8 +767,45 @@ mod windows_impl {
         set_autostart_at(path, enabled, exec_path)
     }
 
-    pub fn detect_session_autostart(path: &Path) -> Option<bool> {
-        Some(is_autostart_enabled_at(path))
+    pub fn detect_session_autostart(path: &Path, _exec_path: &str) -> Option<bool> {
+        let key = path.to_string_lossy();
+        let output = reg_command()
+            .args(["query", key.as_ref(), "/v", WINDOWS_RUN_VALUE])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return Some(false);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(cmd) = parse_windows_reg_sz_value(&stdout, WINDOWS_RUN_VALUE) else {
+            return Some(false);
+        };
+        let Some(exe) = extract_windows_run_exe(&cmd) else {
+            return Some(false);
+        };
+        let exe_path = Path::new(exe);
+        if exe_path.is_absolute() && !exe_path.is_file() {
+            return Some(false);
+        }
+        if key.eq_ignore_ascii_case(WINDOWS_RUN_KEY) {
+            if let Ok(approved) = reg_command()
+                .args([
+                    "query",
+                    WINDOWS_STARTUP_APPROVED_KEY,
+                    "/v",
+                    WINDOWS_RUN_VALUE,
+                ])
+                .output()
+            {
+                if approved.status.success() {
+                    let approved_out = String::from_utf8_lossy(&approved.stdout);
+                    if is_windows_startup_approved_disabled(&approved_out, WINDOWS_RUN_VALUE) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        Some(true)
     }
 
     #[cfg(test)]
@@ -572,7 +861,7 @@ pub fn is_autostart_enabled_at(_path: &std::path::Path) -> bool {
 }
 
 #[cfg(all(not(unix), not(windows)))]
-pub fn detect_session_autostart(_path: &std::path::Path) -> Option<bool> {
+pub fn detect_session_autostart(_path: &std::path::Path, _exec_path: &str) -> Option<bool> {
     None
 }
 
@@ -608,6 +897,14 @@ mod common_tests {
             format_windows_run_command(r#""C:\LinDM\lindm-daemon.exe""#).ok(),
             Some(r#""C:\LinDM\lindm-daemon.exe""#.to_string())
         );
+        assert_eq!(
+            format_windows_run_command(r"\\?\C:\Program Files\LinDM\lindm-tray.exe").ok(),
+            Some(r#""C:\Program Files\LinDM\lindm-tray.exe""#.to_string())
+        );
+        assert_eq!(
+            format_windows_run_command(r"\\?\UNC\server\share\LinDM\lindm-tray.exe").ok(),
+            Some(r#""\\server\share\LinDM\lindm-tray.exe""#.to_string())
+        );
         assert!(format_windows_run_command("").is_err());
         assert!(format_windows_run_command("   ").is_err());
         assert!(format_windows_run_command(r#"C:\a"b\lindm-daemon.exe"#).is_err());
@@ -619,6 +916,10 @@ mod common_tests {
             Some("/usr/bin/lindm-daemon".to_string())
         );
         assert_eq!(
+            format_unix_desktop_exec_command("/opt/My Apps/lindm-ui", &["--minimized"]).ok(),
+            Some("\"/opt/My Apps/lindm-ui\" --minimized".to_string())
+        );
+        assert_eq!(
             format_unix_desktop_exec("/opt/My Apps/lindm-daemon").ok(),
             Some("\"/opt/My Apps/lindm-daemon\"".to_string())
         );
@@ -627,6 +928,7 @@ mod common_tests {
             Some(r#""/opt/a\\\\b/c\\"d/\\$e/\\`f/lindm""#.to_string())
         );
         assert!(format_unix_desktop_exec("/usr/bin/lindm\nExec=evil").is_err());
+        assert!(format_unix_desktop_exec_command("/usr/bin/lindm-ui", &["--bad arg"]).is_err());
 
         let daemon = std::path::PathBuf::from("LinDM").join("lindm-daemon.exe");
         let tray = std::path::PathBuf::from("LinDM").join("lindm-tray.exe");
@@ -642,5 +944,55 @@ mod common_tests {
             resolve_windows_autostart_exec(None, false),
             "lindm-tray.exe"
         );
+
+        let unix_daemon = Path::new("/opt/portable/lindm-daemon");
+        assert_eq!(
+            resolve_unix_autostart_exec(Some(unix_daemon), |p| {
+                p == Path::new("/opt/portable/lindm-ui")
+            }),
+            "/opt/portable/lindm-ui"
+        );
+        assert_eq!(
+            resolve_unix_autostart_exec(Some(unix_daemon), |p| p == Path::new("/usr/bin/lindm-ui")),
+            "/usr/bin/lindm-ui"
+        );
+        assert_eq!(
+            resolve_unix_autostart_exec(Some(unix_daemon), |_| false),
+            "/opt/portable/lindm-daemon"
+        );
+        assert!(is_unix_ui_exec("/usr/bin/lindm-ui"));
+        assert!(!is_unix_ui_exec("/usr/bin/lindm-daemon"));
+
+        assert!(is_desktop_entry_enabled(
+            "[Desktop Entry]\nType=Application\nExec=/usr/bin/lindm-ui --minimized\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
+        ));
+        assert!(!is_desktop_entry_enabled(
+            "[Desktop Entry]\nType=Application\nHidden=true\n"
+        ));
+        assert!(!is_desktop_entry_enabled(
+            "[Desktop Entry]\nType=Application\nX-GNOME-Autostart-enabled=false\n"
+        ));
+
+        let reg_run_out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    LinDM    REG_SZ    \"C:\\Program Files\\LinDM\\lindm-tray.exe\"\r\n";
+        let cmd = parse_windows_reg_sz_value(reg_run_out, "LinDM");
+        assert_eq!(
+            cmd.as_deref(),
+            Some(r#""C:\Program Files\LinDM\lindm-tray.exe""#)
+        );
+        assert_eq!(
+            cmd.as_deref().and_then(extract_windows_run_exe),
+            Some(r"C:\Program Files\LinDM\lindm-tray.exe")
+        );
+
+        let approved_enabled = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\r\n    LinDM    REG_BINARY    020000000000000000000000\r\n";
+        let approved_disabled = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\r\n    LinDM    REG_BINARY    03000000B41A2C3D4E5F0100\r\n";
+        assert!(!is_windows_startup_approved_disabled(
+            approved_enabled,
+            "LinDM"
+        ));
+        assert!(is_windows_startup_approved_disabled(
+            approved_disabled,
+            "LinDM"
+        ));
     }
 }

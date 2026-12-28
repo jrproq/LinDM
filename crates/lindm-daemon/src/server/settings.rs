@@ -368,7 +368,7 @@ pub(super) async fn update_settings(
     let autostart_enabled = new_settings.general.autostart;
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        if autostart_enabled != prev_autostart {
+        if autostart_enabled != prev_autostart || autostart_enabled {
             if let Some(desktop_path) = autostart_path {
                 let is_default = default_autostart_path()
                     .ok()

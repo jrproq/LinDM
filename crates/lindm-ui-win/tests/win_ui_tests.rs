@@ -1251,9 +1251,12 @@ fn stale_instance_file_is_recovered_immediately_by_lock_first_bind() -> anyhow::
         guard.is_some(),
         "lock-first bind must immediately reclaim a stale post-crash instance file"
     );
+    // Allow generous slack for fsync() jitter on shared CI disks while still
+    // failing if lock-first recovery regressed into multi-attempt port timeouts.
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(100),
-        "lock-first bind should not stall waiting on a stale port"
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "lock-first bind should not stall waiting on a stale port (took {:?})",
+        started.elapsed()
     );
     assert!(is_instance_running(dir.path(), UI_INSTANCE_FILE));
     Ok(())

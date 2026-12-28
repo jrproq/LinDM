@@ -121,9 +121,17 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and (not WizardIsTaskSelected('autostart')) then
+  if CurStep = ssPostInstall then
   begin
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LinDM');
+    if WizardIsTaskSelected('autostart') then
+    begin
+      // Clear any stale Task Manager StartupApproved disabled flag so sign-in launch works.
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'LinDM');
+    end
+    else
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LinDM');
+    end;
   end;
 end;
 

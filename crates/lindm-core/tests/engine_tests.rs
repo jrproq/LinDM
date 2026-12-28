@@ -3574,3 +3574,356 @@ async fn late_disk_collision_increments_without_nested_suffixes(
     let _ = stop_tx.send(());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_fallback_recovers_from_428_429_503_and_matches_sha256(
+) -> Result<(), Box<dyn std::error::Error>> {
+    struct InFlightGuard(Arc<AtomicUsize>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct BurstRejectState {
+        payload: Bytes,
+        in_flight: Arc<AtomicUsize>,
+        rejected_428: Arc<AtomicUsize>,
+        injected_503: Arc<AtomicBool>,
+        injected_429: Arc<AtomicBool>,
+    }
+
+    async fn head_ok(State(st): State<BurstRejectState>) -> Response {
+        head_response(st.payload.len(), Some("bytes"), Some("\"parrot-iso-v1\""))
+    }
+
+    async fn get_burst_limited(
+        State(st): State<BurstRejectState>,
+        req_headers: HeaderMap,
+    ) -> Response {
+        let current = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = InFlightGuard(Arc::clone(&st.in_flight));
+
+        // Simulate bunny.deb.parrot.sh rejecting bursts above 4 concurrent connections with HTTP 428,
+        // and inject a transient 503 and 429 once the burst has occurred.
+        if current > 4 {
+            st.rejected_428.fetch_add(1, Ordering::SeqCst);
+            return status_with_retry_after(StatusCode::PRECONDITION_REQUIRED, "0");
+        }
+        if st.rejected_428.load(Ordering::SeqCst) > 0 {
+            if !st.injected_503.swap(true, Ordering::SeqCst) {
+                return status_with_retry_after(StatusCode::SERVICE_UNAVAILABLE, "0");
+            }
+            if !st.injected_429.swap(true, Ordering::SeqCst) {
+                return status_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "0");
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let total = st.payload.len();
+        let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some((start, end)) = parse_single_range(range_val, total) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
+
+        let slice = st.payload.slice(start..=end);
+        let slice_len = slice.len();
+        let mut resp = Response::new(Body::from(slice));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        insert_header(resp.headers_mut(), CONTENT_LENGTH, &slice_len.to_string());
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_RANGE,
+            &format!("bytes {start}-{end}/{total}"),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static("\"parrot-iso-v1\""));
+        resp
+    }
+
+    let total_size = 4 * 1024 * 1024;
+    let payload = generate_deterministic_payload(total_size);
+    let expected_sha = sha256_bytes(&payload);
+    let state = BurstRejectState {
+        payload,
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        rejected_428: Arc::new(AtomicUsize::new(0)),
+        injected_503: Arc::new(AtomicBool::new(false)),
+        injected_429: Arc::new(AtomicBool::new(false)),
+    };
+    let app = Router::new()
+        .route("/parrot.iso", get(get_burst_limited).head(head_ok))
+        .with_state(state.clone());
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let settings = make_settings(&temp, 8, 0);
+    let engine = DownloadEngine::new(settings, temp.path().join("adaptive_428.sqlite"))?;
+
+    let outcome = engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/parrot.iso"),
+            ..Default::default()
+        })
+        .await?;
+    let completed = expect_completed(outcome);
+    assert_eq!(completed.total_bytes, total_size as u64);
+    assert_eq!(sha256_file(&completed.final_path)?, expected_sha);
+    assert!(
+        state.rejected_428.load(Ordering::SeqCst) > 0,
+        "expected HTTP 428 burst rejections at 8 connections"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_fallback_steps_down_to_one_connection_and_handles_one_by_one_and_exhaustion(
+) -> Result<(), Box<dyn std::error::Error>> {
+    struct InFlightGuard(Arc<AtomicUsize>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct SingleConnServerState {
+        payload: Bytes,
+        in_flight: Arc<AtomicUsize>,
+        rejected_428: Arc<AtomicUsize>,
+    }
+
+    async fn head_ok(State(st): State<SingleConnServerState>) -> Response {
+        head_response(st.payload.len(), Some("bytes"), Some("\"single-cap-v1\""))
+    }
+
+    async fn get_single_cap(
+        State(st): State<SingleConnServerState>,
+        req_headers: HeaderMap,
+    ) -> Response {
+        let current = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = InFlightGuard(Arc::clone(&st.in_flight));
+        if current > 1 {
+            st.rejected_428.fetch_add(1, Ordering::SeqCst);
+            return status_with_retry_after(StatusCode::PRECONDITION_REQUIRED, "0");
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let total = st.payload.len();
+        let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some((start, end)) = parse_single_range(range_val, total) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
+        let slice = st.payload.slice(start..=end);
+        let slice_len = slice.len();
+        let mut resp = Response::new(Body::from(slice));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        insert_header(resp.headers_mut(), CONTENT_LENGTH, &slice_len.to_string());
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_RANGE,
+            &format!("bytes {start}-{end}/{total}"),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static("\"single-cap-v1\""));
+        resp
+    }
+
+    async fn get_always_428() -> Response {
+        status_with_retry_after(StatusCode::PRECONDITION_REQUIRED, "0")
+    }
+
+    let total_size = 3 * 1024 * 1024;
+    let payload = generate_deterministic_payload(total_size);
+    let expected_sha = sha256_bytes(&payload);
+    let state = SingleConnServerState {
+        payload,
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        rejected_428: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/single-cap.bin", get(get_single_cap).head(head_ok))
+        .route(
+            "/always-428.bin",
+            get(get_always_428).head(|| async { head_response(1_048_576, Some("bytes"), None) }),
+        )
+        .with_state(state.clone());
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    // 1) AllAtOnce at 8 connections steps down 8 -> 4 -> 2 -> 1 and completes intact.
+    let temp_all = TempDir::new()?;
+    let engine_all = DownloadEngine::new(
+        make_settings(&temp_all, 8, 0),
+        temp_all.path().join("all.sqlite"),
+    )?;
+    let done_all = expect_completed(
+        engine_all
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/single-cap.bin"),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert_eq!(done_all.total_bytes, total_size as u64);
+    assert_eq!(sha256_file(&done_all.final_path)?, expected_sha);
+    assert!(state.rejected_428.load(Ordering::SeqCst) > 0);
+
+    // 2) OneByOne at 8 connections also steps down cleanly and completes intact.
+    let temp_obo = TempDir::new()?;
+    let mut settings_obo = make_settings(&temp_obo, 8, 0);
+    settings_obo.general.spawn_mode = SpawnMode::OneByOne;
+    let engine_obo = DownloadEngine::new(settings_obo, temp_obo.path().join("obo.sqlite"))?;
+    let done_obo = expect_completed(
+        engine_obo
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/single-cap.bin"),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert_eq!(done_obo.total_bytes, total_size as u64);
+    assert_eq!(sha256_file(&done_obo.final_path)?, expected_sha);
+
+    // 3) Server that always returns 428 even at 1 connection fails cleanly with RateLimited.
+    let temp_fail = TempDir::new()?;
+    let engine_fail = DownloadEngine::new(
+        make_settings(&temp_fail, 2, 0),
+        temp_fail.path().join("fail428.sqlite"),
+    )?;
+    let err = engine_fail
+        .download(DownloadTaskSpec {
+            url: format!("http://{addr}/always-428.bin"),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::RateLimited { .. }),
+        "expected CoreError::RateLimited after single-connection exhaustion, got {err:?}"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn weak_etag_is_omitted_from_if_range_and_falls_back_to_last_modified(
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Clone)]
+    struct WeakEtagState {
+        payload: Bytes,
+        saw_weak_if_range: Arc<AtomicBool>,
+        saw_last_modified_if_range: Arc<AtomicBool>,
+    }
+
+    async fn head_weak(State(st): State<WeakEtagState>) -> Response {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_LENGTH,
+            &st.payload.len().to_string(),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static("W/\"weak-etag-1\""));
+        resp.headers_mut()
+            .insert(LAST_MODIFIED, HeaderValue::from_static(TEST_LAST_MODIFIED));
+        resp
+    }
+
+    async fn get_weak(State(st): State<WeakEtagState>, req_headers: HeaderMap) -> Response {
+        if let Some(if_range) = req_headers
+            .get(reqwest::header::IF_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if if_range.trim().starts_with("W/") || if_range.trim().starts_with("w/") {
+                st.saw_weak_if_range.store(true, Ordering::SeqCst);
+                let mut resp = Response::new(Body::from(st.payload.clone()));
+                *resp.status_mut() = StatusCode::OK;
+                insert_header(
+                    resp.headers_mut(),
+                    CONTENT_LENGTH,
+                    &st.payload.len().to_string(),
+                );
+                return resp;
+            }
+            if if_range.trim() == TEST_LAST_MODIFIED {
+                st.saw_last_modified_if_range.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let total = st.payload.len();
+        let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some((start, end)) = parse_single_range(range_val, total) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
+        let slice = st.payload.slice(start..=end);
+        let slice_len = slice.len();
+        let mut resp = Response::new(Body::from(slice));
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        insert_header(resp.headers_mut(), CONTENT_LENGTH, &slice_len.to_string());
+        insert_header(
+            resp.headers_mut(),
+            CONTENT_RANGE,
+            &format!("bytes {start}-{end}/{total}"),
+        );
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(ETAG, HeaderValue::from_static("W/\"weak-etag-1\""));
+        resp.headers_mut()
+            .insert(LAST_MODIFIED, HeaderValue::from_static(TEST_LAST_MODIFIED));
+        resp
+    }
+
+    let payload = generate_deterministic_payload(2 * 1024 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let state = WeakEtagState {
+        payload,
+        saw_weak_if_range: Arc::new(AtomicBool::new(false)),
+        saw_last_modified_if_range: Arc::new(AtomicBool::new(false)),
+    };
+    let app = Router::new()
+        .route("/weak.bin", get(get_weak).head(head_weak))
+        .with_state(state.clone());
+    let (addr, stop_tx) = spawn_router(app).await?;
+
+    let temp = TempDir::new()?;
+    let engine = DownloadEngine::new(make_settings(&temp, 4, 0), temp.path().join("weak.sqlite"))?;
+    let done = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/weak.bin"),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert!(done.segmented);
+    assert_eq!(sha256_file(&done.final_path)?, expected_sha);
+    assert!(
+        !state.saw_weak_if_range.load(Ordering::SeqCst),
+        "must never send a weak ETag in If-Range"
+    );
+    assert!(
+        state.saw_last_modified_if_range.load(Ordering::SeqCst),
+        "should fall back to Last-Modified in If-Range when ETag is weak"
+    );
+
+    let _ = stop_tx.send(());
+    Ok(())
+}

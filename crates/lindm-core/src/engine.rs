@@ -22,7 +22,7 @@ use crate::error::CoreError;
 #[cfg(any(windows, test))]
 use crate::probe::cap_filename_bytes_to;
 use crate::probe::{
-    build_http_client, exponential_backoff_with_jitter, is_rate_limit_status,
+    build_http_client, exponential_backoff_with_jitter, is_rate_limit_status, is_strong_etag,
     probe_url_with_client_until, retry_after_from_headers, same_origin, sanitize_filename,
     send_request_with_redirects, suggested_filename_from_url, ProbeOptions, ProbeResult,
     RequestHopError,
@@ -36,12 +36,14 @@ pub const MIN_STEAL_REMAINING_BYTES: u64 = 2 * 1024 * 1024;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
+const ALL_AT_ONCE_LAUNCH_STAGGER: Duration = Duration::from_millis(10);
 const ONE_BY_ONE_RAMP_INTERVAL: Duration = Duration::from_millis(25);
 const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 const SEGMENT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const STEAL_STALL_IDLE_THRESHOLD: Duration = Duration::from_secs(2);
 const MAX_SEGMENT_RETRIES: usize = 3;
 const MAX_RATE_LIMIT_RETRIES: usize = 5;
+const MAX_STEPDOWN_RETRIES: usize = 16;
 const HOST_LIMITER_PRUNE_THRESHOLD: usize = 128;
 const AIMD_MD_DEBOUNCE: Duration = Duration::from_secs(1);
 const AIMD_AI_HOLDOFF: Duration = Duration::from_secs(5);
@@ -1931,7 +1933,13 @@ impl DownloadEngine {
             progress_tx.clone(),
         ));
 
-        let if_range = record.etag.clone().or_else(|| record.last_modified.clone());
+        // RFC 9110 §13.1.5 forbids weak ETags (W/"...") in If-Range.
+        let if_range = record
+            .etag
+            .as_deref()
+            .filter(|tag| is_strong_etag(tag))
+            .map(ToOwned::to_owned)
+            .or_else(|| record.last_modified.clone());
 
         let max_workers = usize::from(self.settings.general.max_connections).max(1);
         let spawn_mode = self.settings.general.spawn_mode;
@@ -1979,10 +1987,6 @@ impl DownloadEngine {
         });
 
         let mut workers = JoinSet::new();
-        let initial_workers = match spawn_mode {
-            SpawnMode::AllAtOnce => max_workers,
-            SpawnMode::OneByOne => 1,
-        };
 
         let worker_shared = Arc::new(WorkerShared {
             client: self.client.clone(),
@@ -2007,21 +2011,27 @@ impl DownloadEngine {
             cancel_rx: abort_rx.clone(),
         };
 
-        for _ in 0..initial_workers {
-            spawn_segment_worker(&mut workers, make_worker_ctx(), abort_tx.clone());
-        }
+        spawn_segment_worker(&mut workers, make_worker_ctx(), abort_tx.clone());
 
         let mut first_error: Option<CoreError> = None;
 
-        if spawn_mode == SpawnMode::OneByOne && max_workers > 1 {
-            let mut ramp_interval = tokio::time::interval(ONE_BY_ONE_RAMP_INTERVAL);
+        if max_workers > 1 {
+            let launch_step = match spawn_mode {
+                SpawnMode::AllAtOnce => ALL_AT_ONCE_LAUNCH_STAGGER,
+                SpawnMode::OneByOne => ONE_BY_ONE_RAMP_INTERVAL,
+            };
+            let mut ramp_interval = tokio::time::interval(launch_step);
             ramp_interval.tick().await;
 
             while !workers.is_empty() {
                 if workers.len() < max_workers && !*abort_rx.borrow() && first_error.is_none() {
                     tokio::select! {
                         _ = ramp_interval.tick() => {
-                            if coordinator.has_acquirable_work() {
+                            let target_workers = max_workers.min(host_gate.current_cwnd());
+                            if workers.len() < target_workers
+                                && !host_gate.is_in_cooldown()
+                                && coordinator.has_acquirable_work()
+                            {
                                 spawn_segment_worker(&mut workers, make_worker_ctx(), abort_tx.clone());
                             }
                         }
@@ -2908,10 +2918,22 @@ impl HostRateLimiter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateLimitStep {
+    stepped_down: bool,
+    cwnd: usize,
+    hit_ai_probe: bool,
+}
+
 #[derive(Debug)]
 struct AimdState {
     cwnd: usize,
     max_cap: usize,
+    soft_cap: Option<usize>,
+    generation: u64,
+    ai_probing: bool,
+    last_step_reduced: bool,
+    last_step_hit_ai_probe: bool,
     in_flight: usize,
     cooldown_until: Option<Instant>,
     last_decrease_at: Option<Instant>,
@@ -2919,6 +2941,14 @@ struct AimdState {
     clean_bytes_accum: u64,
     consecutive_429s: u32,
     jitter_seq: u64,
+}
+
+impl AimdState {
+    fn effective_cap(&self) -> usize {
+        self.soft_cap
+            .map_or(self.max_cap, |soft| soft.min(self.max_cap))
+            .max(1)
+    }
 }
 
 #[derive(Debug)]
@@ -2930,6 +2960,7 @@ struct HostGate {
 
 struct HostPermit {
     gate: Arc<HostGate>,
+    generation: u64,
 }
 
 impl Drop for HostPermit {
@@ -2951,6 +2982,11 @@ impl HostGate {
             state: Mutex::new(AimdState {
                 cwnd: cap,
                 max_cap: cap,
+                soft_cap: None,
+                generation: 0,
+                ai_probing: false,
+                last_step_reduced: false,
+                last_step_hit_ai_probe: false,
                 in_flight: 0,
                 cooldown_until: None,
                 last_decrease_at: None,
@@ -2967,6 +3003,18 @@ impl HostGate {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn current_cwnd(&self) -> usize {
+        self.lock_state().cwnd
+    }
+
+    fn in_flight(&self) -> usize {
+        self.lock_state().in_flight
+    }
+
+    fn is_in_cooldown(&self) -> bool {
+        self.has_active_cooldown(Instant::now())
+    }
+
     fn has_active_cooldown(&self, now: Instant) -> bool {
         self.lock_state()
             .cooldown_until
@@ -2980,18 +3028,20 @@ impl HostGate {
             let cap = max_cap.clamp(1, usize::from(MAX_CONNECTIONS));
             if cap > guard.max_cap {
                 guard.max_cap = cap;
+                let eff_cap = guard.effective_cap();
                 if guard.last_decrease_at.is_none() {
-                    guard.cwnd = cap;
+                    guard.cwnd = eff_cap;
                     notify = true;
-                } else if guard.cwnd < guard.max_cap {
+                } else if guard.cwnd < eff_cap {
                     self.ai_active.store(true, Ordering::Release);
                 }
             } else if cap < guard.max_cap {
                 guard.max_cap = cap;
-                if guard.cwnd > cap {
-                    guard.cwnd = cap;
+                let eff_cap = guard.effective_cap();
+                if guard.cwnd > eff_cap {
+                    guard.cwnd = eff_cap;
                 }
-                if guard.cwnd >= guard.max_cap {
+                if guard.cwnd >= eff_cap {
                     self.ai_active.store(false, Ordering::Release);
                 }
             }
@@ -3029,8 +3079,10 @@ impl HostGate {
                     Some(until)
                 } else if guard.in_flight < guard.cwnd {
                     guard.in_flight += 1;
+                    let generation = guard.generation;
                     return Some(HostPermit {
                         gate: Arc::clone(self),
+                        generation,
                     });
                 } else {
                     None
@@ -3052,21 +3104,67 @@ impl HostGate {
         }
     }
 
-    fn record_rate_limit(&self, retry_after: Option<Duration>) {
-        self.record_rate_limit_at(retry_after, Instant::now());
+    fn record_rate_limit(&self, retry_after: Option<Duration>) -> RateLimitStep {
+        self.record_rate_limit_at(retry_after, Instant::now())
     }
 
-    fn record_rate_limit_at(&self, retry_after: Option<Duration>, now: Instant) {
-        {
+    fn record_rate_limit_for_permit(
+        &self,
+        permit_gen: u64,
+        retry_after: Option<Duration>,
+    ) -> RateLimitStep {
+        self.record_rate_limit_inner(Some(permit_gen), retry_after, Instant::now())
+    }
+
+    fn record_burst_pressure(&self, permit_gen: u64) -> RateLimitStep {
+        let now = Instant::now();
+        let delay = {
             let mut guard = self.lock_state();
-            let within_debounce = guard
-                .last_decrease_at
-                .is_some_and(|last| now.saturating_duration_since(last) < AIMD_MD_DEBOUNCE);
+            guard.jitter_seq = guard.jitter_seq.wrapping_add(1);
+            let exp = guard.consecutive_429s.min(3);
+            let raw = exponential_backoff_with_jitter(exp, guard.jitter_seq);
+            // Burst socket drops recover faster than explicit HTTP rate limits (200ms..4s).
+            (raw / 4).clamp(Duration::from_millis(200), Duration::from_secs(4))
+        };
+        self.record_rate_limit_inner(Some(permit_gen), Some(delay), now)
+    }
+
+    fn record_rate_limit_at(&self, retry_after: Option<Duration>, now: Instant) -> RateLimitStep {
+        self.record_rate_limit_inner(None, retry_after, now)
+    }
+
+    fn record_rate_limit_inner(
+        &self,
+        permit_gen: Option<u64>,
+        retry_after: Option<Duration>,
+        now: Instant,
+    ) -> RateLimitStep {
+        let step = {
+            let mut guard = self.lock_state();
+            // Siblings from an earlier generation share a single halving; a fresh permit acquired
+            // at the current generation always steps down even when Retry-After is 0.
+            let within_debounce = match permit_gen {
+                Some(gen) => gen < guard.generation,
+                None => guard
+                    .last_decrease_at
+                    .is_some_and(|last| now.saturating_duration_since(last) < AIMD_MD_DEBOUNCE),
+            };
 
             let backoff_exp = if within_debounce {
                 guard.consecutive_429s.saturating_sub(1)
             } else {
-                guard.cwnd = (guard.cwnd / 2).max(1);
+                let prev_cwnd = guard.cwnd;
+                let hit_ai_probe = guard.ai_probing && prev_cwnd > 1;
+                if hit_ai_probe {
+                    let learned = (prev_cwnd - 1).max(1);
+                    guard.soft_cap = Some(guard.soft_cap.map_or(learned, |c| c.min(learned)));
+                }
+                guard.ai_probing = false;
+                let next_cwnd = (prev_cwnd / 2).max(1).min(guard.effective_cap());
+                guard.cwnd = next_cwnd;
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.last_step_reduced = next_cwnd < prev_cwnd;
+                guard.last_step_hit_ai_probe = hit_ai_probe;
                 guard.last_decrease_at = Some(now);
                 let exp = guard.consecutive_429s;
                 guard.consecutive_429s = guard.consecutive_429s.saturating_add(1);
@@ -3085,9 +3183,16 @@ impl HostGate {
                 Some(existing) => existing.max(retry_at),
                 None => retry_at,
             });
-            self.ai_active.store(true, Ordering::Release);
-        }
+            let ai_needed = guard.cwnd < guard.effective_cap();
+            self.ai_active.store(ai_needed, Ordering::Release);
+            RateLimitStep {
+                stepped_down: guard.last_step_reduced,
+                cwnd: guard.cwnd,
+                hit_ai_probe: guard.last_step_hit_ai_probe,
+            }
+        };
         self.notify.notify_waiters();
+        step
     }
 
     fn record_clean_completion(&self) {
@@ -3107,7 +3212,7 @@ impl HostGate {
                 return;
             }
             let inc = Self::advance_ai_locked(&mut guard);
-            if guard.cwnd >= guard.max_cap {
+            if guard.cwnd >= guard.effective_cap() {
                 self.ai_active.store(false, Ordering::Release);
             }
             inc
@@ -3141,7 +3246,7 @@ impl HostGate {
                     any_inc = true;
                 }
             }
-            if guard.cwnd >= guard.max_cap {
+            if guard.cwnd >= guard.effective_cap() {
                 guard.clean_bytes_accum = 0;
                 self.ai_active.store(false, Ordering::Release);
             }
@@ -3169,16 +3274,20 @@ impl HostGate {
     }
 
     fn advance_ai_locked(guard: &mut AimdState) -> bool {
-        if guard.cwnd >= guard.max_cap {
+        let cap = guard.effective_cap();
+        if guard.cwnd >= cap {
             guard.clean_completions = 0;
+            guard.ai_probing = false;
             return false;
         }
         guard.clean_completions += 1;
         if guard.clean_completions >= guard.cwnd {
             guard.clean_completions = 0;
-            guard.cwnd = (guard.cwnd + 1).min(guard.max_cap);
+            guard.cwnd = (guard.cwnd + 1).min(cap);
+            guard.ai_probing = true;
             return true;
         }
+        guard.ai_probing = false;
         false
     }
 }
@@ -3214,6 +3323,7 @@ fn spawn_segment_worker(
     workers.spawn(async move {
         let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
         let mut rate_limit_retries = 0usize;
+        let mut stepdown_retries = 0usize;
 
         loop {
             if *ctx.cancel_rx.borrow() || ctx.shared.coordinator.is_all_complete() {
@@ -3229,12 +3339,15 @@ fn spawn_segment_worker(
                 return Ok(());
             };
 
-            let outcome = download_segment_loop(&mut ctx, segment_id, &mut write_buf).await;
+            let outcome =
+                download_segment_loop(&mut ctx, segment_id, permit.generation, &mut write_buf)
+                    .await;
             ctx.shared.coordinator.release_segment(segment_id);
 
             match outcome {
                 Ok(SegmentOutcome::Finished) => {
                     rate_limit_retries = 0;
+                    stepdown_retries = 0;
                     ctx.shared.host_gate.record_clean_completion();
                     drop(permit);
                     if ctx.shared.coordinator.is_all_complete() {
@@ -3242,15 +3355,38 @@ fn spawn_segment_worker(
                         return Ok(());
                     }
                 }
-                Ok(SegmentOutcome::RateLimited { retry_after }) => {
+                Ok(SegmentOutcome::RateLimited {
+                    retry_after,
+                    at_floor,
+                    from_ai_probe,
+                    made_progress,
+                }) => {
                     drop(permit);
-                    rate_limit_retries += 1;
-                    if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
-                        return Err(CoreError::RateLimited {
-                            url: ctx.shared.url.clone(),
-                            retry_after,
-                            reason: format!("exceeded {MAX_RATE_LIMIT_RETRIES} rate-limit retries"),
-                        });
+                    if made_progress || from_ai_probe {
+                        rate_limit_retries = 0;
+                        stepdown_retries = 0;
+                    } else if at_floor {
+                        rate_limit_retries += 1;
+                        if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
+                            return Err(CoreError::RateLimited {
+                                url: ctx.shared.url.clone(),
+                                retry_after,
+                                reason: format!(
+                                    "exceeded {MAX_RATE_LIMIT_RETRIES} rate-limit retries at single-connection fallback"
+                                ),
+                            });
+                        }
+                    } else {
+                        stepdown_retries += 1;
+                        if stepdown_retries > MAX_STEPDOWN_RETRIES {
+                            return Err(CoreError::RateLimited {
+                                url: ctx.shared.url.clone(),
+                                retry_after,
+                                reason: format!(
+                                    "exceeded {MAX_STEPDOWN_RETRIES} concurrency step-down retries"
+                                ),
+                            });
+                        }
                     }
                 }
                 Ok(SegmentOutcome::Paused) => {
@@ -3278,7 +3414,12 @@ enum SegmentOutcome {
     Finished,
     Paused,
     FallbackSingleStream,
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited {
+        retry_after: Option<Duration>,
+        at_floor: bool,
+        from_ai_probe: bool,
+        made_progress: bool,
+    },
 }
 
 enum ChunkLoopStop {
@@ -3372,10 +3513,12 @@ async fn wait_segment_retry_backoff(retries: usize, cancel_rx: &mut watch::Recei
 async fn download_segment_loop(
     ctx: &mut WorkerContext,
     segment_id: u32,
+    permit_gen: u64,
     write_buf: &mut Vec<u8>,
 ) -> Result<SegmentOutcome, CoreError> {
     write_buf.clear();
     let mut retries = 0usize;
+    let mut any_committed = false;
 
     loop {
         if *ctx.cancel_rx.borrow() {
@@ -3411,6 +3554,15 @@ async fn download_segment_loop(
                     Ok(Ok(r)) => r,
                     Ok(Err(RequestHopError::Hard(err))) => return Err(err),
                     Ok(Err(RequestHopError::Transport(err))) if is_retryable_http_error(&err) => {
+                        if ctx.shared.host_gate.in_flight() > 1 {
+                            let step = ctx.shared.host_gate.record_burst_pressure(permit_gen);
+                            return Ok(SegmentOutcome::RateLimited {
+                                retry_after: None,
+                                at_floor: step.cwnd == 1 && !step.stepped_down,
+                                from_ai_probe: step.hit_ai_probe,
+                                made_progress: any_committed,
+                            });
+                        }
                         retries += 1;
                         if retries > MAX_SEGMENT_RETRIES {
                             return Err(CoreError::from(err));
@@ -3441,8 +3593,16 @@ async fn download_segment_loop(
         let status = resp.status();
         if is_rate_limit_status(status) {
             let retry_after = retry_after_from_headers(resp.headers(), &ctx.shared.url)?;
-            ctx.shared.host_gate.record_rate_limit(retry_after);
-            return Ok(SegmentOutcome::RateLimited { retry_after });
+            let step = ctx
+                .shared
+                .host_gate
+                .record_rate_limit_for_permit(permit_gen, retry_after);
+            return Ok(SegmentOutcome::RateLimited {
+                retry_after,
+                at_floor: step.cwnd == 1 && !step.stepped_down,
+                from_ai_probe: step.hit_ai_probe,
+                made_progress: any_committed,
+            });
         }
 
         if status == StatusCode::OK {
@@ -3731,6 +3891,7 @@ async fn download_segment_loop(
         }
 
         let mut clean_range_cap = false;
+        let mut made_attempt_progress = false;
         if let Some((now_written, now_end)) =
             ctx.shared.coordinator.current_segment_bounds(segment_id)
         {
@@ -3739,6 +3900,8 @@ async fn download_segment_loop(
             }
             if now_written > start_written {
                 retries = 0;
+                any_committed = true;
+                made_attempt_progress = true;
             }
             if matches!(stop, ChunkLoopStop::RangeCapReached | ChunkLoopStop::Eof)
                 && now_written == range_end_exclusive
@@ -3754,6 +3917,15 @@ async fn download_segment_loop(
         match stop {
             ChunkLoopStop::FatalHttp(err) => return Err(CoreError::from(err)),
             ChunkLoopStop::RetryableHttp(err) => {
+                if !made_attempt_progress && ctx.shared.host_gate.in_flight() > 1 {
+                    let step = ctx.shared.host_gate.record_burst_pressure(permit_gen);
+                    return Ok(SegmentOutcome::RateLimited {
+                        retry_after: None,
+                        at_floor: step.cwnd == 1 && !step.stepped_down,
+                        from_ai_probe: step.hit_ai_probe,
+                        made_progress: any_committed,
+                    });
+                }
                 retries += 1;
                 if retries > MAX_SEGMENT_RETRIES {
                     return Err(CoreError::from(err));
@@ -3774,6 +3946,15 @@ async fn download_segment_loop(
                 }
             }
             ChunkLoopStop::Eof | ChunkLoopStop::RangeCapReached => {
+                if !made_attempt_progress && ctx.shared.host_gate.in_flight() > 1 {
+                    let step = ctx.shared.host_gate.record_burst_pressure(permit_gen);
+                    return Ok(SegmentOutcome::RateLimited {
+                        retry_after: None,
+                        at_floor: step.cwnd == 1 && !step.stepped_down,
+                        from_ai_probe: step.hit_ai_probe,
+                        made_progress: any_committed,
+                    });
+                }
                 retries += 1;
                 if retries > MAX_SEGMENT_RETRIES {
                     return Err(CoreError::InvalidState(format!(
@@ -5130,7 +5311,7 @@ mod tests {
         };
         let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
 
-        let outcome = download_segment_loop(&mut ctx, work, &mut write_buf)
+        let outcome = download_segment_loop(&mut ctx, work, 0, &mut write_buf)
             .await
             .unwrap();
         assert!(matches!(outcome, SegmentOutcome::Finished));
@@ -5345,6 +5526,37 @@ mod tests {
 
         gate.update_max_cap(6);
         assert!(gate.ai_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn aimd_learns_soft_cap_when_ai_probe_hits_server_ceiling() {
+        let gate = HostGate::new(8);
+        let t0 = Instant::now();
+
+        // Initial burst at 8 -> halves to 4.
+        let step1 = gate.record_rate_limit_at(Some(Duration::from_secs(1)), t0);
+        assert!(step1.stepped_down);
+        assert_eq!(step1.cwnd, 4);
+        assert!(!step1.hit_ai_probe);
+
+        // After holdoff, 4 clean completions probe 4 -> 5.
+        let t1 = t0 + Duration::from_secs(6);
+        for _ in 0..4 {
+            gate.record_clean_completion_at(t1);
+        }
+        assert_eq!(gate.current_cwnd(), 5);
+
+        // Rejection immediately on the probed concurrency 5 learns soft_cap = 4.
+        let step2 = gate.record_rate_limit_at(Some(Duration::from_secs(1)), t1);
+        assert!(step2.hit_ai_probe);
+        assert_eq!(gate.state.lock().unwrap().soft_cap, Some(4));
+        assert_eq!(step2.cwnd, 2);
+
+        // Subsequent clean bytes ramp back up to 4 and stop there without probing 5 again.
+        let t2 = t1 + Duration::from_secs(6);
+        gate.record_clean_bytes_at(64 * 1024 * 1024, t2);
+        assert_eq!(gate.current_cwnd(), 4);
+        assert!(!gate.ai_active.load(Ordering::Acquire));
     }
 
     #[test]

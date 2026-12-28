@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use lindm_client::{
@@ -35,11 +36,14 @@ enum TrayMenuAction {
     Quit,
 }
 
+const TRAY_INIT_MAX_ATTEMPTS: usize = 40;
+
 enum TrayUserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Daemon(Box<DaemonEvent>),
     ReleaseProgressClaim(String),
+    RetryTrayInit,
     Exit,
 }
 
@@ -101,6 +105,7 @@ pub fn run(opts: TrayCliOptions) -> anyhow::Result<()> {
         model: DownloadTableModel::default(),
         settings: Settings::default(),
         tray: None,
+        tray_init_attempts: 0,
         last_tooltip_active: Some(0),
         refresh_in_flight: Arc::new(AtomicBool::new(false)),
         progress_dispatch: ProgressDispatchTracker::default(),
@@ -122,6 +127,7 @@ struct TrayApp {
     model: DownloadTableModel,
     settings: Settings,
     tray: Option<TrayIcon>,
+    tray_init_attempts: usize,
     last_tooltip_active: Option<usize>,
     refresh_in_flight: Arc<AtomicBool>,
     progress_dispatch: ProgressDispatchTracker,
@@ -256,12 +262,9 @@ impl TrayApp {
             }
         });
     }
-}
-
-impl ApplicationHandler<TrayUserEvent> for TrayApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    fn try_init_tray(&mut self) -> bool {
         if self.tray.is_some() {
-            return;
+            return true;
         }
 
         let menu = Menu::new();
@@ -287,11 +290,10 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
             ])
             .is_err()
         {
-            event_loop.exit();
-            return;
+            return false;
         }
 
-        self.menu_actions = [
+        let menu_actions: HashMap<MenuId, TrayMenuAction> = [
             (open_item.id().clone(), TrayMenuAction::Open),
             (add_url_item.id().clone(), TrayMenuAction::AddUrl),
             (settings_item.id().clone(), TrayMenuAction::Settings),
@@ -303,8 +305,7 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
         .collect();
 
         let Ok(icon) = Icon::from_rgba(generate_rgba_icon(), ICON_SIZE, ICON_SIZE) else {
-            event_loop.exit();
-            return;
+            return false;
         };
 
         let Ok(tray) = TrayIconBuilder::new()
@@ -314,12 +315,40 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
             .with_icon(icon)
             .build()
         else {
-            event_loop.exit();
-            return;
+            return false;
         };
 
+        self.menu_actions = menu_actions;
         self.tray = Some(tray);
+        self.last_tooltip_active = None;
         self.update_tooltip();
+        true
+    }
+
+    fn schedule_tray_init_retry(&mut self) {
+        if self.quitting || self.tray.is_some() || self.tray_init_attempts >= TRAY_INIT_MAX_ATTEMPTS
+        {
+            return;
+        }
+        self.tray_init_attempts += 1;
+        // Explorer's Shell_TrayWnd may not be initialized yet at Windows sign-in.
+        let delay_ms = (500u64.saturating_mul(self.tray_init_attempts.min(4) as u64)).min(2_000);
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let _ = proxy.send_event(TrayUserEvent::RetryTrayInit);
+        });
+    }
+}
+
+impl ApplicationHandler<TrayUserEvent> for TrayApp {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.tray.is_some() {
+            return;
+        }
+        if !self.try_init_tray() {
+            self.schedule_tray_init_retry();
+        }
     }
 
     fn window_event(
@@ -409,6 +438,11 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
             },
             TrayUserEvent::ReleaseProgressClaim(id) => {
                 self.progress_dispatch.release(&id);
+            }
+            TrayUserEvent::RetryTrayInit => {
+                if !self.quitting && !self.try_init_tray() {
+                    self.schedule_tray_init_retry();
+                }
             }
             TrayUserEvent::Exit => {
                 self.tray = None;

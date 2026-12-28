@@ -1613,6 +1613,14 @@ fn dev_icon_search_path() -> Option<PathBuf> {
 }
 
 pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32> {
+    run_ui_with_options(endpoint, non_unique, false)
+}
+
+pub fn run_ui_with_options(
+    endpoint: DaemonEndpoint,
+    non_unique: bool,
+    start_minimized: bool,
+) -> anyhow::Result<i32> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1649,7 +1657,9 @@ pub fn run_ui(endpoint: DaemonEndpoint, non_unique: bool) -> anyhow::Result<i32>
         apply_gtk_theme(load_ui_theme(&endpoint.config_dir));
         let controller = UiController::new(gtk_app, endpoint.clone(), rt_activate.clone());
         controller.start_backend();
-        controller.window.present();
+        if !start_minimized {
+            controller.window.present();
+        }
         *state_activate.borrow_mut() = Some(controller);
     });
 

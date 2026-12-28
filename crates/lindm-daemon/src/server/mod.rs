@@ -95,10 +95,10 @@ impl ServerConfig {
             crate::autostart::resolve_windows_autostart_exec(current.as_deref(), tray_exists)
         };
         #[cfg(not(windows))]
-        let exec_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string());
+        let exec_path = {
+            let current = std::env::current_exe().ok();
+            crate::autostart::resolve_unix_autostart_exec(current.as_deref(), |p| p.is_file())
+        };
         let (resolved_config_dir, autostart_path) = match config_dir {
             Some(dir) => (dir, default_autostart_path().ok()),
             None => (default_config_dir()?, Some(default_autostart_path()?)),
@@ -483,6 +483,10 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
         .local_addr()
         .context("failed to determine bound socket address")?;
 
+    let resolved_exec_path = config
+        .exec_path
+        .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string());
+
     if !has_initial_override {
         if let Some(autostart_path) = config.autostart_path.as_deref() {
             if default_autostart_path()
@@ -490,8 +494,11 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
                 .is_some_and(|p| p == autostart_path)
             {
                 let path_owned = autostart_path.to_path_buf();
-                if let Ok(Some(os_enabled)) =
-                    tokio::task::spawn_blocking(move || detect_session_autostart(&path_owned)).await
+                let exec_owned = resolved_exec_path.clone();
+                if let Ok(Some(os_enabled)) = tokio::task::spawn_blocking(move || {
+                    detect_session_autostart(&path_owned, &exec_owned)
+                })
+                .await
                 {
                     settings.general.autostart = os_enabled;
                 }
@@ -527,9 +534,7 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
         settings_path,
         settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         autostart_path: config.autostart_path,
-        exec_path: config
-            .exec_path
-            .unwrap_or_else(|| DEFAULT_DAEMON_EXEC.to_string()),
+        exec_path: resolved_exec_path,
         pairing_ttl,
         update_api_url: Arc::new(update_api_url),
         update_fallback_url: Arc::new(update_fallback_url),

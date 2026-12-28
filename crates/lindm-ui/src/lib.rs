@@ -8,7 +8,7 @@ pub use lindm_client::{
     DownloadTableModel, DownloadView, PairingQueue, PairingRequest, ProgressFrame,
     DEFAULT_DAEMON_PORT,
 };
-pub use window::run_ui;
+pub use window::{run_ui, run_ui_with_options};
 
 #[cfg(test)]
 pub(crate) fn run_on_gtk_thread<F>(f: F) -> anyhow::Result<()>
