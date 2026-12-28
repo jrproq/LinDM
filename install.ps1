@@ -10,46 +10,41 @@ $ErrorActionPreference = "Stop"
     }
 
     $repo = "jrproq/LinDM"
-    $apiUrl = "https://api.github.com/repos/$repo/releases/latest"
+    $latestUrl = "https://github.com/$repo/releases/latest"
+    $tagPrefix = "https://github.com/$repo/releases/tag/"
     $downloadPrefix = "https://github.com/$repo/releases/download/"
 
-    $headers = @{
-        "Accept"     = "application/vnd.github+json"
-        "User-Agent" = "LinDM-Installer"
-    }
-    if ($env:GITHUB_TOKEN) {
-        $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
-    }
-
     Write-Host "Checking for the latest version of LinDM..."
-    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
-
-    if (-not $release -or -not $release.PSObject.Properties["assets"] -or -not $release.assets) {
-        throw "Could not find any download files in the latest LinDM release."
+    $response = Invoke-WebRequest -Uri $latestUrl -Method Head -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
+    $baseResponse = $response.BaseResponse
+    $finalUri = if ($baseResponse.PSObject.Properties["ResponseUri"]) {
+        $baseResponse.ResponseUri
+    }
+    elseif ($baseResponse.PSObject.Properties["RequestMessage"] -and $baseResponse.RequestMessage) {
+        $baseResponse.RequestMessage.RequestUri
+    }
+    else {
+        $null
     }
 
-    $exeAsset = $release.assets | Where-Object { $_.name -match '^LinDM-Setup-[A-Za-z0-9._+-]+-x64\.exe$' } | Select-Object -First 1
-    $sumsAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
-
-    if (-not $exeAsset) {
-        throw "Could not find the Windows installer in the latest LinDM release."
-    }
-    if (-not $sumsAsset) {
-        throw "Could not verify the installer because the checksum file is missing from the release."
+    if (-not $finalUri -or -not $finalUri.AbsoluteUri.StartsWith($tagPrefix, [System.StringComparison]::Ordinal)) {
+        throw "Could not determine the latest LinDM release URL."
     }
 
-    $exeUrl = [string]$exeAsset.browser_download_url
-    $sumsUrl = [string]$sumsAsset.browser_download_url
-    if (-not $exeUrl.StartsWith($downloadPrefix, [System.StringComparison]::Ordinal) -or
-        -not $sumsUrl.StartsWith($downloadPrefix, [System.StringComparison]::Ordinal)) {
-        throw "Blocked the download because the release link does not point to GitHub Releases."
+    $Tag = $finalUri.AbsoluteUri.TrimEnd('/') -replace '.*/', ''
+    if ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -eq "latest") {
+        throw "Could not determine the latest LinDM release tag from $($finalUri.AbsoluteUri)."
     }
+    $Version = $Tag -replace '^v', ''
+
+    $exeName = "LinDM-Setup-$Version-x64.exe"
+    $exeUrl = "${downloadPrefix}${Tag}/$exeName"
+    $sumsUrl = "${downloadPrefix}${Tag}/SHA256SUMS.txt"
 
     $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("lindm-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
     try {
-        $exeName = [string]$exeAsset.name
         $exePath = Join-Path $tempDir $exeName
         $sumsPath = Join-Path $tempDir "SHA256SUMS.txt"
 

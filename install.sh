@@ -2,7 +2,8 @@
 set -euo pipefail
 
 REPO="jrproq/LinDM"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+LATEST_URL="https://github.com/${REPO}/releases/latest"
+DOWNLOAD_PREFIX="https://github.com/${REPO}/releases/download/"
 
 require_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -28,60 +29,30 @@ cleanup() {
 trap cleanup EXIT
 chmod 0755 "$INSTALL_DIR"
 
-curl_args=(-sS -L -H "Accept: application/vnd.github+json" -H "User-Agent: LinDM-Installer")
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-    curl_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-fi
-
 echo "Fetching latest LinDM release from ${REPO}..."
-http_code="$(curl "${curl_args[@]}" -o "${INSTALL_DIR}/release.json" -w "%{http_code}" "$API_URL")"
+effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
+case "$effective_url" in
+    "https://github.com/${REPO}/releases/tag/"*) ;;
+    *)
+        echo "error: no published GitHub release found for ${REPO} (resolved to ${effective_url})." >&2
+        echo "Maintainer: push a v* tag first (e.g. git tag v0.1.0 && git push origin v0.1.0) to trigger a release." >&2
+        exit 1
+        ;;
+esac
 
-if [ "$http_code" = "404" ]; then
-    echo "error: no published GitHub release found for ${REPO} (HTTP 404)." >&2
-    echo "Maintainer: push a v* tag first (e.g. git tag v0.1.0 && git push origin v0.1.0) to trigger a release." >&2
+TAG="${effective_url%/}"
+TAG="${TAG##*/}"
+if [ -z "$TAG" ] || [ "$TAG" = "latest" ]; then
+    echo "error: could not extract latest release tag from ${effective_url}." >&2
     exit 1
 fi
-
-if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
-    echo "error: failed to query GitHub Releases API (HTTP ${http_code})." >&2
-    exit 1
-fi
-
-asset_urls="$(grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' "${INSTALL_DIR}/release.json" \
-    | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+VERSION="${TAG#v}"
 
 arch="$(dpkg --print-architecture)"
-deb_url="$(printf '%s\n' "$asset_urls" | grep -E "_${arch}\.deb$" | head -n 1 || true)"
-sums_url="$(printf '%s\n' "$asset_urls" | grep -E '/SHA256SUMS\.txt$' | head -n 1 || true)"
+deb_file="lindm_${VERSION}_${arch}.deb"
+deb_url="${DOWNLOAD_PREFIX}${TAG}/${deb_file}"
+sums_url="${DOWNLOAD_PREFIX}${TAG}/SHA256SUMS.txt"
 
-if [ -z "$deb_url" ]; then
-    echo "error: latest release for ${REPO} has no *_${arch}.deb asset for architecture '${arch}'." >&2
-    echo "Maintainer: ensure a v* tag release completed successfully." >&2
-    exit 1
-fi
-
-if [ -z "$sums_url" ]; then
-    echo "error: latest release for ${REPO} is missing SHA256SUMS.txt." >&2
-    exit 1
-fi
-
-expected_prefix="https://github.com/${REPO}/releases/download/"
-case "$deb_url" in
-    "${expected_prefix}"*) ;;
-    *)
-        echo "error: unexpected package URL outside ${expected_prefix}: ${deb_url}" >&2
-        exit 1
-        ;;
-esac
-case "$sums_url" in
-    "${expected_prefix}"*) ;;
-    *)
-        echo "error: unexpected checksum URL outside ${expected_prefix}: ${sums_url}" >&2
-        exit 1
-        ;;
-esac
-
-deb_file="$(basename "$deb_url")"
 deb_path="${INSTALL_DIR}/${deb_file}"
 sums_path="${INSTALL_DIR}/SHA256SUMS.txt"
 
