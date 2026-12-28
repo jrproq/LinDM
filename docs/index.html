@@ -165,29 +165,29 @@
         <div class="features-intro">
           <h2 id="features-title" class="section-heading">Built to stay out of your way.</h2>
           <p>
-            Closing the LinDM window leaves active transfers running quietly in your system tray, so large files finish while you work on other things.
+            Close the window and active downloads keep running in your system tray.
           </p>
           <p>
-            Written in Rust with native desktop toolkits (GTK4 on Linux, egui on Windows), with no bundled browser engine, no account wall, and no ads.
+            Built in Rust with GTK4 on Linux and egui on Windows. No bundled browser engine, no accounts, and no ads.
           </p>
         </div>
 
         <dl class="feature-specs">
           <div class="feature-spec">
-            <dt>Faster multi-connection transfers</dt>
-            <dd>Splits range-capable downloads across parallel connections. Pause, resume, cap bandwidth, route through HTTP or SOCKS5 proxies, and sort finished files into category folders.</dd>
+            <dt>Parallel connections</dt>
+            <dd>Splits supported files across multiple connections. Pause, resume, cap speed, use HTTP or SOCKS5 proxies, and sort into category folders.</dd>
           </div>
           <div class="feature-spec">
-            <dt>Clean queue views and inspection</dt>
-            <dd>Filter by All, Active, Paused, Completed, or Failed from the side rail, search your history, and expand the details drawer when you want per-segment progress.</dd>
+            <dt>Queue filters and details</dt>
+            <dd>Filter by All, Active, Paused, Completed, or Failed, search history, and expand per-segment progress.</dd>
           </div>
           <div class="feature-spec">
             <dt>Resumes after restarts</dt>
-            <dd>Your queue and partial segment progress are stored in SQLite on disk, so a reboot or dropped network connection picks up where it stopped.</dd>
+            <dd>Queue state and partial progress save to SQLite, so reboots or dropped connections pick up where they stopped.</dd>
           </div>
           <div class="feature-spec">
             <dt>Private and local</dt>
-            <dd>Download history, settings, and tokens stay on your computer. LinDM sends zero analytics or telemetry, and the optional update check can be disabled in Settings.</dd>
+            <dd>History, settings, and tokens stay on your machine. Zero telemetry, and the optional update check can be switched off.</dd>
           </div>
         </dl>
       </div>
@@ -195,10 +195,7 @@
 
     <section id="extensions" class="extensions-band" aria-labelledby="extensions-title">
       <div class="container">
-        <div class="extensions-header">
-          <h2 id="extensions-title" class="section-heading">Catch downloads from your browser</h2>
-          <p class="extensions-sub">Forward links, session cookies, and detected media streams straight to your local LinDM daemon.</p>
-        </div>
+        <h2 id="extensions-title" class="section-heading">Catch downloads from your browser</h2>
 
         <div class="extensions-panel">
           <div class="extension-track">
