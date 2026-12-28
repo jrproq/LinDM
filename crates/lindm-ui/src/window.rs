@@ -2988,11 +2988,7 @@ impl UiController {
         self.rail_toggle_btn.set_tooltip_text(Some(toggle_label));
         self.rail_toggle_btn
             .update_property(&[gtk4::accessible::Property::Label(toggle_label)]);
-        let nav_row_align = if compact {
-            Align::Center
-        } else {
-            Align::Fill
-        };
+        let nav_row_align = if compact { Align::Center } else { Align::Fill };
         self.add_btn_label.set_visible(!compact);
         self.settings_nav_label.set_visible(!compact);
         if let Some(child) = self.settings_nav_btn.child() {
@@ -6916,10 +6912,7 @@ pub fn exercise_transfer_list_and_redesign_lifecycle(
     assert!(ctrl.rail_is_compact.get());
     assert_eq!(ctrl.rail_box.width_request(), RAIL_COMPACT_WIDTH);
     for nav in &ctrl.nav_buttons {
-        assert_eq!(
-            nav.button.child().map(|w| w.halign()),
-            Some(Align::Center)
-        );
+        assert_eq!(nav.button.child().map(|w| w.halign()), Some(Align::Center));
     }
     assert_eq!(
         ctrl.settings_nav_btn.child().map(|w| w.halign()),
