@@ -46,19 +46,24 @@ if [ -z "$TAG" ] || [ "$TAG" = "latest" ]; then
     echo "error: could not extract latest release tag from ${effective_url}." >&2
     exit 1
 fi
-VERSION="${TAG#v}"
 
 arch="$(dpkg --print-architecture)"
-deb_file="lindm_${VERSION}_${arch}.deb"
-deb_url="${DOWNLOAD_PREFIX}${TAG}/${deb_file}"
 sums_url="${DOWNLOAD_PREFIX}${TAG}/SHA256SUMS.txt"
-
-deb_path="${INSTALL_DIR}/${deb_file}"
 sums_path="${INSTALL_DIR}/SHA256SUMS.txt"
+
+curl -fsSL -o "$sums_path" "$sums_url"
+
+deb_file="$(awk '{ f = $2; sub(/^\*/, "", f); print f }' "$sums_path" | grep -E "^lindm_[A-Za-z0-9._+-]+_${arch}\.deb$" | head -n 1 || true)"
+if [ -z "$deb_file" ]; then
+    echo "error: could not find ${arch} .deb entry in SHA256SUMS.txt for ${TAG}." >&2
+    exit 1
+fi
+
+deb_url="${DOWNLOAD_PREFIX}${TAG}/${deb_file}"
+deb_path="${INSTALL_DIR}/${deb_file}"
 
 echo "Downloading ${deb_file}..."
 curl -fsSL -o "$deb_path" "$deb_url"
-curl -fsSL -o "$sums_path" "$sums_url"
 
 echo "Verifying SHA-256 checksum..."
 expected_line="$(awk -v f="$deb_file" '$2 == f || $2 == ("*" f) { print; exit }' "$sums_path")"

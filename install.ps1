@@ -35,36 +35,38 @@ $ErrorActionPreference = "Stop"
     if ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -eq "latest") {
         throw "Could not determine the latest LinDM release tag from $($finalUri.AbsoluteUri)."
     }
-    $Version = $Tag -replace '^v', ''
 
-    $exeName = "LinDM-Setup-$Version-x64.exe"
-    $exeUrl = "${downloadPrefix}${Tag}/$exeName"
     $sumsUrl = "${downloadPrefix}${Tag}/SHA256SUMS.txt"
 
     $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("lindm-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
     try {
-        $exePath = Join-Path $tempDir $exeName
         $sumsPath = Join-Path $tempDir "SHA256SUMS.txt"
-
-        Write-Host "Downloading LinDM installer ($exeName)..."
-        Invoke-WebRequest -Uri $exeUrl -OutFile $exePath -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
         Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
 
-        Write-Host "Verifying the download..."
+        $exeName = $null
         $expectedHash = $null
         foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
             if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-                if ($Matches[2] -eq $exeName) {
+                if ($Matches[2] -match '^LinDM-Setup-[A-Za-z0-9._+-]+-x64\.exe$') {
                     $expectedHash = $Matches[1].ToLowerInvariant()
+                    $exeName = $Matches[2]
                     break
                 }
             }
         }
-        if (-not $expectedHash) {
-            throw "Could not verify $exeName because it is missing from the release checksums."
+        if (-not $exeName -or -not $expectedHash) {
+            throw "Could not find Windows installer entry in SHA256SUMS.txt for $Tag."
         }
+
+        $exeUrl = "${downloadPrefix}${Tag}/$exeName"
+        $exePath = Join-Path $tempDir $exeName
+
+        Write-Host "Downloading LinDM installer ($exeName)..."
+        Invoke-WebRequest -Uri $exeUrl -OutFile $exePath -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
+
+        Write-Host "Verifying the download..."
 
         $actualHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualHash -ne $expectedHash) {
