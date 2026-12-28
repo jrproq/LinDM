@@ -945,20 +945,20 @@ mod common_tests {
             "lindm-tray.exe"
         );
 
-        let unix_daemon = Path::new("/opt/portable/lindm-daemon");
+        let unix_daemon = std::path::PathBuf::from("/opt/portable").join("lindm-daemon");
+        let unix_sibling_ui = std::path::PathBuf::from("/opt/portable").join("lindm-ui");
         assert_eq!(
-            resolve_unix_autostart_exec(Some(unix_daemon), |p| {
-                p == Path::new("/opt/portable/lindm-ui")
-            }),
-            "/opt/portable/lindm-ui"
+            resolve_unix_autostart_exec(Some(&unix_daemon), |p| p == unix_sibling_ui),
+            unix_sibling_ui.to_string_lossy()
         );
         assert_eq!(
-            resolve_unix_autostart_exec(Some(unix_daemon), |p| p == Path::new("/usr/bin/lindm-ui")),
+            resolve_unix_autostart_exec(Some(&unix_daemon), |p| p
+                == Path::new("/usr/bin/lindm-ui")),
             "/usr/bin/lindm-ui"
         );
         assert_eq!(
-            resolve_unix_autostart_exec(Some(unix_daemon), |_| false),
-            "/opt/portable/lindm-daemon"
+            resolve_unix_autostart_exec(Some(&unix_daemon), |_| false),
+            unix_daemon.to_string_lossy()
         );
         assert!(is_unix_ui_exec("/usr/bin/lindm-ui"));
         assert!(!is_unix_ui_exec("/usr/bin/lindm-daemon"));
