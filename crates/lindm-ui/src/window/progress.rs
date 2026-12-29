@@ -3,19 +3,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CallbackAction, CheckButton, DrawingArea, DropDown, Entry, Label,
-    Orientation, PolicyType, ProgressBar, ScrolledWindow, Separator, Shortcut, ShortcutController,
-    ShortcutScope, ShortcutTrigger, SpinButton, Stack, StackTransitionType, StringList, Switch,
-    ToggleButton, Window, WindowGroup,
+    Align, ApplicationWindow, Box as GtkBox, Button, CallbackAction, CheckButton, DrawingArea,
+    DropDown, Entry, HeaderBar, Label, Orientation, PolicyType, ProgressBar, ScrolledWindow,
+    Separator, Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SpinButton, Stack,
+    StackTransitionType, StringList, Switch, ToggleButton, Window, WindowGroup,
 };
 use lindm_client::{
-    format_bytes, format_bytes_precise, format_eta_verbose, format_progress_window_title,
-    format_speed, format_speed_precise, is_pausable_status, palette, parent_folder,
-    progress_window_determinate_fraction, segment_bar_slices, segment_fraction, DownloadOptions,
-    DownloadView,
+    compute_progress_window_size, format_bytes, format_bytes_precise, format_eta_verbose,
+    format_progress_window_title, format_speed, format_speed_precise, is_pausable_status, palette,
+    parent_folder, progress_window_determinate_fraction, segment_bar_slices, segment_fraction,
+    DownloadOptions, DownloadView,
 };
 use lindm_core::{
     PersistedStatus, ProxyMode, ProxySettings, SegmentSnapshot, Settings, MAX_CONNECTIONS,
@@ -28,9 +29,51 @@ use super::rows::{
 };
 use super::{
     animations_enabled, bring_window_to_front, copy_to_clipboard, isolate_window_in_group,
-    open_path_async, spawn_rt_local, UiController, APP_ICON_NAME, PROGRESS_WINDOW_DEFAULT_HEIGHT,
-    PROGRESS_WINDOW_DEFAULT_WIDTH, STACK_TRANSITION_MS,
+    open_path_async, spawn_rt_local, UiController, APP_ICON_NAME, PROGRESS_WINDOW_MIN_HEIGHT,
+    PROGRESS_WINDOW_MIN_WIDTH, STACK_TRANSITION_MS,
 };
+
+/// Removes `maximize` from a GTK decoration layout string while preserving the user's button side.
+pub fn strip_maximize_from_decoration_layout(layout: Option<&str>) -> String {
+    let filter_side = |side: &str| -> String {
+        side.split(',')
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty() && !tok.eq_ignore_ascii_case("maximize"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let Some(raw) = layout.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ":minimize,close".to_string();
+    };
+    let (left, right) = match raw.split_once(':') {
+        Some((l, r)) => (filter_side(l), filter_side(r)),
+        None => (String::new(), filter_side(raw)),
+    };
+    if left.is_empty() && right.is_empty() {
+        ":minimize,close".to_string()
+    } else {
+        format!("{left}:{right}")
+    }
+}
+
+fn active_monitor_size(main_window: &ApplicationWindow) -> Option<(u32, u32)> {
+    let display = gdk::Display::default()?;
+    let monitor = main_window
+        .surface()
+        .and_then(|surface| display.monitor_at_surface(&surface))
+        .or_else(|| {
+            display
+                .monitors()
+                .item(0)
+                .and_then(|obj| obj.downcast::<gdk::Monitor>().ok())
+        })?;
+    let geom = monitor.geometry();
+    if geom.width() > 0 && geom.height() > 0 {
+        Some((geom.width() as u32, geom.height() as u32))
+    } else {
+        None
+    }
+}
 
 pub(super) struct ProgressConnRow {
     container: GtkBox,
@@ -120,7 +163,9 @@ impl UiController {
         };
         let settings_snapshot = self.settings.borrow().clone();
 
-        // Independent compact top-level taskbar utility window: no transient_for, non-resizable.
+        let (default_w, default_h) =
+            compute_progress_window_size(active_monitor_size(&self.window));
+        // Independent top-level taskbar utility window: resizable, no transient_for, maximize omitted.
         let win = Window::builder()
             .application(&self.app)
             .title(format_progress_window_title(&view))
@@ -128,21 +173,27 @@ impl UiController {
             .decorated(true)
             .modal(false)
             .hide_on_close(false)
-            .default_width(PROGRESS_WINDOW_DEFAULT_WIDTH)
-            .default_height(PROGRESS_WINDOW_DEFAULT_HEIGHT)
-            .resizable(false)
+            .default_width(default_w as i32)
+            .default_height(default_h as i32)
+            .resizable(true)
             .build();
+        win.set_size_request(PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT);
         attach_dark_class_sync(&win);
         let window_group = isolate_window_in_group(&win);
+
+        let header_bar = HeaderBar::new();
+        header_bar.set_show_title_buttons(true);
+        let system_layout = gtk4::Settings::default()
+            .and_then(|s| s.gtk_decoration_layout())
+            .map(|g| g.to_string());
+        let layout_no_max = strip_maximize_from_decoration_layout(system_layout.as_deref());
+        header_bar.set_decoration_layout(Some(&layout_no_max));
+        header_bar.add_css_class("lindm-progress-titlebar");
+        win.set_titlebar(Some(&header_bar));
 
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
-        // Pin client dimensions so tab switches keep a steady compact utility footprint.
-        root.set_size_request(
-            PROGRESS_WINDOW_DEFAULT_WIDTH,
-            PROGRESS_WINDOW_DEFAULT_HEIGHT,
-        );
 
         // Top Segmented Tab Strip: Download | Options | Connections
         let tab_header = GtkBox::new(Orientation::Horizontal, 0);
@@ -190,10 +241,10 @@ impl UiController {
         dl_body.set_vexpand(true);
         dl_body.set_halign(Align::Fill);
         dl_body.set_valign(Align::Start);
-        dl_body.set_margin_top(14);
-        dl_body.set_margin_bottom(12);
-        dl_body.set_margin_start(18);
-        dl_body.set_margin_end(18);
+        dl_body.set_margin_top(20);
+        dl_body.set_margin_bottom(20);
+        dl_body.set_margin_start(22);
+        dl_body.set_margin_end(22);
 
         // 1. Identity & URL block (compact, borderless)
         let title_row = GtkBox::new(Orientation::Horizontal, 10);
@@ -226,7 +277,7 @@ impl UiController {
         let url_row = GtkBox::new(Orientation::Horizontal, 6);
         url_row.set_hexpand(true);
         url_row.set_valign(Align::Center);
-        url_row.set_margin_top(2);
+        url_row.set_margin_top(4);
         let url_label = Label::new(Some(&view.item.url));
         url_label.set_halign(Align::Start);
         url_label.set_hexpand(true);
@@ -245,8 +296,8 @@ impl UiController {
 
         let identity_sep = Separator::new(Orientation::Horizontal);
         identity_sep.add_css_class("lindm-progress-divider");
-        identity_sep.set_margin_top(10);
-        identity_sep.set_margin_bottom(12);
+        identity_sep.set_margin_top(14);
+        identity_sep.set_margin_bottom(14);
         dl_body.append(&identity_sep);
 
         // 2. Compact progress summary and four-column metrics
@@ -266,10 +317,10 @@ impl UiController {
         progress_header.append(&percent_label);
         dl_body.append(&progress_header);
 
-        let metrics_strip = GtkBox::new(Orientation::Horizontal, 12);
+        let metrics_strip = GtkBox::new(Orientation::Horizontal, 14);
         metrics_strip.set_homogeneous(true);
         metrics_strip.set_hexpand(true);
-        metrics_strip.set_margin_top(10);
+        metrics_strip.set_margin_top(14);
 
         let make_metric_col = |title: &str| -> (GtkBox, Label) {
             let col = GtkBox::new(Orientation::Vertical, 2);
@@ -301,13 +352,13 @@ impl UiController {
         let progress_bar = ProgressBar::new();
         progress_bar.add_css_class("lindm-progress-main");
         progress_bar.set_hexpand(true);
-        progress_bar.set_margin_top(12);
+        progress_bar.set_margin_top(16);
         dl_body.append(&progress_bar);
 
         // 4. Unified Segments visualization directly beneath the overall progress bar
         let seg_header = GtkBox::new(Orientation::Horizontal, 8);
         seg_header.set_hexpand(true);
-        seg_header.set_margin_top(14);
+        seg_header.set_margin_top(16);
         let segments_title_label = Label::new(Some("Segments: 1"));
         segments_title_label.set_halign(Align::Start);
         segments_title_label.set_hexpand(true);
@@ -330,9 +381,9 @@ impl UiController {
                 verifying: view.verifying,
             }));
         let segment_strip = DrawingArea::new();
-        segment_strip.set_content_height(9);
+        segment_strip.set_content_height(10);
         segment_strip.set_hexpand(true);
-        segment_strip.set_margin_top(6);
+        segment_strip.set_margin_top(8);
         segment_strip
             .update_property(&[gtk4::accessible::Property::Label("Download segments bar")]);
         let strip_data = segments_data.clone();
@@ -484,10 +535,10 @@ impl UiController {
         opt_outer.set_hexpand(true);
         opt_outer.set_halign(Align::Fill);
         opt_outer.set_valign(Align::Start);
-        opt_outer.set_margin_top(6);
-        opt_outer.set_margin_bottom(8);
-        opt_outer.set_margin_start(18);
-        opt_outer.set_margin_end(18);
+        opt_outer.set_margin_top(10);
+        opt_outer.set_margin_bottom(10);
+        opt_outer.set_margin_start(22);
+        opt_outer.set_margin_end(22);
 
         // Speed Limit Row
         let speed_row = GtkBox::new(Orientation::Horizontal, 12);
@@ -663,10 +714,10 @@ impl UiController {
         conn_page.set_hexpand(true);
         conn_page.set_vexpand(true);
         conn_page.set_valign(Align::Fill);
-        conn_page.set_margin_top(10);
-        conn_page.set_margin_bottom(8);
-        conn_page.set_margin_start(18);
-        conn_page.set_margin_end(18);
+        conn_page.set_margin_top(12);
+        conn_page.set_margin_bottom(10);
+        conn_page.set_margin_start(22);
+        conn_page.set_margin_end(22);
 
         let conn_ctrl_row = GtkBox::new(Orientation::Horizontal, 10);
         conn_ctrl_row.set_hexpand(true);

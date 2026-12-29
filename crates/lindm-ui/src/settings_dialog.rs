@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,7 +10,10 @@ use gtk4::{
     SpinButton, Stack, StackTransitionType, StringList, Switch, ToggleButton, Window,
 };
 pub use lindm_client::SettingsTab;
-use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
+use lindm_client::{
+    load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS, RESET_DEFAULTS_DISABLED_TOOLTIP,
+    RESET_DEFAULTS_STAGED_NOTICE, RESET_DEFAULTS_TOOLTIP,
+};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
@@ -58,6 +61,7 @@ pub struct InlineSettingsView {
     sync_footer: Rc<dyn Fn()>,
     footer_revealer: Revealer,
     save_btn: Button,
+    reset_defaults_btn: Button,
 }
 
 impl InlineSettingsView {
@@ -83,6 +87,10 @@ impl InlineSettingsView {
 
     pub fn save_button(&self) -> &Button {
         &self.save_btn
+    }
+
+    pub fn reset_defaults_button(&self) -> &Button {
+        &self.reset_defaults_btn
     }
 
     pub fn footer_revealer(&self) -> &Revealer {
@@ -134,6 +142,9 @@ where
     header_inner.set_halign(Align::Center);
     header_inner.set_width_request(SETTINGS_CONTENT_WIDTH);
 
+    let header_row = GtkBox::new(Orientation::Horizontal, 8);
+    header_row.set_hexpand(true);
+
     let tab_bar = GtkBox::new(Orientation::Horizontal, 4);
     tab_bar.add_css_class("lindm-tab-bar");
 
@@ -155,7 +166,18 @@ where
     for btn in &tab_buttons {
         tab_bar.append(btn);
     }
-    header_inner.append(&tab_bar);
+
+    let header_spacer = GtkBox::new(Orientation::Horizontal, 0);
+    header_spacer.set_hexpand(true);
+
+    let reset_defaults_btn = Button::with_label("Reset to Defaults");
+    reset_defaults_btn.set_valign(Align::Center);
+    reset_defaults_btn.set_tooltip_text(Some(RESET_DEFAULTS_TOOLTIP));
+
+    header_row.append(&tab_bar);
+    header_row.append(&header_spacer);
+    header_row.append(&reset_defaults_btn);
+    header_inner.append(&header_row);
     header_wrap.append(&header_inner);
     root.append(&header_wrap);
 
@@ -203,12 +225,26 @@ where
     save_btn.set_sensitive(false);
     save_btn.set_tooltip_text(Some("No unsaved changes"));
 
+    let general_ui = build_general_tab(
+        parent,
+        &initial.general,
+        client.endpoint().clone(),
+        initial_theme,
+    );
+    tab_stack.add_named(&general_ui.container, Some(tab_name(SettingsTab::General)));
+
+    let proxy_ui = build_proxy_tab(&initial.proxy);
+    tab_stack.add_named(&proxy_ui.container, Some(tab_name(SettingsTab::Proxy)));
+
     let sync_footer: Rc<dyn Fn()> = {
         let dirty_ref = dirty.clone();
         let err_ref = has_error.clone();
         let rev_w = footer_revealer.downgrade();
         let save_w = save_btn.downgrade();
+        let reset_w = reset_defaults_btn.downgrade();
         let status_w = status_label.downgrade();
+        let general_chk = general_ui.clone();
+        let proxy_chk = proxy_ui.clone();
         Rc::new(move || {
             let is_dirty = dirty_ref.get();
             let is_err = err_ref.get();
@@ -222,6 +258,15 @@ where
                 } else {
                     Some("No unsaved changes")
                 });
+            }
+            if let Some(btn) = reset_w.upgrade() {
+                let at_defaults = general_chk.matches_defaults() && proxy_chk.matches_defaults();
+                btn.set_sensitive(!at_defaults);
+                btn.set_tooltip_text(Some(if at_defaults {
+                    RESET_DEFAULTS_DISABLED_TOOLTIP
+                } else {
+                    RESET_DEFAULTS_TOOLTIP
+                }));
             }
             if is_dirty && !is_err {
                 if let Some(lbl) = status_w.upgrade() {
@@ -251,18 +296,8 @@ where
         })
     };
 
-    let general_ui = build_general_tab(
-        parent,
-        &initial.general,
-        client.endpoint().clone(),
-        initial_theme,
-    );
     general_ui.connect_dirty(&mark_dirty);
-    tab_stack.add_named(&general_ui.container, Some(tab_name(SettingsTab::General)));
-
-    let proxy_ui = build_proxy_tab(&initial.proxy);
     proxy_ui.connect_dirty(&mark_dirty);
-    tab_stack.add_named(&proxy_ui.container, Some(tab_name(SettingsTab::Proxy)));
 
     let passwords_ui = build_passwords_tab(&initial.passwords, &mark_dirty);
     tab_stack.add_named(
@@ -272,6 +307,35 @@ where
 
     let about_ui = build_about_tab(client.clone(), rt.clone(), Rc::new(on_update_available));
     tab_stack.add_named(&about_ui.container, Some(tab_name(SettingsTab::About)));
+
+    {
+        let general_reset = general_ui.clone();
+        let proxy_reset = proxy_ui.clone();
+        let applying_reset = applying.clone();
+        let dirty_reset = dirty.clone();
+        let err_reset = has_error.clone();
+        let status_w = status_label.downgrade();
+        let sync_reset = sync_footer.clone();
+        reset_defaults_btn.connect_clicked(move |_| {
+            if general_reset.matches_defaults() && proxy_reset.matches_defaults() {
+                sync_reset();
+                return;
+            }
+            let defaults = Settings::default();
+            applying_reset.set(true);
+            general_reset.apply(&defaults.general);
+            general_reset.set_theme(UiTheme::default());
+            proxy_reset.apply(&defaults.proxy);
+            applying_reset.set(false);
+
+            dirty_reset.set(true);
+            err_reset.set(false);
+            if let Some(lbl) = status_w.upgrade() {
+                set_settings_status(&lbl, RESET_DEFAULTS_STAGED_NOTICE, false);
+            }
+            sync_reset();
+        });
+    }
 
     root.append(&tab_stack);
 
@@ -462,6 +526,7 @@ where
         sync_footer,
         footer_revealer,
         save_btn,
+        reset_defaults_btn,
     }
 }
 
@@ -493,6 +558,49 @@ impl GeneralTab {
             }
         }
         UiTheme::Light
+    }
+
+    fn set_theme(&self, target: UiTheme) {
+        for (theme, btn) in &self.theme_buttons {
+            if *theme == target {
+                if !btn.is_active() {
+                    btn.set_active(true);
+                }
+                break;
+            }
+        }
+        apply_gtk_theme(target);
+    }
+
+    fn spin_i64(spin: &SpinButton) -> i64 {
+        spin.text()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|_| spin.value().round() as i64)
+    }
+
+    fn matches_defaults(&self) -> bool {
+        let def = GeneralSettings::default();
+        self.selected_theme() == UiTheme::default()
+            && Self::spin_i64(&self.max_connections) == i64::from(def.max_connections)
+            && Self::spin_i64(&self.max_concurrent_downloads)
+                == i64::from(def.max_concurrent_downloads)
+            && self.spawn_mode.selected()
+                == match def.spawn_mode {
+                    SpawnMode::AllAtOnce => 0,
+                    SpawnMode::OneByOne => 1,
+                }
+            && Self::spin_i64(&self.bandwidth_limit) == def.bandwidth_limit_kbps as i64
+            && self.default_ua.text().trim() == def.default_ua
+            && self.force_default_ua.is_active() == def.force_default_ua
+            && Path::new(self.download_dir.text().trim()) == def.download_dir
+            && self.create_category_folders.is_active() == def.create_category_folders
+            && Path::new(self.temp_dir.text().trim()) == def.temp_dir
+            && self.preserve_server_mtime.is_active() == def.preserve_server_mtime
+            && self.show_progress_window.is_active() == def.show_progress_window
+            && self.show_completion_dialog.is_active() == def.show_completion_dialog
+            && self.autostart.is_active() == def.autostart
+            && self.check_updates_on_startup.is_active() == def.check_updates_on_startup
     }
 
     fn apply(&self, g: &GeneralSettings) {
@@ -1061,6 +1169,21 @@ impl ProxyTab {
             let mark = mark_dirty.clone();
             self.password.connect_changed(move |_| mark());
         }
+    }
+
+    fn matches_defaults(&self) -> bool {
+        let port = self
+            .port
+            .text()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|_| self.port.value().round() as i64);
+        self.mode.selected() == 0
+            && self.host.text().trim().is_empty()
+            && port == 0
+            && !self.use_auth.is_active()
+            && self.username.text().is_empty()
+            && self.password.text().is_empty()
     }
 
     fn collect(&self) -> ProxySettings {

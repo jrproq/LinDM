@@ -567,19 +567,58 @@ fn progress_window_and_remove_dialog_refine_hierarchy_p3_rules_and_copy() -> any
         assert!(state.segment_strip.is_visible());
         assert!(state.pause_resume_btn.has_css_class("lindm-primary-btn"));
 
-        // Independent compact non-resizable taskbar window: no transient_for, not modal, not hide_on_close.
+        // Independent screen-aware resizable taskbar window: no transient_for, not modal, maximize omitted.
         assert!(state.window.transient_for().is_none());
         assert!(!state.window.is_modal());
         assert!(!state.window.hides_on_close());
         assert!(state.window.is_decorated());
         assert!(
-            !state.window.is_resizable(),
-            "compact progress utility window must disable resizing/maximizing via set_resizable(false)"
+            state.window.is_resizable(),
+            "progress window must be user-resizable via set_resizable(true)"
         );
-        assert_eq!(state.window.default_width(), PROGRESS_WINDOW_DEFAULT_WIDTH);
         assert_eq!(
-            state.window.default_height(),
-            PROGRESS_WINDOW_DEFAULT_HEIGHT
+            state.window.size_request(),
+            (PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT),
+            "progress window must enforce a safe non-clipping minimum size"
+        );
+        let default_w = state.window.default_width();
+        let default_h = state.window.default_height();
+        assert!(
+            (PROGRESS_WINDOW_MIN_WIDTH..=720).contains(&default_w),
+            "progress window default width {default_w} out of screen-aware bounds"
+        );
+        assert!(
+            (PROGRESS_WINDOW_MIN_HEIGHT..=480).contains(&default_h),
+            "progress window default height {default_h} out of screen-aware bounds"
+        );
+        let titlebar = state
+            .window
+            .titlebar()
+            .and_downcast::<gtk4::HeaderBar>()
+            .ok_or_else(|| anyhow::anyhow!("progress window must use a HeaderBar titlebar"))?;
+        let layout = titlebar
+            .decoration_layout()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        assert!(
+            !layout.to_ascii_lowercase().contains("maximize"),
+            "progress window HeaderBar must omit maximize from decoration_layout, got '{layout}'"
+        );
+        assert!(
+            layout.contains("minimize") && layout.contains("close"),
+            "progress window HeaderBar must preserve minimize and close buttons, got '{layout}'"
+        );
+        assert_eq!(
+            strip_maximize_from_decoration_layout(Some(":minimize,maximize,close")),
+            ":minimize,close"
+        );
+        assert_eq!(
+            strip_maximize_from_decoration_layout(Some("close,maximize,minimize:")),
+            "close,minimize:"
+        );
+        assert_eq!(
+            strip_maximize_from_decoration_layout(None),
+            ":minimize,close"
         );
 
         // 3-tab switcher present, zero Details expander arrow/revealer.

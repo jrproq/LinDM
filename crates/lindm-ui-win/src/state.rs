@@ -110,23 +110,33 @@ pub const TRANSFER_ROW_HEIGHT: f32 = 88.0;
 pub const COMPLETION_WINDOW_MIN_WIDTH: f32 = 480.0;
 pub const COMPLETION_WINDOW_MIN_HEIGHT: f32 = 235.0;
 
-pub const PROGRESS_WINDOW_WIDTH: f32 = 580.0;
-pub const PROGRESS_WINDOW_HEIGHT: f32 = 368.0;
-pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 560.0;
-pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 360.0;
-pub const PROGRESS_BODY_MARGIN: i8 = 18;
-pub const PROGRESS_BODY_PAD_Y: i8 = 14;
-pub const PROGRESS_FOOTER_PAD_Y: i8 = 10;
-pub const PROGRESS_HEADER_H: f32 = 44.0;
+pub const PROGRESS_WINDOW_WIDTH: f32 = lindm_client::PROGRESS_WINDOW_DEFAULT_WIDTH as f32;
+pub const PROGRESS_WINDOW_HEIGHT: f32 = lindm_client::PROGRESS_WINDOW_DEFAULT_HEIGHT as f32;
+pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = lindm_client::PROGRESS_WINDOW_MIN_WIDTH as f32;
+pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = lindm_client::PROGRESS_WINDOW_MIN_HEIGHT as f32;
+pub const PROGRESS_WINDOW_MAX_WIDTH: f32 = lindm_client::PROGRESS_WINDOW_MAX_WIDTH as f32;
+pub const PROGRESS_WINDOW_MAX_HEIGHT: f32 = lindm_client::PROGRESS_WINDOW_MAX_HEIGHT as f32;
+pub const PROGRESS_BODY_MARGIN: i8 = 22;
+pub const PROGRESS_BODY_PAD_Y: i8 = 20;
+pub const PROGRESS_FOOTER_PAD_Y: i8 = 12;
+pub const PROGRESS_HEADER_H: f32 = 48.0;
 pub const PROGRESS_BUTTON_MIN_H: f32 = 30.0;
 pub const PROGRESS_IDENTITY_H: f32 = 54.0;
-pub const PROGRESS_DIVIDER_BLOCK_H: f32 = 21.0;
-pub const PROGRESS_METRICS_BLOCK_H: f32 = 66.0;
-pub const PROGRESS_SECTION_GAP_MAIN: f32 = 12.0;
-pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 14.0;
-pub const PROGRESS_MAIN_BAR_H: f32 = 11.0;
-pub const PROGRESS_SEGMENTS_BLOCK_H: f32 = 32.0;
+pub const PROGRESS_DIVIDER_BLOCK_H: f32 = 29.0;
+pub const PROGRESS_METRICS_BLOCK_H: f32 = 70.0;
+pub const PROGRESS_SECTION_GAP_MAIN: f32 = 16.0;
+pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 16.0;
+pub const PROGRESS_MAIN_BAR_H: f32 = 12.0;
+pub const PROGRESS_SEGMENTS_BLOCK_H: f32 = 34.0;
 pub const PROGRESS_SEGMENTS_BAR_H: f32 = 10.0;
+
+pub fn progress_window_default_size(monitor_size: Option<egui::Vec2>) -> egui::Vec2 {
+    let workarea = monitor_size
+        .filter(|s| s.x.is_finite() && s.y.is_finite() && s.x > 0.0 && s.y > 0.0)
+        .map(|s| (s.x.round() as u32, s.y.round() as u32));
+    let (w, h) = lindm_client::compute_progress_window_size(workarea);
+    egui::vec2(w as f32, h as f32)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProgressTab {
@@ -186,6 +196,7 @@ pub struct ProgressUiState {
     pub connections_dirty: bool,
     pub connections_feedback: Option<(String, bool)>,
     pub saving_options: bool,
+    pub initial_inner_size: Option<egui::Vec2>,
 }
 
 impl Default for ProgressUiState {
@@ -205,6 +216,7 @@ impl Default for ProgressUiState {
             connections_dirty: false,
             connections_feedback: None,
             saving_options: false,
+            initial_inner_size: None,
         }
     }
 }
@@ -307,17 +319,21 @@ pub fn progress_viewport_builder(
     title: String,
     window_level: egui::WindowLevel,
     icon: Arc<egui::IconData>,
+    monitor_size: Option<egui::Vec2>,
 ) -> egui::ViewportBuilder {
+    let default_size = progress_window_default_size(monitor_size);
     egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
+        .with_inner_size(default_size)
         .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
-        .with_resizable(false)
+        .with_max_inner_size([PROGRESS_WINDOW_MAX_WIDTH, PROGRESS_WINDOW_MAX_HEIGHT])
+        .with_resizable(true)
         .with_minimize_button(true)
         .with_maximize_button(false)
         .with_close_button(true)
         .with_visible(true)
         .with_taskbar(true)
+        .with_clamp_size_to_monitor_size(true)
         .with_window_level(window_level)
         .with_icon(icon)
 }
@@ -530,6 +546,46 @@ impl SettingsDraft {
             new_cred_username: String::new(),
             new_cred_password: String::new(),
         }
+    }
+
+    pub fn is_preferences_default(&self, theme: crate::theme::ThemePreference) -> bool {
+        let defaults = Settings::default();
+        theme == crate::theme::ThemePreference::default()
+            && Path::new(self.download_dir.trim()) == defaults.general.download_dir
+            && Path::new(self.temp_dir.trim()) == defaults.general.temp_dir
+            && self.create_category_folders == defaults.general.create_category_folders
+            && self.preserve_server_mtime == defaults.general.preserve_server_mtime
+            && self.max_connections == defaults.general.max_connections
+            && self.max_concurrent_downloads == defaults.general.max_concurrent_downloads
+            && self.spawn_mode == defaults.general.spawn_mode
+            && self.bandwidth_limit_kbps == defaults.general.bandwidth_limit_kbps
+            && self.default_ua.trim() == defaults.general.default_ua
+            && self.force_default_ua == defaults.general.force_default_ua
+            && self.autostart == defaults.general.autostart
+            && self.close_to_tray == defaults.general.close_to_tray
+            && self.show_progress_window == defaults.general.show_progress_window
+            && self.show_completion_dialog == defaults.general.show_completion_dialog
+            && self.check_updates_on_startup == defaults.general.check_updates_on_startup
+            && self.proxy_mode == defaults.proxy.mode
+            && self.proxy_host.trim() == defaults.proxy.host
+            && self.proxy_port == defaults.proxy.port
+            && !self.proxy_use_auth
+            && self.proxy_username.is_empty()
+            && self.proxy_password.is_empty()
+    }
+
+    /// Resets user-configurable General and Proxy preferences to `Settings::default()`.
+    /// Preserves saved site logins (`passwords`) and never touches daemon/extension auth tokens.
+    pub fn reset_preferences_to_defaults(&mut self) -> bool {
+        let defaults = Settings::default();
+        let mut next = Self::from_settings(&defaults);
+        next.passwords = self.passwords.clone();
+        next.new_cred_domain = self.new_cred_domain.clone();
+        next.new_cred_username = self.new_cred_username.clone();
+        next.new_cred_password = self.new_cred_password.clone();
+        let changed = *self != next;
+        *self = next;
+        changed
     }
 
     pub fn add_credential(&mut self) -> bool {

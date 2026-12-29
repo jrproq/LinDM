@@ -1488,8 +1488,64 @@ button.lindm-danger-subtle:disabled {
 }
 
 /* Download Progress Window Surfaces & Typography */
+headerbar.lindm-progress-titlebar {
+    min-height: 38px;
+    padding: 2px 10px;
+    box-shadow: none;
+    border-bottom: none;
+}
+window.lindm-light:not(.lindm-hc) headerbar.lindm-progress-titlebar {
+    background-image: none;
+    background-color: #F4F6F9;
+    color: #111621;
+}
+window.lindm-dark:not(.lindm-hc) headerbar.lindm-progress-titlebar {
+    background-image: none;
+    background-color: #0B0E13;
+    color: #EDF1F7;
+}
+window.lindm-light:not(.lindm-hc) headerbar.lindm-progress-titlebar windowcontrols > button {
+    background-image: none;
+    background-color: transparent;
+    color: #4E5B6E;
+    border: none;
+    border-radius: 6px;
+    box-shadow: none;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 2px;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) headerbar.lindm-progress-titlebar windowcontrols > button:hover {
+    background-color: #ECEFF5;
+    color: #111621;
+}
+window.lindm-light:not(.lindm-hc) headerbar.lindm-progress-titlebar windowcontrols > button.close:hover {
+    background-color: #B91C1C;
+    color: #FFFFFF;
+}
+window.lindm-dark:not(.lindm-hc) headerbar.lindm-progress-titlebar windowcontrols > button {
+    background-image: none;
+    background-color: transparent;
+    color: #9CA8BC;
+    border: none;
+    border-radius: 6px;
+    box-shadow: none;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 2px;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+window.lindm-dark:not(.lindm-hc) headerbar.lindm-progress-titlebar windowcontrols > button:hover {
+    background-color: #1A202D;
+    color: #EDF1F7;
+}
+window.lindm-dark:not(.lindm-hc) headerbar.lindm-progress-titlebar windowcontrols > button.close:hover {
+    background-color: #C82333;
+    color: #FFFFFF;
+}
 .lindm-progress-header {
-    padding: 8px 18px;
+    padding: 10px 22px;
     border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-progress-header {
@@ -1558,13 +1614,13 @@ window.lindm-dark:not(.lindm-hc) .lindm-progress-divider {
 }
 .lindm-progress-main {
     min-width: 0;
-    min-height: 11px;
+    min-height: 12px;
     margin: 0;
     padding: 0;
 }
 .lindm-progress-main trough {
     min-width: 0;
-    min-height: 11px;
+    min-height: 12px;
     margin: 0;
     padding: 0;
     border-radius: 6px;
@@ -1579,7 +1635,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-progress-main trough {
 }
 .lindm-progress-main progress {
     min-width: 0;
-    min-height: 11px;
+    min-height: 12px;
     margin: 0;
     padding: 0;
     border-radius: 6px;
@@ -1703,7 +1759,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-conn-progress.lindm-conn-done progress {
     background-color: #4ADE80;
 }
 .lindm-progress-footer {
-    padding: 10px 18px;
+    padding: 12px 22px;
     border-top: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-progress-footer {

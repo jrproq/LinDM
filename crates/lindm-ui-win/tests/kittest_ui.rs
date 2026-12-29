@@ -15,8 +15,9 @@ use lindm_ui_win::state::{
     ProxyOverrideChoice, QueueCounts, QueueFilter, SelectionState, SettingsDraft, StatusToast,
     TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
     MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_WIDTH, RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, STATUS_TOAST_TTL,
+    PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MAX_HEIGHT, PROGRESS_WINDOW_MAX_WIDTH,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
+    RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, STATUS_TOAST_TTL,
 };
 use lindm_ui_win::theme::egui_theme::{
     add_primary_button_enabled, apply_theme, is_reduced_motion, set_reduced_motion,
@@ -184,6 +185,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                             saving: false,
                             picking_folder: false,
                             error: Some("Download folder must be an absolute path."),
+                            status_note: None,
                             token_copy_feedback: None,
                             daemon_version: Some("0.8.1"),
                             connected: true,
@@ -552,6 +554,7 @@ fn settings_tabs_have_non_zero_padding_and_clearance() {
                 saving: false,
                 picking_folder: false,
                 error: None,
+                status_note: None,
                 token_copy_feedback: None,
                 daemon_version: Some("0.8.1"),
                 connected: true,
@@ -612,6 +615,7 @@ fn settings_about_is_read_only_and_general_has_update_checkbox_and_browse_button
                 saving: false,
                 picking_folder: false,
                 error: None,
+                status_note: None,
                 token_copy_feedback: None,
                 daemon_version: Some("0.8.1"),
                 connected: true,
@@ -702,6 +706,7 @@ fn settings_passwords_bounded_to_720px_at_1920x1080() {
                 saving: false,
                 picking_folder: false,
                 error: None,
+                status_note: None,
                 token_copy_feedback: None,
                 daemon_version: Some("0.8.1"),
                 connected: true,
@@ -1438,6 +1443,7 @@ fn settings_combobox_escape_dismisses_popup_without_closing_settings() {
                     saving: false,
                     picking_folder: false,
                     error: None,
+                    status_note: None,
                     token_copy_feedback: None,
                     daemon_version: Some("0.8.1"),
                     connected: true,
@@ -1525,6 +1531,7 @@ fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check()
                 saving: false,
                 picking_folder: false,
                 error: None,
+                status_note: None,
                 token_copy_feedback: None,
                 daemon_version: st.daemon_version.as_deref(),
                 connected: matches!(st.connection_state, ConnectionState::Connected),
@@ -1592,6 +1599,7 @@ fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long
                 saving: false,
                 picking_folder: false,
                 error: Some(err_copy.as_str()),
+                status_note: None,
                 token_copy_feedback: None,
                 daemon_version: Some("0.8.1"),
                 connected: true,
@@ -2274,6 +2282,7 @@ fn settings_about_tab_keeps_save_cancel_footer_when_dirty() {
                 saving: false,
                 picking_folder: false,
                 error: None,
+                status_note: None,
                 token_copy_feedback: None,
                 daemon_version: Some("0.8.1"),
                 connected: true,
@@ -3328,11 +3337,12 @@ fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
     let mut view = DownloadView::from_item(item);
     view.eta_seconds = Some(80);
 
-    // 1. Verify compact non-maximizable, non-resizable, taskbar-visible viewport builder configuration.
+    // 1. Verify screen-aware, user-resizable, non-maximizable, taskbar-visible viewport builder configuration.
     let vp_builder = progress_viewport_builder(
         "45% ubuntu-24.04.2-desktop-amd64.iso".to_string(),
         egui::WindowLevel::Normal,
         std::sync::Arc::new(egui::IconData::default()),
+        None,
     );
     assert_eq!(
         vp_builder.taskbar,
@@ -3346,8 +3356,8 @@ fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
     );
     assert_eq!(
         vp_builder.resizable,
-        Some(false),
-        "Windows progress viewport must disable resizing for compact utility footprint"
+        Some(true),
+        "Windows progress viewport must allow user resizing"
     );
     assert_eq!(
         vp_builder.minimize_button,
@@ -3360,8 +3370,35 @@ fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
         "Windows progress viewport must preserve close button"
     );
     assert_eq!(vp_builder.inner_size, Some(compact));
+    assert_eq!(
+        vp_builder.min_inner_size,
+        Some(egui::vec2(
+            PROGRESS_WINDOW_MIN_WIDTH,
+            PROGRESS_WINDOW_MIN_HEIGHT
+        ))
+    );
+    assert_eq!(
+        vp_builder.max_inner_size,
+        Some(egui::vec2(
+            PROGRESS_WINDOW_MAX_WIDTH,
+            PROGRESS_WINDOW_MAX_HEIGHT
+        ))
+    );
+    for (monitor, expected) in [
+        (egui::vec2(1366.0, 768.0), egui::vec2(600.0, 420.0)),
+        (egui::vec2(1920.0, 1080.0), egui::vec2(691.0, 443.0)),
+        (egui::vec2(2560.0, 1440.0), egui::vec2(720.0, 480.0)),
+    ] {
+        let sized = progress_viewport_builder(
+            "progress".to_string(),
+            egui::WindowLevel::Normal,
+            std::sync::Arc::new(egui::IconData::default()),
+            Some(monitor),
+        );
+        assert_eq!(sized.inner_size, Some(expected));
+    }
 
-    // 2. Verify compact 580x368 single-surface Download tab, zero outer scrolling, top-aligned layout,
+    // 2. Verify roomier 660x444 single-surface Download tab, zero outer scrolling, top-aligned layout,
     // concise Remaining value without truncation, and zero idle repaints.
     let mut harness = Harness::builder().with_size(compact).build_state(
         |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
@@ -3376,7 +3413,11 @@ fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
                 false,
             );
         },
-        (view, ProgressUiState::default(), Settings::default()),
+        (
+            view.clone(),
+            ProgressUiState::default(),
+            Settings::default(),
+        ),
     );
     harness.run();
 
@@ -3401,12 +3442,12 @@ fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
         .raw_bounds()
         .expect("filename bounds");
     assert!(
-        filename_rect.y0 <= 72.0,
+        filename_rect.y0 <= 78.0,
         "Download tab content must be top-aligned directly beneath tab bar (got y0={:.1}px)",
         filename_rect.y0
     );
 
-    // Segments bar and pinned footer fit completely within compact 580x368 bounds without overlap.
+    // Segments bar and pinned footer fit completely within default bounds without overlap.
     let seg_node = harness.get_by_label("Download segments bar");
     assert_node_within_viewport(&seg_node, compact, "Download segments bar");
     let seg_rect = seg_node.raw_bounds().expect("segments bar bounds");
@@ -3423,18 +3464,59 @@ fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
         cancel_rect.y0
     );
     assert!(
-        (seg_rect.x1 - seg_rect.x0) >= f64::from(compact.x - 42.0),
+        (seg_rect.x1 - seg_rect.x0) >= f64::from(compact.x - 48.0),
         "Segments bar should span full unified content width (got {:.1}px)",
         seg_rect.x1 - seg_rect.x0
     );
     assert!(
-        pause_rect.x1 - cancel_rect.x0 >= f64::from(compact.x - 42.0),
-        "Pinned footer should span full compact width (got {:.1}px)",
+        pause_rect.x1 - cancel_rect.x0 >= f64::from(compact.x - 48.0),
+        "Pinned footer should span full default width (got {:.1}px)",
         pause_rect.x1 - cancel_rect.x0
     );
     assert!(
         !harness.ctx.has_requested_repaint(),
         "Download tab must settle to zero idle repaints"
+    );
+
+    // Verify resized wider/taller viewport (840x520) keeps top-aligned content and fluid width expansion.
+    let wide = egui::vec2(840.0, 520.0);
+    let mut wide_harness = Harness::builder().with_size(wide).build_state(
+        |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            let _ = render_progress_contents(
+                ctx,
+                &st.0,
+                &mut st.1,
+                &st.2,
+                &palette,
+                "dl-seg-prog-wide",
+                false,
+            );
+        },
+        (view, ProgressUiState::default(), Settings::default()),
+    );
+    wide_harness.run();
+    let wide_filename = wide_harness
+        .get_by_label("ubuntu-24.04.2-desktop-amd64.iso")
+        .raw_bounds()
+        .expect("wide filename bounds");
+    assert!(
+        wide_filename.y0 <= 78.0,
+        "Resized Download tab must stay top-aligned (got y0={:.1}px)",
+        wide_filename.y0
+    );
+    let wide_seg = wide_harness
+        .get_by_label("Download segments bar")
+        .raw_bounds()
+        .expect("wide segments bar bounds");
+    assert!(
+        (wide_seg.x1 - wide_seg.x0) >= f64::from(wide.x - 48.0),
+        "Segments bar must expand fluidly when user widens progress window (got {:.1}px)",
+        wide_seg.x1 - wide_seg.x0
+    );
+    assert!(
+        !wide_harness.ctx.has_requested_repaint(),
+        "Wide progress window must settle to zero idle repaints"
     );
 
     // Switch to Options tab and verify real controls fit cleanly + zero idle repaints.
@@ -3630,5 +3712,175 @@ fn remove_modal_consequence_copy_matches_single_incomplete_and_multi_mixed_state
     assert!(
         !multi_harness.ctx.has_requested_repaint(),
         "remove modal must settle to zero idle repaints"
+    );
+}
+
+#[test]
+fn settings_reset_to_defaults_stages_defaults_across_tabs_and_settles_cleanly() {
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+
+    struct ResetState {
+        tab: SettingsTab,
+        committed: Settings,
+        draft: SettingsDraft,
+        dirty: bool,
+        theme_pref: ThemePreference,
+        committed_theme: ThemePreference,
+        status_note: Option<&'static str>,
+        reset_clicks: usize,
+        saved_count: usize,
+        cancelled_count: usize,
+    }
+
+    let mut custom = Settings::default();
+    custom.general.max_connections = 16;
+    custom.general.bandwidth_limit_kbps = 2048;
+    custom.general.show_progress_window = false;
+    custom.proxy.mode = lindm_core::ProxyMode::Http;
+    custom.proxy.host = "127.0.0.1".to_string();
+    custom.proxy.port = 8080;
+    custom
+        .passwords
+        .upsert("downloads.example.com", "alice", "kept-pass");
+
+    let initial = ResetState {
+        tab: SettingsTab::Proxy,
+        committed: custom.clone(),
+        draft: SettingsDraft::from_settings(&custom),
+        dirty: false,
+        theme_pref: ThemePreference::Dark,
+        committed_theme: ThemePreference::Dark,
+        status_note: None,
+        reset_clicks: 0,
+        saved_count: 0,
+        cancelled_count: 0,
+    };
+
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut ResetState| {
+            let (_resolved, palette) = apply_theme(ctx, st.theme_pref);
+            let mut view_state = SettingsViewState {
+                tab: &mut st.tab,
+                draft: &mut st.draft,
+                dirty: &mut st.dirty,
+                theme_pref: st.theme_pref,
+                palette,
+                loading: false,
+                saving: false,
+                picking_folder: false,
+                error: None,
+                status_note: st.status_note,
+                token_copy_feedback: None,
+                daemon_version: Some("0.8.1"),
+                connected: true,
+                update_checking: false,
+                can_check_updates: true,
+                update_status_text: None,
+            };
+            let actions = render_settings_panel(ctx, &mut view_state);
+            if actions.reset_defaults {
+                st.reset_clicks += 1;
+                let draft_changed = st.draft.reset_preferences_to_defaults();
+                let theme_changed = st.theme_pref != ThemePreference::default();
+                if theme_changed {
+                    st.theme_pref = ThemePreference::default();
+                }
+                if draft_changed || theme_changed {
+                    st.dirty = true;
+                    st.status_note = Some(lindm_client::RESET_DEFAULTS_STAGED_NOTICE);
+                }
+            }
+            if actions.cancel {
+                st.draft = SettingsDraft::from_settings(&st.committed);
+                st.theme_pref = st.committed_theme;
+                st.dirty = false;
+                st.status_note = None;
+                st.cancelled_count += 1;
+            }
+            if actions.save {
+                st.committed = st
+                    .draft
+                    .apply_to(&st.committed)
+                    .expect("reset draft must validate");
+                st.committed_theme = st.theme_pref;
+                st.dirty = false;
+                st.status_note = None;
+                st.saved_count += 1;
+            }
+        },
+        initial,
+    );
+    harness.run();
+
+    // Button is visible and within viewport on Proxy / Socks tab when non-default.
+    let reset_node = harness.get_by_label("Reset to Defaults");
+    assert_node_within_viewport(&reset_node, size, "Reset to Defaults (Proxy tab)");
+
+    // Clicking Reset to Defaults stages defaults, live-previews Light theme, keeps saved logins, reveals Cancel/Save.
+    reset_node.click();
+    harness.run();
+
+    assert_eq!(harness.state().reset_clicks, 1);
+    assert!(harness.state().dirty);
+    assert_eq!(harness.state().theme_pref, ThemePreference::Light);
+    assert_eq!(
+        harness.state().draft.max_connections,
+        Settings::default().general.max_connections
+    );
+    assert_eq!(
+        harness.state().draft.proxy_mode,
+        lindm_core::ProxyMode::None
+    );
+    assert_eq!(
+        harness.state().draft.passwords.entries.len(),
+        1,
+        "Reset to Defaults must preserve saved site logins"
+    );
+    // Once staged preferences already equal defaults, clicking Reset to Defaults must be disabled (no-op).
+    harness.get_by_label("Reset to Defaults").click();
+    harness.run();
+    assert_eq!(
+        harness.state().reset_clicks,
+        1,
+        "Reset to Defaults must stay disabled once staged preferences equal defaults"
+    );
+    assert_node_within_viewport(&harness.get_by_label("Save"), size, "Save footer");
+    assert_node_within_viewport(&harness.get_by_label("Cancel"), size, "Cancel footer");
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "Settings view after Reset to Defaults must settle to zero idle repaints"
+    );
+
+    // Cancel cleanly reverts staged defaults and live preview theme.
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(harness.state().cancelled_count, 1);
+    assert!(!harness.state().dirty);
+    assert_eq!(harness.state().theme_pref, ThemePreference::Dark);
+    assert_eq!(harness.state().draft.max_connections, 16);
+    assert_eq!(
+        harness.state().draft.proxy_mode,
+        lindm_core::ProxyMode::Http
+    );
+
+    // Switch to General tab, click Reset to Defaults again, and click Save.
+    harness.get_by_label("General").click();
+    harness.run();
+    harness.get_by_label("Reset to Defaults").click();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert_eq!(harness.state().saved_count, 1);
+    assert!(!harness.state().dirty);
+    assert_eq!(
+        harness.state().committed.general,
+        Settings::default().general
+    );
+    assert_eq!(harness.state().committed.proxy, Settings::default().proxy);
+    assert_eq!(harness.state().committed.passwords.entries.len(), 1);
+    assert_eq!(harness.state().committed_theme, ThemePreference::Light);
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "Settings view after Save must settle to zero idle repaints"
     );
 }

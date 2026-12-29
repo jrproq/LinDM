@@ -980,6 +980,41 @@ pub fn format_properties_status(item: &DownloadItem) -> &'static str {
     }
 }
 
+pub const RESET_DEFAULTS_STAGED_NOTICE: &str =
+    "Defaults staged (extension token and saved logins kept). Save to apply.";
+pub const RESET_DEFAULTS_TOOLTIP: &str =
+    "Reset preferences to defaults (keeps extension token and saved site logins)";
+pub const RESET_DEFAULTS_DISABLED_TOOLTIP: &str = "All preferences are already set to defaults";
+
+pub const PROGRESS_WINDOW_MIN_WIDTH: u32 = 560;
+pub const PROGRESS_WINDOW_MIN_HEIGHT: u32 = 410;
+pub const PROGRESS_WINDOW_DEFAULT_WIDTH: u32 = 660;
+pub const PROGRESS_WINDOW_DEFAULT_HEIGHT: u32 = 444;
+pub const PROGRESS_WINDOW_MAX_WIDTH: u32 = 960;
+pub const PROGRESS_WINDOW_MAX_HEIGHT: u32 = 720;
+
+/// Computes a screen-aware initial progress window size from monitor workarea dimensions.
+/// Falls back cleanly to a balanced desktop default when monitor geometry is unavailable.
+pub fn compute_progress_window_size(monitor_workarea: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((mw, mh)) = monitor_workarea.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (
+            PROGRESS_WINDOW_DEFAULT_WIDTH,
+            PROGRESS_WINDOW_DEFAULT_HEIGHT,
+        );
+    };
+    let max_w = ((f64::from(mw) * 0.85).floor() as u32).max(1);
+    let max_h = ((f64::from(mh) * 0.85).floor() as u32).max(1);
+    let target_w = ((f64::from(mw) * 0.36).round() as u32).clamp(600, 720);
+    let target_h = ((f64::from(mh) * 0.41).round() as u32).clamp(420, 480);
+    let w = target_w
+        .min(max_w)
+        .max(PROGRESS_WINDOW_MIN_WIDTH.min(max_w));
+    let h = target_h
+        .min(max_h)
+        .max(PROGRESS_WINDOW_MIN_HEIGHT.min(max_h));
+    (w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1086,5 +1121,29 @@ mod tests {
         assert_eq!(sort_option_index(SortColumn::RemainingTime), 0);
         assert_eq!(sort_option_column(99), SortColumn::LastTry);
         assert_eq!(sort_option_label(SortColumn::RemainingTime), "Recent");
+    }
+
+    #[test]
+    fn compute_progress_window_size_scales_and_clamps_across_displays() {
+        assert_eq!(
+            compute_progress_window_size(None),
+            (
+                PROGRESS_WINDOW_DEFAULT_WIDTH,
+                PROGRESS_WINDOW_DEFAULT_HEIGHT
+            )
+        );
+        assert_eq!(
+            compute_progress_window_size(Some((0, 1080))),
+            (
+                PROGRESS_WINDOW_DEFAULT_WIDTH,
+                PROGRESS_WINDOW_DEFAULT_HEIGHT
+            )
+        );
+        assert_eq!(compute_progress_window_size(Some((1366, 768))), (600, 420));
+        assert_eq!(compute_progress_window_size(Some((1920, 1080))), (691, 443));
+        assert_eq!(compute_progress_window_size(Some((2560, 1440))), (720, 480));
+        // Tiny screen clamps cleanly to <= 85% of monitor workarea.
+        let (tw, th) = compute_progress_window_size(Some((640, 480)));
+        assert!(tw <= 544 && th <= 408);
     }
 }

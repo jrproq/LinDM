@@ -1,12 +1,14 @@
-use lindm_client::{SettingsTab, ABOUT_LINKS};
+use lindm_client::{
+    SettingsTab, ABOUT_LINKS, RESET_DEFAULTS_DISABLED_TOOLTIP, RESET_DEFAULTS_TOOLTIP,
+};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{ProxyMode, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS};
 
 use crate::state::SettingsDraft;
 use crate::theme::egui_theme::{
     add_about_link_row, add_primary_button_enabled, add_segmented_theme_control,
-    add_settings_tab_button, add_toggle_switch, add_toolbar_button, hint_text, pill_frame,
-    pref_group_frame, secondary_button, workspace_header_frame,
+    add_settings_tab_button, add_toggle_switch, add_toolbar_button, hint_text, paint_focus_ring,
+    pill_frame, pref_group_frame, secondary_button, workspace_header_frame,
 };
 use crate::theme::ThemePalette;
 
@@ -208,10 +210,15 @@ pub fn render_settings_panel(
                                         )
                                         .on_hover_text(err);
                                     } else if *state.dirty {
-                                        ui.label(
-                                            egui::RichText::new("Unsaved changes")
-                                                .color(palette.text_muted.to_color32()),
-                                        );
+                                        let note = state.status_note.unwrap_or("Unsaved changes");
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(note)
+                                                    .color(palette.text_muted.to_color32()),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(note);
                                     }
                                 },
                             );
@@ -249,21 +256,49 @@ pub fn render_settings_panel(
                     ui.set_width(content_w);
                     ui.set_max_width(content_w);
 
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for (tab, label) in [
-                            (SettingsTab::General, "General"),
-                            (SettingsTab::Proxy, "Proxy / Socks"),
-                            (SettingsTab::Passwords, "Passwords"),
-                            (SettingsTab::About, "About"),
-                        ] {
-                            if add_settings_tab_button(ui, label, *state.tab == tab, &palette)
-                                .clicked()
-                            {
-                                *state.tab = tab;
-                            }
+                    let at_defaults = state.draft.is_preferences_default(state.theme_pref);
+                    let can_reset = !at_defaults && !state.saving;
+                    let reset_btn_ui = |ui: &mut egui::Ui, actions: &mut SettingsViewActions| {
+                        let resp = ui
+                            .add_enabled(can_reset, secondary_button("Reset to Defaults"))
+                            .on_hover_text(RESET_DEFAULTS_TOOLTIP)
+                            .on_disabled_hover_text(RESET_DEFAULTS_DISABLED_TOOLTIP);
+                        paint_focus_ring(ui, &resp, egui::CornerRadius::same(6));
+                        if resp.clicked() {
+                            actions.reset_defaults = true;
                         }
-                    });
+                    };
+                    let tabs_ui = |ui: &mut egui::Ui, tab_slot: &mut SettingsTab| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for (tab, label) in [
+                                (SettingsTab::General, "General"),
+                                (SettingsTab::Proxy, "Proxy / Socks"),
+                                (SettingsTab::Passwords, "Passwords"),
+                                (SettingsTab::About, "About"),
+                            ] {
+                                if add_settings_tab_button(ui, label, *tab_slot == tab, &palette)
+                                    .clicked()
+                                {
+                                    *tab_slot = tab;
+                                }
+                            }
+                        });
+                    };
+
+                    if content_w >= 520.0 {
+                        egui::Sides::new().show(
+                            ui,
+                            |ui| tabs_ui(ui, state.tab),
+                            |ui| reset_btn_ui(ui, &mut actions),
+                        );
+                    } else {
+                        tabs_ui(ui, state.tab);
+                        ui.add_space(6.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            reset_btn_ui(ui, &mut actions);
+                        });
+                    }
                     ui.add_space(10.0);
                 });
             });

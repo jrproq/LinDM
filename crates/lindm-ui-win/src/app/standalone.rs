@@ -104,6 +104,7 @@ pub(super) fn run_progress_dialog(
             initial_title.clone(),
             egui::WindowLevel::AlwaysOnTop,
             app_icon(),
+            None,
         ),
         ..Default::default()
     };
@@ -147,6 +148,7 @@ pub(super) fn run_progress_dialog(
                 palette,
                 last_title: initial_title,
                 raise_pulse: Some(RaisePulse::start()),
+                applied_monitor_size: false,
                 cancelling: false,
                 cancel_done: Arc::new(AtomicBool::new(false)),
             }))
@@ -187,9 +189,14 @@ impl MainWindowApp {
             } else {
                 egui::WindowLevel::Normal
             };
+            let parent_monitor = ctx.input(|i| i.viewport().monitor_size);
+            let initial_size = *ui_state
+                .initial_inner_size
+                .get_or_insert_with(|| progress_window_default_size(parent_monitor));
             let title = format_progress_window_title(view);
             let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", id));
-            let builder = progress_viewport_builder(title, window_level, app_icon());
+            let builder = progress_viewport_builder(title, window_level, app_icon(), None)
+                .with_inner_size(initial_size);
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 if let Some(action) = raise_action {
@@ -305,12 +312,23 @@ struct StandaloneProgressApp {
     palette: ThemePalette,
     last_title: String,
     raise_pulse: Option<RaisePulse>,
+    applied_monitor_size: bool,
     cancelling: bool,
     cancel_done: Arc<AtomicBool>,
 }
 
 impl eframe::App for StandaloneProgressApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.applied_monitor_size {
+            if let Some(monitor_size) = ctx.input(|i| i.viewport().monitor_size) {
+                self.applied_monitor_size = true;
+                let target = progress_window_default_size(Some(monitor_size));
+                let fallback = progress_window_default_size(None);
+                if (target - fallback).length() > 1.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+                }
+            }
+        }
         sync_system_theme_if_needed(
             ctx,
             self.theme_pref,

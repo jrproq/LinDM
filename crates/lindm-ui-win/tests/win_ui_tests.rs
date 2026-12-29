@@ -18,12 +18,13 @@ use lindm_ui_win::instance::{
 };
 use lindm_ui_win::shell::{ensure_daemon_running, retry_connect_daemon};
 use lindm_ui_win::state::{
-    apply_create_download_to_add_modal, decide_close_action, resolve_escape_target,
-    should_standalone_progress_run, should_tray_spawn_popup, should_tray_spawn_progress_window,
-    summarize_visible_selection, visible_selected_views, AddUrlModalState, AtomicFlagGuard,
-    CloseAction, CreateDownloadSource, EscapeContext, EscapeTarget, ProgressDispatchTracker,
-    ProgressWindowLayout, RaiseAction, RaisePulse, SelectionState, SettingsDraft,
-    TableColumnLayout, TableViewState, MAIN_WINDOW_DEFAULT_WIDTH, PROGRESS_WINDOW_HEIGHT,
+    apply_create_download_to_add_modal, decide_close_action, progress_window_default_size,
+    resolve_escape_target, should_standalone_progress_run, should_tray_spawn_popup,
+    should_tray_spawn_progress_window, summarize_visible_selection, visible_selected_views,
+    AddUrlModalState, AtomicFlagGuard, CloseAction, CreateDownloadSource, EscapeContext,
+    EscapeTarget, ProgressDispatchTracker, ProgressWindowLayout, RaiseAction, RaisePulse,
+    SelectionState, SettingsDraft, TableColumnLayout, TableViewState, MAIN_WINDOW_DEFAULT_WIDTH,
+    PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MAX_HEIGHT, PROGRESS_WINDOW_MAX_WIDTH,
     PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH, TABLE_CELL_PAD_X,
     TABLE_HEADER_HEIGHT, TABLE_METRIC_DEFAULTS, TABLE_METRIC_MINS, TABLE_ROW_HEIGHT,
 };
@@ -1185,14 +1186,34 @@ fn progress_window_layout_fits_segments_bar_and_pinned_footer_without_clipping()
         "expected comfortable vertical breathing room above pinned footer"
     );
 
-    // Verify compact default dimensions fall in the snug floating-utility target band.
+    // Verify roomier screen-aware fallback dimensions and resizable bounds.
     const {
-        assert!(PROGRESS_WINDOW_WIDTH >= 560.0 && PROGRESS_WINDOW_WIDTH <= 600.0);
-        assert!(PROGRESS_WINDOW_HEIGHT >= 360.0 && PROGRESS_WINDOW_HEIGHT <= 410.0);
+        assert!(PROGRESS_WINDOW_WIDTH >= 640.0 && PROGRESS_WINDOW_WIDTH <= 700.0);
+        assert!(PROGRESS_WINDOW_HEIGHT >= 420.0 && PROGRESS_WINDOW_HEIGHT <= 470.0);
+        assert!(PROGRESS_WINDOW_MAX_WIDTH >= PROGRESS_WINDOW_WIDTH);
+        assert!(PROGRESS_WINDOW_MAX_HEIGHT >= PROGRESS_WINDOW_HEIGHT);
     }
 
-    // Verify the legacy 320px height would have clipped so the geometry check is non-tautological.
-    assert!(!ProgressWindowLayout::compute(320.0).fits_without_clipping());
+    // Verify screen-aware default sizing math across small, 1080p, 1440p, and headless displays.
+    assert_eq!(
+        progress_window_default_size(None),
+        egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT)
+    );
+    assert_eq!(
+        progress_window_default_size(Some(egui::vec2(1366.0, 768.0))),
+        egui::vec2(600.0, 420.0)
+    );
+    assert_eq!(
+        progress_window_default_size(Some(egui::vec2(1920.0, 1080.0))),
+        egui::vec2(691.0, 443.0)
+    );
+    assert_eq!(
+        progress_window_default_size(Some(egui::vec2(2560.0, 1440.0))),
+        egui::vec2(720.0, 480.0)
+    );
+
+    // Verify legacy undersized height clips so the geometry check is non-tautological.
+    assert!(!ProgressWindowLayout::compute(340.0).fits_without_clipping());
 
     // At 100%, 125%, and 150% Windows DPI scaling, logical layout points scale proportionally.
     for dpi_scale in [1.0_f32, 1.25, 1.5] {
@@ -1200,6 +1221,63 @@ fn progress_window_layout_fits_segments_bar_and_pinned_footer_without_clipping()
         let physical_footer_top = default_layout.footer_top * dpi_scale;
         assert!(physical_required < physical_footer_top);
     }
+}
+
+#[test]
+fn settings_draft_reset_to_defaults_restores_preferences_and_preserves_logins_and_tokens(
+) -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let ext_token_path = dir.path().join(lindm_client::EXTENSION_TOKEN_FILENAME);
+    let auth_token_path = dir.path().join(lindm_client::AUTH_TOKEN_FILENAME);
+    std::fs::write(&ext_token_path, "ext-token-keep\n")?;
+    std::fs::write(&auth_token_path, "auth-token-keep\n")?;
+
+    let defaults = Settings::default();
+    let mut draft = SettingsDraft::from_settings(&defaults);
+    assert!(draft.is_preferences_default(ThemePreference::Light));
+    assert!(!draft.is_preferences_default(ThemePreference::Dark));
+    assert!(!draft.reset_preferences_to_defaults());
+
+    // Mutate General, Proxy, and Passwords.
+    draft.download_dir = r"D:\CustomDownloads".to_string();
+    draft.max_connections = 16;
+    draft.max_concurrent_downloads = 6;
+    draft.spawn_mode = SpawnMode::OneByOne;
+    draft.bandwidth_limit_kbps = 2048;
+    draft.force_default_ua = true;
+    draft.show_progress_window = false;
+    draft.proxy_mode = ProxyMode::Socks5;
+    draft.proxy_host = "127.0.0.1".to_string();
+    draft.proxy_port = 1080;
+    draft.proxy_use_auth = true;
+    draft.proxy_username = "alice".to_string();
+    draft.proxy_password = "secret".to_string();
+    draft.passwords.upsert(
+        "downloads.example.com".to_string(),
+        "bob".to_string(),
+        "kept-pass".to_string(),
+    );
+    assert!(!draft.is_preferences_default(ThemePreference::Light));
+
+    assert!(draft.reset_preferences_to_defaults());
+    assert!(draft.is_preferences_default(ThemePreference::Light));
+
+    let applied = draft
+        .apply_to(&defaults)
+        .map_err(|err| anyhow::anyhow!("reset draft must validate cleanly: {err}"))?;
+    assert_eq!(applied.general, defaults.general);
+    assert_eq!(applied.proxy, defaults.proxy);
+    assert_eq!(applied.passwords.entries.len(), 1);
+    assert_eq!(applied.passwords.entries[0].domain, "downloads.example.com");
+    assert_eq!(
+        std::fs::read_to_string(&ext_token_path)?,
+        "ext-token-keep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&auth_token_path)?,
+        "auth-token-keep\n"
+    );
+    Ok(())
 }
 
 #[test]

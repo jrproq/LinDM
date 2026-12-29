@@ -574,6 +574,7 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
             ".lindm-reduced-motion",
             ".lindm-danger-subtle",
             ".lindm-progress-header",
+            "headerbar.lindm-progress-titlebar",
             ".lindm-progress-title",
             ".lindm-status-pill",
             ".lindm-progress-divider",
@@ -1136,4 +1137,248 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
         while ctx.iteration(false) {}
         Ok(())
     })
+}
+
+#[test]
+fn settings_reset_to_defaults_stages_defaults_preserves_tokens_and_supports_cancel_and_save(
+) -> anyhow::Result<()> {
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use lindm_client::{
+        compute_progress_window_size, load_ui_theme, save_ui_theme, SettingsTab, UiTheme,
+        EXTENSION_TOKEN_FILENAME,
+    };
+    use lindm_ui::window::strip_maximize_from_decoration_layout;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    // Verify screen-aware sizing and maximize-stripping helpers are exported cleanly.
+    assert_eq!(compute_progress_window_size(Some((1366, 768))), (600, 420));
+    assert_eq!(compute_progress_window_size(Some((1920, 1080))), (691, 443));
+    assert_eq!(compute_progress_window_size(Some((2560, 1440))), (720, 480));
+    assert_eq!(compute_progress_window_size(None), (660, 444));
+    assert_eq!(
+        strip_maximize_from_decoration_layout(Some("menu:minimize,maximize,close")),
+        "menu:minimize,close"
+    );
+
+    let dir = TempDir::new()?;
+    let config_dir = dir.path().to_path_buf();
+    let ext_token_path = config_dir.join(EXTENSION_TOKEN_FILENAME);
+    let original_ext_token = "paired-browser-extension-secret-token-123456\n";
+    std::fs::write(&ext_token_path, original_ext_token)?;
+    save_ui_theme(&config_dir, UiTheme::Dark)?;
+
+    let rt_daemon = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let daemon = rt_daemon.block_on(start_server(test_server_config(&dir, 0)))?;
+    let port = daemon.addr.port();
+    let auth_token_path = daemon.token_path.clone();
+    let original_auth_token = std::fs::read_to_string(&auth_token_path)?;
+
+    let mut custom = Settings::default();
+    custom.general.max_connections = 16;
+    custom.general.max_concurrent_downloads = 7;
+    custom.general.spawn_mode = SpawnMode::OneByOne;
+    custom.general.bandwidth_limit_kbps = 1024;
+    custom.general.show_progress_window = false;
+    custom.general.autostart = false;
+    custom.proxy.mode = ProxyMode::Socks5;
+    custom.proxy.host = "127.0.0.1".to_string();
+    custom.proxy.port = 1080;
+    custom.proxy.auth = Some(ProxyAuth {
+        username: "proxyuser".to_string(),
+        password: "proxypass".to_string(),
+    });
+    custom
+        .passwords
+        .upsert("downloads.example.com", "alice", "kept-secret");
+
+    let endpoint = DaemonEndpoint {
+        port,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    rt_daemon.block_on(async {
+        let client = DaemonClient::connect_or_spawn(endpoint.clone()).await?;
+        client.update_settings(&custom).await?;
+        anyhow::Ok(())
+    })?;
+
+    let saved_slot = Arc::new(std::sync::Mutex::new(None::<Settings>));
+    let saved_slot_gtk = Arc::clone(&saved_slot);
+    let custom_gtk = custom.clone();
+    let endpoint_gtk = endpoint.clone();
+    let ext_token_path_gtk = ext_token_path.clone();
+
+    let gtk_res = run_on_gtk_thread(move || {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?,
+        );
+        let client = rt.block_on(DaemonClient::connect_or_spawn(endpoint_gtk.clone()))?;
+        let gtk_settings =
+            gtk4::Settings::default().ok_or_else(|| anyhow::anyhow!("expected gtk4::Settings"))?;
+
+        lindm_ui::window::apply_gtk_theme(UiTheme::Dark);
+        let parent = gtk4::Window::builder().build();
+        let saved_ref = Rc::new(RefCell::new(None::<Settings>));
+        let saved_cb = saved_ref.clone();
+        let view = lindm_ui::settings_dialog::build_inline_settings_view(
+            &parent,
+            client.clone(),
+            rt.clone(),
+            custom_gtk.clone(),
+            SettingsTab::Proxy,
+            move |saved| {
+                *saved_cb.borrow_mut() = Some(saved);
+            },
+            || {},
+            |_, _| {},
+        );
+        parent.set_child(Some(&view.root));
+        parent.present();
+
+        let ctx = glib::MainContext::default();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let reset_btn = view.reset_defaults_button().clone();
+        let save_btn = view.save_button().clone();
+        let footer_rev = view.footer_revealer().clone();
+
+        assert!(
+            reset_btn.is_sensitive(),
+            "Reset to Defaults must be enabled when preferences differ from defaults"
+        );
+        assert!(!save_btn.is_sensitive());
+
+        // Trigger Reset to Defaults from Proxy / Socks tab.
+        reset_btn.emit_clicked();
+        while ctx.iteration(false) {}
+
+        assert!(
+            view.is_dirty(),
+            "Reset to Defaults must stage unsaved changes"
+        );
+        assert!(save_btn.is_sensitive(), "Save must enable after reset");
+        assert!(
+            footer_rev.reveals_child(),
+            "Cancel/Save footer must reveal after reset"
+        );
+        assert!(
+            !reset_btn.is_sensitive(),
+            "Reset to Defaults must disable once staged preferences equal defaults"
+        );
+        assert!(
+            !lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
+            "Reset to Defaults must live-preview default Light theme"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ext_token_path_gtk)?,
+            original_ext_token,
+            "Reset to Defaults must never modify extension.token"
+        );
+
+        // Cancel / revert must restore Dark preview without persisting defaults.
+        view.revert_preview_theme();
+        while ctx.iteration(false) {}
+        assert!(
+            lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
+            "Reverting after Reset to Defaults must restore committed Dark theme"
+        );
+        assert_eq!(load_ui_theme(&endpoint_gtk.config_dir), UiTheme::Dark);
+
+        // Re-apply Reset to Defaults and click Save to commit defaults to daemon.
+        let view2 = lindm_ui::settings_dialog::build_inline_settings_view(
+            &parent,
+            client,
+            rt,
+            custom_gtk,
+            SettingsTab::General,
+            move |saved| {
+                if let Ok(mut guard) = saved_slot_gtk.lock() {
+                    *guard = Some(saved);
+                }
+            },
+            || {},
+            |_, _| {},
+        );
+        parent.set_child(Some(&view2.root));
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        view2.reset_defaults_button().emit_clicked();
+        while ctx.iteration(false) {}
+        view2.save_button().emit_clicked();
+        for _ in 0..60 {
+            while ctx.iteration(false) {}
+            if saved_ref.borrow().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        lindm_ui::window::apply_gtk_theme(UiTheme::System);
+        parent.destroy();
+        while ctx.iteration(false) {}
+        Ok(())
+    });
+
+    let reloaded = rt_daemon.block_on(async {
+        let client = DaemonClient::connect_or_spawn(endpoint).await?;
+        client.get_settings().await
+    })?;
+    rt_daemon.block_on(daemon.shutdown())?;
+    gtk_res?;
+
+    let defaults = Settings::default();
+    assert_eq!(
+        reloaded.general.max_connections,
+        defaults.general.max_connections
+    );
+    assert_eq!(
+        reloaded.general.max_concurrent_downloads,
+        defaults.general.max_concurrent_downloads
+    );
+    assert_eq!(reloaded.general.spawn_mode, defaults.general.spawn_mode);
+    assert_eq!(
+        reloaded.general.bandwidth_limit_kbps,
+        defaults.general.bandwidth_limit_kbps
+    );
+    assert_eq!(
+        reloaded.general.show_progress_window,
+        defaults.general.show_progress_window
+    );
+    assert_eq!(reloaded.proxy, defaults.proxy);
+    assert_eq!(
+        reloaded.passwords.entries.len(),
+        1,
+        "Reset to Defaults must preserve saved site logins"
+    );
+    assert_eq!(
+        reloaded.passwords.entries[0].domain,
+        "downloads.example.com"
+    );
+    assert_eq!(load_ui_theme(&config_dir), UiTheme::Light);
+    assert_eq!(
+        std::fs::read_to_string(&ext_token_path)?,
+        original_ext_token,
+        "Saving reset defaults must preserve paired browser extension token"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&auth_token_path)?,
+        original_auth_token,
+        "Saving reset defaults must preserve daemon auth token"
+    );
+    Ok(())
 }

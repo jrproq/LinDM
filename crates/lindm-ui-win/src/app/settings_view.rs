@@ -4,6 +4,7 @@ use crate::views::{render_settings_panel, SettingsViewState};
 impl MainWindowApp {
     pub(super) fn render_settings_view(&mut self, ctx: &egui::Context) {
         let connected = matches!(self.connection_state, ConnectionState::Connected);
+        let prev_draft = self.settings_draft.clone();
         let mut view_state = SettingsViewState {
             tab: &mut self.settings_tab,
             draft: &mut self.settings_draft,
@@ -14,6 +15,7 @@ impl MainWindowApp {
             saving: self.settings_saving,
             picking_folder: self.picking_folder,
             error: self.settings_error.as_deref(),
+            status_note: self.settings_status_note,
             token_copy_feedback: self.token_copy_feedback.as_deref(),
             daemon_version: self.daemon_version.as_deref(),
             connected,
@@ -24,8 +26,15 @@ impl MainWindowApp {
 
         let actions = render_settings_panel(ctx, &mut view_state);
 
+        if self.settings_draft.has_saveable_change_since(&prev_draft) {
+            self.settings_status_note = None;
+        }
         if let Some(pref) = actions.next_theme {
+            self.settings_status_note = None;
             self.preview_theme(ctx, pref);
+        }
+        if actions.reset_defaults {
+            self.reset_settings_to_defaults(ctx);
         }
         if actions.check_updates {
             self.check_updates_async(ctx, true);

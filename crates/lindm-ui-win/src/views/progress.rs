@@ -102,7 +102,7 @@ pub fn render_progress_contents(
         .frame(
             egui::Frame::NONE
                 .fill(palette.chrome.to_color32())
-                .inner_margin(egui::Margin::symmetric(PROGRESS_BODY_MARGIN, 7)),
+                .inner_margin(egui::Margin::symmetric(PROGRESS_BODY_MARGIN, 9)),
         )
         .show_separator_line(true)
         .show(vp_ctx, |ui| {
@@ -354,7 +354,7 @@ fn render_progress_download_tab(
         }
     }
 
-    ui.add_space(2.0);
+    ui.add_space(4.0);
     let url_w = (ui.available_width() - 34.0).max(100.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
@@ -403,9 +403,9 @@ fn render_progress_download_tab(
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(14.0);
     progress_hairline(ui, palette);
-    ui.add_space(10.0);
+    ui.add_space(14.0);
 
     // 2. Compact progress summary and four-column metrics directly on the unified canvas
     let det_frac = progress_window_determinate_fraction(view);
@@ -440,8 +440,8 @@ fn render_progress_download_tab(
         },
     );
 
-    ui.add_space(10.0);
-    let col_w = ((ui.available_width() - 36.0) * 0.25).max(80.0);
+    ui.add_space(14.0);
+    let col_w = ((ui.available_width() - 42.0) * 0.25).max(80.0);
     let speed_active = view.item.status == PersistedStatus::Downloading && view.speed_bps > 0;
     let speed_text = if speed_active {
         format_speed_precise(view.speed_bps)
@@ -462,7 +462,7 @@ fn render_progress_download_tab(
     let conn_text = format!("{} active", view.active_connections());
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.spacing_mut().item_spacing.x = 14.0;
         let cols = [
             ("Speed", speed_text.as_str(), speed_color),
             ("Remaining", eta_text.as_str(), palette.text.to_color32()),
@@ -471,10 +471,10 @@ fn render_progress_download_tab(
         ];
         for (label, value, val_color) in cols {
             ui.allocate_ui_with_layout(
-                egui::vec2(col_w, 36.0),
+                egui::vec2(col_w, 38.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(
                         egui::RichText::new(label)
                             .small()
@@ -588,7 +588,7 @@ fn render_progress_download_tab(
             );
         },
     );
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let strip_w = ui.available_width();
     let (strip_rect, strip_resp) = ui.allocate_exact_size(
         egui::vec2(strip_w, PROGRESS_SEGMENTS_BAR_H),

@@ -27,15 +27,15 @@ use crate::instance::{
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
     apply_create_download_to_add_modal, decide_close_action, matches_queue_and_search,
-    progress_viewport_builder, reset_on_disconnect, resolve_context_batch_ids,
-    resolve_escape_target, should_cancel_standalone_close, should_standalone_progress_run,
-    summarize_visible_selection_for_filter, visible_selected_views_for_filter, AddUrlModalState,
-    AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource, EscapeContext,
-    EscapeTarget, ProgressDispatchTracker, ProgressUiState, PropertiesDraft, QueueCounts,
-    QueueFilter, RaiseAction, RaisePulse, SelectionState, SettingsDraft, StatusToast,
-    TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
-    MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT,
-    MAIN_WINDOW_MIN_WIDTH, NARROW_RAIL_BREAKPOINT,
+    progress_viewport_builder, progress_window_default_size, reset_on_disconnect,
+    resolve_context_batch_ids, resolve_escape_target, should_cancel_standalone_close,
+    should_standalone_progress_run, summarize_visible_selection_for_filter,
+    visible_selected_views_for_filter, AddUrlModalState, AtomicFlagGuard, CloseAction,
+    ConnectionState, CreateDownloadSource, EscapeContext, EscapeTarget, ProgressDispatchTracker,
+    ProgressUiState, PropertiesDraft, QueueCounts, QueueFilter, RaiseAction, RaisePulse,
+    SelectionState, SettingsDraft, StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT,
+    COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH,
+    MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, NARROW_RAIL_BREAKPOINT,
 };
 use crate::theme::egui_theme::{apply_theme, install_windows_fonts, sync_system_theme_if_needed};
 use crate::theme::{
@@ -241,6 +241,7 @@ struct MainWindowApp {
     settings_draft: SettingsDraft,
     settings_tab: SettingsTab,
     settings_error: Option<String>,
+    settings_status_note: Option<&'static str>,
     settings_dirty: bool,
     settings_loading: bool,
     settings_saving: bool,
@@ -346,6 +347,7 @@ impl MainWindowApp {
             settings_draft,
             settings_tab: SettingsTab::General,
             settings_error: None,
+            settings_status_note: None,
             settings_dirty: false,
             settings_loading: false,
             settings_saving: false,
@@ -425,8 +427,24 @@ impl MainWindowApp {
         self.settings_draft = SettingsDraft::from_settings(&self.settings);
         self.settings_dirty = false;
         self.settings_error = None;
+        self.settings_status_note = None;
         self.show_settings = false;
         self.preview_theme(ctx, self.committed_theme_pref);
+    }
+
+    pub(super) fn reset_settings_to_defaults(&mut self, ctx: &egui::Context) {
+        let draft_changed = self.settings_draft.reset_preferences_to_defaults();
+        let default_theme = ThemePreference::default();
+        let theme_changed = self.theme_pref != default_theme;
+        if theme_changed {
+            self.preview_theme(ctx, default_theme);
+        }
+        if draft_changed || theme_changed {
+            self.settings_dirty = true;
+            self.settings_error = None;
+            self.settings_status_note = Some(lindm_client::RESET_DEFAULTS_STAGED_NOTICE);
+            ctx.request_repaint();
+        }
     }
 
     fn open_add_url_modal(&mut self, prefill_url: Option<String>) {
@@ -448,6 +466,7 @@ impl MainWindowApp {
         self.settings_draft = SettingsDraft::from_settings(&self.settings);
         self.settings_dirty = false;
         self.settings_error = None;
+        self.settings_status_note = None;
         self.token_copy_feedback = None;
         self.refresh_settings(ctx);
         self.refresh_daemon_health(ctx);
@@ -579,6 +598,7 @@ impl MainWindowApp {
                             self.settings_dirty = false;
                             self.settings = saved;
                             self.settings_error = None;
+                            self.settings_status_note = None;
                             self.show_settings = false;
                             self.set_transient_status(ctx, "Settings saved");
                         }

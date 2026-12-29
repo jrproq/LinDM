@@ -119,6 +119,7 @@ pub enum FolderPickTarget {
 pub struct SettingsViewActions {
     pub save: bool,
     pub cancel: bool,
+    pub reset_defaults: bool,
     pub check_updates: bool,
     pub pick_target: Option<FolderPickTarget>,
     pub copy_token: bool,
@@ -136,6 +137,7 @@ pub struct SettingsViewState<'a> {
     pub saving: bool,
     pub picking_folder: bool,
     pub error: Option<&'a str>,
+    pub status_note: Option<&'a str>,
     pub token_copy_feedback: Option<&'a str>,
     pub daemon_version: Option<&'a str>,
     pub connected: bool,
