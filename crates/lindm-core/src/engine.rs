@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,10 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::config::{Settings, SpawnMode, MAX_CONNECTIONS};
+use crate::api::DownloadOptions;
+use crate::config::{
+    ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
+};
 use crate::error::CoreError;
 #[cfg(any(windows, test))]
 use crate::probe::cap_filename_bytes_to;
@@ -67,6 +70,12 @@ pub struct DownloadTaskSpec {
 
     pub bandwidth_limit_kbps: Option<u64>,
 
+    pub max_connections: Option<u8>,
+
+    pub proxy: Option<ProxySettings>,
+
+    pub open_folder_on_complete: bool,
+
     pub checksum: Option<String>,
 }
 
@@ -87,6 +96,9 @@ impl fmt::Debug for DownloadTaskSpec {
             .field("headers", &redacted_headers)
             .field("category", &self.category)
             .field("bandwidth_limit_kbps", &self.bandwidth_limit_kbps)
+            .field("max_connections", &self.max_connections)
+            .field("proxy", &self.proxy)
+            .field("open_folder_on_complete", &self.open_folder_on_complete)
             .field("checksum", &self.checksum)
             .finish()
     }
@@ -231,6 +243,8 @@ pub struct PersistedDownload {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub options: DownloadOptions,
     pub segments: Vec<SegmentSnapshot>,
 }
 
@@ -256,6 +270,7 @@ impl fmt::Debug for PersistedDownload {
             .field("status", &self.status)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
+            .field("options", &self.options)
             .field("segments", &self.segments)
             .finish()
     }
@@ -270,6 +285,7 @@ pub struct DownloadProgress {
     pub segments: Vec<SegmentSnapshot>,
     pub status: PersistedStatus,
     pub verifying: bool,
+    pub adaptive_concurrency_cap: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,11 +305,35 @@ pub enum DownloadOutcome {
 }
 
 #[derive(Clone, Debug)]
+struct DownloadThrottle {
+    global: BandwidthThrottle,
+    per_download: BandwidthThrottle,
+}
+
+impl DownloadThrottle {
+    fn new(global: BandwidthThrottle, per_download: BandwidthThrottle) -> Self {
+        Self {
+            global,
+            per_download,
+        }
+    }
+
+    async fn acquire_or_cancel(&self, bytes: usize, cancel: &watch::Receiver<bool>) -> bool {
+        if self.per_download.limit_kbps() > 0 {
+            self.per_download.acquire_or_cancel(bytes, cancel).await
+        } else {
+            self.global.acquire_or_cancel(bytes, cancel).await
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct DownloadHandle {
     download_id: Arc<str>,
     cancel_tx: watch::Sender<bool>,
     progress_rx: watch::Receiver<DownloadProgress>,
     throttle: BandwidthThrottle,
+    max_workers_tx: watch::Sender<usize>,
 }
 
 impl DownloadHandle {
@@ -319,6 +359,11 @@ impl DownloadHandle {
 
     pub fn set_bandwidth_limit_kbps(&self, limit_kbps: u64) {
         self.throttle.set_limit_kbps(limit_kbps);
+    }
+
+    pub fn set_max_connections(&self, max_connections: u8) {
+        let clamped = usize::from(max_connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS));
+        let _ = self.max_workers_tx.send(clamped);
     }
 }
 
@@ -383,7 +428,13 @@ impl CheckpointStore {
                 last_error TEXT,
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                bandwidth_limit_kbps INTEGER,
+                max_connections INTEGER,
+                proxy_mode TEXT,
+                proxy_host TEXT,
+                proxy_port INTEGER,
+                open_folder_on_complete INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -413,12 +464,22 @@ impl CheckpointStore {
             "cookies",
             "expected_checksum",
             "last_error",
+            "proxy_mode",
+            "proxy_host",
         ] {
             if !existing_cols.contains(col) {
                 conn.execute(&format!("ALTER TABLE downloads ADD COLUMN {col} TEXT"), [])?;
             }
         }
-        for col in ["created_at", "updated_at"] {
+        for col in ["bandwidth_limit_kbps", "max_connections", "proxy_port"] {
+            if !existing_cols.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE downloads ADD COLUMN {col} INTEGER"),
+                    [],
+                )?;
+            }
+        }
+        for col in ["created_at", "updated_at", "open_folder_on_complete"] {
             if !existing_cols.contains(col) {
                 conn.execute(
                     &format!("ALTER TABLE downloads ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
@@ -724,11 +785,90 @@ impl CheckpointStore {
         }
         self.load_download(download_id)
     }
+
+    pub fn update_download_options(
+        &self,
+        download_id: &str,
+        options: &DownloadOptions,
+    ) -> Result<PersistedDownload, CoreError> {
+        let normalized = options.clone().normalized();
+        normalized.validate()?;
+        let (proxy_mode, proxy_host, proxy_port) = split_proxy_columns(normalized.proxy.as_ref());
+        {
+            let guard = self.lock_conn();
+            let updated = guard.execute(
+                "
+                UPDATE downloads
+                SET bandwidth_limit_kbps = ?1,
+                    max_connections = ?2,
+                    proxy_mode = ?3,
+                    proxy_host = ?4,
+                    proxy_port = ?5,
+                    open_folder_on_complete = ?6,
+                    updated_at = ?7
+                WHERE id = ?8
+                ",
+                params![
+                    normalized.bandwidth_limit_kbps.map(u64_to_sql_i64),
+                    normalized.max_connections.map(i64::from),
+                    proxy_mode,
+                    proxy_host,
+                    proxy_port,
+                    i64::from(normalized.open_folder_on_complete),
+                    unix_timestamp_secs(),
+                    download_id,
+                ],
+            )?;
+            if updated == 0 {
+                return Err(CoreError::DownloadNotFound(download_id.to_string()));
+            }
+        }
+        self.load_download(download_id)
+    }
 }
 
 const DOWNLOAD_SELECT_COLS: &str = "id, url, final_url, filename, dest_path, part_path, \
     total_size, accept_ranges, etag, last_modified, category, referer, user_agent, cookies, \
-    expected_checksum, last_error, status, created_at, updated_at";
+    expected_checksum, last_error, status, created_at, updated_at, bandwidth_limit_kbps, \
+    max_connections, proxy_mode, proxy_host, proxy_port, open_folder_on_complete";
+
+fn split_proxy_columns(
+    proxy: Option<&ProxySettings>,
+) -> (Option<&'static str>, Option<&str>, Option<i64>) {
+    let Some(proxy) = proxy else {
+        return (None, None, None);
+    };
+    let mode = match proxy.mode {
+        ProxyMode::None => "none",
+        ProxyMode::Http => "http",
+        ProxyMode::Socks5 => "socks5",
+    };
+    (
+        Some(mode),
+        Some(proxy.host.as_str()),
+        Some(i64::from(proxy.port)),
+    )
+}
+
+fn parse_proxy_columns(
+    mode: Option<&str>,
+    host: Option<String>,
+    port: Option<i64>,
+) -> Option<ProxySettings> {
+    let mode = match mode? {
+        "none" => ProxyMode::None,
+        "http" => ProxyMode::Http,
+        "socks5" => ProxyMode::Socks5,
+        _ => return None,
+    };
+    let candidate = ProxySettings {
+        mode,
+        host: host.unwrap_or_default(),
+        port: port.and_then(|v| u16::try_from(v).ok()).unwrap_or(0),
+        auth: None,
+    };
+    candidate.validate().is_ok().then_some(candidate)
+}
 
 fn load_grouped_segments(
     stmt: &mut rusqlite::CachedStatement<'_>,
@@ -795,6 +935,12 @@ struct DownloadRowRecord {
     status_raw: String,
     created_at: i64,
     updated_at: i64,
+    bandwidth_limit_kbps: Option<i64>,
+    max_connections: Option<i64>,
+    proxy_mode: Option<String>,
+    proxy_host: Option<String>,
+    proxy_port: Option<i64>,
+    open_folder_on_complete: i64,
 }
 
 impl DownloadRowRecord {
@@ -819,6 +965,12 @@ impl DownloadRowRecord {
             status_raw: row.get(16)?,
             created_at: row.get(17)?,
             updated_at: row.get(18)?,
+            bandwidth_limit_kbps: row.get(19)?,
+            max_connections: row.get(20)?,
+            proxy_mode: row.get(21)?,
+            proxy_host: row.get(22)?,
+            proxy_port: row.get(23)?,
+            open_folder_on_complete: row.get(24)?,
         })
     }
 
@@ -826,6 +978,22 @@ impl DownloadRowRecord {
         self,
         segments: Vec<SegmentSnapshot>,
     ) -> Result<PersistedDownload, CoreError> {
+        let proxy =
+            parse_proxy_columns(self.proxy_mode.as_deref(), self.proxy_host, self.proxy_port);
+        let max_connections = self
+            .max_connections
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| (MIN_CONNECTIONS..=MAX_CONNECTIONS).contains(v));
+        let bandwidth_limit_kbps = self
+            .bandwidth_limit_kbps
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let options = DownloadOptions {
+            bandwidth_limit_kbps,
+            max_connections,
+            proxy,
+            open_folder_on_complete: self.open_folder_on_complete != 0,
+        };
         Ok(PersistedDownload {
             id: self.id,
             url: self.url,
@@ -846,6 +1014,7 @@ impl DownloadRowRecord {
             status: PersistedStatus::parse(&self.status_raw)?,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            options,
             segments,
         })
     }
@@ -865,6 +1034,8 @@ fn upsert_download_tx(
     } else {
         record.cookies.as_deref()
     };
+    let normalized_opts = record.options.clone().normalized();
+    let (proxy_mode, proxy_host, proxy_port) = split_proxy_columns(normalized_opts.proxy.as_ref());
     tx.execute(
         "
         INSERT INTO downloads (
@@ -872,8 +1043,9 @@ fn upsert_download_tx(
             total_size, accept_ranges, etag, last_modified,
             category, referer, user_agent, cookies,
             expected_checksum, last_error, status,
-            created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            created_at, updated_at,
+            bandwidth_limit_kbps, max_connections, proxy_mode, proxy_host, proxy_port, open_folder_on_complete
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             final_url = excluded.final_url,
@@ -891,7 +1063,13 @@ fn upsert_download_tx(
             expected_checksum = excluded.expected_checksum,
             last_error = excluded.last_error,
             status = excluded.status,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            bandwidth_limit_kbps = excluded.bandwidth_limit_kbps,
+            max_connections = excluded.max_connections,
+            proxy_mode = excluded.proxy_mode,
+            proxy_host = excluded.proxy_host,
+            proxy_port = excluded.proxy_port,
+            open_folder_on_complete = excluded.open_folder_on_complete
         ",
         params![
             record.id,
@@ -913,6 +1091,12 @@ fn upsert_download_tx(
             record.status.as_str(),
             now,
             now,
+            normalized_opts.bandwidth_limit_kbps.map(u64_to_sql_i64),
+            normalized_opts.max_connections.map(i64::from),
+            proxy_mode,
+            proxy_host,
+            proxy_port,
+            i64::from(normalized_opts.open_folder_on_complete),
         ],
     )?;
     upsert_segments_tx(tx, &record.id, &record.segments)
@@ -1061,10 +1245,34 @@ impl DownloadEngine {
         self.global_throttle.set_limit_kbps(limit_kbps);
     }
 
-    fn throttle_for(&self, override_limit_kbps: Option<u64>) -> BandwidthThrottle {
-        match override_limit_kbps {
-            Some(limit) => BandwidthThrottle::new(limit),
-            None => self.global_throttle.clone(),
+    fn effective_max_connections(&self, override_max: Option<u8>) -> u8 {
+        override_max
+            .unwrap_or(self.settings.general.max_connections)
+            .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
+    }
+
+    fn download_throttle_for(
+        &self,
+        override_limit_kbps: Option<u64>,
+    ) -> (DownloadThrottle, BandwidthThrottle) {
+        let per_download = BandwidthThrottle::new(override_limit_kbps.unwrap_or(0));
+        let combined = DownloadThrottle::new(self.global_throttle.clone(), per_download.clone());
+        (combined, per_download)
+    }
+
+    fn client_and_settings_for(
+        &self,
+        proxy_override: Option<&ProxySettings>,
+    ) -> Result<(Client, Settings), CoreError> {
+        match proxy_override {
+            Some(proxy) => {
+                proxy.validate()?;
+                let mut settings = self.settings.clone();
+                settings.proxy = proxy.clone();
+                let client = build_http_client(&settings)?;
+                Ok((client, settings))
+            }
+            None => Ok((self.client.clone(), self.settings.clone())),
         }
     }
 
@@ -1099,11 +1307,19 @@ impl DownloadEngine {
             Some(category) => self.settings.general.download_dir.join(category),
             None => self.settings.general.target_directory_for(&filename),
         };
+        let record_options = DownloadOptions {
+            bandwidth_limit_kbps: spec.bandwidth_limit_kbps,
+            max_connections: spec.max_connections,
+            proxy: spec.proxy.clone(),
+            open_folder_on_complete: spec.open_folder_on_complete,
+        }
+        .normalized();
+        let effective_conns = self.effective_max_connections(record_options.max_connections);
         let segments = probe.map_or_else(Vec::new, |pr| {
             build_initial_segments(
                 pr.content_length,
                 pr.accept_ranges,
-                self.settings.general.max_connections,
+                effective_conns,
                 self.settings.general.spawn_mode,
             )
         });
@@ -1131,6 +1347,7 @@ impl DownloadEngine {
             status,
             created_at: 0,
             updated_at: 0,
+            options: record_options,
             segments,
         };
         (target_dir, record)
@@ -1215,6 +1432,7 @@ impl DownloadEngine {
             .transpose()?
             .map(|c| c.to_canonical());
 
+        let (client, effective_settings) = self.client_and_settings_for(spec.proxy.as_ref())?;
         let options = ProbeOptions {
             user_agent: spec.user_agent.clone(),
             referer: spec.referer.clone(),
@@ -1222,9 +1440,9 @@ impl DownloadEngine {
             headers: spec.headers.clone(),
         };
         let Some(probe) = probe_url_with_client_until(
-            &self.client,
+            &client,
             &spec.url,
-            &self.settings,
+            &effective_settings,
             &options,
             wait_for_start_abort(&mut abort_rx),
         )
@@ -1253,9 +1471,17 @@ impl DownloadEngine {
             return Ok(None);
         }
         let record = self.persist_new_record(record, target_dir).await?;
-        let throttle = self.throttle_for(spec.bandwidth_limit_kbps);
+        let (throttle, per_download_throttle) =
+            self.download_throttle_for(record.options.bandwidth_limit_kbps);
 
-        Ok(Some(self.spawn_run(record, options, throttle)))
+        Ok(Some(self.spawn_run(
+            record,
+            options,
+            throttle,
+            per_download_throttle,
+            client,
+            effective_settings,
+        )))
     }
 
     pub async fn enqueue_record(
@@ -1340,13 +1566,21 @@ impl DownloadEngine {
         }
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
-        let throttle =
-            self.throttle_for(override_spec.as_ref().and_then(|s| s.bandwidth_limit_kbps));
+        let effective_limit = override_spec
+            .as_ref()
+            .and_then(|s| s.bandwidth_limit_kbps)
+            .or(record.options.bandwidth_limit_kbps);
+        let (throttle, per_download_throttle) = self.download_throttle_for(effective_limit);
+        let effective_proxy = override_spec
+            .as_ref()
+            .and_then(|s| s.proxy.as_ref())
+            .or(record.options.proxy.as_ref());
+        let (client, effective_settings) = self.client_and_settings_for(effective_proxy)?;
 
         let Some(probe) = probe_url_with_client_until(
-            &self.client,
+            &client,
             &record.url,
-            &self.settings,
+            &effective_settings,
             &options,
             wait_for_start_abort(&mut abort_rx),
         )
@@ -1402,10 +1636,16 @@ impl DownloadEngine {
         record.last_modified = probe.last_modified;
         record.last_error = None;
         record.status = PersistedStatus::Downloading;
+        let effective_conns = self.effective_max_connections(
+            override_spec
+                .as_ref()
+                .and_then(|s| s.max_connections)
+                .or(record.options.max_connections),
+        );
         record.segments = build_initial_segments(
             record.total_size,
             record.accept_ranges,
-            self.settings.general.max_connections,
+            effective_conns,
             self.settings.general.spawn_mode,
         );
 
@@ -1418,7 +1658,14 @@ impl DownloadEngine {
             run_blocking(move || store_clone.save_download(&record_for_save)).await?;
         }
 
-        Ok(Some(self.spawn_run(record, options, throttle)))
+        Ok(Some(self.spawn_run(
+            record,
+            options,
+            throttle,
+            per_download_throttle,
+            client,
+            effective_settings,
+        )))
     }
 
     pub async fn download(&self, spec: DownloadTaskSpec) -> Result<DownloadOutcome, CoreError> {
@@ -1446,8 +1693,16 @@ impl DownloadEngine {
         let mut record = run_blocking(move || store_clone.load_download(&id_owned)).await?;
 
         let options = probe_options_for_record(&record, override_spec.as_ref());
-        let throttle =
-            self.throttle_for(override_spec.as_ref().and_then(|s| s.bandwidth_limit_kbps));
+        let effective_limit = override_spec
+            .as_ref()
+            .and_then(|s| s.bandwidth_limit_kbps)
+            .or(record.options.bandwidth_limit_kbps);
+        let (throttle, per_download_throttle) = self.download_throttle_for(effective_limit);
+        let effective_proxy = override_spec
+            .as_ref()
+            .and_then(|s| s.proxy.as_ref())
+            .or(record.options.proxy.as_ref());
+        let (client, effective_settings) = self.client_and_settings_for(effective_proxy)?;
 
         if record.status == PersistedStatus::Completed {
             let total = record
@@ -1464,11 +1719,15 @@ impl DownloadEngine {
             );
             let download_id_arc = Arc::clone(&initial_progress.download_id);
             let (_progress_tx, progress_rx) = watch::channel(initial_progress);
+            let (max_workers_tx, _max_workers_rx) = watch::channel(usize::from(
+                self.effective_max_connections(record.options.max_connections),
+            ));
             let handle = DownloadHandle {
                 download_id: download_id_arc,
                 cancel_tx,
                 progress_rx,
-                throttle,
+                throttle: per_download_throttle,
+                max_workers_tx,
             };
             let completed = CompletedDownload {
                 download_id: record.id,
@@ -1483,9 +1742,9 @@ impl DownloadEngine {
         }
 
         let Some(fresh_probe) = probe_url_with_client_until(
-            &self.client,
+            &client,
             &record.url,
-            &self.settings,
+            &effective_settings,
             &options,
             wait_for_start_abort(&mut abort_rx),
         )
@@ -1531,10 +1790,16 @@ impl DownloadEngine {
             })
             .await?;
 
+            let effective_conns = self.effective_max_connections(
+                override_spec
+                    .as_ref()
+                    .and_then(|s| s.max_connections)
+                    .or(record.options.max_connections),
+            );
             record.segments = build_initial_segments(
                 record.total_size,
                 record.accept_ranges,
-                self.settings.general.max_connections,
+                effective_conns,
                 self.settings.general.spawn_mode,
             );
         } else {
@@ -1590,7 +1855,14 @@ impl DownloadEngine {
         let record_for_save = record.clone();
         run_blocking(move || store_clone.save_download(&record_for_save)).await?;
 
-        Ok(Some(self.spawn_run(record, options, throttle)))
+        Ok(Some(self.spawn_run(
+            record,
+            options,
+            throttle,
+            per_download_throttle,
+            client,
+            effective_settings,
+        )))
     }
 
     pub async fn resume(&self, download_id: &str) -> Result<DownloadOutcome, CoreError> {
@@ -1608,13 +1880,19 @@ impl DownloadEngine {
         &self,
         record: PersistedDownload,
         options: ProbeOptions,
-        throttle: BandwidthThrottle,
+        throttle: DownloadThrottle,
+        per_download_throttle: BandwidthThrottle,
+        client: Client,
+        effective_settings: Settings,
     ) -> (
         DownloadHandle,
         tokio::task::JoinHandle<Result<DownloadOutcome, CoreError>>,
     ) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let initial_downloaded = sum_segment_bytes(&record.segments);
+        let initial_max_workers =
+            usize::from(self.effective_max_connections(record.options.max_connections));
+        let (max_workers_tx, max_workers_rx) = watch::channel(initial_max_workers);
 
         let initial_progress = make_progress(
             &record.id,
@@ -1631,13 +1909,23 @@ impl DownloadEngine {
             download_id: download_id_arc,
             cancel_tx,
             progress_rx,
-            throttle: throttle.clone(),
+            throttle: per_download_throttle,
+            max_workers_tx,
         };
 
         let engine = self.clone();
         let join = tokio::spawn(async move {
             engine
-                .execute_download(record, options, throttle, cancel_rx, progress_tx)
+                .execute_download(
+                    record,
+                    options,
+                    throttle,
+                    client,
+                    effective_settings,
+                    max_workers_rx,
+                    cancel_rx,
+                    progress_tx,
+                )
                 .await
         });
 
@@ -1780,11 +2068,18 @@ impl DownloadEngine {
         }))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-download overrides keep client, settings, throttle, and live concurrency isolated"
+    )]
     async fn execute_download(
         self,
         mut record: PersistedDownload,
         options: ProbeOptions,
-        throttle: BandwidthThrottle,
+        throttle: DownloadThrottle,
+        client: Client,
+        effective_settings: Settings,
+        max_workers_rx: watch::Receiver<usize>,
         cancel_rx: watch::Receiver<bool>,
         progress_tx: watch::Sender<DownloadProgress>,
     ) -> Result<DownloadOutcome, CoreError> {
@@ -1825,6 +2120,9 @@ impl DownloadEngine {
                     shared_file.clone(),
                     &options,
                     throttle.clone(),
+                    client.clone(),
+                    effective_settings.clone(),
+                    max_workers_rx,
                     cancel_rx.clone(),
                     &progress_tx,
                 )
@@ -1832,10 +2130,12 @@ impl DownloadEngine {
             {
                 Ok(RunResult::FallbackSingleStream) => {
                     record.accept_ranges = false;
+                    let effective_conns =
+                        self.effective_max_connections(record.options.max_connections);
                     record.segments = build_initial_segments(
                         record.total_size,
                         false,
-                        self.settings.general.max_connections,
+                        effective_conns,
                         self.settings.general.spawn_mode,
                     );
                     let store_clone = self.store.clone();
@@ -1850,6 +2150,8 @@ impl DownloadEngine {
                             shared_file.clone(),
                             &options,
                             throttle,
+                            client,
+                            effective_settings,
                             cancel_rx.clone(),
                             &progress_tx,
                         )
@@ -1864,6 +2166,8 @@ impl DownloadEngine {
                 shared_file.clone(),
                 &options,
                 throttle,
+                client,
+                effective_settings,
                 cancel_rx.clone(),
                 &progress_tx,
             )
@@ -1913,7 +2217,7 @@ impl DownloadEngine {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "total_size is pre-validated by execute_download"
+        reason = "total_size and per-download overrides are pre-validated by execute_download"
     )]
     async fn run_segmented(
         &self,
@@ -1921,16 +2225,24 @@ impl DownloadEngine {
         total_size: u64,
         file: Arc<File>,
         options: &ProbeOptions,
-        throttle: BandwidthThrottle,
+        throttle: DownloadThrottle,
+        client: Client,
+        effective_settings: Settings,
+        mut max_workers_rx: watch::Receiver<usize>,
         cancel_rx: watch::Receiver<bool>,
         progress_tx: &watch::Sender<DownloadProgress>,
     ) -> Result<RunResult, (CoreError, Vec<SegmentSnapshot>)> {
         let download_id: Arc<str> = Arc::from(record.id.as_str());
-        let coordinator = Arc::new(Coordinator::new(
+        let mut max_workers = (*max_workers_rx.borrow()).clamp(1, usize::from(MAX_CONNECTIONS));
+        let spawn_mode = effective_settings.general.spawn_mode;
+        let host_gate = self.host_limiter.gate_for(&record.final_url, max_workers);
+
+        let coordinator = Arc::new(Coordinator::new_with_host_gate(
             Arc::clone(&download_id),
             Some(total_size),
             &record.segments,
             progress_tx.clone(),
+            Some(Arc::clone(&host_gate)),
         ));
 
         // RFC 9110 §13.1.5 forbids weak ETags (W/"...") in If-Range.
@@ -1940,10 +2252,6 @@ impl DownloadEngine {
             .filter(|tag| is_strong_etag(tag))
             .map(ToOwned::to_owned)
             .or_else(|| record.last_modified.clone());
-
-        let max_workers = usize::from(self.settings.general.max_connections).max(1);
-        let spawn_mode = self.settings.general.spawn_mode;
-        let host_gate = self.host_limiter.gate_for(&record.final_url, max_workers);
 
         let (ckpt_stop_tx, mut ckpt_stop_rx) = watch::channel(false);
         let ckpt_coord = coordinator.clone();
@@ -1989,8 +2297,8 @@ impl DownloadEngine {
         let mut workers = JoinSet::new();
 
         let worker_shared = Arc::new(WorkerShared {
-            client: self.client.clone(),
-            settings: self.settings.clone(),
+            client,
+            settings: effective_settings,
             options: options.clone(),
             origin_url: record.url.clone(),
             url: record.final_url.clone(),
@@ -2002,6 +2310,7 @@ impl DownloadEngine {
             coordinator: coordinator.clone(),
             host_gate: Arc::clone(&host_gate),
             throttle,
+            max_workers: AtomicUsize::new(max_workers),
             stall_timeout: SEGMENT_STALL_TIMEOUT,
             fallback_single_stream: AtomicBool::new(false),
         });
@@ -2015,37 +2324,51 @@ impl DownloadEngine {
 
         let mut first_error: Option<CoreError> = None;
 
-        if max_workers > 1 {
-            let launch_step = match spawn_mode {
-                SpawnMode::AllAtOnce => ALL_AT_ONCE_LAUNCH_STAGGER,
-                SpawnMode::OneByOne => ONE_BY_ONE_RAMP_INTERVAL,
-            };
-            let mut ramp_interval = tokio::time::interval(launch_step);
-            ramp_interval.tick().await;
+        let launch_step = match spawn_mode {
+            SpawnMode::AllAtOnce => ALL_AT_ONCE_LAUNCH_STAGGER,
+            SpawnMode::OneByOne => ONE_BY_ONE_RAMP_INTERVAL,
+        };
+        let mut ramp_interval = tokio::time::interval(launch_step);
+        ramp_interval.tick().await;
 
-            while !workers.is_empty() {
-                if workers.len() < max_workers && !*abort_rx.borrow() && first_error.is_none() {
-                    tokio::select! {
-                        _ = ramp_interval.tick() => {
-                            let target_workers = max_workers.min(host_gate.current_cwnd());
-                            if workers.len() < target_workers
-                                && !host_gate.is_in_cooldown()
-                                && coordinator.has_acquirable_work()
-                            {
-                                spawn_segment_worker(&mut workers, make_worker_ctx(), abort_tx.clone());
-                            }
-                        }
-                        Some(joined) = workers.join_next() => {
-                            handle_worker_join(joined, &mut first_error, &abort_tx);
+        while !workers.is_empty() {
+            let can_spawn_more =
+                workers.len() < max_workers && !*abort_rx.borrow() && first_error.is_none();
+            if can_spawn_more {
+                tokio::select! {
+                    _ = ramp_interval.tick() => {
+                        let target_workers = max_workers.min(host_gate.current_cwnd());
+                        if workers.len() < target_workers
+                            && !host_gate.is_in_cooldown()
+                            && coordinator.has_acquirable_work()
+                        {
+                            spawn_segment_worker(&mut workers, make_worker_ctx(), abort_tx.clone());
                         }
                     }
-                } else if let Some(joined) = workers.join_next().await {
-                    handle_worker_join(joined, &mut first_error, &abort_tx);
+                    changed = max_workers_rx.changed() => {
+                        if changed.is_ok() {
+                            max_workers = (*max_workers_rx.borrow()).clamp(1, usize::from(MAX_CONNECTIONS));
+                            worker_shared.max_workers.store(max_workers, Ordering::Release);
+                            host_gate.update_max_cap(max_workers);
+                        }
+                    }
+                    Some(joined) = workers.join_next() => {
+                        handle_worker_join(joined, &mut first_error, &abort_tx);
+                    }
                 }
-            }
-        } else {
-            while let Some(joined) = workers.join_next().await {
-                handle_worker_join(joined, &mut first_error, &abort_tx);
+            } else {
+                tokio::select! {
+                    changed = max_workers_rx.changed(), if !*abort_rx.borrow() && first_error.is_none() => {
+                        if changed.is_ok() {
+                            max_workers = (*max_workers_rx.borrow()).clamp(1, usize::from(MAX_CONNECTIONS));
+                            worker_shared.max_workers.store(max_workers, Ordering::Release);
+                            host_gate.update_max_cap(max_workers);
+                        }
+                    }
+                    Some(joined) = workers.join_next() => {
+                        handle_worker_join(joined, &mut first_error, &abort_tx);
+                    }
+                }
             }
         }
 
@@ -2093,16 +2416,22 @@ impl DownloadEngine {
         }))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-download overrides keep client, settings, and throttle isolated"
+    )]
     async fn run_single_stream(
         &self,
         record: &PersistedDownload,
         file: Arc<File>,
         options: &ProbeOptions,
-        throttle: BandwidthThrottle,
+        throttle: DownloadThrottle,
+        client: Client,
+        effective_settings: Settings,
         mut cancel_rx: watch::Receiver<bool>,
         progress_tx: &watch::Sender<DownloadProgress>,
     ) -> Result<RunResult, (CoreError, Vec<SegmentSnapshot>)> {
-        let max_cap = usize::from(self.settings.general.max_connections).max(1);
+        let max_cap = usize::from(self.effective_max_connections(record.options.max_connections));
         let host_gate = self.host_limiter.gate_for(&record.final_url, max_cap);
         let mut rate_limit_retries = 0usize;
 
@@ -2116,13 +2445,13 @@ impl DownloadEngine {
 
             let resp_res = tokio::select! {
                 res = send_request_with_redirects(
-                    &self.client,
+                    &client,
                     Method::GET,
                     &record.url,
                     &record.final_url,
                     None,
                     None,
-                    &self.settings,
+                    &effective_settings,
                     options,
                 ) => res,
                 _ = wait_for_cancel(&mut cancel_rx) => {
@@ -2208,6 +2537,7 @@ impl DownloadEngine {
                 segments: vec![single_segment_snapshot(offset, expected_total, false)],
                 status: PersistedStatus::Downloading,
                 verifying: false,
+                adaptive_concurrency_cap: host_gate.adaptive_cap(),
             });
         };
 
@@ -2367,6 +2697,7 @@ fn make_progress(
         segments,
         status,
         verifying,
+        adaptive_concurrency_cap: None,
     }
 }
 
@@ -2532,6 +2863,7 @@ struct CoordinatorInner {
     segments: Vec<LiveSegment>,
     next_segment_id: u32,
     active_workers: usize,
+    yielding_workers: usize,
     peak_connections: usize,
     work_steals: usize,
     dirty_gen: u64,
@@ -2545,25 +2877,39 @@ struct Coordinator {
     stall_steal_threshold: Duration,
     state: Mutex<CoordinatorInner>,
     progress_tx: watch::Sender<DownloadProgress>,
+    host_gate: Option<Arc<HostGate>>,
 }
 
 impl Coordinator {
+    #[cfg(test)]
     fn new(
         download_id: Arc<str>,
         total_bytes: Option<u64>,
         initial: &[SegmentSnapshot],
         progress_tx: watch::Sender<DownloadProgress>,
     ) -> Self {
-        Self::with_steal_config(
+        Self::new_with_host_gate(download_id, total_bytes, initial, progress_tx, None)
+    }
+
+    fn new_with_host_gate(
+        download_id: Arc<str>,
+        total_bytes: Option<u64>,
+        initial: &[SegmentSnapshot],
+        progress_tx: watch::Sender<DownloadProgress>,
+        host_gate: Option<Arc<HostGate>>,
+    ) -> Self {
+        Self::with_steal_config_and_gate(
             download_id,
             total_bytes,
             initial,
             progress_tx,
             MIN_STEAL_REMAINING_BYTES,
             STEAL_STALL_IDLE_THRESHOLD,
+            host_gate,
         )
     }
 
+    #[cfg(test)]
     fn with_steal_config(
         download_id: Arc<str>,
         total_bytes: Option<u64>,
@@ -2571,6 +2917,26 @@ impl Coordinator {
         progress_tx: watch::Sender<DownloadProgress>,
         min_steal_remaining_bytes: u64,
         stall_steal_threshold: Duration,
+    ) -> Self {
+        Self::with_steal_config_and_gate(
+            download_id,
+            total_bytes,
+            initial,
+            progress_tx,
+            min_steal_remaining_bytes,
+            stall_steal_threshold,
+            None,
+        )
+    }
+
+    fn with_steal_config_and_gate(
+        download_id: Arc<str>,
+        total_bytes: Option<u64>,
+        initial: &[SegmentSnapshot],
+        progress_tx: watch::Sender<DownloadProgress>,
+        min_steal_remaining_bytes: u64,
+        stall_steal_threshold: Duration,
+        host_gate: Option<Arc<HostGate>>,
     ) -> Self {
         let now = Instant::now();
         let mut max_id: u32 = 0;
@@ -2604,12 +2970,14 @@ impl Coordinator {
                 segments,
                 next_segment_id: max_id,
                 active_workers: 0,
+                yielding_workers: 0,
                 peak_connections: 0,
                 work_steals: 0,
                 dirty_gen: 0,
                 last_publish: None,
             }),
             progress_tx,
+            host_gate,
         }
     }
 
@@ -2749,7 +3117,7 @@ impl Coordinator {
         }
     }
 
-    fn release_segment(&self, segment_id: u32) {
+    fn release_segment(&self, segment_id: u32, was_yielding: bool) {
         let mut guard = self.lock_state();
         if let Some(seg) = guard.segments.iter_mut().find(|s| s.id == segment_id) {
             seg.cursor = seg.written;
@@ -2758,7 +3126,25 @@ impl Coordinator {
             }
         }
         guard.active_workers = guard.active_workers.saturating_sub(1);
+        if was_yielding {
+            guard.yielding_workers = guard.yielding_workers.saturating_sub(1);
+        }
         self.publish_locked(&mut guard, true);
+    }
+
+    fn claim_yield_slot(&self, max_workers: usize) -> bool {
+        let cap = max_workers.max(1);
+        let mut guard = self.lock_state();
+        if guard.active_workers.saturating_sub(guard.yielding_workers) > cap {
+            guard.yielding_workers += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn active_workers(&self) -> usize {
+        self.lock_state().active_workers
     }
 
     fn current_segment_bounds(&self, segment_id: u32) -> Option<(u64, u64)> {
@@ -2842,6 +3228,7 @@ impl Coordinator {
             segments,
             status: PersistedStatus::Downloading,
             verifying: false,
+            adaptive_concurrency_cap: self.host_gate.as_deref().and_then(HostGate::adaptive_cap),
         });
     }
 }
@@ -3005,6 +3392,12 @@ impl HostGate {
 
     fn current_cwnd(&self) -> usize {
         self.lock_state().cwnd
+    }
+
+    fn adaptive_cap(&self) -> Option<usize> {
+        let guard = self.lock_state();
+        let eff = guard.cwnd.min(guard.effective_cap());
+        (guard.last_decrease_at.is_some() && eff < guard.max_cap).then_some(eff)
     }
 
     fn in_flight(&self) -> usize {
@@ -3305,7 +3698,8 @@ struct WorkerShared {
     file: Arc<File>,
     coordinator: Arc<Coordinator>,
     host_gate: Arc<HostGate>,
-    throttle: BandwidthThrottle,
+    throttle: DownloadThrottle,
+    max_workers: AtomicUsize,
     stall_timeout: Duration,
     fallback_single_stream: AtomicBool,
 }
@@ -3330,6 +3724,11 @@ fn spawn_segment_worker(
                 return Ok(());
             }
 
+            let target_max = ctx.shared.max_workers.load(Ordering::Acquire).max(1);
+            if ctx.shared.coordinator.active_workers() >= target_max {
+                return Ok(());
+            }
+
             let Some(permit) = ctx.shared.host_gate.acquire(&mut ctx.cancel_rx).await else {
                 return Ok(());
             };
@@ -3342,7 +3741,10 @@ fn spawn_segment_worker(
             let outcome =
                 download_segment_loop(&mut ctx, segment_id, permit.generation, &mut write_buf)
                     .await;
-            ctx.shared.coordinator.release_segment(segment_id);
+            let was_yielding = matches!(outcome, Ok(SegmentOutcome::Yielded));
+            ctx.shared
+                .coordinator
+                .release_segment(segment_id, was_yielding);
 
             match outcome {
                 Ok(SegmentOutcome::Finished) => {
@@ -3354,6 +3756,10 @@ fn spawn_segment_worker(
                         let _ = abort_tx.send(true);
                         return Ok(());
                     }
+                }
+                Ok(SegmentOutcome::Yielded) => {
+                    drop(permit);
+                    return Ok(());
                 }
                 Ok(SegmentOutcome::RateLimited {
                     retry_after,
@@ -3413,6 +3819,7 @@ fn spawn_segment_worker(
 enum SegmentOutcome {
     Finished,
     Paused,
+    Yielded,
     FallbackSingleStream,
     RateLimited {
         retry_after: Option<Duration>,
@@ -3742,6 +4149,15 @@ async fn download_segment_loop(
                     ctx.shared.coordinator.rewind_cursor(segment_id);
                 }
                 return Ok(SegmentOutcome::Paused);
+            }
+
+            let target_max = ctx.shared.max_workers.load(Ordering::Acquire).max(1);
+            if ctx.shared.coordinator.claim_yield_slot(target_max) {
+                flush_segment_buf(ctx, segment_id, write_buf, &mut buf_offset).await?;
+                if claimed_rem > 0 {
+                    ctx.shared.coordinator.rewind_cursor(segment_id);
+                }
+                return Ok(SegmentOutcome::Yielded);
             }
 
             if seg_remaining == 0 {
@@ -5034,6 +5450,7 @@ mod tests {
             status: PersistedStatus::Downloading,
             created_at: 0,
             updated_at: 0,
+            options: DownloadOptions::default(),
             segments: vec![SegmentSnapshot {
                 segment_id: 0,
                 start_byte: 0,
@@ -5303,7 +5720,11 @@ mod tests {
                 file,
                 coordinator: coord.clone(),
                 host_gate: Arc::new(HostGate::new(1)),
-                throttle: BandwidthThrottle::new(0),
+                throttle: DownloadThrottle::new(
+                    BandwidthThrottle::new(0),
+                    BandwidthThrottle::new(0),
+                ),
+                max_workers: AtomicUsize::new(1),
                 stall_timeout: Duration::from_millis(150),
                 fallback_single_stream: AtomicBool::new(false),
             }),
@@ -5739,6 +6160,7 @@ mod tests {
             expected_checksum: None,
             last_error: None,
             status: PersistedStatus::Downloading,
+            options: DownloadOptions::default(),
             segments: vec![SegmentSnapshot {
                 segment_id: 0,
                 start_byte: 0,
@@ -5760,12 +6182,18 @@ mod tests {
             PersistedStatus::Downloading,
             false,
         ));
-        let throttle = BandwidthThrottle::new(0);
+        let throttle = DownloadThrottle::new(BandwidthThrottle::new(0), BandwidthThrottle::new(0));
+        let (_max_tx, max_rx) = watch::channel(1);
+        let client = engine.client.clone();
+        let settings = engine.settings.clone();
         let res = engine
             .execute_download(
                 record.clone(),
                 ProbeOptions::default(),
                 throttle,
+                client,
+                settings,
+                max_rx,
                 cancel_rx,
                 progress_tx,
             )

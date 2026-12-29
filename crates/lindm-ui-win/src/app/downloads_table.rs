@@ -32,7 +32,28 @@ impl MainWindowApp {
             self.selection
                 .click_row(&id, &self.cached_visible_ids, ctrl, shift);
         }
-        if let Some(id) = actions.activate_id.or(actions.context_properties) {
+        if let Some(id) = actions.activate_id {
+            self.selection.select_single(&id);
+            let status = self.model.get(&id).map(|v| v.item.status);
+            if matches!(
+                status,
+                Some(
+                    PersistedStatus::Downloading
+                        | PersistedStatus::Paused
+                        | PersistedStatus::Queued
+                        | PersistedStatus::Failed
+                )
+            ) {
+                self.open_or_focus_progress_window(ctx, &id);
+            } else {
+                self.open_properties_modal(&id);
+            }
+        }
+        if let Some(id) = actions.context_show_progress {
+            self.selection.select_single(&id);
+            self.open_or_focus_progress_window(ctx, &id);
+        }
+        if let Some(id) = actions.context_properties {
             self.selection.select_single(&id);
             self.open_properties_modal(&id);
         }

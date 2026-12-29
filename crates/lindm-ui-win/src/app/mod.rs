@@ -15,7 +15,7 @@ use lindm_client::{
     DownloadItem, DownloadTableModel, DownloadView, PairingQueue, RemoveMode, SelectionSummary,
     SettingsTab, UpdateCheckResponse, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
-use lindm_core::{validate_download_url, PersistedStatus, Settings};
+use lindm_core::{validate_download_url, DownloadOptions, PersistedStatus, Settings};
 use tokio::sync::mpsc;
 
 use crate::cli::{StartupAction, UiCliOptions};
@@ -27,16 +27,15 @@ use crate::instance::{
 use crate::shell::{open_file, open_folder, open_http_url, spawn_tray_if_needed};
 use crate::state::{
     apply_create_download_to_add_modal, decide_close_action, matches_queue_and_search,
-    reset_on_disconnect, resolve_context_batch_ids, resolve_escape_target,
-    should_cancel_standalone_close, should_standalone_progress_run,
+    progress_viewport_builder, reset_on_disconnect, resolve_context_batch_ids,
+    resolve_escape_target, should_cancel_standalone_close, should_standalone_progress_run,
     summarize_visible_selection_for_filter, visible_selected_views_for_filter, AddUrlModalState,
     AtomicFlagGuard, CloseAction, ConnectionState, CreateDownloadSource, EscapeContext,
-    EscapeTarget, ProgressDispatchTracker, PropertiesDraft, QueueCounts, QueueFilter, RaiseAction,
-    RaisePulse, SelectionState, SettingsDraft, StatusToast, TableViewState,
-    COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
-    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    NARROW_RAIL_BREAKPOINT, PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT,
-    PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_WIDTH,
+    EscapeTarget, ProgressDispatchTracker, ProgressUiState, PropertiesDraft, QueueCounts,
+    QueueFilter, RaiseAction, RaisePulse, SelectionState, SettingsDraft, StatusToast,
+    TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
+    MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT,
+    MAIN_WINDOW_MIN_WIDTH, NARROW_RAIL_BREAKPOINT,
 };
 use crate::theme::egui_theme::{apply_theme, install_windows_fonts, sync_system_theme_if_needed};
 use crate::theme::{
@@ -198,6 +197,12 @@ enum UiMessage {
     AddDownloadResult(Result<DownloadItem, String>),
     RedownloadResult(Result<DownloadItem, String>),
     UrlUpdated(Result<DownloadItem, String>),
+    DownloadOptionsUpdated {
+        download_id: String,
+        from_connections_tab: bool,
+        success_msg: &'static str,
+        result: Result<DownloadItem, String>,
+    },
     SettingsRefreshed(Result<Settings, String>),
     SettingsSaved(Result<Settings, String>),
     HealthLoaded(Result<String, String>),
@@ -264,6 +269,7 @@ struct MainWindowApp {
     progress_window_ids: Vec<String>,
     progress_opened_ids: ProgressDispatchTracker,
     progress_raise_pulses: HashMap<String, RaisePulse>,
+    progress_ui_states: HashMap<String, ProgressUiState>,
     main_raise_pulse: Option<RaisePulse>,
     pairing_queue: PairingQueue,
     pairing_in_flight: bool,
@@ -368,6 +374,7 @@ impl MainWindowApp {
             progress_window_ids: Vec::new(),
             progress_opened_ids: ProgressDispatchTracker::default(),
             progress_raise_pulses: HashMap::new(),
+            progress_ui_states: HashMap::new(),
             main_raise_pulse: None,
             pairing_queue: PairingQueue::default(),
             pairing_in_flight: false,
@@ -453,7 +460,7 @@ impl MainWindowApp {
         if let Some(completed) = done {
             self.enqueue_completion_popup(ctx, completed);
         } else if started_active && self.settings.general.show_progress_window {
-            self.open_progress_window(&id);
+            self.open_progress_window_auto(&id);
         }
         self.set_transient_status(ctx, status);
     }
@@ -502,6 +509,42 @@ impl MainWindowApp {
                         if let Some(modal) = &mut self.properties_modal {
                             modal.saving = false;
                             modal.error = Some(err);
+                        }
+                    }
+                },
+                UiMessage::DownloadOptionsUpdated {
+                    download_id,
+                    from_connections_tab,
+                    success_msg,
+                    result,
+                } => match result {
+                    Ok(item) => {
+                        let global_conns = self.settings.general.max_connections;
+                        if let Some(ui_state) = self.progress_ui_states.get_mut(&download_id) {
+                            ui_state.saving_options = false;
+                            if from_connections_tab {
+                                ui_state.connections_dirty = false;
+                                ui_state.connections_feedback =
+                                    Some((success_msg.to_string(), false));
+                            } else {
+                                ui_state.options_dirty = false;
+                                ui_state.options_feedback = Some((success_msg.to_string(), false));
+                            }
+                            ui_state.sync_from_item(&item.options, global_conns);
+                        }
+                        if let Some(done) = self.model.upsert_item(item) {
+                            self.enqueue_completion_popup(ctx, done);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ui_state) = self.progress_ui_states.get_mut(&download_id) {
+                            ui_state.saving_options = false;
+                            let msg = format!("Save failed: {err}");
+                            if from_connections_tab {
+                                ui_state.connections_feedback = Some((msg, true));
+                            } else {
+                                ui_state.options_feedback = Some((msg, true));
+                            }
                         }
                     }
                 },
@@ -683,9 +726,11 @@ impl MainWindowApp {
                     .retain(|id| active_non_completed.contains(id));
                 self.progress_raise_pulses
                     .retain(|id, _| self.progress_window_ids.iter().any(|open| open == id));
+                self.progress_ui_states
+                    .retain(|id, _| self.progress_window_ids.iter().any(|open| open == id));
                 if self.settings.general.show_progress_window {
                     for id in newly_started {
-                        self.open_progress_window(&id);
+                        self.open_progress_window_auto(&id);
                     }
                 }
                 for item in completed {
@@ -699,6 +744,7 @@ impl MainWindowApp {
                     self.progress_window_ids
                         .retain(|id| id != &frame.download_id);
                     self.progress_raise_pulses.remove(&frame.download_id);
+                    self.progress_ui_states.remove(&frame.download_id);
                     let existing: HashSet<String> =
                         self.model.iter().map(|v| v.item.id.clone()).collect();
                     self.selection.retain_existing(&existing);
@@ -789,7 +835,7 @@ impl MainWindowApp {
         )
     }
 
-    fn open_progress_window(&mut self, id: &str) {
+    fn open_progress_window_auto(&mut self, id: &str) {
         if !self.progress_opened_ids.claim_once(id) {
             return;
         }
@@ -802,6 +848,67 @@ impl MainWindowApp {
         }
         self.progress_raise_pulses
             .insert(id.to_string(), RaisePulse::start());
+    }
+
+    pub(super) fn open_or_focus_progress_window(&mut self, ctx: &egui::Context, id: &str) {
+        let already_open = self
+            .progress_window_ids
+            .iter()
+            .any(|existing| existing == id);
+        if !already_open {
+            self.progress_window_ids.push(id.to_string());
+        } else {
+            let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", id));
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
+        }
+        self.progress_raise_pulses
+            .insert(id.to_string(), RaisePulse::start());
+        ctx.request_repaint();
+    }
+
+    pub(super) fn submit_download_options(
+        &mut self,
+        ctx: &egui::Context,
+        download_id: String,
+        options: DownloadOptions,
+        from_connections_tab: bool,
+        success_msg: &'static str,
+    ) {
+        let Some(client) = self.client.clone() else {
+            if let Some(ui_state) = self.progress_ui_states.get_mut(&download_id) {
+                let err = ("Not connected to LinDM yet.".to_string(), true);
+                if from_connections_tab {
+                    ui_state.connections_feedback = Some(err);
+                } else {
+                    ui_state.options_feedback = Some(err);
+                }
+            }
+            return;
+        };
+        if let Some(ui_state) = self.progress_ui_states.get_mut(&download_id) {
+            if ui_state.saving_options {
+                return;
+            }
+            ui_state.saving_options = true;
+        }
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        let id_for_msg = download_id.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .update_download_options(&download_id, &options)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiMessage::DownloadOptionsUpdated {
+                download_id: id_for_msg,
+                from_connections_tab,
+                success_msg,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
     }
 
     fn step_main_raise_pulse(&mut self, ctx: &egui::Context) {
@@ -825,6 +932,10 @@ impl MainWindowApp {
         self.progress_opened_ids.release(&item.id);
         self.progress_window_ids.retain(|id| id != &item.id);
         self.progress_raise_pulses.remove(&item.id);
+        self.progress_ui_states.remove(&item.id);
+        if item.options.open_folder_on_complete {
+            open_folder(&item.dest_path);
+        }
         self.set_transient_status(
             ctx,
             format!("Completed: {}", middle_truncate(&item.filename, 48)),

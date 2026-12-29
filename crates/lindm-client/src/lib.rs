@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,8 +13,8 @@ use lindm_core::{
     PairingRequestedEvent, PersistedStatus, SegmentSnapshot, Settings, UpdateDownloadUrlRequest,
 };
 pub use lindm_core::{
-    CreateDownloadRequest, DownloadItem, ProgressFrame, UpdateCheckResponse, AUTH_TOKEN_FILENAME,
-    DEFAULT_PORT, EXTENSION_TOKEN_FILENAME,
+    CreateDownloadRequest, DownloadItem, DownloadOptions, ProgressFrame, UpdateCheckResponse,
+    AUTH_TOKEN_FILENAME, DEFAULT_PORT, EXTENSION_TOKEN_FILENAME,
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::Method;
@@ -1043,6 +1043,21 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn update_download_options(
+        &self,
+        id: &str,
+        options: &DownloadOptions,
+    ) -> anyhow::Result<DownloadItem> {
+        validate_path_segment("download id", id)?;
+        options.validate()?;
+        self.send_authed_json(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{id}/options"),
+            options,
+        )
+        .await
+    }
+
     pub async fn get_settings(&self) -> anyhow::Result<Settings> {
         self.send_authed(Method::GET, "/api/v1/settings").await
     }
@@ -1260,6 +1275,7 @@ pub struct DownloadView {
     pub speed_bps: u64,
     pub eta_seconds: Option<u64>,
     pub verifying: bool,
+    pub segment_speeds: BTreeMap<u32, u64>,
 }
 
 impl DownloadView {
@@ -1274,6 +1290,7 @@ impl DownloadView {
             speed_bps,
             eta_seconds: None,
             verifying: false,
+            segment_speeds: BTreeMap::new(),
         }
     }
 
@@ -1321,6 +1338,7 @@ impl DownloadView {
 pub struct DownloadTableModel {
     order: Vec<String>,
     items: HashMap<String, DownloadView>,
+    segment_samples: HashMap<String, (Instant, BTreeMap<u32, u64>)>,
     pending_refresh_ids: BTreeSet<String>,
     initialized: bool,
     sort_column: SortColumn,
@@ -1400,12 +1418,19 @@ impl DownloadTableModel {
 
             let verifying = prev
                 .is_some_and(|old| old.verifying && item.status == PersistedStatus::Downloading);
+            let segment_speeds = if item.status == PersistedStatus::Downloading && !verifying {
+                prev.map(|old| old.segment_speeds.clone())
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             let id = item.id.clone();
             let view = DownloadView {
                 item,
                 speed_bps,
                 eta_seconds,
                 verifying,
+                segment_speeds,
             };
             if let Some(replaced) = next_items.insert(id.clone(), view) {
                 match replaced.item.status {
@@ -1443,6 +1468,8 @@ impl DownloadTableModel {
                 existing.speed_bps = 0;
                 existing.eta_seconds = None;
                 existing.verifying = false;
+                existing.segment_speeds.clear();
+                self.segment_samples.remove(&item.id);
             }
             existing.item = item;
             Some(old_status)
@@ -1541,6 +1568,7 @@ impl DownloadTableModel {
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
+        self.segment_samples.remove(id);
         if let Some(removed) = self.items.remove(id) {
             self.adjust_status_counts(Some(removed.item.status), None);
             self.order.retain(|existing| existing != id);
@@ -1601,6 +1629,7 @@ impl DownloadTableModel {
         if !frame.segments.is_empty() {
             view.item.segments = frame.segments.clone();
         }
+        view.item.adaptive_concurrency_cap = frame.adaptive_concurrency_cap;
         if next_status == PersistedStatus::Completed {
             view.item.temp_path = None;
             view.item.file_missing = frame.file_missing;
@@ -1619,9 +1648,42 @@ impl DownloadTableModel {
         if next_status == PersistedStatus::Downloading && !view.verifying {
             view.speed_bps = frame.total_speed_bps;
             view.eta_seconds = frame.eta_seconds;
+            let now = Instant::now();
+            let cur_written: BTreeMap<u32, u64> = view
+                .item
+                .segments
+                .iter()
+                .map(|s| (s.segment_id, s.written_byte))
+                .collect();
+            if let Some((prev_at, prev_map)) = self.segment_samples.get(&frame.download_id) {
+                let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
+                if dt >= 0.05 {
+                    let mut next_speeds = BTreeMap::new();
+                    for seg in &view.item.segments {
+                        if seg.completed {
+                            continue;
+                        }
+                        let prev_w = prev_map
+                            .get(&seg.segment_id)
+                            .copied()
+                            .unwrap_or(seg.start_byte);
+                        let delta = seg.written_byte.saturating_sub(prev_w);
+                        let bps = (delta as f64 / dt).round().max(0.0) as u64;
+                        next_speeds.insert(seg.segment_id, bps);
+                    }
+                    view.segment_speeds = next_speeds;
+                    self.segment_samples
+                        .insert(frame.download_id.clone(), (now, cur_written));
+                }
+            } else {
+                self.segment_samples
+                    .insert(frame.download_id.clone(), (now, cur_written));
+            }
         } else {
             view.speed_bps = 0;
             view.eta_seconds = None;
+            view.segment_speeds.clear();
+            self.segment_samples.remove(&frame.download_id);
         }
 
         let state_changed = (next_status, view.verifying, view.item.file_missing)
@@ -1830,31 +1892,34 @@ pub fn segment_bar_slices(
     segs: &[SegmentSnapshot],
     total_bytes: Option<u64>,
 ) -> Vec<SegmentBarSlice> {
-    if segs.is_empty() {
+    if segs.is_empty() || total_bytes == Some(0) {
         return Vec::new();
     }
-    let total_span = total_bytes
+    let Some(total) = total_bytes
         .filter(|&t| t > 0)
-        .or_else(|| segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0));
-    let seg_count = segs.len() as f64;
-    segs.iter()
-        .enumerate()
-        .map(|(i, seg)| {
-            let (start_frac, span_frac) = match total_span {
-                Some(total) if seg.end_byte > seg.start_byte => (
-                    seg.start_byte as f64 / total as f64,
-                    (seg.end_byte - seg.start_byte) as f64 / total as f64,
-                ),
-                _ => (i as f64 / seg_count, 1.0 / seg_count),
-            };
+        .or_else(|| segs.iter().map(|s| s.end_byte).max().filter(|&m| m > 0))
+    else {
+        return Vec::new();
+    };
+    let total_f = total as f64;
+    let mut slices: Vec<SegmentBarSlice> = segs
+        .iter()
+        .filter(|seg| seg.end_byte > seg.start_byte)
+        .map(|seg| {
+            let start_frac = (seg.start_byte as f64 / total_f).clamp(0.0, 1.0);
+            let span_frac = ((seg.end_byte - seg.start_byte) as f64 / total_f)
+                .clamp(0.0, (1.0 - start_frac).max(0.0));
+            let fill_frac = (span_frac * segment_fraction(seg)).clamp(0.0, span_frac);
             SegmentBarSlice {
                 start_frac,
                 span_frac,
-                fill_frac: (span_frac * segment_fraction(seg)).max(0.0),
+                fill_frac,
                 completed: seg.completed,
             }
         })
-        .collect()
+        .collect();
+    slices.sort_by(|a, b| a.start_frac.total_cmp(&b.start_frac));
+    slices
 }
 
 pub fn segment_fraction(seg: &SegmentSnapshot) -> f64 {
@@ -2565,6 +2630,8 @@ mod tests {
                 segments: Vec::new(),
                 last_error: None,
                 file_missing: false,
+                options: DownloadOptions::default(),
+                adaptive_concurrency_cap: None,
             }
         }
 
@@ -2588,6 +2655,7 @@ mod tests {
             segments: Vec::new(),
             last_error: None,
             file_missing: false,
+            adaptive_concurrency_cap: None,
         });
         assert!(!needs_refresh);
         assert!(completed.is_some());
@@ -2618,6 +2686,7 @@ mod tests {
             segments: Vec::new(),
             last_error: None,
             file_missing: false,
+            adaptive_concurrency_cap: None,
         });
         let after_tick: Vec<&str> = speed_model.iter().map(|v| v.item.id.as_str()).collect();
         assert_eq!(
@@ -2704,6 +2773,8 @@ mod tests {
             segments: Vec::new(),
             last_error: None,
             file_missing: false,
+            options: DownloadOptions::default(),
+            adaptive_concurrency_cap: None,
         };
 
         let mut model = DownloadTableModel::default();

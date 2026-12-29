@@ -414,6 +414,8 @@ fn visible_selected_views_scopes_toolbar_actions_and_counts_during_search() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
 
     let mut model = DownloadTableModel::default();
@@ -890,6 +892,8 @@ fn settings_draft_and_properties_draft_handle_progress_window_and_url_validation
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
     let mut prop = PropertiesDraft::from_item(&item);
     assert!(!prop.is_url_dirty());
@@ -1290,6 +1294,8 @@ fn queue_filter_and_counts_track_statuses_cleanly() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
 
     let mut model = DownloadTableModel::default();

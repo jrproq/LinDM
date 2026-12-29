@@ -7,20 +7,22 @@ use lindm_client::{
     format_eta_verbose, format_last_try, format_pairing_banner_label, format_properties_file_size,
     format_properties_status, format_remaining_time, format_speed, format_speed_precise,
     format_table_size, format_timestamp_local, is_pausable_status, last_try_timestamp,
-    middle_truncate, segment_bar_slices, DownloadItem, DownloadTableModel, DownloadView,
-    PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
-    ABOUT_LINKS,
+    middle_truncate, segment_bar_slices, segment_fraction, DownloadItem, DownloadOptions,
+    DownloadTableModel, DownloadView, PairingRequest, RemoveMode, SelectionSummary, SettingsTab,
+    SortColumn, SortDirection, ABOUT_LINKS,
 };
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
-    validate_download_url, PersistedStatus, ProxyMode, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
+    validate_download_url, PersistedStatus, ProxyMode, Settings, SpawnMode, MAX_CONNECTIONS,
+    MIN_CONNECTIONS,
 };
 
 use crate::state::{
-    AddUrlModalState, ConnectionState, PropertiesDraft, QueueCounts, QueueFilter, SelectionState,
-    SettingsDraft, TableViewState, NARROW_RAIL_BREAKPOINT, PROGRESS_BODY_MARGIN,
-    PROGRESS_FOOTER_PAD_Y, PROGRESS_MAIN_BAR_H, PROGRESS_MAX_CONTENT_WIDTH,
-    PROGRESS_SECTION_GAP_MAIN, PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H,
+    AddUrlModalState, ConnectionState, ProgressTab, ProgressUiState, PropertiesDraft,
+    ProxyOverrideChoice, QueueCounts, QueueFilter, SelectionState, SettingsDraft, TableViewState,
+    NARROW_RAIL_BREAKPOINT, PROGRESS_BODY_MARGIN, PROGRESS_FOOTER_PAD_Y, PROGRESS_IDENTITY_H,
+    PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN, PROGRESS_SECTION_GAP_SEGMENTS,
+    PROGRESS_SEGMENTS_BAR_H, PROGRESS_SEGMENTS_CARD_H, PROGRESS_TRANSFER_CARD_H,
     RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, TRANSFER_ROW_HEIGHT,
 };
 use crate::theme::egui_theme::{
@@ -119,6 +121,8 @@ pub struct ProgressActions {
     pub resume: bool,
     pub cancel: bool,
     pub copied_url: Option<String>,
+    pub open_folder: Option<PathBuf>,
+    pub save_options: Option<(DownloadOptions, bool, &'static str)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +200,7 @@ pub struct DownloadsTableActions {
     pub context_resume: Option<Vec<String>>,
     pub context_delete: Option<(Vec<String>, RemoveMode)>,
     pub context_redownload: Option<String>,
+    pub context_show_progress: Option<String>,
     pub context_properties: Option<String>,
     pub open_file: Option<PathBuf>,
     pub open_folder: Option<PathBuf>,
@@ -1118,30 +1123,48 @@ pub fn remove_consequence_copy(
     }
 }
 
-fn centered_progress_column(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let avail = ui.available_width();
-    let content_w = avail.clamp(200.0, PROGRESS_MAX_CONTENT_WIDTH);
-    let side_pad = ((avail - content_w) * 0.5).max(0.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        if side_pad > 0.0 {
-            ui.add_space(side_pad);
-        }
-        ui.allocate_ui_with_layout(
-            egui::vec2(content_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(content_w);
-                ui.set_max_width(content_w);
-                add_contents(ui);
-            },
-        );
-    });
+fn segment_active_color(is_dark: bool) -> egui::Color32 {
+    if is_dark {
+        egui::Color32::from_rgb(0x60, 0xA5, 0xFA)
+    } else {
+        egui::Color32::from_rgb(0x25, 0x63, 0xEB)
+    }
 }
 
+fn render_progress_tab_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let text_color = if selected {
+        palette.text.to_color32()
+    } else {
+        palette.text_muted.to_color32()
+    };
+    let fill = if selected {
+        palette.surface_active.to_color32()
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let mut text = egui::RichText::new(label).small().color(text_color);
+    if selected {
+        text = text.strong();
+    }
+    let btn = egui::Button::new(text)
+        .fill(fill)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(5))
+        .min_size(egui::vec2(0.0, 26.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_progress_contents(
     vp_ctx: &egui::Context,
     view: &DownloadView,
+    ui_state: &mut ProgressUiState,
+    global_settings: &Settings,
     palette: &ThemePalette,
     id: &str,
     cancelling: bool,
@@ -1173,6 +1196,40 @@ pub fn render_progress_contents(
 
     let is_dark = vp_ctx.style().visuals.dark_mode;
 
+    // Top Segmented Tab Strip: Download | Options | Connections
+    egui::TopBottomPanel::top(egui::Id::new(("progress_tabs_header", id)))
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.chrome.to_color32())
+                .inner_margin(egui::Margin::symmetric(PROGRESS_BODY_MARGIN, 8)),
+        )
+        .show_separator_line(true)
+        .show(vp_ctx, |ui| {
+            let seg_bg = if is_dark {
+                palette.input_bg.to_color32()
+            } else {
+                palette.row_selected.to_color32()
+            };
+            egui::Frame::NONE
+                .fill(seg_bg)
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for tab in ProgressTab::ALL {
+                            let selected = ui_state.active_tab == tab;
+                            if render_progress_tab_button(ui, selected, tab.label(), palette)
+                                .clicked()
+                            {
+                                ui_state.active_tab = tab;
+                            }
+                        }
+                    });
+                });
+        });
+
+    // Bottom Pinned Action Bar (Fluid Full Width)
     egui::TopBottomPanel::bottom(egui::Id::new(("progress_footer", id)))
         .frame(
             egui::Frame::NONE
@@ -1193,619 +1250,1146 @@ pub fn render_progress_contents(
             } else {
                 "Resume"
             };
-            centered_progress_column(ui, |ui| {
-                if confirming_cancel {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Cancel download and delete partial data?")
-                                .color(palette.error.to_color32()),
-                        );
-                        ui.add_space(8.0);
-                        right_aligned_buttons(ui, &["Keep Downloading", "Confirm Cancel"], |ui| {
-                            if ui.add(secondary_button("Keep Downloading")).clicked() {
-                                vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
-                            }
-                            if add_destructive_button(ui, "Confirm Cancel", palette).clicked() {
-                                vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
-                                actions.cancel = true;
-                            }
-                        });
+            if confirming_cancel {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Cancel download and delete partial data?")
+                            .color(palette.error.to_color32()),
+                    );
+                    ui.add_space(8.0);
+                    right_aligned_buttons(ui, &["Keep Downloading", "Confirm Cancel"], |ui| {
+                        if ui.add(secondary_button("Keep Downloading")).clicked() {
+                            vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+                        }
+                        if add_destructive_button(ui, "Confirm Cancel", palette).clicked() {
+                            vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+                            actions.cancel = true;
+                        }
                     });
-                } else if cancelling {
-                    egui::Sides::new().show(
-                        ui,
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new("Cancelling download...")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                        },
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let _ = ui.add_enabled(false, secondary_button(toggle_label));
-                            let _ = ui.add_enabled(false, secondary_button("Close"));
-                            let _ = add_subtle_danger_button(ui, false, "Cancel Download", palette);
-                        },
-                    );
-                } else {
-                    egui::Sides::new().show(
-                        ui,
-                        |ui| {
-                            if add_subtle_danger_button(ui, true, "Cancel Download", palette)
-                                .on_hover_text("Abort download and remove partial data")
-                                .clicked()
-                            {
-                                vp_ctx.data_mut(|d| d.insert_temp(confirm_cancel_id, true));
+                });
+            } else if cancelling {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Cancelling download...")
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let _ = ui.add_enabled(false, secondary_button(toggle_label));
+                        let _ = ui.add_enabled(false, secondary_button("Close"));
+                        let _ = add_subtle_danger_button(ui, false, "Cancel Download", palette);
+                    },
+                );
+            } else {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        if add_subtle_danger_button(ui, true, "Cancel Download", palette)
+                            .on_hover_text("Abort download and remove partial data")
+                            .clicked()
+                        {
+                            vp_ctx.data_mut(|d| d.insert_temp(confirm_cancel_id, true));
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if add_primary_button_enabled(ui, !is_completed, toggle_label, palette)
+                            .clicked()
+                        {
+                            if is_active {
+                                actions.pause = true;
+                            } else {
+                                actions.resume = true;
                             }
-                        },
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            // Right-to-left inside Sides::right: add rightmost button first.
-                            if add_primary_button_enabled(ui, !is_completed, toggle_label, palette)
-                                .clicked()
-                            {
-                                if is_active {
-                                    actions.pause = true;
-                                } else {
-                                    actions.resume = true;
-                                }
-                            }
-                            if ui
-                                .add(secondary_button("Close"))
-                                .on_hover_text("Close this window without stopping the download")
-                                .clicked()
-                            {
-                                actions.close = true;
-                            }
-                        },
-                    );
-                }
-            });
+                        }
+                        if ui
+                            .add(secondary_button("Close"))
+                            .on_hover_text("Close this window without stopping the download")
+                            .clicked()
+                        {
+                            actions.close = true;
+                        }
+                    },
+                );
+            }
         });
 
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
                 .fill(palette.canvas.to_color32())
-                .inner_margin(egui::Margin::same(PROGRESS_BODY_MARGIN)),
+                .inner_margin(egui::Margin::symmetric(PROGRESS_BODY_MARGIN, 14)),
         )
-        .show(vp_ctx, |ui| {
-            let copy_state_id = egui::Id::new(("progress_copied_until", id));
-            let now = vp_ctx.input(|i| i.time);
-            let copied_until: Option<f64> = vp_ctx.data(|d| d.get_temp(copy_state_id));
-            let show_copied = match copied_until {
-                Some(until) if now < until => {
-                    vp_ctx.request_repaint_after(Duration::from_secs_f64((until - now).max(0.05)));
-                    true
+        .show(vp_ctx, |ui| match ui_state.active_tab {
+            ProgressTab::Download => {
+                render_progress_download_tab(vp_ctx, ui, view, palette, is_dark, id, &mut actions);
+            }
+            ProgressTab::Options => {
+                render_progress_options_tab(
+                    ui,
+                    view,
+                    ui_state,
+                    global_settings,
+                    palette,
+                    id,
+                    &mut actions,
+                );
+            }
+            ProgressTab::Connections => {
+                render_progress_connections_tab(
+                    ui,
+                    view,
+                    ui_state,
+                    global_settings,
+                    palette,
+                    is_dark,
+                    id,
+                    &mut actions,
+                );
+            }
+        });
+
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_progress_download_tab(
+    vp_ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    view: &DownloadView,
+    palette: &ThemePalette,
+    is_dark: bool,
+    id: &str,
+    actions: &mut ProgressActions,
+) {
+    let copy_state_id = egui::Id::new(("progress_copied_until", id));
+    let now = vp_ctx.input(|i| i.time);
+    let copied_until: Option<f64> = vp_ctx.data(|d| d.get_temp(copy_state_id));
+    let show_copied = match copied_until {
+        Some(until) if now < until => {
+            vp_ctx.request_repaint_after(Duration::from_secs_f64((until - now).max(0.05)));
+            true
+        }
+        Some(_) => {
+            vp_ctx.data_mut(|d| d.remove::<f64>(copy_state_id));
+            false
+        }
+        None => false,
+    };
+
+    let avail_h = ui.available_height();
+    let est_content_h = PROGRESS_IDENTITY_H
+        + PROGRESS_SECTION_GAP_MAIN
+        + PROGRESS_TRANSFER_CARD_H
+        + PROGRESS_SECTION_GAP_SEGMENTS
+        + PROGRESS_SEGMENTS_CARD_H;
+    let top_center_pad = ((avail_h - est_content_h) * 0.5).max(0.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt(("progress_download_scroll", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if top_center_pad > 0.0 {
+                ui.add_space(top_center_pad);
+            }
+
+            // 1. Download Identity & URL
+            let (pill_bg, pill_fg, pill_text) =
+                status_pill_colors(palette, is_dark, view.item.status, view.verifying);
+            let row_w = ui.available_width();
+            let pill_w = 96.0_f32;
+            let title_w = (row_w - pill_w - 10.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(title_w, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let max_chars = ((title_w / 7.5).round() as usize).clamp(28, 140);
+                        let display_name = middle_truncate(&view.item.filename, max_chars);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(display_name)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(palette.text.to_color32()),
+                            )
+                            .truncate(),
+                        );
+                        resp.on_hover_text(&view.item.filename);
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::NONE
+                        .fill(pill_bg)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(pill_text)
+                                    .small()
+                                    .strong()
+                                    .color(pill_fg),
+                            );
+                        });
+                });
+            });
+
+            if view.item.status == PersistedStatus::Failed {
+                if let Some(err) = view.item.last_error.as_deref().filter(|s| !s.is_empty()) {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(err)
+                                .small()
+                                .color(palette.error.to_color32()),
+                        )
+                        .wrap(),
+                    );
                 }
-                Some(_) => {
-                    vp_ctx.data_mut(|d| d.remove::<f64>(copy_state_id));
-                    false
-                }
-                None => false,
+            }
+
+            ui.add_space(8.0);
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    palette.border_subtle.to_color32(),
+                ))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width();
+                    let url_w = (inner_w - 36.0).max(100.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(url_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&view.item.url)
+                                            .small()
+                                            .color(palette.text_muted.to_color32()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&view.item.url);
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let copy_a11y = if show_copied { "Copied" } else { "Copy URL" };
+                            let copy_tip = if show_copied {
+                                "URL copied"
+                            } else {
+                                "Copy download URL"
+                            };
+                            let btn = paint_icon_action_button(
+                                ui,
+                                egui::Id::new(("progress_copy_url_btn", id)),
+                                28.0,
+                                copy_a11y,
+                                show_copied,
+                                palette,
+                                |painter, rect, color| {
+                                    if show_copied {
+                                        paint_check_glyph(
+                                            painter,
+                                            rect,
+                                            palette.success.to_color32(),
+                                        );
+                                    } else {
+                                        paint_copy_glyph(painter, rect, color);
+                                    }
+                                },
+                            )
+                            .on_hover_text(copy_tip);
+                            if btn.clicked() {
+                                actions.copied_url = Some(view.item.url.clone());
+                                vp_ctx.data_mut(|d| d.insert_temp(copy_state_id, now + 2.0));
+                                vp_ctx.request_repaint();
+                            }
+                        });
+                    });
+                });
+
+            // 2. Primary Transfer Card (Modern Larger Overall Bar + 4-Column Metrics)
+            ui.add_space(PROGRESS_SECTION_GAP_MAIN);
+            let det_frac = progress_window_determinate_fraction(view);
+            let transferred_text = match view.item.total_bytes.filter(|&t| t > 0) {
+                Some(total) => format!(
+                    "{} of {}",
+                    format_bytes_precise(view.item.downloaded_bytes),
+                    format_bytes_precise(total)
+                ),
+                None => format_bytes_precise(view.item.downloaded_bytes),
             };
 
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    palette.border_subtle.to_color32(),
+                ))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(&transferred_text)
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.text.to_color32()),
+                            );
+                        },
+                        |ui| {
+                            if let Some(frac) = det_frac {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.1}%",
+                                        (frac * 100.0).clamp(0.0, 100.0)
+                                    ))
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.text.to_color32()),
+                                );
+                            }
+                        },
+                    );
+
+                    ui.add_space(8.0);
+                    let bar_w = ui.available_width();
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(bar_w, PROGRESS_MAIN_BAR_H),
+                        egui::Sense::hover(),
+                    );
+                    let bar_radius = egui::CornerRadius::same(6);
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        bar_radius,
+                        palette.progress_track.to_color32(),
+                    );
+                    let fill_color = match view.item.status {
+                        PersistedStatus::Paused => palette.progress_paused.to_color32(),
+                        PersistedStatus::Completed => palette.success.to_color32(),
+                        _ => palette.accent_indicator.to_color32(),
+                    };
+                    if let Some(frac) = det_frac {
+                        let fill_w = (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
+                        if fill_w > 0.0 {
+                            let fill_rect = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                egui::vec2(fill_w, bar_rect.height()),
+                            );
+                            ui.painter().rect_filled(fill_rect, bar_radius, fill_color);
+                        }
+                    } else if is_pausable_status(view.item.status) || view.verifying {
+                        let reduced = is_reduced_motion(vp_ctx);
+                        let t = if reduced {
+                            0.375_f32
+                        } else {
+                            (vp_ctx.input(|i| i.time) * 0.6).fract() as f32
+                        };
+                        let seg_w = bar_rect.width() * 0.25;
+                        let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
+                        let pulse_rect = egui::Rect::from_min_size(
+                            egui::pos2(x, bar_rect.top()),
+                            egui::vec2(seg_w, bar_rect.height()),
+                        );
+                        ui.painter().rect_filled(pulse_rect, bar_radius, fill_color);
+                        if !reduced {
+                            vp_ctx.request_repaint_after(Duration::from_millis(33));
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    let col_w = ((ui.available_width() - 36.0) * 0.25).max(70.0);
+                    let speed_active =
+                        view.item.status == PersistedStatus::Downloading && view.speed_bps > 0;
+                    let speed_text = if speed_active {
+                        format_speed_precise(view.speed_bps)
+                    } else {
+                        "-".to_string()
+                    };
+                    let speed_color = if speed_active {
+                        palette.accent_link.to_color32()
+                    } else {
+                        palette.text.to_color32()
+                    };
+                    let eta_text = if view.item.status == PersistedStatus::Downloading {
+                        match view.eta_seconds {
+                            Some(secs) => format!("{} remaining", format_eta_verbose(Some(secs))),
+                            None => "-".to_string(),
+                        }
+                    } else {
+                        "-".to_string()
+                    };
+                    let resumable_text = if view.item.resumable { "Yes" } else { "No" };
+                    let conn_text = format!("{} active", view.active_connections());
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let cols = [
+                            ("Speed", speed_text.as_str(), speed_color),
+                            ("Remaining", eta_text.as_str(), palette.text.to_color32()),
+                            ("Resumable", resumable_text, palette.text.to_color32()),
+                            ("Connections", conn_text.as_str(), palette.text.to_color32()),
+                        ];
+                        for (label, value, val_color) in cols {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 34.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(label)
+                                            .small()
+                                            .color(palette.text_muted.to_color32()),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(value)
+                                                .monospace()
+                                                .strong()
+                                                .color(val_color),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                });
+
+            // 3. Directly Visible Unified Single-Line Segments Bar (No Details Expander)
+            ui.add_space(PROGRESS_SECTION_GAP_SEGMENTS);
+            let slices = segment_bar_slices(&view.item.segments, view.item.total_bytes);
+            let (seg_title, seg_summary) = if slices.is_empty() {
+                if view.item.total_bytes.filter(|&t| t > 0).is_none() {
+                    (
+                        "Segments: Single-stream".to_string(),
+                        "Unknown total size (indeterminate)".to_string(),
+                    )
+                } else {
+                    (
+                        "Segments: 1".to_string(),
+                        if view.item.resumable {
+                            "Single-stream · Resumable".to_string()
+                        } else {
+                            "Single-stream".to_string()
+                        },
+                    )
+                }
+            } else {
+                let done_cnt = slices.iter().filter(|s| s.completed).count();
+                let summary = if view.item.status == PersistedStatus::Downloading {
+                    format!(
+                        "{} active · {done_cnt}/{} done",
+                        view.active_connections(),
+                        slices.len()
+                    )
+                } else if view.item.resumable {
+                    format!("{done_cnt}/{} done · Resumable", slices.len())
+                } else {
+                    format!("{done_cnt}/{} done", slices.len())
+                };
+                (format!("Segments: {}", slices.len()), summary)
+            };
+
+            egui::Frame::NONE
+                .fill(palette.surface.to_color32())
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    palette.border_subtle.to_color32(),
+                ))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(&seg_title)
+                                    .small()
+                                    .strong()
+                                    .monospace()
+                                    .color(palette.text.to_color32()),
+                            );
+                        },
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(&seg_summary)
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                        },
+                    );
+                    ui.add_space(6.0);
+                    let strip_w = ui.available_width();
+                    let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                        egui::vec2(strip_w, PROGRESS_SEGMENTS_BAR_H),
+                        egui::Sense::hover(),
+                    );
+                    strip_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::ProgressIndicator,
+                            true,
+                            "Download segments bar",
+                        )
+                    });
+                    let strip_radius = egui::CornerRadius::same(5);
+                    ui.painter().rect_filled(
+                        strip_rect,
+                        strip_radius,
+                        palette.progress_track.to_color32(),
+                    );
+                    let active_seg_color = segment_active_color(is_dark);
+                    if slices.is_empty() {
+                        if is_pausable_status(view.item.status) || view.verifying {
+                            let band_w = (strip_rect.width() * 0.28)
+                                .max(24.0)
+                                .min(strip_rect.width());
+                            let band_x = strip_rect.left() + (strip_rect.width() - band_w) * 0.5;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(band_x, strip_rect.top()),
+                                    egui::vec2(band_w, strip_rect.height()),
+                                ),
+                                strip_radius,
+                                active_seg_color.linear_multiply(0.65),
+                            );
+                        }
+                    } else {
+                        let divider_color = if is_dark {
+                            palette.canvas.to_color32()
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let total_slices = slices.len();
+                        for (i, slice) in slices.into_iter().enumerate() {
+                            let x0 =
+                                strip_rect.left() + slice.start_frac as f32 * strip_rect.width();
+                            let fill_w = slice.fill_frac as f32 * strip_rect.width();
+                            let seg_color = if slice.completed {
+                                palette.success.to_color32()
+                            } else if view.item.status == PersistedStatus::Paused {
+                                palette.progress_paused.to_color32()
+                            } else {
+                                active_seg_color
+                            };
+                            if fill_w > 0.0 {
+                                let radius = egui::CornerRadius {
+                                    nw: if i == 0 { 5 } else { 0 },
+                                    sw: if i == 0 { 5 } else { 0 },
+                                    ne: if i + 1 == total_slices
+                                        && (slice.fill_frac - slice.span_frac).abs() < 1e-4
+                                    {
+                                        5
+                                    } else {
+                                        0
+                                    },
+                                    se: if i + 1 == total_slices
+                                        && (slice.fill_frac - slice.span_frac).abs() < 1e-4
+                                    {
+                                        5
+                                    } else {
+                                        0
+                                    },
+                                };
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(x0, strip_rect.top()),
+                                        egui::vec2(fill_w, strip_rect.height()),
+                                    ),
+                                    radius,
+                                    seg_color,
+                                );
+                            }
+                            if i > 0 {
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x0, strip_rect.top()),
+                                        egui::pos2(x0, strip_rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(1.2_f32, divider_color),
+                                );
+                            }
+                        }
+                    }
+                    ui.painter().rect_stroke(
+                        strip_rect,
+                        strip_radius,
+                        egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                        egui::StrokeKind::Inside,
+                    );
+                });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_progress_options_tab(
+    ui: &mut egui::Ui,
+    view: &DownloadView,
+    ui_state: &mut ProgressUiState,
+    global_settings: &Settings,
+    palette: &ThemePalette,
+    id: &str,
+    actions: &mut ProgressActions,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt(("progress_options_scroll", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 1. Speed limit for this download
+            pref_group_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Speed limit for this download")
+                                .strong()
+                                .color(palette.text.to_color32()),
+                        );
+                        let hint = if global_settings.general.bandwidth_limit_kbps > 0 {
+                            format!(
+                                "0 or off inherits global limit ({} KB/s). Applies live.",
+                                global_settings.general.bandwidth_limit_kbps
+                            )
+                        } else {
+                            "0 or off inherits global limit (Unlimited). Applies live.".to_string()
+                        };
+                        ui.label(
+                            egui::RichText::new(hint)
+                                .small()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("KB/s")
+                                .small()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                        let drag = ui.add_enabled(
+                            ui_state.speed_limit_enabled,
+                            egui::DragValue::new(&mut ui_state.speed_limit_kbps)
+                                .range(0..=1_000_000)
+                                .speed(32.0),
+                        );
+                        if drag.changed() {
+                            ui_state.options_dirty = true;
+                            ui_state.options_feedback = None;
+                        }
+                        if add_toggle_switch(
+                            ui,
+                            &mut ui_state.speed_limit_enabled,
+                            "Enable speed limit",
+                            true,
+                            palette,
+                        )
+                        .changed()
+                        {
+                            if ui_state.speed_limit_enabled && ui_state.speed_limit_kbps == 0 {
+                                ui_state.speed_limit_kbps = 512;
+                            }
+                            ui_state.options_dirty = true;
+                            ui_state.options_feedback = None;
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 2. Proxy / SOCKS override
+            pref_group_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Proxy override")
+                                .strong()
+                                .color(palette.text.to_color32()),
+                        );
+                        let note = if view.item.status == PersistedStatus::Downloading {
+                            "Applies on next reconnect or resume."
+                        } else {
+                            "Applies when starting or resuming this download."
+                        };
+                        ui.label(
+                            egui::RichText::new(note)
+                                .small()
+                                .color(palette.text_muted.to_color32()),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt(("progress_proxy_mode", id))
+                            .selected_text(ui_state.proxy_choice.label())
+                            .show_ui(ui, |ui| {
+                                for choice in ProxyOverrideChoice::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut ui_state.proxy_choice,
+                                            choice,
+                                            choice.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        ui_state.options_dirty = true;
+                                        ui_state.options_feedback = None;
+                                    }
+                                }
+                            });
+                    });
+                });
+
+                let needs_addr = matches!(
+                    ui_state.proxy_choice,
+                    ProxyOverrideChoice::Http | ProxyOverrideChoice::Socks5
+                );
+                ui.add_space(8.0);
+                pref_group_divider(ui, palette);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Host")
+                            .small()
+                            .color(palette.text_muted.to_color32()),
+                    );
+                    let host_w = (ui.available_width() - 120.0).max(120.0);
+                    let host_resp = ui.add_enabled(
+                        needs_addr,
+                        egui::TextEdit::singleline(&mut ui_state.proxy_host)
+                            .desired_width(host_w)
+                            .hint_text(hint_text("127.0.0.1 or proxy.local", palette)),
+                    );
+                    if host_resp.changed() {
+                        ui_state.options_dirty = true;
+                        ui_state.options_feedback = None;
+                    }
+                    ui.label(
+                        egui::RichText::new("Port")
+                            .small()
+                            .color(palette.text_muted.to_color32()),
+                    );
+                    let port_resp = ui.add_enabled(
+                        needs_addr,
+                        egui::DragValue::new(&mut ui_state.proxy_port).range(1..=65535),
+                    );
+                    if port_resp.changed() {
+                        ui_state.options_dirty = true;
+                        ui_state.options_feedback = None;
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 3. Save location & completion behavior
+            pref_group_frame(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let dest_text = view.item.dest_path.to_string_lossy().into_owned();
+                ui.horizontal(|ui| {
+                    let text_w = (ui.available_width() - 110.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_w, 34.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Save location")
+                                    .strong()
+                                    .color(palette.text.to_color32()),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&dest_text)
+                                        .small()
+                                        .color(palette.text_muted.to_color32()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&dest_text);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(secondary_button("Open Folder")).clicked() {
+                            actions.open_folder = Some(view.item.dest_path.clone());
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                pref_group_divider(ui, palette);
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut ui_state.open_folder_on_complete,
+                        "Open destination folder when download completes",
+                    )
+                    .changed()
+                {
+                    ui_state.options_dirty = true;
+                    ui_state.options_feedback = None;
+                }
+            });
+
+            ui.add_space(12.0);
+            let options_feedback = ui_state.options_feedback.clone();
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    if let Some((ref msg, is_err)) = options_feedback {
+                        let color = if is_err {
+                            palette.error.to_color32()
+                        } else {
+                            palette.success.to_color32()
+                        };
+                        ui.label(egui::RichText::new(msg).small().color(color));
+                    }
+                },
+                |ui| {
+                    if add_primary_button_enabled(
+                        ui,
+                        !ui_state.saving_options,
+                        "Apply Options",
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        match ui_state.build_options_from_options_tab(&view.item.options) {
+                            Ok(next_opts) => {
+                                let proxy_changed_active = next_opts.proxy
+                                    != view.item.options.proxy
+                                    && view.item.status == PersistedStatus::Downloading;
+                                let msg = if proxy_changed_active {
+                                    "Saved. Proxy change applies on next resume."
+                                } else {
+                                    "Options saved."
+                                };
+                                actions.save_options = Some((next_opts, false, msg));
+                            }
+                            Err(err) => {
+                                ui_state.options_feedback = Some((err, true));
+                            }
+                        }
+                    }
+                },
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_progress_connections_tab(
+    ui: &mut egui::Ui,
+    view: &DownloadView,
+    ui_state: &mut ProgressUiState,
+    global_settings: &Settings,
+    palette: &ThemePalette,
+    is_dark: bool,
+    id: &str,
+    actions: &mut ProgressActions,
+) {
+    // 1. Max Connections Override Bar
+    pref_group_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Max connections")
+                        .strong()
+                        .color(palette.text.to_color32()),
+                );
+                let glob_lbl = format!(
+                    "Use global default ({})",
+                    global_settings.general.max_connections
+                );
+                if ui
+                    .checkbox(&mut ui_state.use_global_connections, glob_lbl)
+                    .changed()
+                {
+                    ui_state.connections_dirty = true;
+                    ui_state.connections_feedback = None;
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if add_primary_button_enabled(ui, !ui_state.saving_options, "Apply", palette)
+                    .clicked()
+                {
+                    match ui_state.build_options_from_connections_tab(&view.item.options) {
+                        Ok(next_opts) => {
+                            let msg = if view.item.status == PersistedStatus::Downloading {
+                                "Connection limit updated live."
+                            } else {
+                                "Connection limit saved."
+                            };
+                            actions.save_options = Some((next_opts, true, msg));
+                        }
+                        Err(err) => {
+                            ui_state.connections_feedback = Some((err, true));
+                        }
+                    }
+                }
+                let drag = ui.add_enabled(
+                    !ui_state.use_global_connections,
+                    egui::DragValue::new(&mut ui_state.max_connections)
+                        .range(MIN_CONNECTIONS..=MAX_CONNECTIONS),
+                );
+                if drag.changed() {
+                    ui_state.connections_dirty = true;
+                    ui_state.connections_feedback = None;
+                }
+            });
+        });
+    });
+
+    if let Some((ref msg, is_err)) = ui_state.connections_feedback {
+        ui.add_space(6.0);
+        let color = if is_err {
+            palette.error.to_color32()
+        } else {
+            palette.success.to_color32()
+        };
+        ui.label(egui::RichText::new(msg).small().color(color));
+    }
+
+    if let Some(cap) = view.item.adaptive_concurrency_cap {
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(palette.info_bg.to_color32())
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                palette.warning_text.to_color32(),
+            ))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Adaptive limit active: mirror rate-limited concurrency to {cap} connections."
+                    ))
+                    .small()
+                    .color(palette.warning_text.to_color32()),
+                );
+            });
+    }
+
+    ui.add_space(10.0);
+
+    // 2. Live Per-Connection Breakdown Table (Expands to Fill Available Height)
+    let mut sorted_segs = view.item.segments.clone();
+    sorted_segs.sort_by_key(|s| (s.start_byte, s.segment_id));
+
+    egui::Frame::NONE
+        .fill(palette.surface.to_color32())
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            palette.border_subtle.to_color32(),
+        ))
+        .corner_radius(egui::CornerRadius::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Column Header Strip
+            egui::Frame::NONE
+                .fill(palette.table_header.to_color32())
+                .inner_margin(egui::Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    let w = ui.available_width();
+                    let bar_w = (w - 396.0).max(60.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let hdr = |ui: &mut egui::Ui, label: &str, width: f32| {
+                            ui.add_sized(
+                                [width, 16.0],
+                                egui::Label::new(
+                                    egui::RichText::new(label)
+                                        .small()
+                                        .strong()
+                                        .color(palette.text_muted.to_color32()),
+                                ),
+                            );
+                        };
+                        hdr(ui, "Conn", 56.0);
+                        hdr(ui, "Byte Range", 122.0);
+                        hdr(ui, "Progress", bar_w);
+                        hdr(ui, "Downloaded", 104.0);
+                        hdr(ui, "Speed", 76.0);
+                        hdr(ui, "Status", 54.0);
+                    });
+                });
+
+            let list_h = ui.available_height().max(96.0);
             egui::ScrollArea::vertical()
-                .id_salt(("progress_body_scroll", id))
+                .id_salt(("progress_conns_scroll", id))
+                .max_height(list_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    centered_progress_column(ui, |ui| {
-                        // 1. Download Identity (Top Group)
-                        let (pill_bg, pill_fg, pill_text) =
-                            status_pill_colors(palette, is_dark, view.item.status, view.verifying);
-                        let row_w = ui.available_width();
-                        let pill_w = 96.0_f32;
-                        let title_w = (row_w - pill_w - 10.0).max(120.0);
+                    if sorted_segs.is_empty() {
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(title_w, 26.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let display_name = middle_truncate(&view.item.filename, 56);
-                                    let resp = ui.add(
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Single-stream transfer (no parallel segments).",
+                                )
+                                .small()
+                                .color(palette.text_muted.to_color32()),
+                            );
+                        });
+                        return;
+                    }
+                    let active_seg_color = segment_active_color(is_dark);
+                    for seg in &sorted_segs {
+                        let span = seg.end_byte.saturating_sub(seg.start_byte);
+                        let done = seg.written_byte.saturating_sub(seg.start_byte);
+                        let frac = if span > 0 {
+                            segment_fraction(seg) as f32
+                        } else if seg.completed {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let range_str = if span > 0 {
+                            format!(
+                                "{} - {}",
+                                format_bytes(seg.start_byte),
+                                format_bytes(seg.end_byte)
+                            )
+                        } else {
+                            "Stream".to_string()
+                        };
+                        let dl_str = if span > 0 {
+                            format!("{} / {}", format_bytes(done), format_bytes(span))
+                        } else {
+                            format_bytes(done)
+                        };
+                        let seg_speed = view
+                            .segment_speeds
+                            .get(&seg.segment_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let speed_str = if view.item.status == PersistedStatus::Downloading
+                            && !seg.completed
+                            && seg_speed > 0
+                        {
+                            format_speed(seg_speed)
+                        } else {
+                            "-".to_string()
+                        };
+                        let status_str = if seg.completed {
+                            "Done"
+                        } else {
+                            match view.item.status {
+                                PersistedStatus::Downloading => {
+                                    if done > 0 || seg_speed > 0 {
+                                        "Active"
+                                    } else {
+                                        "Waiting"
+                                    }
+                                }
+                                PersistedStatus::Queued => "Queued",
+                                PersistedStatus::Paused => "Paused",
+                                PersistedStatus::Failed => "Failed",
+                                PersistedStatus::Completed => "Done",
+                            }
+                        };
+
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                let w = ui.available_width();
+                                let bar_w = (w - 396.0).max(60.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.add_sized(
+                                        [56.0, 18.0],
                                         egui::Label::new(
-                                            egui::RichText::new(display_name)
-                                                .size(16.0)
-                                                .strong()
+                                            egui::RichText::new(format!(
+                                                "Conn #{}",
+                                                seg.segment_id + 1
+                                            ))
+                                            .small()
+                                            .monospace()
+                                            .color(palette.text.to_color32()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add_sized(
+                                        [122.0, 18.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(range_str)
+                                                .small()
+                                                .monospace()
+                                                .color(palette.text_muted.to_color32()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    let (b_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(bar_w, 6.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let r = egui::CornerRadius::same(3);
+                                    ui.painter().rect_filled(
+                                        b_rect,
+                                        r,
+                                        palette.progress_track.to_color32(),
+                                    );
+                                    let fill_w = (b_rect.width() * frac).clamp(0.0, b_rect.width());
+                                    if fill_w > 0.0 {
+                                        let col = if seg.completed {
+                                            palette.success.to_color32()
+                                        } else {
+                                            active_seg_color
+                                        };
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                b_rect.min,
+                                                egui::vec2(fill_w, b_rect.height()),
+                                            ),
+                                            r,
+                                            col,
+                                        );
+                                    }
+                                    ui.add_sized(
+                                        [104.0, 18.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(dl_str)
+                                                .small()
+                                                .monospace()
                                                 .color(palette.text.to_color32()),
                                         )
                                         .truncate(),
                                     );
-                                    resp.on_hover_text(&view.item.filename);
-                                },
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    egui::Frame::NONE
-                                        .fill(pill_bg)
-                                        .corner_radius(egui::CornerRadius::same(12))
-                                        .inner_margin(egui::Margin::symmetric(9, 3))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(pill_text)
-                                                    .small()
-                                                    .strong()
-                                                    .color(pill_fg),
-                                            );
-                                        });
-                                },
-                            );
-                        });
-
-                        if view.item.status == PersistedStatus::Failed {
-                            if let Some(err) =
-                                view.item.last_error.as_deref().filter(|s| !s.is_empty())
-                            {
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(err)
-                                            .small()
-                                            .color(palette.error.to_color32()),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        }
-
-                        ui.add_space(8.0);
-                        egui::Frame::NONE
-                            .fill(palette.surface.to_color32())
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                palette.border_subtle.to_color32(),
-                            ))
-                            .corner_radius(egui::CornerRadius::same(7))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                let inner_w = ui.available_width();
-                                let url_w = (inner_w - 36.0).max(100.0);
-                                ui.horizontal(|ui| {
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(url_w, 28.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&view.item.url)
-                                                        .small()
-                                                        .color(palette.text_muted.to_color32()),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&view.item.url);
-                                        },
+                                    ui.add_sized(
+                                        [76.0, 18.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(speed_str)
+                                                .small()
+                                                .monospace()
+                                                .color(palette.text_muted.to_color32()),
+                                        )
+                                        .truncate(),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let copy_a11y =
-                                                if show_copied { "Copied" } else { "Copy URL" };
-                                            let copy_tip = if show_copied {
-                                                "URL copied"
-                                            } else {
-                                                "Copy download URL"
-                                            };
-                                            let btn = paint_icon_action_button(
-                                                ui,
-                                                egui::Id::new(("progress_copy_url_btn", id)),
-                                                28.0,
-                                                copy_a11y,
-                                                show_copied,
-                                                palette,
-                                                |painter, rect, color| {
-                                                    if show_copied {
-                                                        paint_check_glyph(
-                                                            painter,
-                                                            rect,
-                                                            palette.success.to_color32(),
-                                                        );
-                                                    } else {
-                                                        paint_copy_glyph(painter, rect, color);
-                                                    }
-                                                },
-                                            )
-                                            .on_hover_text(copy_tip);
-                                            if btn.clicked() {
-                                                actions.copied_url = Some(view.item.url.clone());
-                                                vp_ctx.data_mut(|d| {
-                                                    d.insert_temp(copy_state_id, now + 2.0)
-                                                });
-                                                vp_ctx.request_repaint();
-                                            }
-                                        },
+                                    ui.add_sized(
+                                        [54.0, 18.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(status_str)
+                                                .small()
+                                                .color(palette.text.to_color32()),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                             });
-
-                        // 2. Transfer Information (Primary Visual Focus)
-                        ui.add_space(PROGRESS_SECTION_GAP_MAIN);
-                        let det_frac = progress_window_determinate_fraction(view);
-                        let transferred_text = match view.item.total_bytes.filter(|&t| t > 0) {
-                            Some(total) => format!(
-                                "{} of {}",
-                                format_bytes_precise(view.item.downloaded_bytes),
-                                format_bytes_precise(total)
-                            ),
-                            None => format_bytes_precise(view.item.downloaded_bytes),
-                        };
-
-                        egui::Frame::NONE
-                            .fill(palette.surface.to_color32())
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                palette.border_subtle.to_color32(),
-                            ))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(14))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                egui::Sides::new().show(
-                                    ui,
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&transferred_text)
-                                                .monospace()
-                                                .strong()
-                                                .color(palette.text.to_color32()),
-                                        );
-                                    },
-                                    |ui| {
-                                        if let Some(frac) = det_frac {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{:.1}%",
-                                                    (frac * 100.0).clamp(0.0, 100.0)
-                                                ))
-                                                .monospace()
-                                                .strong()
-                                                .color(palette.text.to_color32()),
-                                            );
-                                        }
-                                    },
-                                );
-
-                                ui.add_space(8.0);
-                                let bar_w = ui.available_width();
-                                let (bar_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(bar_w, PROGRESS_MAIN_BAR_H),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    bar_rect,
-                                    egui::CornerRadius::same(3),
-                                    palette.progress_track.to_color32(),
-                                );
-                                let fill_color = match view.item.status {
-                                    PersistedStatus::Paused => palette.progress_paused.to_color32(),
-                                    PersistedStatus::Completed => palette.success.to_color32(),
-                                    _ => palette.accent_indicator.to_color32(),
-                                };
-                                if let Some(frac) = det_frac {
-                                    let fill_w = (bar_rect.width() * frac as f32)
-                                        .clamp(0.0, bar_rect.width());
-                                    if fill_w > 0.0 {
-                                        let fill_rect = egui::Rect::from_min_size(
-                                            bar_rect.min,
-                                            egui::vec2(fill_w, bar_rect.height()),
-                                        );
-                                        ui.painter().rect_filled(
-                                            fill_rect,
-                                            egui::CornerRadius::same(3),
-                                            fill_color,
-                                        );
-                                    }
-                                } else if is_pausable_status(view.item.status) || view.verifying {
-                                    let reduced = is_reduced_motion(vp_ctx);
-                                    let t = if reduced {
-                                        0.375_f32
-                                    } else {
-                                        (vp_ctx.input(|i| i.time) * 0.6).fract() as f32
-                                    };
-                                    let seg_w = bar_rect.width() * 0.25;
-                                    let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
-                                    let pulse_rect = egui::Rect::from_min_size(
-                                        egui::pos2(x, bar_rect.top()),
-                                        egui::vec2(seg_w, bar_rect.height()),
-                                    );
-                                    ui.painter().rect_filled(
-                                        pulse_rect,
-                                        egui::CornerRadius::same(3),
-                                        fill_color,
-                                    );
-                                    if !reduced {
-                                        vp_ctx.request_repaint_after(Duration::from_millis(33));
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                let col_w = ((ui.available_width() - 16.0) * 0.5).max(80.0);
-                                let speed_active = view.item.status == PersistedStatus::Downloading
-                                    && view.speed_bps > 0;
-                                let speed_text = if speed_active {
-                                    format_speed_precise(view.speed_bps)
-                                } else {
-                                    "-".to_string()
-                                };
-                                let speed_color = if speed_active {
-                                    palette.accent_link.to_color32()
-                                } else {
-                                    palette.text.to_color32()
-                                };
-                                let eta_text = if view.item.status == PersistedStatus::Downloading {
-                                    match view.eta_seconds {
-                                        Some(secs) => {
-                                            format!("{} remaining", format_eta_verbose(Some(secs)))
-                                        }
-                                        None => "-".to_string(),
-                                    }
-                                } else {
-                                    "-".to_string()
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 16.0;
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(col_w, 34.0),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new("Speed")
-                                                    .small()
-                                                    .color(palette.text_muted.to_color32()),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(speed_text)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(speed_color),
-                                            );
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(col_w, 34.0),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new("Remaining")
-                                                    .small()
-                                                    .color(palette.text_muted.to_color32()),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(eta_text)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(palette.text.to_color32()),
-                                            );
-                                        },
-                                    );
-                                });
-                            });
-
-                        // 3. Technical Details (Secondary, Expandable Group)
-                        ui.add_space(PROGRESS_SECTION_GAP_SEGMENTS);
-                        let details_open_id = egui::Id::new(("progress_details_open", id));
-                        let details_anim_id = egui::Id::new(("progress_details_anim", id));
-                        let mut details_open: bool = vp_ctx
-                            .data(|d| d.get_temp(details_open_id))
-                            .unwrap_or(false);
-
-                        let (toggle_rect, toggle_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width().min(110.0), 28.0),
-                            egui::Sense::click(),
-                        );
-                        let toggle_resp =
-                            toggle_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        toggle_resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Details")
-                        });
-                        if toggle_resp.clicked() {
-                            details_open = !details_open;
-                            vp_ctx.data_mut(|d| d.insert_temp(details_open_id, details_open));
-                        }
-                        let toggle_radius = egui::CornerRadius::same(6);
-                        if toggle_resp.hovered() {
-                            ui.painter().rect_filled(
-                                toggle_rect,
-                                toggle_radius,
-                                palette.surface_hover.to_color32(),
-                            );
-                        }
-                        paint_focus_ring(ui, &toggle_resp, toggle_radius);
-                        let chevron_rect = egui::Rect::from_center_size(
-                            egui::pos2(toggle_rect.left() + 14.0, toggle_rect.center().y),
-                            egui::vec2(10.0, 10.0),
-                        );
-                        let toggle_fg = if toggle_resp.hovered() {
-                            palette.text.to_color32()
-                        } else {
-                            palette.text_muted.to_color32()
-                        };
-                        paint_chevron_glyph(ui.painter(), chevron_rect, details_open, toggle_fg);
-                        let details_font = egui::TextStyle::Small.resolve(ui.style());
-                        let details_galley = ui.fonts(|f| {
-                            f.layout_no_wrap("Details".to_string(), details_font, toggle_fg)
-                        });
-                        ui.painter().galley(
-                            egui::pos2(
-                                toggle_rect.left() + 26.0,
-                                toggle_rect.center().y - details_galley.size().y * 0.5,
-                            ),
-                            details_galley,
-                            toggle_fg,
-                        );
-
-                        let open_t =
-                            animate_bool_motion(vp_ctx, details_anim_id, details_open, 0.16);
-                        if open_t > 0.01 {
-                            ui.add_space(6.0 * open_t);
-                            egui::Frame::NONE
-                                .fill(palette.surface.to_color32())
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(14, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let half_w = ((ui.available_width() - 16.0) * 0.5).max(80.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 16.0;
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(half_w, 20.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                egui::Sides::new().show(
-                                                    ui,
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new("Resumable")
-                                                                .small()
-                                                                .color(
-                                                                    palette.text_muted.to_color32(),
-                                                                ),
-                                                        );
-                                                    },
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                if view.item.resumable {
-                                                                    "Yes"
-                                                                } else {
-                                                                    "No"
-                                                                },
-                                                            )
-                                                            .small()
-                                                            .color(palette.text.to_color32()),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(half_w, 20.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                egui::Sides::new().show(
-                                                    ui,
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new("Connections")
-                                                                .small()
-                                                                .color(
-                                                                    palette.text_muted.to_color32(),
-                                                                ),
-                                                        );
-                                                    },
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{} active",
-                                                                view.active_connections()
-                                                            ))
-                                                            .small()
-                                                            .monospace()
-                                                            .color(palette.text.to_color32()),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-                                    let slices = segment_bar_slices(
-                                        &view.item.segments,
-                                        view.item.total_bytes,
-                                    );
-                                    if slices.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Single-stream transfer (no range segments)",
-                                            )
-                                            .small()
-                                            .color(palette.text_muted.to_color32()),
-                                        );
-                                    } else {
-                                        egui::Sides::new().show(
-                                            ui,
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Connection Segments")
-                                                        .small()
-                                                        .color(palette.text_muted.to_color32()),
-                                                );
-                                            },
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} segments",
-                                                        view.item.segments.len()
-                                                    ))
-                                                    .small()
-                                                    .monospace()
-                                                    .color(palette.text_muted.to_color32()),
-                                                );
-                                            },
-                                        );
-                                        ui.add_space(4.0);
-                                        let strip_w = ui.available_width();
-                                        let (strip_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(strip_w, PROGRESS_SEGMENTS_BAR_H),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            strip_rect,
-                                            egui::CornerRadius::same(3),
-                                            palette.progress_track.to_color32(),
-                                        );
-                                        for (i, slice) in slices.into_iter().enumerate() {
-                                            let x0 = strip_rect.left()
-                                                + slice.start_frac as f32 * strip_rect.width();
-                                            let fill_w =
-                                                slice.fill_frac as f32 * strip_rect.width();
-                                            let seg_color = if slice.completed {
-                                                palette.success.to_color32()
-                                            } else {
-                                                palette.progress_paused.to_color32()
-                                            };
-                                            if fill_w > 0.0 {
-                                                ui.painter().rect_filled(
-                                                    egui::Rect::from_min_size(
-                                                        egui::pos2(x0, strip_rect.top()),
-                                                        egui::vec2(fill_w, strip_rect.height()),
-                                                    ),
-                                                    egui::CornerRadius::same(0),
-                                                    seg_color,
-                                                );
-                                            }
-                                            if i > 0 {
-                                                ui.painter().line_segment(
-                                                    [
-                                                        egui::pos2(x0, strip_rect.top()),
-                                                        egui::pos2(x0, strip_rect.bottom()),
-                                                    ],
-                                                    egui::Stroke::new(
-                                                        1.0_f32,
-                                                        palette.border_subtle.to_color32(),
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        ui.painter().rect_stroke(
-                                            strip_rect,
-                                            egui::CornerRadius::same(3),
-                                            egui::Stroke::new(
-                                                1.0_f32,
-                                                palette.border_subtle.to_color32(),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                });
-                        }
-                    });
+                    }
                 });
         });
-
-    actions
 }
 
 fn section_heading(ui: &mut egui::Ui, title: &str, palette: &ThemePalette) {
@@ -4500,47 +5084,6 @@ fn paint_check_glyph(painter: &egui::Painter, rect: egui::Rect, color: egui::Col
     );
 }
 
-fn paint_chevron_glyph(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    expanded: bool,
-    color: egui::Color32,
-) {
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    let c = rect.center();
-    if expanded {
-        painter.line_segment(
-            [
-                egui::pos2(rect.left() + 1.0, c.y - 2.0),
-                egui::pos2(c.x, c.y + 2.5),
-            ],
-            stroke,
-        );
-        painter.line_segment(
-            [
-                egui::pos2(c.x, c.y + 2.5),
-                egui::pos2(rect.right() - 1.0, c.y - 2.0),
-            ],
-            stroke,
-        );
-    } else {
-        painter.line_segment(
-            [
-                egui::pos2(c.x - 2.0, rect.top() + 1.0),
-                egui::pos2(c.x + 2.5, c.y),
-            ],
-            stroke,
-        );
-        painter.line_segment(
-            [
-                egui::pos2(c.x + 2.5, c.y),
-                egui::pos2(c.x - 2.0, rect.bottom() - 1.0),
-            ],
-            stroke,
-        );
-    }
-}
-
 fn paint_keycap(ui: &mut egui::Ui, label: &str, palette: &ThemePalette) {
     egui::Frame::NONE
         .fill(palette.surface.to_color32())
@@ -4589,6 +5132,13 @@ fn render_row_menu_items(
     let single_row = menu_summary.total == 1;
     let status = view.item.status;
     let file_missing = view.item.file_missing;
+    if single_row
+        && status != PersistedStatus::Completed
+        && ui.button("Show Progress Window").clicked()
+    {
+        actions.context_show_progress = Some(id.to_string());
+        ui.close_menu();
+    }
     if menu_summary.pausable > 0 && ui.button("Pause").clicked() {
         actions.context_pause = Some(vec![id.to_string()]);
         ui.close_menu();

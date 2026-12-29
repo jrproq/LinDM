@@ -15,8 +15,8 @@ pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
 
 pub use api::{
-    CancelResponse, CreateDownloadRequest, DownloadItem, ErrorBody, HealthResponse,
-    PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
+    CancelResponse, CreateDownloadRequest, DownloadItem, DownloadOptions, ErrorBody,
+    HealthResponse, PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
     PairingRequestedEvent, ProgressFrame, UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 pub use config::{

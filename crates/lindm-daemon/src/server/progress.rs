@@ -182,6 +182,7 @@ pub(super) fn emit_record_frame(
                 None
             },
             file_missing,
+            adaptive_concurrency_cap: None,
         }),
     );
 }
@@ -291,6 +292,7 @@ pub(super) fn emit_progress_tick(state: &AppState) {
                     segments: progress.segments,
                     last_error: None,
                     file_missing: false,
+                    adaptive_concurrency_cap: progress.adaptive_concurrency_cap,
                 });
             } else if elapsed >= EWMA_MIN_DT_SECS {
                 entry.sample_throughput(entry.handle.downloaded_bytes(), now, elapsed);

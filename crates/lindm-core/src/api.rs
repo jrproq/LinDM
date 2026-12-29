@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{ProxySettings, MAX_CONNECTIONS, MIN_CONNECTIONS};
 use crate::engine::{PersistedStatus, SegmentSnapshot};
+use crate::error::CoreError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -46,6 +48,45 @@ pub struct UpdateDownloadUrlRequest {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_limit_kbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySettings>,
+    #[serde(default)]
+    pub open_folder_on_complete: bool,
+}
+
+impl DownloadOptions {
+    pub fn normalized(mut self) -> Self {
+        if self.bandwidth_limit_kbps == Some(0) {
+            self.bandwidth_limit_kbps = None;
+        }
+        if let Some(proxy) = &mut self.proxy {
+            proxy.host = proxy.host.trim().to_string();
+        }
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(conns) = self.max_connections {
+            if !(MIN_CONNECTIONS..=MAX_CONNECTIONS).contains(&conns) {
+                return Err(CoreError::InvalidConfig {
+                    field: "options.max_connections",
+                    reason: format!("must be between {MIN_CONNECTIONS} and {MAX_CONNECTIONS}"),
+                });
+            }
+        }
+        if let Some(proxy) = &self.proxy {
+            proxy.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadItem {
     pub id: String,
@@ -75,6 +116,10 @@ pub struct DownloadItem {
     pub last_error: Option<String>,
     #[serde(default)]
     pub file_missing: bool,
+    #[serde(default)]
+    pub options: DownloadOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_concurrency_cap: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +149,8 @@ pub struct ProgressFrame {
     pub last_error: Option<String>,
     #[serde(default)]
     pub file_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_concurrency_cap: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

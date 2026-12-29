@@ -13,8 +13,8 @@ use lindm_client::{
 pub use lindm_client::{ColumnSpan, TableColumnLayout};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
-    PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
-    MAX_CONNECTIONS, MIN_CONNECTIONS,
+    DownloadOptions, PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings,
+    SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 
 use crate::instance::{is_instance_running, UI_INSTANCE_FILE};
@@ -194,22 +194,212 @@ pub fn matches_queue_and_search(
     filter.matches(view) && matches_search(view, query_lower)
 }
 
-pub const PROGRESS_WINDOW_WIDTH: f32 = 580.0;
-pub const PROGRESS_WINDOW_HEIGHT: f32 = 436.0;
+pub const PROGRESS_WINDOW_WIDTH: f32 = 600.0;
+pub const PROGRESS_WINDOW_HEIGHT: f32 = 408.0;
 pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 480.0;
-pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 420.0;
-pub const PROGRESS_MAX_CONTENT_WIDTH: f32 = 640.0;
-pub const PROGRESS_BODY_MARGIN: i8 = 16;
+pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 380.0;
+pub const PROGRESS_BODY_MARGIN: i8 = 18;
 pub const PROGRESS_FOOTER_PAD_Y: i8 = 10;
+pub const PROGRESS_HEADER_H: f32 = 44.0;
 pub const PROGRESS_BUTTON_MIN_H: f32 = 30.0;
-pub const PROGRESS_IDENTITY_H: f32 = 68.0;
-pub const PROGRESS_TRANSFER_CARD_H: f32 = 104.0;
-pub const PROGRESS_DETAILS_HEADER_H: f32 = 28.0;
-pub const PROGRESS_DETAILS_BODY_H: f32 = 76.0;
+pub const PROGRESS_IDENTITY_H: f32 = 66.0;
+pub const PROGRESS_TRANSFER_CARD_H: f32 = 112.0;
+pub const PROGRESS_SEGMENTS_CARD_H: f32 = 54.0;
 pub const PROGRESS_SECTION_GAP_MAIN: f32 = 12.0;
 pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 10.0;
-pub const PROGRESS_MAIN_BAR_H: f32 = 6.0;
-pub const PROGRESS_SEGMENTS_BAR_H: f32 = 8.0;
+pub const PROGRESS_MAIN_BAR_H: f32 = 11.0;
+pub const PROGRESS_SEGMENTS_BAR_H: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressTab {
+    #[default]
+    Download,
+    Options,
+    Connections,
+}
+
+impl ProgressTab {
+    pub const ALL: [Self; 3] = [Self::Download, Self::Options, Self::Connections];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Download => "Download",
+            Self::Options => "Options",
+            Self::Connections => "Connections",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyOverrideChoice {
+    #[default]
+    InheritGlobal,
+    Direct,
+    Http,
+    Socks5,
+}
+
+impl ProxyOverrideChoice {
+    pub const ALL: [Self; 4] = [Self::InheritGlobal, Self::Direct, Self::Http, Self::Socks5];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InheritGlobal => "Inherit global",
+            Self::Direct => "Direct (no proxy)",
+            Self::Http => "HTTP proxy",
+            Self::Socks5 => "SOCKS5 proxy",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressUiState {
+    pub active_tab: ProgressTab,
+    pub speed_limit_enabled: bool,
+    pub speed_limit_kbps: u64,
+    pub proxy_choice: ProxyOverrideChoice,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub open_folder_on_complete: bool,
+    pub options_dirty: bool,
+    pub options_feedback: Option<(String, bool)>,
+    pub use_global_connections: bool,
+    pub max_connections: u8,
+    pub connections_dirty: bool,
+    pub connections_feedback: Option<(String, bool)>,
+    pub saving_options: bool,
+}
+
+impl Default for ProgressUiState {
+    fn default() -> Self {
+        Self {
+            active_tab: ProgressTab::Download,
+            speed_limit_enabled: false,
+            speed_limit_kbps: 0,
+            proxy_choice: ProxyOverrideChoice::InheritGlobal,
+            proxy_host: String::new(),
+            proxy_port: 8080,
+            open_folder_on_complete: false,
+            options_dirty: false,
+            options_feedback: None,
+            use_global_connections: true,
+            max_connections: lindm_core::config::DEFAULT_MAX_CONNECTIONS,
+            connections_dirty: false,
+            connections_feedback: None,
+            saving_options: false,
+        }
+    }
+}
+
+impl ProgressUiState {
+    pub fn sync_from_item(&mut self, options: &DownloadOptions, global_max_connections: u8) {
+        if !self.options_dirty {
+            self.speed_limit_enabled = options.bandwidth_limit_kbps.is_some();
+            self.speed_limit_kbps = options.bandwidth_limit_kbps.unwrap_or(0);
+            match &options.proxy {
+                None => {
+                    self.proxy_choice = ProxyOverrideChoice::InheritGlobal;
+                    self.proxy_host.clear();
+                    self.proxy_port = 8080;
+                }
+                Some(p) => match p.mode {
+                    ProxyMode::None => {
+                        self.proxy_choice = ProxyOverrideChoice::Direct;
+                        self.proxy_host.clear();
+                        self.proxy_port = 8080;
+                    }
+                    ProxyMode::Http => {
+                        self.proxy_choice = ProxyOverrideChoice::Http;
+                        self.proxy_host = p.host.clone();
+                        self.proxy_port = p.port.max(1);
+                    }
+                    ProxyMode::Socks5 => {
+                        self.proxy_choice = ProxyOverrideChoice::Socks5;
+                        self.proxy_host = p.host.clone();
+                        self.proxy_port = p.port.max(1);
+                    }
+                },
+            }
+            self.open_folder_on_complete = options.open_folder_on_complete;
+        }
+        if !self.connections_dirty {
+            self.use_global_connections = options.max_connections.is_none();
+            self.max_connections = options.max_connections.unwrap_or(global_max_connections);
+        }
+    }
+
+    pub fn build_options_from_options_tab(
+        &self,
+        existing: &DownloadOptions,
+    ) -> Result<DownloadOptions, String> {
+        let bandwidth_limit_kbps = if self.speed_limit_enabled && self.speed_limit_kbps > 0 {
+            Some(self.speed_limit_kbps)
+        } else {
+            None
+        };
+        let proxy = match self.proxy_choice {
+            ProxyOverrideChoice::InheritGlobal => None,
+            ProxyOverrideChoice::Direct => Some(ProxySettings {
+                mode: ProxyMode::None,
+                host: String::new(),
+                port: 0,
+                auth: None,
+            }),
+            ProxyOverrideChoice::Http => Some(ProxySettings {
+                mode: ProxyMode::Http,
+                host: self.proxy_host.trim().to_string(),
+                port: self.proxy_port,
+                auth: None,
+            }),
+            ProxyOverrideChoice::Socks5 => Some(ProxySettings {
+                mode: ProxyMode::Socks5,
+                host: self.proxy_host.trim().to_string(),
+                port: self.proxy_port,
+                auth: None,
+            }),
+        };
+        let next = DownloadOptions {
+            bandwidth_limit_kbps,
+            max_connections: existing.max_connections,
+            proxy,
+            open_folder_on_complete: self.open_folder_on_complete,
+        }
+        .normalized();
+        next.validate().map_err(|err| err.to_string())?;
+        Ok(next)
+    }
+
+    pub fn build_options_from_connections_tab(
+        &self,
+        existing: &DownloadOptions,
+    ) -> Result<DownloadOptions, String> {
+        let mut next = existing.clone();
+        next.max_connections = if self.use_global_connections {
+            None
+        } else {
+            Some(self.max_connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS))
+        };
+        let next = next.normalized();
+        next.validate().map_err(|err| err.to_string())?;
+        Ok(next)
+    }
+}
+
+pub fn progress_viewport_builder(
+    title: String,
+    window_level: egui::WindowLevel,
+    icon: Arc<egui::IconData>,
+) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
+        .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
+        .with_resizable(true)
+        .with_visible(true)
+        .with_taskbar(true)
+        .with_window_level(window_level)
+        .with_icon(icon)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProgressWindowLayout {
@@ -225,14 +415,13 @@ impl ProgressWindowLayout {
         let footer_height = f32::from(PROGRESS_FOOTER_PAD_Y) * 2.0 + PROGRESS_BUTTON_MIN_H + 2.0;
         let footer_top = (viewport_height - footer_height).max(0.0);
         let body_margin = f32::from(PROGRESS_BODY_MARGIN);
-        let segments_bar_bottom = body_margin
+        let segments_bar_bottom = PROGRESS_HEADER_H
+            + body_margin
             + PROGRESS_IDENTITY_H
             + PROGRESS_SECTION_GAP_MAIN
             + PROGRESS_TRANSFER_CARD_H
             + PROGRESS_SECTION_GAP_SEGMENTS
-            + PROGRESS_DETAILS_HEADER_H
-            + 6.0
-            + PROGRESS_DETAILS_BODY_H;
+            + PROGRESS_SEGMENTS_CARD_H;
         let body_required_height = segments_bar_bottom + body_margin;
 
         Self {

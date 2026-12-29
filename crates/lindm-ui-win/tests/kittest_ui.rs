@@ -10,12 +10,13 @@ use lindm_client::{
 };
 use lindm_core::{PersistedStatus, SegmentSnapshot, Settings};
 use lindm_ui_win::state::{
-    reset_on_disconnect, resolve_escape_target, AddUrlModalState, ConnectionState, EscapeContext,
-    EscapeTarget, PropertiesDraft, QueueCounts, QueueFilter, SelectionState, SettingsDraft,
-    StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
+    progress_viewport_builder, reset_on_disconnect, resolve_escape_target, AddUrlModalState,
+    ConnectionState, EscapeContext, EscapeTarget, ProgressTab, ProgressUiState, PropertiesDraft,
+    ProxyOverrideChoice, QueueCounts, QueueFilter, SelectionState, SettingsDraft, StatusToast,
+    TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
     MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_MAX_CONTENT_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
-    RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, STATUS_TOAST_TTL,
+    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH,
+    STATUS_TOAST_TTL,
 };
 use lindm_ui_win::theme::egui_theme::{
     add_primary_button_enabled, apply_theme, is_reduced_motion, set_reduced_motion,
@@ -101,6 +102,8 @@ fn sample_download(id: &str, status: PersistedStatus) -> DownloadItem {
             None
         },
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     }
 }
 
@@ -170,7 +173,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                     |ctx, st: &mut State| {
                         let (_resolved, palette) = apply_theme(ctx, st.theme);
                         let _ = render_pairing_banner(ctx, &st.pairing, true, false, &palette);
-                        let _ = render_update_banner(ctx, "0.8.0", &palette);
+                        let _ = render_update_banner(ctx, "0.8.1", &palette);
                         let mut view_state = SettingsViewState {
                             tab: &mut st.tab,
                             draft: &mut st.draft,
@@ -182,7 +185,7 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                             picking_folder: false,
                             error: Some("Download folder must be an absolute path."),
                             token_copy_feedback: None,
-                            daemon_version: Some("0.8.0"),
+                            daemon_version: Some("0.8.1"),
                             connected: true,
                             update_checking: false,
                             can_check_updates: true,
@@ -259,15 +262,35 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
                 .with_size(size)
                 .with_pixels_per_point(ppp)
                 .build_state(
-                    |ctx, state: &mut (DownloadView, ThemePreference)| {
-                        let (_resolved, palette) = apply_theme(ctx, state.1);
-                        let _ = render_progress_contents(ctx, &state.0, &palette, "dl-prog", false);
+                    |ctx, state: &mut (DownloadView, ProgressUiState, Settings, ThemePreference)| {
+                        let (_resolved, palette) = apply_theme(ctx, state.3);
+                        let _ = render_progress_contents(
+                            ctx,
+                            &state.0,
+                            &mut state.1,
+                            &state.2,
+                            &palette,
+                            "dl-prog",
+                            false,
+                        );
                     },
-                    (active_view.clone(), theme),
+                    (
+                        active_view.clone(),
+                        ProgressUiState::default(),
+                        Settings::default(),
+                        theme,
+                    ),
                 );
             harness.run();
 
-            for label in ["Cancel Download", "Close", "Pause"] {
+            for label in [
+                "Download",
+                "Options",
+                "Connections",
+                "Cancel Download",
+                "Close",
+                "Pause",
+            ] {
                 let node = harness.get_by_label(label);
                 assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
@@ -280,11 +303,13 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
         item.total_bytes = None;
         let view = DownloadView::from_item(item);
         let mut harness = Harness::builder().with_size(size).build_state(
-            |ctx, v: &mut DownloadView| {
+            |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
                 let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-                let _ = render_progress_contents(ctx, v, &palette, "dl-indet", false);
+                let _ = render_progress_contents(
+                    ctx, &st.0, &mut st.1, &st.2, &palette, "dl-indet", false,
+                );
             },
-            view,
+            (view, ProgressUiState::default(), Settings::default()),
         );
         // Settle initial layout, then verify idle step does not request repaint.
         harness.run_steps(3);
@@ -299,11 +324,23 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
     let mut active_indet = sample_download("dl-indet-active", PersistedStatus::Downloading);
     active_indet.total_bytes = None;
     let mut harness = Harness::builder().with_size(size).build_state(
-        |ctx, v: &mut DownloadView| {
+        |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let _ = render_progress_contents(ctx, v, &palette, "dl-indet-active", false);
+            let _ = render_progress_contents(
+                ctx,
+                &st.0,
+                &mut st.1,
+                &st.2,
+                &palette,
+                "dl-indet-active",
+                false,
+            );
         },
-        DownloadView::from_item(active_indet),
+        (
+            DownloadView::from_item(active_indet),
+            ProgressUiState::default(),
+            Settings::default(),
+        ),
     );
     harness.step();
     assert!(
@@ -501,7 +538,7 @@ fn settings_tabs_have_non_zero_padding_and_clearance() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.8.0"),
+                daemon_version: Some("0.8.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -561,7 +598,7 @@ fn settings_about_is_read_only_and_general_has_update_checkbox_and_browse_button
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.8.0"),
+                daemon_version: Some("0.8.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -651,7 +688,7 @@ fn settings_passwords_bounded_to_720px_at_1920x1080() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.8.0"),
+                daemon_version: Some("0.8.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -742,11 +779,19 @@ fn progress_window_url_is_left_aligned_and_copy_shows_copied_feedback() {
     let view = DownloadView::from_item(item);
 
     let mut harness = Harness::builder().with_size(size).build_state(
-        |ctx, v: &mut DownloadView| {
+        |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let _ = render_progress_contents(ctx, v, &palette, "dl-short-url", false);
+            let _ = render_progress_contents(
+                ctx,
+                &st.0,
+                &mut st.1,
+                &st.2,
+                &palette,
+                "dl-short-url",
+                false,
+            );
         },
-        view,
+        (view, ProgressUiState::default(), Settings::default()),
     );
     harness.run();
 
@@ -1379,7 +1424,7 @@ fn settings_combobox_escape_dismisses_popup_without_closing_settings() {
                     picking_folder: false,
                     error: None,
                     token_copy_feedback: None,
-                    daemon_version: Some("0.8.0"),
+                    daemon_version: Some("0.8.1"),
                     connected: true,
                     update_checking: false,
                     can_check_updates: true,
@@ -1427,7 +1472,7 @@ fn settings_combobox_escape_dismisses_popup_without_closing_settings() {
 #[test]
 fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check() {
     let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
-    let mut daemon_version = Some("0.8.0".to_string());
+    let mut daemon_version = Some("0.8.1".to_string());
     let mut settings_loading = true;
     let mut connection_state = ConnectionState::Connected;
 
@@ -1533,7 +1578,7 @@ fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long
                 picking_folder: false,
                 error: Some(err_copy.as_str()),
                 token_copy_feedback: None,
-                daemon_version: Some("0.8.0"),
+                daemon_version: Some("0.8.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -2074,6 +2119,8 @@ fn standalone_progress_cancel_in_flight_close_request_keeps_ui_painted() {
     // 1. Verify destructive Cancel Download requires confirmation before emitting cancel=true.
     struct ConfirmState {
         view: DownloadView,
+        ui_state: ProgressUiState,
+        settings: Settings,
         cancelling: bool,
         cancel_emitted: bool,
         close_emitted: bool,
@@ -2081,8 +2128,15 @@ fn standalone_progress_cancel_in_flight_close_request_keeps_ui_painted() {
     let mut harness = Harness::builder().with_size(size).build_state(
         |ctx, st: &mut ConfirmState| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-            let actions =
-                render_progress_contents(ctx, &st.view, &palette, "dl-cancel-vp", st.cancelling);
+            let actions = render_progress_contents(
+                ctx,
+                &st.view,
+                &mut st.ui_state,
+                &st.settings,
+                &palette,
+                "dl-cancel-vp",
+                st.cancelling,
+            );
             if actions.cancel {
                 st.cancel_emitted = true;
                 st.cancelling = true;
@@ -2093,6 +2147,8 @@ fn standalone_progress_cancel_in_flight_close_request_keeps_ui_painted() {
         },
         ConfirmState {
             view,
+            ui_state: ProgressUiState::default(),
+            settings: Settings::default(),
             cancelling: false,
             cancel_emitted: false,
             close_emitted: false,
@@ -2204,7 +2260,7 @@ fn settings_about_tab_keeps_save_cancel_footer_when_dirty() {
                 picking_folder: false,
                 error: None,
                 token_copy_feedback: None,
-                daemon_version: Some("0.8.0"),
+                daemon_version: Some("0.8.1"),
                 connected: true,
                 update_checking: false,
                 can_check_updates: true,
@@ -2402,6 +2458,7 @@ fn inline_progress_bar_rules_and_selected_row_paint_geometry() {
         segments: Vec::new(),
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
 
     assert_eq!(
@@ -2487,6 +2544,7 @@ fn inline_progress_bar_rules_and_selected_row_paint_geometry() {
                             segments: Vec::new(),
                             last_error: None,
                             file_missing: false,
+                            adaptive_concurrency_cap: None,
                         });
                         m
                     },
@@ -3222,47 +3280,72 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
 
     // 2. Wide window (1200x700) clamps inner content and footer to PROGRESS_MAX_CONTENT_WIDTH,
     // starts with Details collapsed, expands smoothly to show genuine Connection Segments, and settles.
-    let wide = egui::vec2(1200.0, 700.0);
+    let wide = egui::vec2(1920.0, 1080.0);
     let mut item = sample_download("dl-seg-prog", PersistedStatus::Downloading);
     item.filename = "debian-12.9.0-amd64-netinst.iso".to_string();
     item.total_bytes = Some(664_000_000);
     item.downloaded_bytes = 332_000_000;
     item.speed_bps = 14_800_000;
+    item.adaptive_concurrency_cap = Some(4);
     item.segments = vec![
         SegmentSnapshot {
             segment_id: 0,
             start_byte: 0,
-            end_byte: 331_999_999,
+            end_byte: 332_000_000,
             written_byte: 332_000_000,
             completed: true,
         },
         SegmentSnapshot {
             segment_id: 1,
             start_byte: 332_000_000,
-            end_byte: 663_999_999,
+            end_byte: 664_000_000,
             written_byte: 452_000_000,
             completed: false,
         },
     ];
     let view = DownloadView::from_item(item);
 
+    // 1. Verify taskbar-visible independent viewport builder configuration.
+    let vp_builder = progress_viewport_builder(
+        "50% debian-12.9.0-amd64-netinst.iso".to_string(),
+        egui::WindowLevel::Normal,
+        std::sync::Arc::new(egui::IconData::default()),
+    );
+    assert_eq!(
+        vp_builder.taskbar,
+        Some(true),
+        "Windows progress viewport must explicitly set with_taskbar(true)"
+    );
+
+    // 2. Verify 3-tab Download / Options / Connections architecture, directly visible segments bar,
+    // no Details expander, fluid 1920x1080 layout, and zero idle repaints.
     let mut harness = Harness::builder().with_size(wide).build_state(
-        |ctx, v: &mut DownloadView| {
+        |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
-            let _ = render_progress_contents(ctx, v, &palette, "dl-seg-prog", false);
+            let _ = render_progress_contents(
+                ctx,
+                &st.0,
+                &mut st.1,
+                &st.2,
+                &palette,
+                "dl-seg-prog",
+                false,
+            );
         },
-        view,
+        (view, ProgressUiState::default(), Settings::default()),
     );
     harness.run();
 
     assert!(harness.query_by_label("Downloading").is_some());
     assert!(harness.query_by_label("50.0%").is_some());
+    assert!(harness.query_by_label("Resumable").is_some());
+    assert!(harness.query_by_label("Segments: 2").is_some());
     assert!(
-        harness.query_by_label("Connection Segments").is_none(),
-        "Details must start collapsed"
+        harness.query_by_label("Details").is_none(),
+        "Details expander must be removed"
     );
 
-    // Verify footer action separation and centered max-width clamping on wide windows.
+    // Verify fluid maximized layout: footer and segments bar expand well past the old 640px lock.
     let cancel_rect = harness
         .get_by_label("Cancel Download")
         .raw_bounds()
@@ -3273,28 +3356,56 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
         .expect("pause bounds");
     let footer_span = pause_rect.x1 - cancel_rect.x0;
     assert!(
-        footer_span <= PROGRESS_MAX_CONTENT_WIDTH as f64 + 4.0,
-        "footer controls stretched to {footer_span:.1}px beyond PROGRESS_MAX_CONTENT_WIDTH"
+        footer_span > 1400.0,
+        "maximized 1920px layout must expand fluidly without narrow 640px cap (got {footer_span:.1}px)"
     );
+    let seg_rect = harness
+        .get_by_label("Download segments bar")
+        .raw_bounds()
+        .expect("segments bar bounds");
     assert!(
-        cancel_rect.x0 >= 240.0,
-        "footer should be centered on wide 1200px viewport (cancel x0={:.1})",
-        cancel_rect.x0
+        (seg_rect.x1 - seg_rect.x0) > 1400.0,
+        "unified segments bar must scale across maximized width (got {:.1}px)",
+        seg_rect.x1 - seg_rect.x0
     );
-
-    // Expand Details and confirm genuine segments + resumability appear and settle to zero repaints.
-    harness.get_by_label("Details").click();
-    harness.run();
-    assert!(harness.query_by_label("Resumable").is_some());
-    assert!(harness.query_by_label("Connection Segments").is_some());
-    assert!(harness.query_by_label("2 segments").is_some());
     assert!(
         !harness.ctx.has_requested_repaint(),
-        "expanded Details must settle to zero idle repaints"
+        "Download tab must settle to zero idle repaints"
     );
 
-    // 3. Single-stream transfer without segments omits fabricated segment bar, and reduced motion settles instantly.
+    // Switch to Options tab and verify real controls + zero idle repaints.
+    harness.get_by_label("Options").click();
+    harness.run();
+    assert_eq!(harness.state().1.active_tab, ProgressTab::Options);
+    assert!(harness
+        .query_by_label("Speed limit for this download")
+        .is_some());
+    assert!(harness.query_by_label("Proxy override").is_some());
+    assert!(harness.query_by_label("Apply Options").is_some());
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "Options tab must settle to zero idle repaints"
+    );
+
+    // Switch to Connections tab and verify adaptive cap notice + live segment rows + zero idle repaints.
+    harness.get_by_label("Connections").click();
+    harness.run();
+    assert_eq!(harness.state().1.active_tab, ProgressTab::Connections);
+    assert!(harness.query_by_label("Max connections").is_some());
+    assert!(harness
+        .query_by_label_contains("Adaptive limit active")
+        .is_some());
+    assert!(harness.query_by_label("Conn #1").is_some());
+    assert!(harness.query_by_label("Conn #2").is_some());
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "Connections tab must settle to zero idle repaints"
+    );
+
+    // 3. Single-stream / unknown size (total_bytes == Some(0)) renders honest single-stream state
+    // without fabricating multi-segment splits and settles with zero idle repaints under reduced motion.
     let mut single_item = sample_download("dl-single", PersistedStatus::Paused);
+    single_item.total_bytes = Some(0);
     single_item.segments.clear();
     let single_view = DownloadView::from_item(single_item);
     let mut rm_harness = Harness::builder()
@@ -3303,24 +3414,52 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
             PROGRESS_WINDOW_MIN_HEIGHT,
         ))
         .build_state(
-            |ctx, v: &mut DownloadView| {
+            |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
                 set_reduced_motion(ctx, true);
                 let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-                let _ = render_progress_contents(ctx, v, &palette, "dl-single", false);
+                let _ = render_progress_contents(
+                    ctx,
+                    &st.0,
+                    &mut st.1,
+                    &st.2,
+                    &palette,
+                    "dl-single",
+                    false,
+                );
             },
-            single_view,
+            (single_view, ProgressUiState::default(), Settings::default()),
         );
     rm_harness.run();
-    rm_harness.get_by_label("Details").click();
-    rm_harness.run_steps(2);
     assert!(rm_harness
-        .query_by_label("Single-stream transfer (no range segments)")
+        .query_by_label("Segments: Single-stream")
         .is_some());
-    assert!(rm_harness.query_by_label("Connection Segments").is_none());
+    assert!(rm_harness.query_by_label("Details").is_none());
     rm_harness.step();
     assert!(
         !rm_harness.ctx.has_requested_repaint(),
-        "reduced-motion Details toggle must settle immediately with zero idle repaints"
+        "reduced-motion progress window must settle immediately with zero idle repaints"
+    );
+
+    // Verify ProgressUiState validates invalid proxy host cleanly.
+    let mut draft = ProgressUiState {
+        proxy_choice: ProxyOverrideChoice::Http,
+        proxy_host: "http://bad/host".to_string(),
+        proxy_port: 8080,
+        ..ProgressUiState::default()
+    };
+    assert!(draft
+        .build_options_from_options_tab(&lindm_core::DownloadOptions::default())
+        .is_err());
+    draft.proxy_host = "127.0.0.1".to_string();
+    let valid = draft
+        .build_options_from_options_tab(&lindm_core::DownloadOptions::default())
+        .expect("valid proxy override should pass");
+    assert_eq!(
+        valid
+            .proxy
+            .as_ref()
+            .map(|p| (p.mode, p.host.as_str(), p.port)),
+        Some((lindm_core::ProxyMode::Http, "127.0.0.1", 8080))
     );
 }
 

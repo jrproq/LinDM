@@ -35,7 +35,8 @@ use crate::autostart::{default_autostart_path, detect_session_autostart, DEFAULT
 
 use downloads::{
     build_download_item, cancel_download, create_download, delete_download_file, list_downloads,
-    pause_all_active, pause_download, promote_queued, resume_download, update_download_url,
+    pause_all_active, pause_download, promote_queued, resume_download, update_download_options,
+    update_download_url,
 };
 use pairing::{approve_pairing, deny_pairing, pair_preflight, pairing_status, request_pairing};
 use progress::{emit_progress_tick, events_ws, publish_ws_event};
@@ -632,6 +633,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/downloads/:id/url",
             patch(update_download_url).layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/api/v1/downloads/:id/options",
+            patch(update_download_options).layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
         )
         .route("/api/v1/downloads/:id/file", delete(delete_download_file))
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))

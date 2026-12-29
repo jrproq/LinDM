@@ -272,6 +272,7 @@ fn seed_download(
         status,
         created_at: 0,
         updated_at: 0,
+        options: lindm_core::DownloadOptions::default(),
         segments: Vec::new(),
     }
 }
@@ -3516,6 +3517,7 @@ async fn mid_probe_pause_prevents_get_workers_and_allows_immediate_re_resume() -
         status: PersistedStatus::Paused,
         created_at: 0,
         updated_at: 0,
+        options: lindm_core::DownloadOptions::default(),
         segments: Vec::new(),
     })?;
     drop(store);
@@ -3831,6 +3833,7 @@ async fn active_cancel_suppresses_paused_frame_and_rejects_malformed_json_bodies
         status: PersistedStatus::Completed,
         created_at: 1,
         updated_at: 1,
+        options: lindm_core::DownloadOptions::default(),
         segments: vec![],
     })?;
 
@@ -3967,6 +3970,92 @@ async fn list_downloads_active_only_filters_completed_and_failed_rows() -> anyho
     assert!(active_ids.contains("dl-paused"));
     assert!(!active_ids.contains("dl-completed"));
     assert!(!active_ids.contains("dl-failed"));
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn patch_download_options_persists_validates_and_updates_active_download_live(
+) -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let cfg = test_server_config(&temp, 0);
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let db_path = daemon.token_path.parent().unwrap().join("state.sqlite");
+    let store = CheckpointStore::open(&db_path)?;
+    store.save_download(&seed_download(
+        "dl-opts",
+        "https://example.com/archive.iso".to_string(),
+        "archive.iso",
+        temp.path().join("downloads").join("archive.iso"),
+        temp.path().join("tmp").join("dl-opts.part"),
+        PersistedStatus::Paused,
+    ))?;
+
+    // 1. Valid per-download options persist and round-trip through PATCH and GET.
+    let opts = lindm_core::DownloadOptions {
+        bandwidth_limit_kbps: Some(512),
+        max_connections: Some(4),
+        proxy: Some(lindm_core::ProxySettings {
+            mode: lindm_core::ProxyMode::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            auth: None,
+        }),
+        open_folder_on_complete: true,
+    };
+    let patch_resp = api
+        .http
+        .patch(format!("{}/api/v1/downloads/dl-opts/options", api.base))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", api.token),
+        )
+        .json(&opts)
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let updated: DownloadItem = patch_resp.json().await?;
+    assert_eq!(updated.options, opts);
+
+    let listed: Vec<DownloadItem> = api.get("/api/v1/downloads").send().await?.json().await?;
+    let found = listed
+        .iter()
+        .find(|d| d.id == "dl-opts")
+        .expect("dl-opts present");
+    assert_eq!(found.options, opts);
+
+    // 2. Invalid max_connections (0 or 99) and invalid proxy host return 400 Bad Request.
+    let bad_conns = lindm_core::DownloadOptions {
+        max_connections: Some(0),
+        ..Default::default()
+    };
+    let bad_resp = api
+        .http
+        .patch(format!("{}/api/v1/downloads/dl-opts/options", api.base))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", api.token),
+        )
+        .json(&bad_conns)
+        .send()
+        .await?;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Extension token is forbidden from patching per-download options (master-only).
+    let ext_resp = api
+        .http
+        .patch(format!("{}/api/v1/downloads/dl-opts/options", api.base))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", daemon.extension_token),
+        )
+        .json(&lindm_core::DownloadOptions::default())
+        .send()
+        .await?;
+    assert_eq!(ext_resp.status(), StatusCode::FORBIDDEN);
 
     daemon.shutdown().await?;
     Ok(())

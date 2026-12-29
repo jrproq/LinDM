@@ -87,10 +87,10 @@ pub(super) fn run_progress_dialog(
         if item.status == PersistedStatus::Completed {
             return Ok(None);
         }
-        anyhow::Ok(Some((client, item)))
+        anyhow::Ok(Some((client, item, settings)))
     })?;
 
-    let Some((client, item)) = loaded else {
+    let Some((client, item, settings)) = loaded else {
         return Ok(());
     };
     if !should_standalone_progress_run(&endpoint.config_dir) {
@@ -100,14 +100,11 @@ pub(super) fn run_progress_dialog(
     let view = DownloadView::from_item(item);
     let initial_title = format_progress_window_title(&view);
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(initial_title.clone())
-            .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
-            .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
-            .with_resizable(true)
-            .with_visible(true)
-            .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_icon(app_icon()),
+        viewport: progress_viewport_builder(
+            initial_title.clone(),
+            egui::WindowLevel::AlwaysOnTop,
+            app_icon(),
+        ),
         ..Default::default()
     };
 
@@ -130,14 +127,21 @@ pub(super) fn run_progress_dialog(
                 |ev| ev,
             );
 
+            let mut ui_state = ProgressUiState::default();
+            ui_state.sync_from_item(&view.item.options, settings.general.max_connections);
             let mut model = DownloadTableModel::default();
             model.upsert_item(view.item);
+            let (opt_tx, opt_rx) = mpsc::unbounded_channel();
             Ok(Box::new(StandaloneProgressApp {
                 rt,
                 client,
                 download_id,
                 ev_rx,
+                opt_tx,
+                opt_rx,
                 model,
+                settings,
+                ui_state,
                 theme_pref,
                 resolved_theme,
                 palette,
@@ -158,10 +162,13 @@ impl MainWindowApp {
         }
         let ids = self.progress_window_ids.clone();
         let palette = self.palette;
+        let settings_snapshot = self.settings.clone();
         let mut to_close: Vec<String> = Vec::new();
         let mut to_pause: Vec<String> = Vec::new();
         let mut to_resume: Vec<String> = Vec::new();
         let mut to_cancel: Vec<String> = Vec::new();
+        let mut to_open_folder: Vec<PathBuf> = Vec::new();
+        let mut to_save_options: Vec<(String, DownloadOptions, bool, &'static str)> = Vec::new();
         let mut copied_url: Option<String> = None;
 
         for id in ids {
@@ -173,6 +180,12 @@ impl MainWindowApp {
                 to_close.push(id);
                 continue;
             }
+            let ui_state = self.progress_ui_states.entry(id.clone()).or_default();
+            ui_state.sync_from_item(
+                &view.item.options,
+                settings_snapshot.general.max_connections,
+            );
+
             let raise_action = self
                 .progress_raise_pulses
                 .get_mut(&id)
@@ -184,14 +197,7 @@ impl MainWindowApp {
             };
             let title = format_progress_window_title(&view);
             let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", &id));
-            let builder = egui::ViewportBuilder::default()
-                .with_title(title)
-                .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
-                .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
-                .with_resizable(true)
-                .with_visible(true)
-                .with_window_level(window_level)
-                .with_icon(app_icon());
+            let builder = progress_viewport_builder(title, window_level, app_icon());
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                 if let Some(action) = raise_action {
@@ -200,7 +206,15 @@ impl MainWindowApp {
                         ctx.request_repaint_after(RAISE_PULSE_INTERVAL);
                     }
                 }
-                let actions = render_progress_contents(vp_ctx, &view, &palette, &id, false);
+                let actions = render_progress_contents(
+                    vp_ctx,
+                    &view,
+                    ui_state,
+                    &settings_snapshot,
+                    &palette,
+                    &id,
+                    false,
+                );
                 if actions.close {
                     to_close.push(id.clone());
                 }
@@ -217,6 +231,12 @@ impl MainWindowApp {
                 if let Some(url) = actions.copied_url {
                     copied_url = Some(url);
                 }
+                if let Some(path) = actions.open_folder {
+                    to_open_folder.push(path);
+                }
+                if let Some((opts, from_conn, msg)) = actions.save_options {
+                    to_save_options.push((id.clone(), opts, from_conn, msg));
+                }
             });
 
             if matches!(
@@ -231,10 +251,17 @@ impl MainWindowApp {
             ctx.copy_text(url);
             self.set_transient_status(ctx, "URL copied to clipboard");
         }
+        for path in to_open_folder {
+            open_folder(&path);
+        }
+        for (id, opts, from_conn, msg) in to_save_options {
+            self.submit_download_options(ctx, id, opts, from_conn, msg);
+        }
         if !to_close.is_empty() {
             self.progress_window_ids.retain(|id| !to_close.contains(id));
             for id in &to_close {
                 self.progress_raise_pulses.remove(id);
+                self.progress_ui_states.remove(id);
             }
             ctx.request_repaint();
         }
@@ -276,7 +303,11 @@ struct StandaloneProgressApp {
     client: DaemonClient,
     download_id: String,
     ev_rx: mpsc::UnboundedReceiver<DaemonEvent>,
+    opt_tx: mpsc::UnboundedSender<(bool, &'static str, Result<DownloadItem, String>)>,
+    opt_rx: mpsc::UnboundedReceiver<(bool, &'static str, Result<DownloadItem, String>)>,
     model: DownloadTableModel,
+    settings: Settings,
+    ui_state: ProgressUiState,
     theme_pref: ThemePreference,
     resolved_theme: ResolvedTheme,
     palette: ThemePalette,
@@ -310,10 +341,37 @@ impl eframe::App for StandaloneProgressApp {
             }
         }
 
+        while let Ok((from_conn, msg, res)) = self.opt_rx.try_recv() {
+            self.ui_state.saving_options = false;
+            match res {
+                Ok(item) => {
+                    if from_conn {
+                        self.ui_state.connections_dirty = false;
+                        self.ui_state.connections_feedback = Some((msg.to_string(), false));
+                    } else {
+                        self.ui_state.options_dirty = false;
+                        self.ui_state.options_feedback = Some((msg.to_string(), false));
+                    }
+                    self.ui_state
+                        .sync_from_item(&item.options, self.settings.general.max_connections);
+                    self.model.upsert_item(item);
+                }
+                Err(err) => {
+                    let fb = (format!("Save failed: {err}"), true);
+                    if from_conn {
+                        self.ui_state.connections_feedback = Some(fb);
+                    } else {
+                        self.ui_state.options_feedback = Some(fb);
+                    }
+                }
+            }
+        }
+
         let mut should_close = false;
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 DaemonEvent::ClientUpdated(client) => self.client = client,
+                DaemonEvent::SettingsLoaded(settings) => self.settings = settings,
                 DaemonEvent::DownloadsLoaded(items) => {
                     self.model.sync_downloads(items);
                     if !self
@@ -326,6 +384,11 @@ impl eframe::App for StandaloneProgressApp {
                 }
                 DaemonEvent::Progress(frame) if frame.download_id == self.download_id => {
                     let (_, completed) = self.model.apply_progress(&frame);
+                    if let Some(ref done_item) = completed {
+                        if done_item.options.open_folder_on_complete {
+                            open_folder(&done_item.dest_path);
+                        }
+                    }
                     if frame.status == "cancelled"
                         || frame.status == "completed"
                         || completed.is_some()
@@ -347,6 +410,8 @@ impl eframe::App for StandaloneProgressApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
+        self.ui_state
+            .sync_from_item(&view.item.options, self.settings.general.max_connections);
 
         let title = format_progress_window_title(&view);
         if title != self.last_title {
@@ -357,12 +422,34 @@ impl eframe::App for StandaloneProgressApp {
         let actions = render_progress_contents(
             ctx,
             &view,
+            &mut self.ui_state,
+            &self.settings,
             &self.palette,
             &self.download_id,
             self.cancelling,
         );
         if let Some(url) = actions.copied_url {
             ctx.copy_text(url);
+        }
+        if let Some(path) = actions.open_folder {
+            open_folder(&path);
+        }
+        if let Some((opts, from_conn, msg)) = actions.save_options {
+            if !self.ui_state.saving_options {
+                self.ui_state.saving_options = true;
+                let client = self.client.clone();
+                let id = self.download_id.clone();
+                let tx = self.opt_tx.clone();
+                let repaint_ctx = ctx.clone();
+                self.rt.spawn(async move {
+                    let res = client
+                        .update_download_options(&id, &opts)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = tx.send((from_conn, msg, res));
+                    repaint_ctx.request_repaint();
+                });
+            }
         }
         if actions.pause && !self.cancelling {
             let client = self.client.clone();

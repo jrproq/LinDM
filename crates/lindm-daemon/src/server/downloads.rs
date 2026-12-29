@@ -13,9 +13,9 @@ use lindm_core::api::CancelDownloadRequest;
 use lindm_core::engine::ExpectedChecksum;
 use lindm_core::{
     same_origin, sum_segment_bytes, validate_download_url, CancelResponse, CoreError,
-    CreateDownloadRequest, DownloadEngine, DownloadHandle, DownloadItem, DownloadOutcome,
-    DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus, ProgressFrame,
-    StartAbort, UpdateDownloadUrlRequest,
+    CreateDownloadRequest, DownloadEngine, DownloadHandle, DownloadItem, DownloadOptions,
+    DownloadOutcome, DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus,
+    ProgressFrame, StartAbort, UpdateDownloadUrlRequest,
 };
 use tokio::sync::watch;
 
@@ -91,6 +91,9 @@ pub(super) async fn create_download(
         headers: extra_headers.clone(),
         category: req.category,
         bandwidth_limit_kbps: None,
+        max_connections: None,
+        proxy: None,
+        open_folder_on_complete: false,
         checksum,
     };
 
@@ -154,6 +157,7 @@ pub(super) struct ListDownloadsQuery {
 
 pub(super) async fn list_downloads(
     State(state): State<AppState>,
+    Extension(scope): Extension<AuthScope>,
     Query(query): Query<ListDownloadsQuery>,
 ) -> Result<Json<Vec<DownloadItem>>, ApiError> {
     let active_only = query.active_only;
@@ -183,7 +187,13 @@ pub(super) async fn list_downloads(
                     Some(a) => (Some(a.handle.progress()), a.last_speed_bps),
                     None => (None, 0),
                 };
-                merge_download_item(rec, live, speed_bps, file_missing)
+                let mut item = merge_download_item(rec, live, speed_bps, file_missing);
+                if scope != AuthScope::Master {
+                    if let Some(proxy) = &mut item.options.proxy {
+                        proxy.auth = None;
+                    }
+                }
+                item
             })
             .collect()
     };
@@ -572,6 +582,43 @@ pub(super) async fn update_download_url(
     Ok((StatusCode::OK, Json(item)))
 }
 
+pub(super) async fn update_download_options(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DownloadOptions>,
+) -> Result<(StatusCode, Json<DownloadItem>), ApiError> {
+    let normalized = req.normalized();
+    normalized.validate()?;
+
+    let id_for_store = id.clone();
+    let opts_for_store = normalized.clone();
+    let (record, file_missing) = run_store(&state.store, move |store| {
+        let updated = store.update_download_options(&id_for_store, &opts_for_store)?;
+        let missing = updated.status == PersistedStatus::Completed && !updated.dest_path.is_file();
+        Ok((updated, missing))
+    })
+    .await?;
+
+    let live = {
+        let guard = state.lock_inner();
+        let eff_conns = normalized
+            .max_connections
+            .unwrap_or(guard.settings.general.max_connections);
+        if let Some(active) = guard.active.get(&id) {
+            active
+                .handle
+                .set_bandwidth_limit_kbps(normalized.bandwidth_limit_kbps.unwrap_or(0));
+            active.handle.set_max_connections(eff_conns);
+            Some(active.handle.progress())
+        } else {
+            None
+        }
+    };
+
+    let item = build_download_item(&state, record, live, file_missing);
+    Ok((StatusCode::OK, Json(item)))
+}
+
 enum StartPersistedOutcome {
     Active(DownloadHandle),
     Paused,
@@ -900,6 +947,7 @@ async fn register_active_or_abort(
                     segments: progress.segments,
                     last_error,
                     file_missing: false,
+                    adaptive_concurrency_cap: progress.adaptive_concurrency_cap,
                 }),
             );
         }
@@ -969,48 +1017,58 @@ fn merge_download_item(
     speed_bps: u64,
     file_missing: bool,
 ) -> DownloadItem {
-    let (status, downloaded_bytes, total_bytes, speed_bps, active_workers, segments, last_error) =
-        match live {
-            Some(progress) => {
-                let segments = if progress.segments.is_empty() {
-                    record.segments
-                } else {
-                    progress.segments
-                };
-                let last_error = if progress.status == PersistedStatus::Failed {
-                    record.last_error
-                } else {
-                    None
-                };
-                (
-                    progress.status,
-                    progress.downloaded_bytes,
-                    progress.total_bytes.or(record.total_size),
-                    speed_bps,
-                    progress.active_workers,
-                    segments,
-                    last_error,
-                )
-            }
-            None => {
-                let downloaded_bytes = if record.status == PersistedStatus::Completed {
-                    record
-                        .total_size
-                        .unwrap_or_else(|| sum_segment_bytes(&record.segments))
-                } else {
-                    sum_segment_bytes(&record.segments)
-                };
-                (
-                    record.status,
-                    downloaded_bytes,
-                    record.total_size,
-                    0,
-                    0,
-                    record.segments,
-                    record.last_error,
-                )
-            }
-        };
+    let (
+        status,
+        downloaded_bytes,
+        total_bytes,
+        speed_bps,
+        active_workers,
+        segments,
+        last_error,
+        adaptive_concurrency_cap,
+    ) = match live {
+        Some(progress) => {
+            let segments = if progress.segments.is_empty() {
+                record.segments
+            } else {
+                progress.segments
+            };
+            let last_error = if progress.status == PersistedStatus::Failed {
+                record.last_error
+            } else {
+                None
+            };
+            (
+                progress.status,
+                progress.downloaded_bytes,
+                progress.total_bytes.or(record.total_size),
+                speed_bps,
+                progress.active_workers,
+                segments,
+                last_error,
+                progress.adaptive_concurrency_cap,
+            )
+        }
+        None => {
+            let downloaded_bytes = if record.status == PersistedStatus::Completed {
+                record
+                    .total_size
+                    .unwrap_or_else(|| sum_segment_bytes(&record.segments))
+            } else {
+                sum_segment_bytes(&record.segments)
+            };
+            (
+                record.status,
+                downloaded_bytes,
+                record.total_size,
+                0,
+                0,
+                record.segments,
+                record.last_error,
+                None,
+            )
+        }
+    };
     let temp_path =
         if status == PersistedStatus::Completed || record.part_path.as_os_str().is_empty() {
             None
@@ -1037,6 +1095,8 @@ fn merge_download_item(
         segments,
         last_error,
         file_missing,
+        options: record.options,
+        adaptive_concurrency_cap,
     }
 }
 

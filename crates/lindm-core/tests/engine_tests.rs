@@ -3927,3 +3927,119 @@ async fn weak_etag_is_omitted_from_if_range_and_falls_back_to_last_modified(
     let _ = stop_tx.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn per_download_speed_limit_max_connections_and_proxy_overrides_apply(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = generate_deterministic_payload(2 * 1024 * 1024);
+    let expected_sha = sha256_bytes(&payload);
+    let (addr, _metrics, stop_main) = spawn_test_server(payload).await?;
+
+    // 1. Per-download max_connections=1 overrides global max_connections=8 (single initial segment).
+    let temp = TempDir::new()?;
+    let engine = DownloadEngine::new(make_settings(&temp, 8, 0), temp.path().join("opts.sqlite"))?;
+    let done_single = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{addr}/payload.bin"),
+                filename: Some("one.bin".to_string()),
+                max_connections: Some(1),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert_eq!(done_single.peak_connections, 1);
+    assert_eq!(sha256_file(&done_single.final_path)?, expected_sha);
+
+    // 2. Per-download speed limit throttles THIS download without mutating global throttle.
+    let small_payload = generate_deterministic_payload(128 * 1024);
+    let (small_addr, _small_metrics, stop_small) = spawn_test_server(small_payload).await?;
+
+    let t_start = Instant::now();
+    let _ = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{small_addr}/payload.bin"),
+                filename: Some("slow.bin".to_string()),
+                bandwidth_limit_kbps: Some(256),
+                max_connections: Some(1),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert!(
+        t_start.elapsed() >= Duration::from_millis(300),
+        "per-download 256 KB/s limit should throttle 128 KiB (~500ms), took {:?}",
+        t_start.elapsed()
+    );
+
+    // Verify an unthrottled download on the same engine stays fast (global throttle untouched).
+    let t_fast = Instant::now();
+    let _ = expect_completed(
+        engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{small_addr}/payload.bin"),
+                filename: Some("fast.bin".to_string()),
+                max_connections: Some(1),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert!(
+        t_fast.elapsed() < Duration::from_millis(250),
+        "global throttle must remain unlimited after per-download override, took {:?}",
+        t_fast.elapsed()
+    );
+
+    // 3. Per-download proxy override (Direct = ProxyMode::None) bypasses an unreachable global proxy.
+    let unused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dead_port = unused_listener.local_addr()?.port();
+    drop(unused_listener);
+
+    let mut bad_proxy_settings = make_settings(&temp, 4, 0);
+    bad_proxy_settings.proxy = lindm_core::ProxySettings {
+        mode: lindm_core::ProxyMode::Http,
+        host: "127.0.0.1".to_string(),
+        port: dead_port,
+        auth: None,
+    };
+    let proxied_engine = DownloadEngine::new(
+        bad_proxy_settings,
+        temp.path().join("proxy_override.sqlite"),
+    )?;
+
+    // Inheriting broken global proxy must fail.
+    let inherited = proxied_engine
+        .download(DownloadTaskSpec {
+            url: format!("http://{small_addr}/payload.bin"),
+            filename: Some("inherit.bin".to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        inherited.is_err(),
+        "inheriting unreachable global proxy must fail"
+    );
+
+    // Overriding with Direct (ProxyMode::None) must succeed cleanly!
+    let direct = expect_completed(
+        proxied_engine
+            .download(DownloadTaskSpec {
+                url: format!("http://{small_addr}/payload.bin"),
+                filename: Some("direct.bin".to_string()),
+                proxy: Some(lindm_core::ProxySettings {
+                    mode: lindm_core::ProxyMode::None,
+                    host: String::new(),
+                    port: 0,
+                    auth: None,
+                }),
+                ..Default::default()
+            })
+            .await?,
+    );
+    assert_eq!(direct.total_bytes, 128 * 1024);
+
+    let _ = stop_main.send(());
+    let _ = stop_small.send(());
+    Ok(())
+}

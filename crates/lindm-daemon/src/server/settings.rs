@@ -391,9 +391,6 @@ pub(super) async fn update_settings(
         let mut guard = state.lock_inner();
         let limit = new_settings.general.bandwidth_limit_kbps;
         guard.engine.set_bandwidth_limit_kbps(limit);
-        for active in guard.active.values() {
-            active.handle.set_bandwidth_limit_kbps(limit);
-        }
         guard.engine = new_engine;
         guard.settings = new_settings.clone();
     }

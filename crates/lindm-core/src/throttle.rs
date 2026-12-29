@@ -82,6 +82,10 @@ impl BandwidthThrottle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub fn limit_kbps(&self) -> u64 {
+        self.inner.limit_kbps.load(Ordering::Acquire)
+    }
+
     pub fn set_limit_kbps(&self, limit_kbps: u64) {
         let mut guard = self.lock_state();
         if self.inner.limit_kbps.load(Ordering::Acquire) == limit_kbps {

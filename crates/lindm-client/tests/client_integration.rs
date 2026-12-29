@@ -65,6 +65,7 @@ fn default_config_dir_matches_core_and_formatters_work() -> anyhow::Result<()> {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert!(needs_refresh);
     assert!(completed.is_none());
@@ -245,6 +246,8 @@ fn client_formatters_and_view_serialization_work() -> anyhow::Result<()> {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_client::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     });
     assert_eq!(
         format_progress_window_title(&view),
@@ -310,6 +313,8 @@ fn shared_ui_selection_filtering_formatting_and_config_helpers_work() -> anyhow:
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_client::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
     let make_view =
         |id: &str, status: PersistedStatus| DownloadView::from_item(make_item(id, status));
@@ -583,6 +588,8 @@ fn ndm_table_formatters_sorting_and_ui_theme_persistence_work() -> anyhow::Resul
             segments: vec![],
             last_error: None,
             file_missing: false,
+            options: lindm_client::DownloadOptions::default(),
+            adaptive_concurrency_cap: None,
         });
         view.eta_seconds = eta;
         view
@@ -853,6 +860,7 @@ fn fast_unknown_download_completing_before_sync_still_fires_completion() {
         segments: Vec::new(),
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert!(needs_refresh);
     assert!(completed.is_none());
@@ -876,6 +884,8 @@ fn fast_unknown_download_completing_before_sync_still_fires_completion() {
         segments: Vec::new(),
         last_error: None,
         file_missing: false,
+        options: lindm_client::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
 
     let completed_list = model.sync_downloads(vec![done_item.clone()]);
@@ -1218,6 +1228,8 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_client::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
 
     let mut model = DownloadTableModel::default();
@@ -1285,6 +1297,7 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     model.set_sort(SortColumn::RemainingTime, SortDirection::Asc);
     assert_eq!(ids(&model)[0], "id-a");
@@ -1317,6 +1330,7 @@ fn local_timestamp_and_ui_layout_roundtrip() -> anyhow::Result<()> {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert!(needs_refresh);
     let _ = model.sync_downloads(vec![]);
@@ -1403,4 +1417,64 @@ async fn try_connect_existing_rejects_non_lindm_http_200_and_connect_or_spawn_fa
     }
 
     Ok(())
+}
+
+#[test]
+fn segment_bar_slices_maps_byte_ranges_sorts_stolen_segments_and_never_fabricates_splits() {
+    use lindm_client::segment_bar_slices;
+    use lindm_core::SegmentSnapshot;
+
+    // Unknown or zero total size never fabricates multi-segment splits.
+    assert!(segment_bar_slices(&[], None).is_empty());
+    assert!(segment_bar_slices(&[], Some(0)).is_empty());
+    let unknown_stream = vec![SegmentSnapshot {
+        segment_id: 0,
+        start_byte: 0,
+        written_byte: 4096,
+        end_byte: 0,
+        completed: false,
+    }];
+    assert!(segment_bar_slices(&unknown_stream, None).is_empty());
+    assert!(segment_bar_slices(&unknown_stream, Some(0)).is_empty());
+
+    // Out-of-order work-stolen segments are mapped accurately and sorted by start_frac.
+    let segs = vec![
+        SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            written_byte: 250,
+            end_byte: 500,
+            completed: false,
+        },
+        SegmentSnapshot {
+            segment_id: 2,
+            start_byte: 750,
+            written_byte: 1000,
+            end_byte: 1000,
+            completed: true,
+        },
+        SegmentSnapshot {
+            segment_id: 1,
+            start_byte: 500,
+            written_byte: 625,
+            end_byte: 750,
+            completed: false,
+        },
+    ];
+    let slices = segment_bar_slices(&segs, Some(1000));
+    assert_eq!(slices.len(), 3);
+    assert!((slices[0].start_frac - 0.0).abs() < 1e-9);
+    assert!((slices[0].span_frac - 0.5).abs() < 1e-9);
+    assert!((slices[0].fill_frac - 0.25).abs() < 1e-9);
+    assert!(!slices[0].completed);
+
+    assert!((slices[1].start_frac - 0.5).abs() < 1e-9);
+    assert!((slices[1].span_frac - 0.25).abs() < 1e-9);
+    assert!((slices[1].fill_frac - 0.125).abs() < 1e-9);
+    assert!(!slices[1].completed);
+
+    assert!((slices[2].start_frac - 0.75).abs() < 1e-9);
+    assert!((slices[2].span_frac - 0.25).abs() < 1e-9);
+    assert!((slices[2].fill_frac - 0.25).abs() < 1e-9);
+    assert!(slices[2].completed);
 }

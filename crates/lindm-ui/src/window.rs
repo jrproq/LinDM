@@ -18,8 +18,8 @@ use gtk4::{
     ListView, MultiSelection, Orientation, Overlay, PackType, PolicyType, PopoverMenu, ProgressBar,
     PropagationPhase, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry, Separator,
     Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SignalListItemFactory,
-    SortListModel, SorterChange, Stack, StackTransitionType, StringList, StringObject,
-    ToggleButton, Window, WindowControls, WindowGroup, WindowHandle, INVALID_LIST_POSITION,
+    SortListModel, SorterChange, SpinButton, Stack, StackTransitionType, StringList, StringObject,
+    Switch, ToggleButton, Window, WindowControls, WindowGroup, WindowHandle, INVALID_LIST_POSITION,
 };
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, compare_download_views,
@@ -32,11 +32,14 @@ use lindm_client::{
     non_empty_trimmed, parent_folder, persist_disable_completion_dialog, redownload_request,
     sanitize_disconnect_message, save_ui_layout, segment_bar_slices, segment_fraction,
     should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
-    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
-    PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
-    UiLayoutPrefs, UiTheme, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadOptions, DownloadTableModel, DownloadView,
+    PairingQueue, PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn,
+    SortDirection, UiLayoutPrefs, UiTheme, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
-use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
+use lindm_core::{
+    validate_download_url, PersistedStatus, ProxyMode, ProxySettings, SegmentSnapshot, Settings,
+    MAX_CONNECTIONS, MIN_CONNECTIONS,
+};
 use tokio::sync::{mpsc, watch};
 
 use crate::settings_dialog::{build_inline_settings_view, InlineSettingsView};
@@ -1765,6 +1768,18 @@ button.lindm-danger-subtle:disabled {
 }
 
 /* Download Progress Window Surfaces & Typography */
+.lindm-progress-header {
+    padding: 10px 20px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+window.lindm-light:not(.lindm-hc) .lindm-progress-header {
+    background-color: #F4F6F9;
+    border-bottom-color: #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-header {
+    background-color: #0B0E13;
+    border-bottom-color: #1C2230;
+}
 .lindm-progress-title {
     font-weight: 700;
     font-size: 1.12em;
@@ -1822,28 +1837,30 @@ window.lindm-dark:not(.lindm-hc) .lindm-url-row {
 }
 .lindm-progress-card {
     border-radius: 8px;
-    padding: 14px;
+    padding: 14px 16px;
 }
 window.lindm-light:not(.lindm-hc) .lindm-progress-card {
     background-color: #F6F8FB;
+    border: 1px solid #E2E7EF;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.70);
 }
 window.lindm-dark:not(.lindm-hc) .lindm-progress-card {
     background-color: #141923;
+    border: 1px solid #202736;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 .lindm-progress-main {
     min-width: 0;
-    min-height: 6px;
+    min-height: 11px;
     margin: 2px 0;
     padding: 0;
 }
 .lindm-progress-main trough {
     min-width: 0;
-    min-height: 6px;
+    min-height: 11px;
     margin: 0;
     padding: 0;
-    border-radius: 3px;
+    border-radius: 6px;
     background-color: alpha(currentColor, 0.14);
     border: none;
 }
@@ -1855,10 +1872,10 @@ window.lindm-dark:not(.lindm-hc) .lindm-progress-main trough {
 }
 .lindm-progress-main progress {
     min-width: 0;
-    min-height: 6px;
+    min-height: 11px;
     margin: 0;
     padding: 0;
-    border-radius: 3px;
+    border-radius: 6px;
     background-color: currentColor;
     border: none;
     transition: background-color 140ms ease-out;
@@ -1875,12 +1892,18 @@ window.lindm-light:not(.lindm-hc) .lindm-progress-main.lindm-inline-paused progr
 window.lindm-dark:not(.lindm-hc) .lindm-progress-main.lindm-inline-paused progress {
     background-color: #909EB2;
 }
+window.lindm-light:not(.lindm-hc) .lindm-progress-main.lindm-inline-complete progress {
+    background-color: #137538;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-main.lindm-inline-complete progress {
+    background-color: #4ADE80;
+}
 .lindm-metric-primary {
     font-size: 0.98em;
     font-weight: 600;
 }
 .lindm-metric-pct {
-    font-size: 0.96em;
+    font-size: 0.98em;
     font-weight: 700;
 }
 .lindm-metric-label {
@@ -1890,41 +1913,104 @@ window.lindm-dark:not(.lindm-hc) .lindm-progress-main.lindm-inline-paused progre
     font-size: 0.92em;
     font-weight: 600;
 }
-.lindm-details-toggle {
-    border-radius: 6px;
-    padding: 5px 8px;
-    min-height: 28px;
-    border: none;
-    background-image: none;
-    background-color: transparent;
-    transition: background-color 120ms ease-out, color 120ms ease-out;
-}
-window.lindm-light:not(.lindm-hc) .lindm-details-toggle {
-    color: #4E5B6E;
-}
-window.lindm-dark:not(.lindm-hc) .lindm-details-toggle {
-    color: #9CA8BC;
-}
-window.lindm-light:not(.lindm-hc) .lindm-details-toggle:hover {
-    background-color: #ECEFF5;
-    color: #111621;
-}
-window.lindm-dark:not(.lindm-hc) .lindm-details-toggle:hover {
-    background-color: #1A202D;
-    color: #EDF1F7;
-}
-.lindm-details-body {
+.lindm-segments-card {
     border-radius: 8px;
-    padding: 10px 14px;
+    padding: 10px 16px 12px 16px;
 }
-window.lindm-light:not(.lindm-hc) .lindm-details-body {
+window.lindm-light:not(.lindm-hc) .lindm-segments-card {
     background-color: #F6F8FB;
+    border: 1px solid #E2E7EF;
 }
-window.lindm-dark:not(.lindm-hc) .lindm-details-body {
+window.lindm-dark:not(.lindm-hc) .lindm-segments-card {
     background-color: #141923;
+    border: 1px solid #202736;
+}
+.lindm-adaptive-notice {
+    border-radius: 7px;
+    padding: 8px 12px;
+    font-size: 0.85em;
+}
+window.lindm-light:not(.lindm-hc) .lindm-adaptive-notice {
+    background-color: #FDF6EE;
+    border: 1px solid #E8C49B;
+    color: #9A4506;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-adaptive-notice {
+    background-color: #211B14;
+    border: 1px solid #593E1F;
+    color: #FBBF24;
+}
+.lindm-conn-table {
+    border-radius: 8px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-table {
+    background-color: #F6F8FB;
+    border: 1px solid #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-conn-table {
+    background-color: #141923;
+    border: 1px solid #202736;
+}
+.lindm-conn-header {
+    padding: 7px 12px;
+    font-size: 0.78em;
+    font-weight: 600;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-header {
+    background-color: #EEF2F7;
+    color: #4E5B6E;
+    border-bottom-color: #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-conn-header {
+    background-color: #0F131A;
+    color: #9CA8BC;
+    border-bottom-color: #202736;
+}
+.lindm-conn-row {
+    padding: 7px 12px;
+    border-bottom: 1px solid alpha(currentColor, 0.05);
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-row {
+    border-bottom-color: #E8EDF4;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-conn-row {
+    border-bottom-color: #1B2230;
+}
+.lindm-conn-bar {
+    min-width: 0;
+    min-height: 6px;
+}
+.lindm-conn-bar trough {
+    min-width: 0;
+    min-height: 6px;
+    border-radius: 3px;
+}
+.lindm-conn-bar progress {
+    min-width: 0;
+    min-height: 6px;
+    border-radius: 3px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-bar trough {
+    background-color: #DCE2EC;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-conn-bar trough {
+    background-color: #222938;
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-bar progress {
+    background-color: #2563EB;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-conn-bar progress {
+    background-color: #60A5FA;
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-bar.lindm-conn-done progress {
+    background-color: #137538;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-conn-bar.lindm-conn-done progress {
+    background-color: #4ADE80;
 }
 .lindm-progress-footer {
-    padding: 12px 18px;
+    padding: 12px 20px;
     border-top: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-progress-footer {
@@ -2645,10 +2731,31 @@ struct SegmentRowWidgets {
     detail_label: Label,
 }
 
+struct ProgressConnRow {
+    container: GtkBox,
+    id_label: Label,
+    range_label: Label,
+    progress_bar: ProgressBar,
+    downloaded_label: Label,
+    speed_label: Label,
+    status_label: Label,
+}
+
+#[derive(Clone)]
+struct ProgressSegmentsRenderData {
+    segments: Vec<SegmentSnapshot>,
+    total_bytes: Option<u64>,
+    status: PersistedStatus,
+    verifying: bool,
+}
+
 #[derive(Clone)]
 struct ProgressWindowState {
     window: Window,
     _window_group: WindowGroup,
+    tab_stack: Stack,
+    #[cfg(test)]
+    tab_buttons: [ToggleButton; 3],
     filename_label: Label,
     status_badge: Label,
     error_detail_label: Label,
@@ -2660,15 +2767,41 @@ struct ProgressWindowState {
     resumable_label: Label,
     connections_label: Label,
     progress_bar: ProgressBar,
-    segments_section: GtkBox,
-    segments_count_label: Label,
+    segments_title_label: Label,
+    segments_summary_label: Label,
     segment_strip: DrawingArea,
-    single_stream_label: Label,
-    segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>>,
+    segments_data: Rc<RefCell<ProgressSegmentsRenderData>>,
+    opt_speed_enable: Switch,
+    opt_speed_spin: SpinButton,
+    opt_speed_hint: Label,
+    opt_proxy_dropdown: DropDown,
+    opt_proxy_host: Entry,
+    opt_proxy_port: SpinButton,
+    opt_proxy_note: Label,
+    opt_dest_label: Label,
+    opt_open_folder_check: CheckButton,
+    opt_apply_btn: Button,
+    opt_feedback_label: Label,
+    options_dirty: Rc<Cell<bool>>,
+    options_syncing: Rc<Cell<bool>>,
+    conn_use_global_check: CheckButton,
+    conn_max_spin: SpinButton,
+    conn_apply_btn: Button,
+    conn_feedback_label: Label,
+    conn_dirty: Rc<Cell<bool>>,
+    conn_syncing: Rc<Cell<bool>>,
+    adaptive_notice_box: GtkBox,
+    adaptive_notice_label: Label,
+    conn_list_box: GtkBox,
+    conn_empty_label: Label,
+    conn_rows: Rc<RefCell<Vec<ProgressConnRow>>>,
     pause_resume_btn: Button,
     action_error_label: Label,
     rpc_in_flight: Rc<Cell<bool>>,
+    options_in_flight: Rc<Cell<bool>>,
     current_status: Rc<Cell<PersistedStatus>>,
+    current_dest_path: Rc<RefCell<PathBuf>>,
+    current_options: Rc<RefCell<DownloadOptions>>,
 }
 
 struct NavButtonWidgets {
@@ -3837,6 +3970,19 @@ impl UiController {
         if let Some(view) = self.inline_settings.borrow().as_ref() {
             view.sync_animations(enabled);
         }
+        for state in self.progress_windows.borrow().values() {
+            if enabled {
+                state
+                    .tab_stack
+                    .set_transition_type(StackTransitionType::Crossfade);
+                state.tab_stack.set_transition_duration(STACK_TRANSITION_MS);
+            } else {
+                state
+                    .tab_stack
+                    .set_transition_type(StackTransitionType::None);
+                state.tab_stack.set_transition_duration(0);
+            }
+        }
     }
 
     fn set_rail_compact(&self, compact: bool) {
@@ -4071,7 +4217,21 @@ impl UiController {
                     .item(pos)
                     .and_downcast::<StringObject>()
                 {
-                    ctrl.open_properties_dialog(&so.string());
+                    let id = so.string().to_string();
+                    let status = ctrl.model.borrow().get(&id).map(|v| v.item.status);
+                    if matches!(
+                        status,
+                        Some(
+                            PersistedStatus::Downloading
+                                | PersistedStatus::Paused
+                                | PersistedStatus::Queued
+                                | PersistedStatus::Failed
+                        )
+                    ) {
+                        ctrl.open_or_focus_progress_window(&id);
+                    } else {
+                        ctrl.open_properties_dialog(&id);
+                    }
                 }
             });
         }
@@ -4272,6 +4432,15 @@ impl UiController {
         let act_open_folder = add_act("open_folder", |c| c.open_selected_path(true));
         let act_copy_url = add_act("copy_url", |c| c.copy_selected_url());
         let act_redownload = add_act("redownload", |c| c.redownload_selected());
+        let act_show_progress = add_act("show_progress", |c| {
+            let id = {
+                let ids = c.selected_ids.borrow();
+                (ids.len() == 1).then(|| ids[0].clone())
+            };
+            if let Some(id) = id {
+                c.open_or_focus_progress_window(&id);
+            }
+        });
         let act_properties = add_act("properties", |c| {
             let id = {
                 let ids = c.selected_ids.borrow();
@@ -4299,7 +4468,11 @@ impl UiController {
 
         let menu = gio::Menu::new();
         for section in [
-            &[("Pause", "row.pause"), ("Resume", "row.resume")][..],
+            &[
+                ("Show Progress Window", "row.show_progress"),
+                ("Pause", "row.pause"),
+                ("Resume", "row.resume"),
+            ][..],
             &[
                 ("Open File", "row.open_file"),
                 ("Open Folder", "row.open_folder"),
@@ -4339,6 +4512,8 @@ impl UiController {
             }
             let s = ctrl.selection_summary();
             let single = s.total == 1;
+            let single_non_completed = single && s.completed == 0;
+            act_show_progress.set_enabled(single_non_completed);
             act_pause.set_enabled(s.pausable > 0);
             act_resume.set_enabled(s.resumable > 0);
             act_open_file.set_enabled(s.single_openable);
@@ -6508,6 +6683,9 @@ impl UiController {
                 .active_window()
                 .is_some_and(|w| w.is_visible() && w.is_active());
         self.close_progress_window(&item.id);
+        if item.options.open_folder_on_complete {
+            open_path_async(&self.rt, parent_folder(&item.dest_path).to_path_buf());
+        }
         let show_dialog = self.settings.borrow().general.show_completion_dialog;
         if should_send_completion_notification(show_dialog, app_active) {
             let filename = item.filename.clone();
@@ -6532,8 +6710,9 @@ impl UiController {
 
     fn open_or_focus_progress_window(self: &Rc<Self>, id: &str) {
         if let Some(existing) = self.progress_windows.borrow().get(id).cloned() {
+            let settings_snapshot = self.settings.borrow().clone();
             if let Some(view) = self.model.borrow().get(id) {
-                apply_view_to_progress_window(&existing, view);
+                apply_view_to_progress_window(&existing, view, &settings_snapshot);
             }
             bring_window_to_front(&existing.window);
             return;
@@ -6541,32 +6720,89 @@ impl UiController {
         let Some(view) = self.model.borrow().get(id).cloned() else {
             return;
         };
+        let settings_snapshot = self.settings.borrow().clone();
 
+        // Independent top-level taskbar window: no transient_for, not modal, not hide_on_close.
         let win = Window::builder()
             .application(&self.app)
             .title(format_progress_window_title(&view))
-            .default_width(580)
+            .icon_name(APP_ICON_NAME)
+            .decorated(true)
+            .modal(false)
+            .hide_on_close(false)
+            .default_width(600)
+            .default_height(400)
             .resizable(true)
             .build();
+        win.set_size_request(480, 340);
         attach_dark_class_sync(&win);
         let window_group = isolate_window_in_group(&win);
 
         let root = GtkBox::new(Orientation::Vertical, 0);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
 
-        let body_outer = GtkBox::new(Orientation::Vertical, 0);
-        body_outer.set_margin_top(18);
-        body_outer.set_margin_bottom(14);
-        body_outer.set_margin_start(18);
-        body_outer.set_margin_end(18);
+        // Top Segmented Tab Strip: Download | Options | Connections
+        let tab_header = GtkBox::new(Orientation::Horizontal, 0);
+        tab_header.add_css_class("lindm-progress-header");
+        tab_header.set_hexpand(true);
 
-        let body = GtkBox::new(Orientation::Vertical, 12);
-        body.set_halign(Align::Center);
-        body.set_width_request(544);
+        let tab_bar = GtkBox::new(Orientation::Horizontal, 2);
+        tab_bar.add_css_class("lindm-segmented");
+        tab_bar.set_halign(Align::Start);
 
-        // 1. Download Identity (Top Group)
+        let tab_specs = [
+            ("download", "Download"),
+            ("options", "Options"),
+            ("connections", "Connections"),
+        ];
+        let tab_buttons: [ToggleButton; 3] = tab_specs.map(|(_, label)| {
+            let btn = ToggleButton::with_label(label);
+            btn.add_css_class("flat");
+            btn.add_css_class("lindm-seg-btn");
+            tab_bar.append(&btn);
+            btn
+        });
+        for i in 1..tab_buttons.len() {
+            tab_buttons[i].set_group(Some(&tab_buttons[0]));
+        }
+        tab_buttons[0].set_active(true);
+        tab_header.append(&tab_bar);
+        root.append(&tab_header);
+
+        let tab_stack = Stack::new();
+        tab_stack.set_hexpand(true);
+        tab_stack.set_vexpand(true);
+        tab_stack.set_vhomogeneous(false);
+        if animations_enabled() {
+            tab_stack.set_transition_type(StackTransitionType::Crossfade);
+            tab_stack.set_transition_duration(STACK_TRANSITION_MS);
+        } else {
+            tab_stack.set_transition_type(StackTransitionType::None);
+            tab_stack.set_transition_duration(0);
+        }
+
+        // ==================== TAB 1: DOWNLOAD ====================
+        let dl_outer = GtkBox::new(Orientation::Vertical, 0);
+        dl_outer.set_hexpand(true);
+        dl_outer.set_vexpand(true);
+        dl_outer.set_halign(Align::Fill);
+        dl_outer.set_valign(Align::Center);
+        dl_outer.set_margin_top(16);
+        dl_outer.set_margin_bottom(14);
+        dl_outer.set_margin_start(20);
+        dl_outer.set_margin_end(20);
+
+        let dl_body = GtkBox::new(Orientation::Vertical, 12);
+        dl_body.set_hexpand(true);
+        dl_body.set_halign(Align::Fill);
+
+        // 1. Download Identity & URL
         let identity_group = GtkBox::new(Orientation::Vertical, 8);
+        identity_group.set_hexpand(true);
         let title_row = GtkBox::new(Orientation::Horizontal, 10);
         title_row.set_valign(Align::Center);
+        title_row.set_hexpand(true);
         let filename_label = Label::new(Some(&view.item.filename));
         filename_label.set_halign(Align::Start);
         filename_label.set_hexpand(true);
@@ -6608,13 +6844,15 @@ impl UiController {
         url_row.append(&url_label);
         url_row.append(&copy_url_btn);
         identity_group.append(&url_row);
-        body.append(&identity_group);
+        dl_body.append(&identity_group);
 
-        // 2. Transfer Information (Primary Visual Focus)
+        // 2. Primary Transfer Card (Overall Progress Bar + 4-Column Metrics)
         let transfer_card = GtkBox::new(Orientation::Vertical, 10);
         transfer_card.add_css_class("lindm-progress-card");
+        transfer_card.set_hexpand(true);
 
         let progress_header = GtkBox::new(Orientation::Horizontal, 8);
+        progress_header.set_hexpand(true);
         let downloaded_label = Label::new(None);
         downloaded_label.set_halign(Align::Start);
         downloaded_label.set_hexpand(true);
@@ -6636,208 +6874,200 @@ impl UiController {
 
         let metrics_strip = GtkBox::new(Orientation::Horizontal, 16);
         metrics_strip.set_homogeneous(true);
+        metrics_strip.set_hexpand(true);
         metrics_strip.set_margin_top(2);
 
-        let speed_col = GtkBox::new(Orientation::Vertical, 2);
-        let speed_title = Label::new(Some("Speed"));
-        speed_title.set_halign(Align::Start);
-        speed_title.add_css_class("dim-label");
-        speed_title.add_css_class("lindm-metric-label");
-        let speed_label = Label::new(None);
-        speed_label.set_halign(Align::Start);
-        speed_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        speed_label.add_css_class("lindm-numeric");
-        speed_label.add_css_class("lindm-metric-value");
-        speed_col.append(&speed_title);
-        speed_col.append(&speed_label);
-
-        let eta_col = GtkBox::new(Orientation::Vertical, 2);
-        let eta_title = Label::new(Some("Remaining"));
-        eta_title.set_halign(Align::Start);
-        eta_title.add_css_class("dim-label");
-        eta_title.add_css_class("lindm-metric-label");
-        let eta_label = Label::new(None);
-        eta_label.set_halign(Align::Start);
-        eta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        eta_label.add_css_class("lindm-numeric");
-        eta_label.add_css_class("lindm-metric-value");
-        eta_col.append(&eta_title);
-        eta_col.append(&eta_label);
+        let make_metric_col = |title: &str| -> (GtkBox, Label) {
+            let col = GtkBox::new(Orientation::Vertical, 2);
+            let title_lbl = Label::new(Some(title));
+            title_lbl.set_halign(Align::Start);
+            title_lbl.add_css_class("dim-label");
+            title_lbl.add_css_class("lindm-metric-label");
+            let val_lbl = Label::new(None);
+            val_lbl.set_halign(Align::Start);
+            val_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            val_lbl.add_css_class("lindm-numeric");
+            val_lbl.add_css_class("lindm-metric-value");
+            col.append(&title_lbl);
+            col.append(&val_lbl);
+            (col, val_lbl)
+        };
+        let (speed_col, speed_label) = make_metric_col("Speed");
+        let (eta_col, eta_label) = make_metric_col("Remaining");
+        let (resumable_col, resumable_label) = make_metric_col("Resumable");
+        let (conn_col, connections_label) = make_metric_col("Connections");
 
         metrics_strip.append(&speed_col);
         metrics_strip.append(&eta_col);
+        metrics_strip.append(&resumable_col);
+        metrics_strip.append(&conn_col);
         transfer_card.append(&metrics_strip);
-        body.append(&transfer_card);
+        dl_body.append(&transfer_card);
 
-        // 3. Technical Details (Secondary, Expandable Group)
-        let details_wrap = GtkBox::new(Orientation::Vertical, 6);
-        let details_toggle = Button::new();
-        details_toggle.add_css_class("flat");
-        details_toggle.add_css_class("lindm-details-toggle");
-        details_toggle.set_halign(Align::Start);
-        let toggle_inner = GtkBox::new(Orientation::Horizontal, 6);
-        let details_chevron = Image::from_icon_name("pan-end-symbolic");
-        details_chevron.set_pixel_size(14);
-        details_chevron.set_accessible_role(gtk4::AccessibleRole::Presentation);
-        let details_title = Label::new(Some("Details"));
-        details_title.add_css_class("lindm-section-heading");
-        toggle_inner.append(&details_chevron);
-        toggle_inner.append(&details_title);
-        details_toggle.set_child(Some(&toggle_inner));
-        details_toggle.update_property(&[gtk4::accessible::Property::Label("Details")]);
-        details_toggle.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
-        details_wrap.append(&details_toggle);
+        // 3. Directly Visible Single-Line Unified Segments Bar
+        let segments_card = GtkBox::new(Orientation::Vertical, 6);
+        segments_card.add_css_class("lindm-segments-card");
+        segments_card.set_hexpand(true);
 
-        let details_body = GtkBox::new(Orientation::Vertical, 8);
-        details_body.add_css_class("lindm-details-body");
-
-        let tech_row = GtkBox::new(Orientation::Horizontal, 16);
-        tech_row.set_homogeneous(true);
-        let resumable_row = GtkBox::new(Orientation::Horizontal, 6);
-        let resumable_key = Label::new(Some("Resumable"));
-        resumable_key.set_halign(Align::Start);
-        resumable_key.add_css_class("dim-label");
-        resumable_key.add_css_class("lindm-row-meta");
-        let resumable_label = Label::new(None);
-        resumable_label.set_halign(Align::End);
-        resumable_label.set_hexpand(true);
-        resumable_label.add_css_class("lindm-row-meta");
-        resumable_row.append(&resumable_key);
-        resumable_row.append(&resumable_label);
-
-        let conn_row = GtkBox::new(Orientation::Horizontal, 6);
-        let conn_key = Label::new(Some("Connections"));
-        conn_key.set_halign(Align::Start);
-        conn_key.add_css_class("dim-label");
-        conn_key.add_css_class("lindm-row-meta");
-        let connections_label = Label::new(None);
-        connections_label.set_halign(Align::End);
-        connections_label.set_hexpand(true);
-        connections_label.add_css_class("lindm-numeric");
-        connections_label.add_css_class("lindm-row-meta");
-        conn_row.append(&conn_key);
-        conn_row.append(&connections_label);
-
-        tech_row.append(&resumable_row);
-        tech_row.append(&conn_row);
-        details_body.append(&tech_row);
-
-        let segments_section = GtkBox::new(Orientation::Vertical, 6);
         let seg_header = GtkBox::new(Orientation::Horizontal, 8);
-        let seg_heading = Label::new(Some("Connection Segments"));
-        seg_heading.set_halign(Align::Start);
-        seg_heading.set_hexpand(true);
-        seg_heading.add_css_class("dim-label");
-        seg_heading.add_css_class("lindm-metric-label");
-        let segments_count_label = Label::new(None);
-        segments_count_label.set_halign(Align::End);
-        segments_count_label.add_css_class("dim-label");
-        segments_count_label.add_css_class("lindm-metric-label");
-        segments_count_label.add_css_class("lindm-numeric");
-        seg_header.append(&seg_heading);
-        seg_header.append(&segments_count_label);
-        segments_section.append(&seg_header);
+        seg_header.set_hexpand(true);
+        let segments_title_label = Label::new(Some("Segments: 1"));
+        segments_title_label.set_halign(Align::Start);
+        segments_title_label.set_hexpand(true);
+        segments_title_label.add_css_class("lindm-metric-label");
+        segments_title_label.add_css_class("lindm-numeric");
+        let segments_summary_label = Label::new(None);
+        segments_summary_label.set_halign(Align::End);
+        segments_summary_label.add_css_class("dim-label");
+        segments_summary_label.add_css_class("lindm-metric-label");
+        segments_summary_label.add_css_class("lindm-numeric");
+        seg_header.append(&segments_title_label);
+        seg_header.append(&segments_summary_label);
+        segments_card.append(&seg_header);
 
-        let segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>> = Rc::new(
-            RefCell::new((view.item.segments.clone(), view.item.total_bytes)),
-        );
+        let segments_data: Rc<RefCell<ProgressSegmentsRenderData>> =
+            Rc::new(RefCell::new(ProgressSegmentsRenderData {
+                segments: view.item.segments.clone(),
+                total_bytes: view.item.total_bytes,
+                status: view.item.status,
+                verifying: view.verifying,
+            }));
         let segment_strip = DrawingArea::new();
-        segment_strip.set_content_height(8);
+        segment_strip.set_content_height(10);
         segment_strip.set_hexpand(true);
+        segment_strip
+            .update_property(&[gtk4::accessible::Property::Label("Download segments bar")]);
         let strip_data = segments_data.clone();
         segment_strip.set_draw_func(move |area, cr, width, height| {
-            let (ref segs, total_opt) = *strip_data.borrow();
+            let data = strip_data.borrow();
             let w = f64::from(width.max(1));
             let h = f64::from(height.max(1));
+            let r = (h * 0.5).min(5.0);
             let fg = area.color();
             let fg_r = f64::from(fg.red());
             let fg_g = f64::from(fg.green());
             let fg_b = f64::from(fg.blue());
             let is_dark = (0.2126 * fg_r + 0.7152 * fg_g + 0.0722 * fg_b) > 0.5;
 
-            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.14);
+            let rounded_rect_path =
+                |cr: &gtk4::cairo::Context, x: f64, y: f64, rw: f64, rh: f64, rad: f64| {
+                    let rad = rad.min(rw * 0.5).min(rh * 0.5).max(0.0);
+                    cr.new_sub_path();
+                    cr.arc(
+                        x + rw - rad,
+                        y + rad,
+                        rad,
+                        -std::f64::consts::FRAC_PI_2,
+                        0.0,
+                    );
+                    cr.arc(
+                        x + rw - rad,
+                        y + rh - rad,
+                        rad,
+                        0.0,
+                        std::f64::consts::FRAC_PI_2,
+                    );
+                    cr.arc(
+                        x + rad,
+                        y + rh - rad,
+                        rad,
+                        std::f64::consts::FRAC_PI_2,
+                        std::f64::consts::PI,
+                    );
+                    cr.arc(
+                        x + rad,
+                        y + rad,
+                        rad,
+                        std::f64::consts::PI,
+                        3.0 * std::f64::consts::FRAC_PI_2,
+                    );
+                    cr.close_path();
+                };
+
+            let _ = cr.save();
+            rounded_rect_path(cr, 0.0, 0.0, w, h, r);
+            cr.clip();
+
+            // Track background matching LinDM obsidian / clean paper tokens.
+            if is_dark {
+                cr.set_source_rgb(0.133, 0.161, 0.220);
+            } else {
+                cr.set_source_rgb(0.863, 0.886, 0.925);
+            }
             cr.rectangle(0.0, 0.0, w, h);
             let _ = cr.fill();
 
-            for (i, slice) in segment_bar_slices(segs, total_opt).into_iter().enumerate() {
-                let x0 = slice.start_frac * w;
-                let fill_w = slice.fill_frac * w;
-                if slice.completed {
+            let slices = segment_bar_slices(&data.segments, data.total_bytes);
+            if slices.is_empty() {
+                if is_pausable_status(data.status) || data.verifying {
+                    // Honest indeterminate single-stream indicator (never fabricates splits).
                     if is_dark {
-                        cr.set_source_rgba(0.290, 0.871, 0.502, 0.85);
+                        cr.set_source_rgba(0.376, 0.647, 0.980, 0.55);
                     } else {
-                        cr.set_source_rgba(0.075, 0.459, 0.220, 0.85);
+                        cr.set_source_rgba(0.145, 0.388, 0.922, 0.55);
                     }
-                } else if is_dark {
-                    cr.set_source_rgba(0.565, 0.620, 0.698, 0.90);
-                } else {
-                    cr.set_source_rgba(0.353, 0.404, 0.478, 0.90);
-                }
-                if fill_w > 0.0 {
-                    cr.rectangle(x0, 0.0, fill_w, h);
+                    let band_w = (w * 0.28).max(24.0).min(w);
+                    let band_x = (w - band_w) * 0.5;
+                    cr.rectangle(band_x, 0.0, band_w, h);
                     let _ = cr.fill();
                 }
-                if i > 0 {
-                    cr.set_source_rgba(fg_r, fg_g, fg_b, 0.26);
-                    cr.set_line_width(1.0);
-                    cr.move_to(x0, 0.0);
-                    cr.line_to(x0, h);
-                    let _ = cr.stroke();
+            } else {
+                for (i, slice) in slices.iter().enumerate() {
+                    let x0 = slice.start_frac * w;
+                    let fill_w = slice.fill_frac * w;
+                    if slice.completed {
+                        if is_dark {
+                            cr.set_source_rgb(0.290, 0.871, 0.502);
+                        } else {
+                            cr.set_source_rgb(0.075, 0.459, 0.220);
+                        }
+                    } else if data.status == PersistedStatus::Paused {
+                        if is_dark {
+                            cr.set_source_rgb(0.565, 0.620, 0.698);
+                        } else {
+                            cr.set_source_rgb(0.353, 0.404, 0.478);
+                        }
+                    } else if is_dark {
+                        // Cool steel-blue distinct from Signal Tangerine overall bar (5.3:1 on #222938).
+                        cr.set_source_rgb(0.376, 0.647, 0.980);
+                    } else {
+                        // Crisp cobalt distinct from deepened tangerine overall bar (4.0:1 on #DCE2EC).
+                        cr.set_source_rgb(0.145, 0.388, 0.922);
+                    }
+                    if fill_w > 0.0 {
+                        cr.rectangle(x0, 0.0, fill_w, h);
+                        let _ = cr.fill();
+                    }
+                    if i > 0 {
+                        if is_dark {
+                            cr.set_source_rgba(0.059, 0.075, 0.102, 0.85);
+                        } else {
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                        }
+                        cr.set_line_width(1.2);
+                        cr.move_to(x0, 0.0);
+                        cr.line_to(x0, h);
+                        let _ = cr.stroke();
+                    }
                 }
             }
 
-            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.25);
+            let _ = cr.restore();
+
+            rounded_rect_path(
+                cr,
+                0.5,
+                0.5,
+                (w - 1.0).max(0.0),
+                (h - 1.0).max(0.0),
+                (r - 0.5).max(0.0),
+            );
+            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.18);
             cr.set_line_width(1.0);
-            cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
             let _ = cr.stroke();
         });
-        segments_section.append(&segment_strip);
-        details_body.append(&segments_section);
-
-        let single_stream_label = Label::new(Some("Single-stream transfer (no range segments)"));
-        single_stream_label.set_halign(Align::Start);
-        single_stream_label.add_css_class("dim-label");
-        single_stream_label.add_css_class("lindm-metric-label");
-        details_body.append(&single_stream_label);
-
-        let details_revealer = Revealer::builder()
-            .transition_type(RevealerTransitionType::SlideDown)
-            .transition_duration(if animations_enabled() { 160 } else { 0 })
-            .reveal_child(false)
-            .child(&details_body)
-            .build();
-        details_wrap.append(&details_revealer);
-        body.append(&details_wrap);
-
-        {
-            let rev_w = details_revealer.downgrade();
-            let chev_w = details_chevron.downgrade();
-            let win_w = win.downgrade();
-            details_toggle.connect_clicked(move |btn| {
-                if let Some(rev) = rev_w.upgrade() {
-                    rev.set_transition_duration(if animations_enabled() { 160 } else { 0 });
-                    let next = !rev.reveals_child();
-                    rev.set_reveal_child(next);
-                    btn.update_state(&[gtk4::accessible::State::Expanded(Some(next))]);
-                    if let Some(chev) = chev_w.upgrade() {
-                        chev.set_icon_name(Some(if next {
-                            "pan-down-symbolic"
-                        } else {
-                            "pan-end-symbolic"
-                        }));
-                    }
-                    if let Some(w) = win_w.upgrade() {
-                        let cur_w = w.width().max(580);
-                        let cur_h = w.height();
-                        if next && cur_h < 430 {
-                            w.set_default_size(cur_w, 435);
-                        } else if !next && cur_h <= 445 {
-                            w.set_default_size(cur_w, 330);
-                        }
-                    }
-                }
-            });
-        }
+        segments_card.append(&segment_strip);
+        dl_body.append(&segments_card);
 
         let action_error_label = Label::new(None);
         action_error_label.set_halign(Align::Start);
@@ -6845,28 +7075,325 @@ impl UiController {
         action_error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         action_error_label.add_css_class("lindm-status-error");
         action_error_label.set_visible(false);
-        body.append(&action_error_label);
+        dl_body.append(&action_error_label);
 
-        body_outer.append(&body);
+        dl_outer.append(&dl_body);
 
-        let body_scroller = ScrolledWindow::builder()
+        let dl_scroller = ScrolledWindow::builder()
+            .hexpand(true)
             .vexpand(true)
-            .propagate_natural_height(true)
-            .max_content_height(520)
-            .hscrollbar_policy(PolicyType::Automatic)
-            .child(&body_outer)
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .child(&dl_outer)
             .build();
-        root.append(&body_scroller);
+        tab_stack.add_named(&dl_scroller, Some("download"));
 
-        // 4. Pinned Action Bar (Visually separated Cancel Download | Close + Primary Pause/Resume)
+        // ==================== TAB 2: OPTIONS ====================
+        let opt_outer = GtkBox::new(Orientation::Vertical, 12);
+        opt_outer.set_hexpand(true);
+        opt_outer.set_halign(Align::Fill);
+        opt_outer.set_margin_top(16);
+        opt_outer.set_margin_bottom(14);
+        opt_outer.set_margin_start(20);
+        opt_outer.set_margin_end(20);
+
+        // Speed Limit Preference Group
+        let speed_group = GtkBox::new(Orientation::Vertical, 0);
+        speed_group.add_css_class("lindm-pref-group");
+        speed_group.set_hexpand(true);
+
+        let speed_row = GtkBox::new(Orientation::Horizontal, 12);
+        speed_row.add_css_class("lindm-pref-row");
+        speed_row.set_hexpand(true);
+        let speed_text_col = GtkBox::new(Orientation::Vertical, 2);
+        speed_text_col.set_hexpand(true);
+        let speed_row_title = Label::new(Some("Speed limit for this download"));
+        speed_row_title.set_halign(Align::Start);
+        speed_row_title.add_css_class("lindm-pref-title");
+        let opt_speed_hint = Label::new(None);
+        opt_speed_hint.set_halign(Align::Start);
+        opt_speed_hint.add_css_class("dim-label");
+        opt_speed_hint.add_css_class("lindm-pref-desc");
+        speed_text_col.append(&speed_row_title);
+        speed_text_col.append(&opt_speed_hint);
+
+        let speed_ctrl_box = GtkBox::new(Orientation::Horizontal, 8);
+        speed_ctrl_box.set_valign(Align::Center);
+        let opt_speed_enable = Switch::new();
+        opt_speed_enable.add_css_class("lindm-switch");
+        opt_speed_enable.set_valign(Align::Center);
+        opt_speed_enable.update_property(&[gtk4::accessible::Property::Label(
+            "Enable speed limit for this download",
+        )]);
+        let opt_speed_spin = SpinButton::with_range(0.0, 1_000_000.0, 64.0);
+        opt_speed_spin.set_digits(0);
+        opt_speed_spin.set_width_chars(7);
+        opt_speed_spin.update_property(&[gtk4::accessible::Property::Label(
+            "Download speed limit in KB/s",
+        )]);
+        let speed_unit = Label::new(Some("KB/s"));
+        speed_unit.add_css_class("dim-label");
+        speed_unit.add_css_class("lindm-row-meta");
+        speed_ctrl_box.append(&opt_speed_enable);
+        speed_ctrl_box.append(&opt_speed_spin);
+        speed_ctrl_box.append(&speed_unit);
+
+        speed_row.append(&speed_text_col);
+        speed_row.append(&speed_ctrl_box);
+        speed_group.append(&speed_row);
+        opt_outer.append(&speed_group);
+
+        // Proxy / SOCKS Override Group
+        let proxy_group = GtkBox::new(Orientation::Vertical, 0);
+        proxy_group.add_css_class("lindm-pref-group");
+        proxy_group.set_hexpand(true);
+
+        let proxy_mode_row = GtkBox::new(Orientation::Horizontal, 12);
+        proxy_mode_row.add_css_class("lindm-pref-row");
+        proxy_mode_row.set_hexpand(true);
+        let proxy_mode_col = GtkBox::new(Orientation::Vertical, 2);
+        proxy_mode_col.set_hexpand(true);
+        let proxy_mode_title = Label::new(Some("Proxy override"));
+        proxy_mode_title.set_halign(Align::Start);
+        proxy_mode_title.add_css_class("lindm-pref-title");
+        let opt_proxy_note = Label::new(Some("Applies on connect or next resume."));
+        opt_proxy_note.set_halign(Align::Start);
+        opt_proxy_note.add_css_class("dim-label");
+        opt_proxy_note.add_css_class("lindm-pref-desc");
+        proxy_mode_col.append(&proxy_mode_title);
+        proxy_mode_col.append(&opt_proxy_note);
+
+        let opt_proxy_dropdown = DropDown::new(
+            Some(StringList::new(&[
+                "Inherit global",
+                "Direct (no proxy)",
+                "HTTP proxy",
+                "SOCKS5 proxy",
+            ])),
+            gtk4::Expression::NONE,
+        );
+        opt_proxy_dropdown.set_valign(Align::Center);
+        opt_proxy_dropdown.update_property(&[gtk4::accessible::Property::Label("Proxy mode")]);
+        proxy_mode_row.append(&proxy_mode_col);
+        proxy_mode_row.append(&opt_proxy_dropdown);
+        proxy_group.append(&proxy_mode_row);
+
+        let proxy_sep = Separator::new(Orientation::Horizontal);
+        proxy_sep.add_css_class("lindm-pref-sep");
+        proxy_group.append(&proxy_sep);
+
+        let proxy_addr_row = GtkBox::new(Orientation::Horizontal, 10);
+        proxy_addr_row.add_css_class("lindm-pref-row");
+        proxy_addr_row.set_hexpand(true);
+        let host_lbl = Label::new(Some("Host"));
+        host_lbl.add_css_class("dim-label");
+        host_lbl.add_css_class("lindm-row-meta");
+        let opt_proxy_host = Entry::new();
+        opt_proxy_host.set_hexpand(true);
+        opt_proxy_host.set_placeholder_text(Some("127.0.0.1 or proxy.local"));
+        opt_proxy_host.update_property(&[gtk4::accessible::Property::Label("Proxy host")]);
+        let port_lbl = Label::new(Some("Port"));
+        port_lbl.add_css_class("dim-label");
+        port_lbl.add_css_class("lindm-row-meta");
+        let opt_proxy_port = SpinButton::with_range(1.0, 65535.0, 1.0);
+        opt_proxy_port.set_digits(0);
+        opt_proxy_port.set_value(8080.0);
+        opt_proxy_port.set_width_chars(6);
+        opt_proxy_port.update_property(&[gtk4::accessible::Property::Label("Proxy port")]);
+        proxy_addr_row.append(&host_lbl);
+        proxy_addr_row.append(&opt_proxy_host);
+        proxy_addr_row.append(&port_lbl);
+        proxy_addr_row.append(&opt_proxy_port);
+        proxy_group.append(&proxy_addr_row);
+        opt_outer.append(&proxy_group);
+
+        // Save Location & Completion Behavior Group
+        let dest_group = GtkBox::new(Orientation::Vertical, 0);
+        dest_group.add_css_class("lindm-pref-group");
+        dest_group.set_hexpand(true);
+
+        let dest_row = GtkBox::new(Orientation::Horizontal, 12);
+        dest_row.add_css_class("lindm-pref-row");
+        dest_row.set_hexpand(true);
+        let dest_col = GtkBox::new(Orientation::Vertical, 2);
+        dest_col.set_hexpand(true);
+        let dest_title = Label::new(Some("Save location"));
+        dest_title.set_halign(Align::Start);
+        dest_title.add_css_class("lindm-pref-title");
+        let opt_dest_label = Label::new(Some(&view.item.dest_path.to_string_lossy()));
+        opt_dest_label.set_halign(Align::Start);
+        opt_dest_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        opt_dest_label.set_tooltip_text(Some(&view.item.dest_path.to_string_lossy()));
+        opt_dest_label.add_css_class("dim-label");
+        opt_dest_label.add_css_class("lindm-pref-desc");
+        dest_col.append(&dest_title);
+        dest_col.append(&opt_dest_label);
+        let open_folder_btn = Button::with_label("Open Folder");
+        open_folder_btn.set_valign(Align::Center);
+        dest_row.append(&dest_col);
+        dest_row.append(&open_folder_btn);
+        dest_group.append(&dest_row);
+
+        let dest_sep = Separator::new(Orientation::Horizontal);
+        dest_sep.add_css_class("lindm-pref-sep");
+        dest_group.append(&dest_sep);
+
+        let done_row = GtkBox::new(Orientation::Horizontal, 12);
+        done_row.add_css_class("lindm-pref-row");
+        done_row.set_hexpand(true);
+        let opt_open_folder_check =
+            CheckButton::with_label("Open destination folder when download completes");
+        opt_open_folder_check.set_hexpand(true);
+        done_row.append(&opt_open_folder_check);
+        dest_group.append(&done_row);
+        opt_outer.append(&dest_group);
+
+        let opt_save_row = GtkBox::new(Orientation::Horizontal, 10);
+        opt_save_row.set_hexpand(true);
+        let opt_feedback_label = Label::new(None);
+        opt_feedback_label.set_halign(Align::Start);
+        opt_feedback_label.set_hexpand(true);
+        opt_feedback_label.set_wrap(true);
+        opt_feedback_label.add_css_class("lindm-row-meta");
+        opt_feedback_label.set_visible(false);
+        let opt_apply_btn = Button::with_label("Apply Options");
+        opt_apply_btn.add_css_class("suggested-action");
+        opt_apply_btn.add_css_class("lindm-primary-btn");
+        opt_save_row.append(&opt_feedback_label);
+        opt_save_row.append(&opt_apply_btn);
+        opt_outer.append(&opt_save_row);
+
+        let opt_scroller = ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .child(&opt_outer)
+            .build();
+        tab_stack.add_named(&opt_scroller, Some("options"));
+
+        // ==================== TAB 3: CONNECTIONS ====================
+        let conn_page = GtkBox::new(Orientation::Vertical, 12);
+        conn_page.set_hexpand(true);
+        conn_page.set_vexpand(true);
+        conn_page.set_margin_top(14);
+        conn_page.set_margin_bottom(12);
+        conn_page.set_margin_start(20);
+        conn_page.set_margin_end(20);
+
+        let conn_ctrl_card = GtkBox::new(Orientation::Vertical, 8);
+        conn_ctrl_card.add_css_class("lindm-pref-group");
+        conn_ctrl_card.set_hexpand(true);
+
+        let conn_ctrl_row = GtkBox::new(Orientation::Horizontal, 10);
+        conn_ctrl_row.add_css_class("lindm-pref-row");
+        conn_ctrl_row.set_hexpand(true);
+        let conn_ctrl_text = GtkBox::new(Orientation::Vertical, 2);
+        conn_ctrl_text.set_hexpand(true);
+        let conn_ctrl_title = Label::new(Some("Max connections"));
+        conn_ctrl_title.set_halign(Align::Start);
+        conn_ctrl_title.add_css_class("lindm-pref-title");
+        let conn_use_global_check = CheckButton::with_label(&format!(
+            "Use global default ({})",
+            settings_snapshot.general.max_connections
+        ));
+        conn_use_global_check.set_halign(Align::Start);
+        conn_ctrl_text.append(&conn_ctrl_title);
+        conn_ctrl_text.append(&conn_use_global_check);
+
+        let conn_max_spin =
+            SpinButton::with_range(f64::from(MIN_CONNECTIONS), f64::from(MAX_CONNECTIONS), 1.0);
+        conn_max_spin.set_digits(0);
+        conn_max_spin.set_valign(Align::Center);
+        conn_max_spin.set_width_chars(4);
+        conn_max_spin.update_property(&[gtk4::accessible::Property::Label(
+            "Max connections for this download",
+        )]);
+        let conn_apply_btn = Button::with_label("Apply");
+        conn_apply_btn.set_valign(Align::Center);
+        conn_apply_btn.add_css_class("suggested-action");
+        conn_apply_btn.add_css_class("lindm-primary-btn");
+        conn_ctrl_row.append(&conn_ctrl_text);
+        conn_ctrl_row.append(&conn_max_spin);
+        conn_ctrl_row.append(&conn_apply_btn);
+        conn_ctrl_card.append(&conn_ctrl_row);
+        conn_page.append(&conn_ctrl_card);
+
+        let conn_feedback_label = Label::new(None);
+        conn_feedback_label.set_halign(Align::Start);
+        conn_feedback_label.set_wrap(true);
+        conn_feedback_label.add_css_class("lindm-row-meta");
+        conn_feedback_label.set_visible(false);
+        conn_page.append(&conn_feedback_label);
+
+        let adaptive_notice_box = GtkBox::new(Orientation::Horizontal, 8);
+        adaptive_notice_box.add_css_class("lindm-adaptive-notice");
+        adaptive_notice_box.set_visible(false);
+        let adaptive_notice_label = Label::new(None);
+        adaptive_notice_label.set_halign(Align::Start);
+        adaptive_notice_label.set_wrap(true);
+        adaptive_notice_label.set_hexpand(true);
+        adaptive_notice_box.append(&adaptive_notice_label);
+        conn_page.append(&adaptive_notice_box);
+
+        let conn_table_card = GtkBox::new(Orientation::Vertical, 0);
+        conn_table_card.add_css_class("lindm-conn-table");
+        conn_table_card.set_hexpand(true);
+        conn_table_card.set_vexpand(true);
+
+        let conn_header = GtkBox::new(Orientation::Horizontal, 10);
+        conn_header.add_css_class("lindm-conn-header");
+        conn_header.set_hexpand(true);
+        let mk_hdr = |text: &str, width: i32, hexpand: bool, align: Align| {
+            let l = Label::new(Some(text));
+            l.set_halign(align);
+            l.set_hexpand(hexpand);
+            if width > 0 {
+                l.set_width_request(width);
+            }
+            l
+        };
+        conn_header.append(&mk_hdr("Conn", 60, false, Align::Start));
+        conn_header.append(&mk_hdr("Byte Range", 136, false, Align::Start));
+        conn_header.append(&mk_hdr("Progress", 80, true, Align::Start));
+        conn_header.append(&mk_hdr("Downloaded", 110, false, Align::End));
+        conn_header.append(&mk_hdr("Speed", 84, false, Align::End));
+        conn_header.append(&mk_hdr("Status", 72, false, Align::End));
+        conn_table_card.append(&conn_header);
+
+        let conn_list_box = GtkBox::new(Orientation::Vertical, 0);
+        conn_list_box.set_hexpand(true);
+
+        let conn_empty_label = Label::new(Some("Single-stream transfer (no parallel segments)."));
+        conn_empty_label.set_halign(Align::Start);
+        conn_empty_label.set_margin_top(12);
+        conn_empty_label.set_margin_bottom(12);
+        conn_empty_label.set_margin_start(12);
+        conn_empty_label.set_margin_end(12);
+        conn_empty_label.add_css_class("dim-label");
+        conn_empty_label.add_css_class("lindm-row-meta");
+        conn_list_box.append(&conn_empty_label);
+
+        let conn_scroller = ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .hscrollbar_policy(PolicyType::Automatic)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .child(&conn_list_box)
+            .build();
+        conn_table_card.append(&conn_scroller);
+        conn_page.append(&conn_table_card);
+
+        tab_stack.add_named(&conn_page, Some("connections"));
+        root.append(&tab_stack);
+
+        // ==================== PINNED FOOTER (FULL WIDTH) ====================
         let footer_outer = GtkBox::new(Orientation::Vertical, 0);
         footer_outer.add_css_class("lindm-progress-footer");
-
-        let footer_inner = GtkBox::new(Orientation::Vertical, 0);
-        footer_inner.set_halign(Align::Center);
-        footer_inner.set_width_request(544);
+        footer_outer.set_hexpand(true);
 
         let actions = GtkBox::new(Orientation::Horizontal, 8);
+        actions.set_hexpand(true);
         let cancel_btn = Button::with_label("Cancel Download");
         cancel_btn.add_css_class("lindm-danger-subtle");
         cancel_btn.set_tooltip_text(Some("Abort download and remove partial data"));
@@ -6881,7 +7408,7 @@ impl UiController {
         actions.append(&action_spacer);
         actions.append(&close_btn);
         actions.append(&pause_resume_btn);
-        footer_inner.append(&actions);
+        footer_outer.append(&actions);
 
         let confirm_box = GtkBox::new(Orientation::Vertical, 8);
         confirm_box.set_visible(false);
@@ -6898,18 +7425,28 @@ impl UiController {
         confirm_actions.append(&confirm_cancel_btn);
         confirm_box.append(&confirm_warn);
         confirm_box.append(&confirm_actions);
-        footer_inner.append(&confirm_box);
+        footer_outer.append(&confirm_box);
 
-        footer_outer.append(&footer_inner);
         root.append(&footer_outer);
-
         win.set_child(Some(&root));
 
         let current_status = Rc::new(Cell::new(view.item.status));
         let rpc_in_flight = Rc::new(Cell::new(false));
+        let options_in_flight = Rc::new(Cell::new(false));
+        let options_dirty = Rc::new(Cell::new(false));
+        let options_syncing = Rc::new(Cell::new(false));
+        let conn_dirty = Rc::new(Cell::new(false));
+        let conn_syncing = Rc::new(Cell::new(false));
+        let current_dest_path = Rc::new(RefCell::new(view.item.dest_path.clone()));
+        let current_options = Rc::new(RefCell::new(view.item.options.clone()));
+        let conn_rows: Rc<RefCell<Vec<ProgressConnRow>>> = Rc::new(RefCell::new(Vec::new()));
+
         let state = ProgressWindowState {
             window: win.clone(),
             _window_group: window_group,
+            tab_stack: tab_stack.clone(),
+            #[cfg(test)]
+            tab_buttons: tab_buttons.clone(),
             filename_label,
             status_badge,
             error_detail_label,
@@ -6921,18 +7458,303 @@ impl UiController {
             resumable_label,
             connections_label,
             progress_bar,
-            segments_section,
-            segments_count_label,
+            segments_title_label,
+            segments_summary_label,
             segment_strip,
-            single_stream_label,
             segments_data,
+            opt_speed_enable: opt_speed_enable.clone(),
+            opt_speed_spin: opt_speed_spin.clone(),
+            opt_speed_hint,
+            opt_proxy_dropdown: opt_proxy_dropdown.clone(),
+            opt_proxy_host: opt_proxy_host.clone(),
+            opt_proxy_port: opt_proxy_port.clone(),
+            opt_proxy_note,
+            opt_dest_label,
+            opt_open_folder_check: opt_open_folder_check.clone(),
+            opt_apply_btn: opt_apply_btn.clone(),
+            opt_feedback_label: opt_feedback_label.clone(),
+            options_dirty: options_dirty.clone(),
+            options_syncing: options_syncing.clone(),
+            conn_use_global_check: conn_use_global_check.clone(),
+            conn_max_spin: conn_max_spin.clone(),
+            conn_apply_btn: conn_apply_btn.clone(),
+            conn_feedback_label: conn_feedback_label.clone(),
+            conn_dirty: conn_dirty.clone(),
+            conn_syncing: conn_syncing.clone(),
+            adaptive_notice_box,
+            adaptive_notice_label,
+            conn_list_box,
+            conn_empty_label,
+            conn_rows,
             pause_resume_btn: pause_resume_btn.clone(),
             action_error_label: action_error_label.clone(),
             rpc_in_flight: rpc_in_flight.clone(),
+            options_in_flight: options_in_flight.clone(),
             current_status: current_status.clone(),
+            current_dest_path: current_dest_path.clone(),
+            current_options: current_options.clone(),
         };
-        apply_view_to_progress_window(&state, &view);
+        apply_view_to_progress_window(&state, &view, &settings_snapshot);
 
+        // Tab switcher wiring
+        for (idx, (page_name, _)) in tab_specs.iter().enumerate() {
+            let stack_w = tab_stack.downgrade();
+            let name = (*page_name).to_string();
+            tab_buttons[idx].connect_toggled(move |btn| {
+                if btn.is_active() {
+                    if let Some(s) = stack_w.upgrade() {
+                        s.set_visible_child_name(&name);
+                    }
+                }
+            });
+        }
+
+        // Options tab interactive sensitivity & dirty tracking
+        {
+            let spin_w = opt_speed_spin.downgrade();
+            let dirty = options_dirty.clone();
+            let syncing = options_syncing.clone();
+            let fb_w = opt_feedback_label.downgrade();
+            opt_speed_enable.connect_state_set(move |_, active| {
+                if let Some(sp) = spin_w.upgrade() {
+                    sp.set_sensitive(active);
+                    if active && sp.value() <= 0.0 {
+                        sp.set_value(512.0);
+                    }
+                }
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let dirty = options_dirty.clone();
+            let syncing = options_syncing.clone();
+            let fb_w = opt_feedback_label.downgrade();
+            opt_speed_spin.connect_value_changed(move |_| {
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let host_w = opt_proxy_host.downgrade();
+            let port_w = opt_proxy_port.downgrade();
+            let dirty = options_dirty.clone();
+            let syncing = options_syncing.clone();
+            let fb_w = opt_feedback_label.downgrade();
+            opt_proxy_dropdown.connect_selected_notify(move |dd| {
+                let needs_addr = matches!(dd.selected(), 2 | 3);
+                if let Some(h) = host_w.upgrade() {
+                    h.set_sensitive(needs_addr);
+                }
+                if let Some(p) = port_w.upgrade() {
+                    p.set_sensitive(needs_addr);
+                }
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let dirty = options_dirty.clone();
+            let syncing = options_syncing.clone();
+            let fb_w = opt_feedback_label.downgrade();
+            opt_proxy_host.connect_changed(move |_| {
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let dirty = options_dirty.clone();
+            let syncing = options_syncing.clone();
+            let fb_w = opt_feedback_label.downgrade();
+            opt_proxy_port.connect_value_changed(move |_| {
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let dirty = options_dirty.clone();
+            let syncing = options_syncing.clone();
+            let fb_w = opt_feedback_label.downgrade();
+            opt_open_folder_check.connect_toggled(move |_| {
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let rt = self.rt.clone();
+            let dest_ref = current_dest_path.clone();
+            open_folder_btn.connect_clicked(move |_| {
+                let path = parent_folder(&dest_ref.borrow()).to_path_buf();
+                open_path_async(&rt, path);
+            });
+        }
+        {
+            let ctrl = self.clone();
+            let dl_id = id.to_string();
+            let speed_sw = opt_speed_enable.downgrade();
+            let speed_sp = opt_speed_spin.downgrade();
+            let proxy_dd = opt_proxy_dropdown.downgrade();
+            let proxy_h = opt_proxy_host.downgrade();
+            let proxy_p = opt_proxy_port.downgrade();
+            let open_chk = opt_open_folder_check.downgrade();
+            let fb_w = opt_feedback_label.downgrade();
+            let cur_opts = current_options.clone();
+            let status_cell = current_status.clone();
+            opt_apply_btn.connect_clicked(move |_| {
+                let (Some(sw), Some(sp), Some(dd), Some(h), Some(p), Some(chk)) = (
+                    speed_sw.upgrade(),
+                    speed_sp.upgrade(),
+                    proxy_dd.upgrade(),
+                    proxy_h.upgrade(),
+                    proxy_p.upgrade(),
+                    open_chk.upgrade(),
+                ) else {
+                    return;
+                };
+                let bandwidth_limit_kbps = if sw.is_active() {
+                    let val = sp.value().round().max(0.0) as u64;
+                    (val > 0).then_some(val)
+                } else {
+                    None
+                };
+                let proxy = match dd.selected() {
+                    1 => Some(ProxySettings {
+                        mode: ProxyMode::None,
+                        host: String::new(),
+                        port: 0,
+                        auth: None,
+                    }),
+                    2 => Some(ProxySettings {
+                        mode: ProxyMode::Http,
+                        host: h.text().trim().to_string(),
+                        port: p.value().round().clamp(1.0, 65535.0) as u16,
+                        auth: None,
+                    }),
+                    3 => Some(ProxySettings {
+                        mode: ProxyMode::Socks5,
+                        host: h.text().trim().to_string(),
+                        port: p.value().round().clamp(1.0, 65535.0) as u16,
+                        auth: None,
+                    }),
+                    _ => None,
+                };
+                let existing = cur_opts.borrow().clone();
+                let next_opts = DownloadOptions {
+                    bandwidth_limit_kbps,
+                    max_connections: existing.max_connections,
+                    proxy,
+                    open_folder_on_complete: chk.is_active(),
+                }
+                .normalized();
+                if let Err(err) = next_opts.validate() {
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.remove_css_class("lindm-status-complete");
+                        fb.add_css_class("lindm-status-error");
+                        fb.set_text(&err.to_string());
+                        fb.set_visible(true);
+                    }
+                    return;
+                }
+                let proxy_changed_while_active = next_opts.proxy != existing.proxy
+                    && status_cell.get() == PersistedStatus::Downloading;
+                let success_msg = if proxy_changed_while_active {
+                    "Saved. Proxy change applies on next resume."
+                } else {
+                    "Options saved."
+                };
+                ctrl.run_update_download_options(&dl_id, next_opts, false, success_msg);
+            });
+        }
+
+        // Connections tab controls
+        {
+            let spin_w = conn_max_spin.downgrade();
+            let dirty = conn_dirty.clone();
+            let syncing = conn_syncing.clone();
+            let fb_w = conn_feedback_label.downgrade();
+            conn_use_global_check.connect_toggled(move |chk| {
+                if let Some(sp) = spin_w.upgrade() {
+                    sp.set_sensitive(!chk.is_active());
+                }
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let dirty = conn_dirty.clone();
+            let syncing = conn_syncing.clone();
+            let fb_w = conn_feedback_label.downgrade();
+            conn_max_spin.connect_value_changed(move |_| {
+                if !syncing.get() {
+                    dirty.set(true);
+                    if let Some(fb) = fb_w.upgrade() {
+                        fb.set_visible(false);
+                    }
+                }
+            });
+        }
+        {
+            let ctrl = self.clone();
+            let dl_id = id.to_string();
+            let use_glob_w = conn_use_global_check.downgrade();
+            let spin_w = conn_max_spin.downgrade();
+            let cur_opts = current_options.clone();
+            let status_cell = current_status.clone();
+            conn_apply_btn.connect_clicked(move |_| {
+                let (Some(chk), Some(sp)) = (use_glob_w.upgrade(), spin_w.upgrade()) else {
+                    return;
+                };
+                let max_connections = if chk.is_active() {
+                    None
+                } else {
+                    Some(
+                        sp.value()
+                            .round()
+                            .clamp(f64::from(MIN_CONNECTIONS), f64::from(MAX_CONNECTIONS))
+                            as u8,
+                    )
+                };
+                let mut next_opts = cur_opts.borrow().clone();
+                next_opts.max_connections = max_connections;
+                let success_msg = if status_cell.get() == PersistedStatus::Downloading {
+                    "Connection limit updated live."
+                } else {
+                    "Connection limit saved."
+                };
+                ctrl.run_update_download_options(&dl_id, next_opts, true, success_msg);
+            });
+        }
+
+        // Copy URL button
         {
             let url_lbl = url_label.downgrade();
             let ctrl = self.clone();
@@ -7078,19 +7900,21 @@ impl UiController {
         let Some(state) = state else {
             return;
         };
+        let settings_snapshot = self.settings.borrow().clone();
         if let Some(view) = self.model.borrow().get(id) {
-            apply_view_to_progress_window(&state, view);
+            apply_view_to_progress_window(&state, view, &settings_snapshot);
         }
     }
 
     fn sync_all_progress_windows(&self) {
         let open_ids: Vec<String> = self.progress_windows.borrow().keys().cloned().collect();
+        let settings_snapshot = self.settings.borrow().clone();
         for id in open_ids {
             let view_opt = self.model.borrow().get(&id).cloned();
             match view_opt {
                 Some(view) if view.item.status != PersistedStatus::Completed => {
                     if let Some(state) = self.progress_windows.borrow().get(&id).cloned() {
-                        apply_view_to_progress_window(&state, &view);
+                        apply_view_to_progress_window(&state, &view, &settings_snapshot);
                     }
                 }
                 _ => {
@@ -7098,6 +7922,90 @@ impl UiController {
                 }
             }
         }
+    }
+
+    fn run_update_download_options(
+        self: &Rc<Self>,
+        id: &str,
+        options: DownloadOptions,
+        from_connections_tab: bool,
+        success_msg: &'static str,
+    ) {
+        let show_feedback = move |state: &ProgressWindowState, msg: &str, is_err: bool| {
+            let lbl = if from_connections_tab {
+                &state.conn_feedback_label
+            } else {
+                &state.opt_feedback_label
+            };
+            lbl.remove_css_class("lindm-status-error");
+            lbl.remove_css_class("lindm-status-complete");
+            lbl.add_css_class(if is_err {
+                "lindm-status-error"
+            } else {
+                "lindm-status-complete"
+            });
+            lbl.set_text(msg);
+            lbl.set_visible(true);
+        };
+
+        let Some(client) = self.client.borrow().clone() else {
+            if let Some(state) = self.progress_windows.borrow().get(id).cloned() {
+                show_feedback(&state, "Not connected to LinDM.", true);
+            }
+            return;
+        };
+        if let Some(state) = self.progress_windows.borrow().get(id).cloned() {
+            if state.options_in_flight.get() {
+                return;
+            }
+            state.options_in_flight.set(true);
+            state.opt_apply_btn.set_sensitive(false);
+            state.conn_apply_btn.set_sensitive(false);
+        }
+        let dl_id = id.to_string();
+        let id_done = id.to_string();
+        let ctrl = self.clone();
+        spawn_rt_local(
+            &self.rt,
+            async move { client.update_download_options(&dl_id, &options).await },
+            move |res| {
+                let state_opt = ctrl.progress_windows.borrow().get(&id_done).cloned();
+                if let Some(ref state) = state_opt {
+                    state.options_in_flight.set(false);
+                    state.opt_apply_btn.set_sensitive(true);
+                    state.conn_apply_btn.set_sensitive(true);
+                }
+                match res {
+                    Ok(Ok(item)) => {
+                        let updated_id = item.id.clone();
+                        let completed = ctrl.model.borrow_mut().upsert_item(item);
+                        if let Some(ref state) = state_opt {
+                            if from_connections_tab {
+                                state.conn_dirty.set(false);
+                            } else {
+                                state.options_dirty.set(false);
+                            }
+                            show_feedback(state, success_msg, false);
+                        }
+                        ctrl.rebuild_or_update_table();
+                        ctrl.update_progress_window(&updated_id);
+                        if let Some(done) = completed {
+                            ctrl.on_download_completed(&done);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(ref state) = state_opt {
+                            show_feedback(state, &format!("Save failed: {err}"), true);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ref state) = state_opt {
+                            show_feedback(state, &format!("Save task failed: {err}"), true);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     fn close_progress_window(&self, id: &str) {
@@ -7653,7 +8561,73 @@ fn remove_consequence_copy(
     }
 }
 
-fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadView) {
+fn create_progress_conn_row() -> ProgressConnRow {
+    let container = GtkBox::new(Orientation::Horizontal, 10);
+    container.add_css_class("lindm-conn-row");
+    container.set_hexpand(true);
+    container.set_valign(Align::Center);
+
+    let id_label = Label::new(None);
+    id_label.set_halign(Align::Start);
+    id_label.set_width_request(60);
+    id_label.add_css_class("lindm-numeric");
+    id_label.add_css_class("lindm-row-meta");
+
+    let range_label = Label::new(None);
+    range_label.set_halign(Align::Start);
+    range_label.set_width_request(136);
+    range_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    range_label.add_css_class("dim-label");
+    range_label.add_css_class("lindm-numeric");
+    range_label.add_css_class("lindm-row-meta");
+
+    let progress_bar = ProgressBar::new();
+    progress_bar.add_css_class("lindm-conn-bar");
+    progress_bar.set_hexpand(true);
+    progress_bar.set_valign(Align::Center);
+    progress_bar.set_width_request(80);
+
+    let downloaded_label = Label::new(None);
+    downloaded_label.set_halign(Align::End);
+    downloaded_label.set_width_request(110);
+    downloaded_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    downloaded_label.add_css_class("lindm-numeric");
+    downloaded_label.add_css_class("lindm-row-meta");
+
+    let speed_label = Label::new(None);
+    speed_label.set_halign(Align::End);
+    speed_label.set_width_request(84);
+    speed_label.add_css_class("lindm-numeric");
+    speed_label.add_css_class("lindm-row-meta");
+
+    let status_label = Label::new(None);
+    status_label.set_halign(Align::End);
+    status_label.set_width_request(72);
+    status_label.add_css_class("lindm-row-meta");
+
+    container.append(&id_label);
+    container.append(&range_label);
+    container.append(&progress_bar);
+    container.append(&downloaded_label);
+    container.append(&speed_label);
+    container.append(&status_label);
+
+    ProgressConnRow {
+        container,
+        id_label,
+        range_label,
+        progress_bar,
+        downloaded_label,
+        speed_label,
+        status_label,
+    }
+}
+
+fn apply_view_to_progress_window(
+    state: &ProgressWindowState,
+    view: &DownloadView,
+    settings: &Settings,
+) {
     let title = format_progress_window_title(view);
     if state.window.title().as_deref() != Some(title.as_str()) {
         state.window.set_title(Some(&title));
@@ -7732,10 +8706,12 @@ fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadVie
         state.percent_label.set_visible(false);
         state.progress_bar.set_fraction(0.0);
     }
+    state.progress_bar.remove_css_class("lindm-inline-paused");
+    state.progress_bar.remove_css_class("lindm-inline-complete");
     if view.item.status == PersistedStatus::Paused {
         state.progress_bar.add_css_class("lindm-inline-paused");
-    } else {
-        state.progress_bar.remove_css_class("lindm-inline-paused");
+    } else if view.item.status == PersistedStatus::Completed {
+        state.progress_bar.add_css_class("lindm-inline-complete");
     }
 
     let speed_text = if view.item.status == PersistedStatus::Downloading && view.speed_bps > 0 {
@@ -7766,17 +8742,207 @@ fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadVie
         .connections_label
         .set_text(&format!("{} active", view.active_connections()));
 
+    // Unified single-line segments bar header & render payload
     let slices = segment_bar_slices(&view.item.segments, view.item.total_bytes);
-    let has_segments = !slices.is_empty();
-    state.segments_section.set_visible(has_segments);
-    state.single_stream_label.set_visible(!has_segments);
-    if has_segments {
+    if slices.is_empty() {
+        if view.item.total_bytes.filter(|&t| t > 0).is_none() {
+            state
+                .segments_title_label
+                .set_text("Segments: Single-stream");
+            state
+                .segments_summary_label
+                .set_text("Unknown total size (indeterminate)");
+        } else {
+            state.segments_title_label.set_text("Segments: 1");
+            state
+                .segments_summary_label
+                .set_text(if view.item.resumable {
+                    "Single-stream · Resumable"
+                } else {
+                    "Single-stream"
+                });
+        }
+    } else {
         state
-            .segments_count_label
-            .set_text(&format!("{} segments", view.item.segments.len()));
+            .segments_title_label
+            .set_text(&format!("Segments: {}", slices.len()));
+        let active_cnt = view.active_connections();
+        let done_cnt = slices.iter().filter(|s| s.completed).count();
+        let summary = if view.item.status == PersistedStatus::Downloading {
+            format!("{active_cnt} active · {done_cnt}/{} done", slices.len())
+        } else if view.item.resumable {
+            format!("{done_cnt}/{} done · Resumable", slices.len())
+        } else {
+            format!("{done_cnt}/{} done", slices.len())
+        };
+        state.segments_summary_label.set_text(&summary);
     }
-    *state.segments_data.borrow_mut() = (view.item.segments.clone(), view.item.total_bytes);
+    *state.segments_data.borrow_mut() = ProgressSegmentsRenderData {
+        segments: view.item.segments.clone(),
+        total_bytes: view.item.total_bytes,
+        status: view.item.status,
+        verifying: view.verifying,
+    };
     state.segment_strip.queue_draw();
+
+    // Update destination path & Options tab (skip overwriting inputs while user is editing)
+    *state.current_dest_path.borrow_mut() = view.item.dest_path.clone();
+    *state.current_options.borrow_mut() = view.item.options.clone();
+    let dest_str = view.item.dest_path.to_string_lossy();
+    if state.opt_dest_label.text().as_str() != dest_str.as_ref() {
+        state.opt_dest_label.set_text(&dest_str);
+        state.opt_dest_label.set_tooltip_text(Some(&dest_str));
+    }
+    let global_speed_desc = if settings.general.bandwidth_limit_kbps > 0 {
+        format!(
+            "0 or off inherits global limit ({} KB/s). Applies live.",
+            settings.general.bandwidth_limit_kbps
+        )
+    } else {
+        "0 or off inherits global limit (Unlimited). Applies live.".to_string()
+    };
+    state.opt_speed_hint.set_text(&global_speed_desc);
+    state
+        .opt_proxy_note
+        .set_text(if view.item.status == PersistedStatus::Downloading {
+            "Applies on next reconnect or resume."
+        } else {
+            "Applies when starting or resuming this download."
+        });
+
+    if !state.options_dirty.get() {
+        state.options_syncing.set(true);
+        let limit = view.item.options.bandwidth_limit_kbps;
+        state.opt_speed_enable.set_active(limit.is_some());
+        state.opt_speed_spin.set_sensitive(limit.is_some());
+        state.opt_speed_spin.set_value(limit.unwrap_or(0) as f64);
+
+        let (dd_idx, host, port, needs_addr) = match &view.item.options.proxy {
+            None => (0u32, "", 8080u16, false),
+            Some(p) => match p.mode {
+                ProxyMode::None => (1, "", 8080, false),
+                ProxyMode::Http => (2, p.host.as_str(), p.port.max(1), true),
+                ProxyMode::Socks5 => (3, p.host.as_str(), p.port.max(1), true),
+            },
+        };
+        state.opt_proxy_dropdown.set_selected(dd_idx);
+        if state.opt_proxy_host.text().as_str() != host {
+            state.opt_proxy_host.set_text(host);
+        }
+        state.opt_proxy_port.set_value(f64::from(port));
+        state.opt_proxy_host.set_sensitive(needs_addr);
+        state.opt_proxy_port.set_sensitive(needs_addr);
+        state
+            .opt_open_folder_check
+            .set_active(view.item.options.open_folder_on_complete);
+        state.options_syncing.set(false);
+    }
+
+    // Connections tab controls & live per-connection rows
+    state.conn_use_global_check.set_label(Some(&format!(
+        "Use global default ({})",
+        settings.general.max_connections
+    )));
+    if !state.conn_dirty.get() {
+        state.conn_syncing.set(true);
+        let override_conns = view.item.options.max_connections;
+        state
+            .conn_use_global_check
+            .set_active(override_conns.is_none());
+        state.conn_max_spin.set_sensitive(override_conns.is_some());
+        state.conn_max_spin.set_value(f64::from(
+            override_conns.unwrap_or(settings.general.max_connections),
+        ));
+        state.conn_syncing.set(false);
+    }
+
+    if let Some(cap) = view.item.adaptive_concurrency_cap {
+        state.adaptive_notice_label.set_text(&format!(
+            "Adaptive limit active: mirror rate-limited concurrency to {cap} connections."
+        ));
+        state.adaptive_notice_box.set_visible(true);
+    } else {
+        state.adaptive_notice_box.set_visible(false);
+    }
+
+    let mut sorted_segs = view.item.segments.clone();
+    sorted_segs.sort_by_key(|s| (s.start_byte, s.segment_id));
+    let mut rows = state.conn_rows.borrow_mut();
+    if sorted_segs.is_empty() {
+        state.conn_empty_label.set_visible(true);
+        for row in rows.iter() {
+            row.container.set_visible(false);
+        }
+    } else {
+        state.conn_empty_label.set_visible(false);
+        while rows.len() < sorted_segs.len() {
+            let row = create_progress_conn_row();
+            state.conn_list_box.append(&row.container);
+            rows.push(row);
+        }
+        for (idx, seg) in sorted_segs.iter().enumerate() {
+            let row = &rows[idx];
+            row.container.set_visible(true);
+            row.id_label
+                .set_text(&format!("Conn #{}", seg.segment_id + 1));
+            let span = seg.end_byte.saturating_sub(seg.start_byte);
+            let done = seg.written_byte.saturating_sub(seg.start_byte);
+            if span > 0 {
+                row.range_label.set_text(&format!(
+                    "{} - {}",
+                    format_bytes(seg.start_byte),
+                    format_bytes(seg.end_byte)
+                ));
+                row.downloaded_label.set_text(&format!(
+                    "{} / {}",
+                    format_bytes(done),
+                    format_bytes(span)
+                ));
+                row.progress_bar.set_fraction(segment_fraction(seg));
+            } else {
+                row.range_label.set_text("Stream");
+                row.downloaded_label.set_text(&format_bytes(done));
+                row.progress_bar
+                    .set_fraction(if seg.completed { 1.0 } else { 0.0 });
+            }
+            if seg.completed {
+                row.progress_bar.add_css_class("lindm-conn-done");
+            } else {
+                row.progress_bar.remove_css_class("lindm-conn-done");
+            }
+            let seg_speed = view
+                .segment_speeds
+                .get(&seg.segment_id)
+                .copied()
+                .unwrap_or(0);
+            if view.item.status == PersistedStatus::Downloading && !seg.completed && seg_speed > 0 {
+                row.speed_label.set_text(&format_speed(seg_speed));
+            } else {
+                row.speed_label.set_text("-");
+            }
+            let seg_status = if seg.completed {
+                "Done"
+            } else {
+                match view.item.status {
+                    PersistedStatus::Downloading => {
+                        if done > 0 || seg_speed > 0 {
+                            "Active"
+                        } else {
+                            "Waiting"
+                        }
+                    }
+                    PersistedStatus::Queued => "Queued",
+                    PersistedStatus::Paused => "Paused",
+                    PersistedStatus::Failed => "Failed",
+                    PersistedStatus::Completed => "Done",
+                }
+            };
+            row.status_label.set_text(seg_status);
+        }
+        for row in rows.iter().skip(sorted_segs.len()) {
+            row.container.set_visible(false);
+        }
+    }
 
     state.current_status.set(view.item.status);
     let in_flight = state.rpc_in_flight.get();
@@ -8115,6 +9281,8 @@ pub fn exercise_progress_window_open_and_close(endpoint: DaemonEndpoint) -> anyh
         segments: Vec::new(),
         last_error: None,
         file_missing: false,
+        options: DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
     ctrl.model.borrow_mut().upsert_item(sample("dl-realized"));
     ctrl.model.borrow_mut().upsert_item(sample("dl-unrealized"));
@@ -8194,6 +9362,8 @@ pub fn exercise_transfer_list_and_redesign_lifecycle(
             last_error: (status == PersistedStatus::Failed)
                 .then(|| "HTTP 503 Service Unavailable".to_string()),
             file_missing: false,
+            options: DownloadOptions::default(),
+            adaptive_concurrency_cap: None,
         };
 
     ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(vec![
@@ -8326,6 +9496,8 @@ mod tests {
             segments: Vec::new(),
             last_error: None,
             file_missing: false,
+            options: DownloadOptions::default(),
+            adaptive_concurrency_cap: None,
         }
     }
 
@@ -8838,18 +10010,43 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("expected open progress window"))?;
             assert_eq!(state.status_badge.text().as_str(), "Downloading");
             assert_eq!(state.percent_label.text().as_str(), "50.0%");
-            assert!(state.segments_section.is_visible());
-            assert!(!state.single_stream_label.is_visible());
+            assert_eq!(state.segments_title_label.text().as_str(), "Segments: 2");
+            assert!(state.segment_strip.is_visible());
             assert!(state.pause_resume_btn.has_css_class("lindm-primary-btn"));
 
-            // Details revealer starts collapsed.
+            // Independent taskbar window: no transient_for, not modal, not hide_on_close.
+            assert!(state.window.transient_for().is_none());
+            assert!(!state.window.is_modal());
+            assert!(!state.window.hides_on_close());
+            assert!(state.window.is_decorated());
+
+            // 3-tab switcher present, zero Details expander arrow/revealer.
+            let tab_labels: Vec<String> = state
+                .tab_buttons
+                .iter()
+                .filter_map(|b| b.label().map(|s| s.to_string()))
+                .collect();
+            assert_eq!(tab_labels, vec!["Download", "Options", "Connections"]);
+            assert_eq!(
+                state.tab_stack.visible_child_name().as_deref(),
+                Some("download")
+            );
+
             let mut prog_widgets = Vec::new();
             collect_descendants(state.window.upcast_ref::<gtk4::Widget>(), &mut prog_widgets);
-            let details_rev = prog_widgets
-                .iter()
-                .find_map(|w| w.downcast_ref::<Revealer>())
-                .ok_or_else(|| anyhow::anyhow!("expected Details revealer in progress window"))?;
-            assert!(!details_rev.reveals_child());
+            assert!(
+                !prog_widgets
+                    .iter()
+                    .any(|w| w.downcast_ref::<Revealer>().is_some()),
+                "Details expander revealer must be removed from progress window"
+            );
+            assert!(
+                !prog_widgets
+                    .iter()
+                    .filter_map(|w| w.downcast_ref::<Label>())
+                    .any(|l| l.text().as_str() == "Details"),
+                "Details expander label must be removed from progress window"
+            );
 
             let cancel_btn = prog_widgets
                 .iter()
@@ -8859,6 +10056,33 @@ mod tests {
             assert!(cancel_btn.has_css_class("lindm-danger-subtle"));
             assert!(!cancel_btn.has_css_class("lindm-primary-btn"));
 
+            // Verify switching tabs to Options and Connections and fluid layout (no rigid 544px narrow box).
+            state.tab_buttons[1].set_active(true);
+            assert_eq!(
+                state.tab_stack.visible_child_name().as_deref(),
+                Some("options")
+            );
+            state.tab_buttons[2].set_active(true);
+            assert_eq!(
+                state.tab_stack.visible_child_name().as_deref(),
+                Some("connections")
+            );
+            assert_eq!(state.conn_rows.borrow().len(), 2);
+            state.tab_buttons[0].set_active(true);
+            assert_eq!(
+                state.tab_stack.visible_child_name().as_deref(),
+                Some("download")
+            );
+
+            // Closing progress window keeps download in model; activating row reopens it cleanly.
+            ctrl.close_progress_window("dl-prog-gtk");
+            assert!(!ctrl.progress_windows.borrow().contains_key("dl-prog-gtk"));
+            ctrl.rebuild_or_update_table();
+            ctrl.list_view.emit_by_name::<()>("activate", &[&0u32]);
+            assert!(
+                ctrl.progress_windows.borrow().contains_key("dl-prog-gtk"),
+                "double-clicking active download row must reopen closed progress window"
+            );
             ctrl.close_progress_window("dl-prog-gtk");
 
             // Open Remove Download dialog for incomplete item and verify danger confirm button.

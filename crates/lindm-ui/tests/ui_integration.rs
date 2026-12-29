@@ -44,6 +44,8 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
     let active = DownloadItem {
         id: "dl-2".to_string(),
@@ -79,6 +81,8 @@ fn table_model_tracks_segments_completion_and_cancel() {
         ],
         last_error: None,
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     };
 
     let initial_completed = model.sync_downloads(vec![already_done, active]);
@@ -111,6 +115,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         ],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert!(!needs_refresh);
     assert!(completed.is_none());
@@ -133,6 +138,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert_eq!(
         model.get("dl-2").map(format_table_status).as_deref(),
@@ -149,6 +155,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert_eq!(completed.map(|c| c.id).as_deref(), Some("dl-2"));
     assert_eq!(model.active_count(), 0);
@@ -172,6 +179,8 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        options: lindm_core::DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
     });
     if let Some(q) = model.get("q-1") {
         assert_eq!(format_table_status(q), "Queued");
@@ -187,6 +196,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert_eq!(
         model
@@ -205,6 +215,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: Some("checksum mismatch".to_string()),
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert_eq!(
         model.get("q-1").and_then(|v| v.item.last_error.as_deref()),
@@ -221,6 +232,7 @@ fn table_model_tracks_segments_completion_and_cancel() {
         segments: vec![],
         last_error: None,
         file_missing: false,
+        adaptive_concurrency_cap: None,
     });
     assert!(model.get("done-1").is_none());
     assert_eq!(model.len(), 2);
