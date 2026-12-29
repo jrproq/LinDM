@@ -195,9 +195,9 @@ pub fn matches_queue_and_search(
 }
 
 pub const PROGRESS_WINDOW_WIDTH: f32 = 600.0;
-pub const PROGRESS_WINDOW_HEIGHT: f32 = 408.0;
+pub const PROGRESS_WINDOW_HEIGHT: f32 = 420.0;
 pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 480.0;
-pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 380.0;
+pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 400.0;
 pub const PROGRESS_BODY_MARGIN: i8 = 18;
 pub const PROGRESS_FOOTER_PAD_Y: i8 = 10;
 pub const PROGRESS_HEADER_H: f32 = 44.0;
