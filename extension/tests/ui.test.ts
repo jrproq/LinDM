@@ -324,6 +324,17 @@ describe("HTML vs TS DOM ID parity", () => {
     assert.ok(captureTag.length > 0, "popup.html must define #toggle-enabled");
     assert.equal(/\brole="switch"/.test(captureTag), false);
 
+    // popup.html keeps diagnostic counters inside a collapsed <details> disclosure
+    assert.ok(
+      /<details\b[^>]*\bid="diagnostics-details"/.test(popupHtml),
+      "popup.html must wrap diagnostic counters in #diagnostics-details"
+    );
+    assert.equal(
+      /<details\b[^>]*\bid="diagnostics-details"[^>]*\bopen\b/.test(popupHtml),
+      false,
+      "#diagnostics-details must start collapsed"
+    );
+
     // popup.html and styles.css fix intrinsic popup width on <html> and <body> so browsers do not overextend the right edge
     assert.ok(/<html\b[^>]*\bclass="popup-html"/.test(popupHtml), "popup.html must set class=popup-html on <html>");
     const stylesCss = await readFile(path.join(extensionRoot, "styles.css"), "utf8");
@@ -471,6 +482,109 @@ describe("Options page stability and accessibility", () => {
       assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
     });
   });
+
+  test("distinguishes invalid port, unreachable daemon, auth failure, missing token, and unsaved-change state without logging tokens", async () => {
+    const rt = await createTestContext({
+      install: true,
+      settings: { enabled: true, daemonPort: 47291, authToken: "super-secret-token", minSizeBytes: 1024 * 1024 },
+    });
+    const doc = buildOptionsDom();
+    const win = new StubWindow();
+    const browserApi = {
+      runtime: {
+        sendMessage: (msg: ExtensionMessage) => handleExtensionMessage(rt.deps, msg),
+      },
+    };
+
+    let fetchMode: "ok" | "offline" | "auth_401" = "ok";
+    const logged: string[] = [];
+    const origLog = console.log;
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.log = (...args: unknown[]) => logged.push(args.map(String).join(" "));
+    console.warn = (...args: unknown[]) => logged.push(args.map(String).join(" "));
+    console.error = (...args: unknown[]) => logged.push(args.map(String).join(" "));
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const s = String(url);
+      if (fetchMode === "offline") {
+        throw new Error("ECONNREFUSED");
+      }
+      if (s.endsWith("/health")) {
+        return jsonResponse({ status: "ok", version: "0.7.2" });
+      }
+      if (fetchMode === "auth_401") {
+        return jsonResponse({ error: "unauthorized" }, 401);
+      }
+      return jsonResponse([]);
+    }) as typeof fetch;
+
+    try {
+      await withDomEnv(doc, win, browserApi, async () => {
+        await initOptions();
+        const portInput = doc.getElementById("daemon-port")!;
+        const tokenInput = doc.getElementById("auth-token")!;
+        const testBtn = doc.getElementById("test-daemon-btn")!;
+        const testStatus = doc.getElementById("daemon-test-status")!;
+        const saveStatus = doc.getElementById("save-status")!;
+        const extInput = doc.getElementById("extensions")!;
+        const resetBtn = doc.getElementById("reset-extensions-btn")!;
+
+        // Authenticated success
+        await testBtn.dispatch("click");
+        assert.equal(testStatus.dataset["tone"], "ok");
+        assert.ok(/Connected to LinDM v0\.7\.2/.test(testStatus.textContent));
+
+        // Auth failure (401)
+        fetchMode = "auth_401";
+        await testBtn.dispatch("click");
+        assert.equal(testStatus.dataset["tone"], "error");
+        assert.ok(/token was rejected/i.test(testStatus.textContent));
+
+        // Unreachable daemon
+        fetchMode = "offline";
+        await testBtn.dispatch("click");
+        assert.equal(testStatus.dataset["tone"], "error");
+        assert.ok(/Could not reach LinDM/.test(testStatus.textContent));
+
+        // Missing token warning when daemon is reachable
+        fetchMode = "ok";
+        tokenInput.value = "";
+        await tokenInput.dispatch("input");
+        assert.equal(saveStatus.dataset["tone"], "warn");
+        assert.ok(/Unsaved changes/.test(saveStatus.textContent));
+        await testBtn.dispatch("click");
+        assert.equal(testStatus.dataset["tone"], "warn");
+        assert.ok(/no connection token/i.test(testStatus.textContent));
+
+        // Invalid port
+        portInput.value = "70000";
+        await portInput.dispatch("input");
+        await testBtn.dispatch("click");
+        assert.equal(portInput.getAttribute("aria-invalid"), "true");
+        assert.equal(testStatus.classList.contains("hidden"), true);
+
+        // Reset defaults marks unsaved changes when list was edited
+        portInput.value = "47291";
+        await portInput.dispatch("input");
+        extInput.value = "zip";
+        await extInput.dispatch("input");
+        await resetBtn.dispatch("click");
+        assert.ok(/mp4/.test(extInput.value));
+
+        assert.equal(
+          logged.some((line) => line.includes("super-secret-token")),
+          false,
+          "token must never be logged to console"
+        );
+      });
+    } finally {
+      globalThis.fetch = prevFetch;
+      console.log = origLog;
+      console.warn = origWarn;
+      console.error = origError;
+    }
+  });
 });
 
 describe("Popup stability, in-place DOM updates, and accessibility", () => {
@@ -502,6 +616,9 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       "filter-summary",
       "desktop-update-notice",
       "action-status",
+      "status-recovery",
+      "retry-connect-btn",
+      "status-settings-btn",
     ]) {
       doc.register(id);
     }
@@ -636,6 +753,8 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(pauseBtn.textContent, "Resume");
       assert.equal(pauseBtn.getAttribute("aria-label"), "Resume archive.zip");
       assert.equal(progress.getAttribute("value"), "60");
+      assert.equal(progress.classList.contains("dl-progress-paused"), true);
+      assert.equal(progress.dataset["status"], "paused");
 
       // "Sent to LinDM" state and transient error banner must survive background refresh!
       assert.equal(mediaBtn.textContent, "Sent to LinDM");
@@ -1227,6 +1346,68 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       await new Promise((resolve) => setTimeout(resolve, 1100));
       assert.equal(errorBanner.classList.contains("hidden"), true);
       assert.equal(errorBanner.textContent, "", "error-banner textContent must be cleared on hide");
+    });
+  });
+
+  test("shows disconnected inline recovery actions and wires Retry and Settings buttons", async () => {
+    let loads = 0;
+    let openedOptions = 0;
+    let reachable = false;
+    const doc = buildPopupDom();
+    const win = new StubWindow();
+    const browserApi = {
+      tabs: { query: async () => [{ id: 16, url: "https://example.com" }] },
+      runtime: {
+        getManifest: () => ({ version: "0.7.2" }),
+        openOptionsPage: async () => {
+          openedOptions += 1;
+        },
+        sendMessage: async (msg: ExtensionMessage) => {
+          if (msg.kind === "get_popup_state") {
+            loads += 1;
+            return {
+              settings: {
+                enabled: true,
+                daemonPort: 47291,
+                authToken: "tok",
+                extensions: ["zip"],
+                minSizeBytes: 1024,
+              },
+              session: {
+                daemonReachable: reachable,
+                daemonVersion: reachable ? "0.7.2" : null,
+                lastCheckedAtIso: "2026-12-29T00:00:00.000Z",
+                lastError: null,
+                activeHandoffs: [],
+                pendingPairing: null,
+              },
+              tabId: 16,
+              media: [],
+              downloads: [],
+              authValid: reachable,
+            };
+          }
+          return { ok: false, error: "unexpected" };
+        },
+      },
+    };
+
+    await withDomEnv(doc, win, browserApi, async () => {
+      await initPopup();
+      assert.equal(doc.getElementById("daemon-status")!.dataset["state"], "offline");
+      assert.equal(doc.getElementById("daemon-status")!.textContent, "Disconnected");
+      assert.equal(doc.getElementById("status-recovery")!.classList.contains("hidden"), false);
+
+      await doc.getElementById("status-settings-btn")!.dispatch("click");
+      assert.equal(openedOptions, 1);
+
+      reachable = true;
+      await doc.getElementById("retry-connect-btn")!.dispatch("click");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(loads, 2);
+      assert.equal(doc.getElementById("daemon-status")!.dataset["state"], "connected");
+      assert.equal(doc.getElementById("daemon-status")!.textContent, "Connected");
+      assert.equal(doc.getElementById("status-recovery")!.classList.contains("hidden"), true);
     });
   });
 });

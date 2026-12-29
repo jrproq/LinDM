@@ -285,6 +285,8 @@ function renderActiveDownloads(
     }
 
     row.progressEl.setAttribute("aria-label", `Progress for ${displayName}`);
+    row.progressEl.dataset["status"] = item.status;
+    row.progressEl.classList.toggle("dl-progress-paused", isPaused);
     if (pct !== null) {
       row.progressEl.setAttribute("value", String(pct));
     } else {
@@ -337,7 +339,7 @@ function renderMediaList(
       const mimeEl = el("span", { text: item.mimeType });
       const actionBtn = el("button", {
         type: "button",
-        className: "btn btn-primary btn-block",
+        className: "btn btn-compact btn-block",
         text: "Download with LinDM",
       });
       const li = el(
@@ -527,6 +529,9 @@ export async function initPopup(): Promise<void> {
   } = dom;
   const updateNoticeEl = document.getElementById("desktop-update-notice");
   const actionStatusEl = document.getElementById("action-status");
+  const statusRecoveryEl = document.getElementById("status-recovery");
+  const retryConnectBtn = document.getElementById("retry-connect-btn");
+  const statusSettingsBtn = document.getElementById("status-settings-btn");
 
   let currentTab: ActiveTabInfo = {};
   let pairPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -674,7 +679,7 @@ export async function initPopup(): Promise<void> {
 
     if (!reachable) {
       statusEl.dataset["state"] = "offline";
-      setTextIfChanged(statusEl, "LinDM Offline");
+      setTextIfChanged(statusEl, "Disconnected");
     } else if (!connected) {
       statusEl.dataset["state"] = "pair_needed";
       setTextIfChanged(statusEl, "Not Connected");
@@ -682,6 +687,7 @@ export async function initPopup(): Promise<void> {
       statusEl.dataset["state"] = "connected";
       setTextIfChanged(statusEl, "Connected");
     }
+    statusRecoveryEl?.classList.toggle("hidden", reachable);
 
     toggleEl.checked = snapshot.settings.enabled;
     toggleEl.disabled = false;
@@ -775,8 +781,10 @@ export async function initPopup(): Promise<void> {
       activeSpinnerLoads += 1;
       setTransientError(null);
       refreshBtn.setAttribute("aria-disabled", "true");
+      retryConnectBtn?.setAttribute("aria-disabled", "true");
       statusEl.dataset["state"] = "checking";
-      setTextIfChanged(statusEl, "Checking...");
+      setTextIfChanged(statusEl, "Connecting...");
+      statusRecoveryEl?.classList.add("hidden");
       if (mediaRows.size === 0) {
         mediaLoadingEl.classList.remove("hidden");
         mediaEmptyEl.classList.add("hidden");
@@ -806,7 +814,8 @@ export async function initPopup(): Promise<void> {
       stopDownloadsRefresh();
       setTransientError(null);
       statusEl.dataset["state"] = "offline";
-      setTextIfChanged(statusEl, "LinDM Offline");
+      setTextIfChanged(statusEl, "Disconnected");
+      statusRecoveryEl?.classList.remove("hidden");
       pairPanelEl.classList.add("hidden");
       offlinePanelEl.classList.remove("hidden");
       downloadsPanelEl.classList.add("hidden");
@@ -831,6 +840,7 @@ export async function initPopup(): Promise<void> {
         activeSpinnerLoads = Math.max(0, activeSpinnerLoads - 1);
         if (activeSpinnerLoads === 0) {
           refreshBtn.removeAttribute("aria-disabled");
+          retryConnectBtn?.removeAttribute("aria-disabled");
         }
       }
     }
@@ -900,21 +910,26 @@ export async function initPopup(): Promise<void> {
     }
   });
 
-  refreshBtn.addEventListener("click", () => {
-    if (activeSpinnerLoads > 0) {
-      return;
-    }
-    void loadState(true);
-  });
-
-  optionsBtn.addEventListener("click", () => {
+  const openOptions = (): void => {
     const api = getExtensionApi();
     if (api?.runtime?.openOptionsPage) {
       void api.runtime.openOptionsPage();
     } else {
       window.open("options.html", "_blank", "noopener");
     }
-  });
+  };
+
+  const triggerRefresh = (): void => {
+    if (activeSpinnerLoads > 0) {
+      return;
+    }
+    void loadState(true);
+  };
+
+  refreshBtn.addEventListener("click", triggerRefresh);
+  retryConnectBtn?.addEventListener("click", triggerRefresh);
+  optionsBtn.addEventListener("click", openOptions);
+  statusSettingsBtn?.addEventListener("click", openOptions);
 
   await loadState(true);
 }

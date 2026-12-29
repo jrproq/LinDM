@@ -169,7 +169,7 @@ export type ExtensionMessageResponse =
 
 export const CONTEXT_MENU_ID = "lindm-download-target";
 export const PAIRING_POLL_ALARM = "lindm-pairing-poll";
-const BADGE_BG_COLOR = "#1D4ED8";
+const BADGE_BG_COLOR = "#B54D04";
 const PAIRING_TTL_MS = 120_000;
 const PAIRING_DENIED_NOTICE_TTL_MS = 15_000;
 const PAIRING_POLL_INTERVAL_MS = 1_000;

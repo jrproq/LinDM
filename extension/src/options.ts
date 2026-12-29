@@ -1,4 +1,5 @@
 import {
+  fetchDaemonDownloads,
   pingDaemonHealth,
   queryRequiredIds,
   sendExtensionMessage,
@@ -103,6 +104,36 @@ export async function initOptions(): Promise<void> {
   let tokenDirty = false;
   let testInFlight = false;
   let saveInFlight = false;
+  let savedBaseline = {
+    port: "",
+    extensions: "",
+    minSizeKb: "",
+  };
+
+  const clearTestStatus = (): void => {
+    testStatus.classList.add("hidden");
+    testStatus.dataset["tone"] = "";
+    testStatus.textContent = "";
+  };
+
+  const hasUnsavedChanges = (): boolean =>
+    tokenDirty ||
+    portInput.value.trim() !== savedBaseline.port ||
+    extensionsInput.value.trim() !== savedBaseline.extensions ||
+    minSizeInput.value.trim() !== savedBaseline.minSizeKb;
+
+  const syncDirtyStatus = (customMessage?: string): void => {
+    if (saveInFlight) {
+      return;
+    }
+    if (hasUnsavedChanges()) {
+      saveStatus.dataset["tone"] = "warn";
+      saveStatus.textContent = customMessage ?? "Unsaved changes.";
+    } else {
+      saveStatus.dataset["tone"] = "";
+      saveStatus.textContent = "";
+    }
+  };
 
   const updatePreviews = (): void => {
     const portNum = Number(portInput.value);
@@ -125,6 +156,14 @@ export async function initOptions(): Promise<void> {
     }
   };
 
+  const captureBaseline = (settings: PersistedSettings): void => {
+    savedBaseline = {
+      port: String(settings.daemonPort),
+      extensions: settings.extensions.join(", "),
+      minSizeKb: String(Math.floor(settings.minSizeBytes / 1024)),
+    };
+  };
+
   try {
     const loaded = unwrapMessageResponse<PersistedSettings>(
       await sendExtensionMessage({ kind: "get_settings" }),
@@ -135,6 +174,7 @@ export async function initOptions(): Promise<void> {
     tokenDirty = false;
     extensionsInput.value = loaded.extensions.join(", ");
     minSizeInput.value = String(Math.floor(loaded.minSizeBytes / 1024));
+    captureBaseline(loaded);
     updatePreviews();
 
     loadingEl.classList.add("hidden");
@@ -150,20 +190,26 @@ export async function initOptions(): Promise<void> {
   portInput.addEventListener("input", () => {
     portInput.removeAttribute("aria-invalid");
     portError.classList.add("hidden");
-    testStatus.classList.add("hidden");
-    testStatus.dataset["tone"] = "";
-    testStatus.textContent = "";
+    clearTestStatus();
     updatePreviews();
+    syncDirtyStatus();
   });
 
   minSizeInput.addEventListener("input", () => {
     minSizeInput.removeAttribute("aria-invalid");
     minSizeError.classList.add("hidden");
     updatePreviews();
+    syncDirtyStatus();
+  });
+
+  extensionsInput.addEventListener("input", () => {
+    syncDirtyStatus();
   });
 
   tokenInput.addEventListener("input", () => {
     tokenDirty = true;
+    clearTestStatus();
+    syncDirtyStatus();
   });
 
   toggleTokenBtn.addEventListener("click", () => {
@@ -174,8 +220,12 @@ export async function initOptions(): Promise<void> {
 
   resetExtBtn.addEventListener("click", () => {
     extensionsInput.value = DEFAULT_EXTENSIONS.join(", ");
-    saveStatus.textContent = "Default file types restored. Click Save settings to apply.";
-    saveStatus.dataset["tone"] = "ok";
+    if (hasUnsavedChanges()) {
+      syncDirtyStatus("Default file types restored. Save settings to apply.");
+    } else {
+      saveStatus.dataset["tone"] = "ok";
+      saveStatus.textContent = "Already using default file types.";
+    }
   });
 
   testBtn.addEventListener("click", async () => {
@@ -187,10 +237,12 @@ export async function initOptions(): Promise<void> {
       portInput.setAttribute("aria-invalid", "true");
       portError.textContent = "Enter a valid port number between 1 and 65535.";
       portError.classList.remove("hidden");
+      clearTestStatus();
       portInput.focus();
       return;
     }
     portInput.removeAttribute("aria-invalid");
+    portError.classList.add("hidden");
 
     testInFlight = true;
     testBtn.setAttribute("aria-disabled", "true");
@@ -199,13 +251,32 @@ export async function initOptions(): Promise<void> {
     testStatus.textContent = `Checking 127.0.0.1:${portNum}...`;
 
     try {
-      const health = await pingDaemonHealth((input, init) => fetch(input, init), portNum, 500);
-      if (health.ok) {
+      const fetchFn = (input: string, init?: RequestInit): Promise<Response> => fetch(input, init);
+      const health = await pingDaemonHealth(fetchFn, portNum, 500);
+      if (!health.ok) {
+        testStatus.dataset["tone"] = "error";
+        testStatus.textContent = `Could not reach LinDM on 127.0.0.1:${portNum}.`;
+        return;
+      }
+
+      const versionSuffix = health.version ? ` v${health.version}` : "";
+      const token = tokenInput.value.trim();
+      if (token.length === 0) {
+        testStatus.dataset["tone"] = "warn";
+        testStatus.textContent = `Reached LinDM${versionSuffix}, but no connection token is set.`;
+        return;
+      }
+
+      const authCheck = await fetchDaemonDownloads(fetchFn, portNum, token, 1000, true);
+      if (authCheck.ok) {
         testStatus.dataset["tone"] = "ok";
-        testStatus.textContent = `Connected to LinDM${health.version ? ` v${health.version}` : ""}.`;
+        testStatus.textContent = `Connected to LinDM${versionSuffix}.`;
+      } else if (authCheck.status === 401) {
+        testStatus.dataset["tone"] = "error";
+        testStatus.textContent = "Reached LinDM, but the connection token was rejected.";
       } else {
         testStatus.dataset["tone"] = "error";
-        testStatus.textContent = `Could not reach LinDM on port ${portNum}.`;
+        testStatus.textContent = `Reached LinDM, but authentication check failed (${authCheck.error}).`;
       }
     } finally {
       testInFlight = false;
@@ -267,10 +338,12 @@ export async function initOptions(): Promise<void> {
         await sendExtensionMessage({ kind: "save_settings", settings: next }),
         "Extension did not respond."
       );
+      portInput.value = String(saved.daemonPort);
       tokenInput.value = saved.authToken;
       tokenDirty = false;
       extensionsInput.value = saved.extensions.join(", ");
       minSizeInput.value = String(Math.floor(saved.minSizeBytes / 1024));
+      captureBaseline(saved);
       updatePreviews();
       saveStatus.dataset["tone"] = "ok";
       const extCount = saved.extensions.length;

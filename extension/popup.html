@@ -7,18 +7,59 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body class="popup-body">
-    <header class="site-header">
+    <header class="popup-header">
       <div class="header-bar">
-        <h1 class="brand-title">LinDM</h1>
+        <div class="brand-lockup">
+          <img src="icons/icon-32.png" alt="" width="20" height="20" class="brand-icon" />
+          <h1 class="brand-title">LinDM</h1>
+        </div>
         <div class="header-actions">
-          <button id="refresh-btn" class="btn btn-compact" type="button">Refresh</button>
-          <button id="open-options-btn" class="btn btn-compact" type="button">Options</button>
+          <button
+            id="refresh-btn"
+            class="btn btn-icon"
+            type="button"
+            aria-label="Refresh status"
+            title="Refresh status"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62" />
+              <path d="M13.5 2.75v2.75h-2.75" />
+            </svg>
+          </button>
+          <button
+            id="open-options-btn"
+            class="btn btn-icon"
+            type="button"
+            aria-label="Open settings"
+            title="Open settings"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.25" />
+              <path d="M13.2 8a5.2 5.2 0 0 0-.08-.9l1.38-1.08-1.3-2.25-1.66.55a5.3 5.3 0 0 0-1.56-.9L9.65 1.7h-2.6l-.33 1.72a5.3 5.3 0 0 0-1.56.9l-1.66-.55-1.3 2.25 1.38 1.08a5.2 5.2 0 0 0 0 1.8l-1.38 1.08 1.3 2.25 1.66-.55a5.3 5.3 0 0 0 1.56.9l.33 1.72h2.6l.33-1.72a5.3 5.3 0 0 0 1.56-.9l1.66.55 1.3-2.25-1.38-1.08c.05-.3.08-.6.08-.9Z" />
+            </svg>
+          </button>
         </div>
       </div>
     </header>
 
     <main class="popup-main">
-      <section id="pair-panel" class="panel pair-panel hidden" aria-label="Browser pairing">
+      <div class="status-strip" aria-label="Connection status">
+        <span
+          id="daemon-status"
+          class="status-indicator"
+          data-state="checking"
+          role="status"
+          aria-live="polite"
+        >
+          Connecting...
+        </span>
+        <div id="status-recovery" class="status-recovery hidden">
+          <button id="retry-connect-btn" class="btn btn-quiet btn-xs" type="button">Retry</button>
+          <button id="status-settings-btn" class="btn btn-quiet btn-xs" type="button">Settings</button>
+        </div>
+      </div>
+
+      <section id="pair-panel" class="callout pair-panel hidden" aria-label="Browser pairing">
         <button id="pair-btn" class="btn btn-primary btn-block" type="button">
           Connect to LinDM
         </button>
@@ -29,25 +70,12 @@
         </div>
       </section>
 
-      <section class="panel" aria-label="Connection status and download catching">
-        <div class="status-row">
-          <span id="daemon-status" class="status-indicator" data-state="checking" role="status" aria-live="polite">
-            Checking connection...
-          </span>
-        </div>
-
-        <label class="toggle-row" for="toggle-enabled">
-          <span>Catch browser downloads</span>
-          <input id="toggle-enabled" class="toggle-input" type="checkbox" />
-        </label>
-      </section>
-
-      <section id="offline-panel" class="panel offline-panel hidden" aria-label="LinDM desktop app required">
+      <section id="offline-panel" class="callout offline-panel hidden" aria-label="LinDM desktop app required">
         <p class="offline-note">
           Start or install the free LinDM desktop app on this computer to manage downloads.
         </p>
         <a
-          class="btn btn-primary btn-block"
+          class="btn btn-primary btn-block btn-compact"
           href="https://jrproq.github.io/LinDM/#download"
           target="_blank"
           rel="noopener noreferrer"
@@ -69,39 +97,58 @@
 
       <div id="error-banner" class="alert-banner hidden" role="alert"></div>
 
-      <section id="downloads-panel" class="panel hidden" aria-labelledby="downloads-heading">
+      <div class="capture-strip">
+        <label class="toggle-row" for="toggle-enabled">
+          <span class="toggle-label">Catch browser downloads</span>
+          <input id="toggle-enabled" class="toggle-input" type="checkbox" />
+        </label>
+      </div>
+
+      <section id="downloads-panel" class="popup-section hidden" aria-labelledby="downloads-heading">
         <div class="section-head">
           <h2 id="downloads-heading" class="section-title">Active downloads</h2>
           <span id="downloads-count" class="section-meta mono">0 active</span>
         </div>
-        <p id="downloads-empty" class="state-note">No active downloads.</p>
+        <p id="downloads-empty" class="empty-note">No active downloads.</p>
         <ul id="downloads-list" class="dl-list hidden"></ul>
       </section>
 
-      <section class="panel" aria-labelledby="media-heading">
+      <section class="popup-section" aria-labelledby="media-heading">
         <div class="section-head">
           <h2 id="media-heading" class="section-title">Detected page media</h2>
           <span id="media-count" class="section-meta mono">0 links</span>
         </div>
 
-        <p id="media-loading" class="state-note" role="status">
+        <p id="media-loading" class="empty-note" role="status">
           Checking connection and page media...
         </p>
-        <p id="media-empty" class="state-note hidden">
+        <p id="media-empty" class="empty-note hidden">
           No video or audio streams found on this page yet.
         </p>
         <p id="media-error" class="alert-banner hidden" role="alert"></p>
-        <p id="media-connect-note" class="state-note media-connect-note hidden">
-          Connect LinDM to download media
+        <p id="media-connect-note" class="empty-note media-connect-note hidden">
+          Connect LinDM to download media.
         </p>
         <ul id="media-list" class="media-list hidden"></ul>
       </section>
+
       <span id="action-status" class="sr-only" role="status" aria-live="polite"></span>
     </main>
 
     <footer class="popup-footer">
-      <span>Sent: <strong id="handoff-count" class="mono">0</strong></span>
-      <span id="filter-summary" class="mono">0 file types</span>
+      <details id="diagnostics-details" class="popup-details">
+        <summary class="popup-details-summary">Details</summary>
+        <div class="popup-details-body">
+          <div class="detail-row">
+            <span>Transfers sent</span>
+            <strong id="handoff-count" class="mono">0</strong>
+          </div>
+          <div class="detail-row">
+            <span>Auto-catch filter</span>
+            <span id="filter-summary" class="mono">0 file types</span>
+          </div>
+        </div>
+      </details>
     </footer>
 
     <script src="popup.js" defer></script>
