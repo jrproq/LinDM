@@ -10,6 +10,7 @@ pub enum CoreError {
     #[error("invalid configuration for `{field}`: {reason}")]
     InvalidConfig { field: &'static str, reason: String },
 
+    #[cfg(feature = "engine")]
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
 
@@ -26,6 +27,7 @@ pub enum CoreError {
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[cfg(feature = "engine")]
     #[error("SQLite persistence error: {0}")]
     Database(#[from] rusqlite::Error),
 

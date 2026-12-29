@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::api::DownloadOptions;
+pub use crate::api::{sum_segment_bytes, PersistedStatus, SegmentSnapshot};
 use crate::config::{
     ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
@@ -161,57 +162,6 @@ fn encode_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersistedStatus {
-    Queued,
-    Downloading,
-    Paused,
-    Completed,
-    Failed,
-}
-
-impl PersistedStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Downloading => "downloading",
-            Self::Paused => "paused",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, CoreError> {
-        match raw {
-            "queued" => Ok(Self::Queued),
-            "downloading" => Ok(Self::Downloading),
-            "paused" => Ok(Self::Paused),
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            other => Err(CoreError::InvalidState(format!(
-                "unknown persisted download status `{other}`"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SegmentSnapshot {
-    pub segment_id: u32,
-    pub start_byte: u64,
-    pub written_byte: u64,
-    pub end_byte: u64,
-    pub completed: bool,
-}
-
-pub fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
-    segments
-        .iter()
-        .map(|s| s.written_byte.saturating_sub(s.start_byte))
-        .sum()
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,7 +518,8 @@ impl CheckpointStore {
                 "UPDATE downloads SET status = ?1, updated_at = ?2 WHERE id = ?3"
             }
         };
-        tx.execute(sql, params![status.as_str(), now, download_id])?;
+        tx.prepare_cached(sql)?
+            .execute(params![status.as_str(), now, download_id])?;
 
         upsert_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
@@ -583,10 +534,10 @@ impl CheckpointStore {
     ) -> Result<(), CoreError> {
         let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE downloads SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3",
-            params![error, unix_timestamp_secs(), download_id],
-        )?;
+        )?
+        .execute(params![error, unix_timestamp_secs(), download_id])?;
         upsert_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
@@ -605,20 +556,20 @@ impl CheckpointStore {
         let mut guard = self.lock_conn();
         let tx = guard.transaction()?;
 
-        tx.execute(
+        tx.prepare_cached(
             "
             UPDATE downloads
             SET filename = ?1, dest_path = ?2, total_size = COALESCE(total_size, ?3), status = 'completed', cookies = NULL, last_error = NULL, updated_at = ?4
             WHERE id = ?5
             ",
-            params![
-                filename,
-                dest_path.to_string_lossy().as_ref(),
-                total_size,
-                now,
-                download_id
-            ],
-        )?;
+        )?
+        .execute(params![
+            filename,
+            dest_path.to_string_lossy().as_ref(),
+            total_size,
+            now,
+            download_id
+        ])?;
 
         upsert_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
@@ -628,9 +579,7 @@ impl CheckpointStore {
     pub fn load_download(&self, download_id: &str) -> Result<PersistedDownload, CoreError> {
         let guard = self.lock_conn();
 
-        let mut dl_stmt = guard.prepare_cached(&format!(
-            "SELECT {DOWNLOAD_SELECT_COLS} FROM downloads WHERE id = ?1"
-        ))?;
+        let mut dl_stmt = guard.prepare_cached(SQL_SELECT_DOWNLOAD_BY_ID)?;
         let row_opt = dl_stmt
             .query_row(params![download_id], DownloadRowRecord::from_row)
             .optional()?;
@@ -658,9 +607,7 @@ impl CheckpointStore {
     pub fn list_downloads(&self) -> Result<Vec<PersistedDownload>, CoreError> {
         let guard = self.lock_conn();
 
-        let mut dl_stmt = guard.prepare_cached(&format!(
-            "SELECT {DOWNLOAD_SELECT_COLS} FROM downloads ORDER BY created_at DESC, id ASC"
-        ))?;
+        let mut dl_stmt = guard.prepare_cached(SQL_SELECT_ALL_DOWNLOADS)?;
         let records = dl_stmt
             .query_map([], DownloadRowRecord::from_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -688,11 +635,7 @@ impl CheckpointStore {
     pub fn list_active_downloads(&self) -> Result<Vec<PersistedDownload>, CoreError> {
         let guard = self.lock_conn();
 
-        let mut dl_stmt = guard.prepare_cached(&format!(
-            "SELECT {DOWNLOAD_SELECT_COLS} FROM downloads \
-             WHERE status IN ('downloading', 'queued', 'paused') \
-             ORDER BY created_at DESC, id ASC"
-        ))?;
+        let mut dl_stmt = guard.prepare_cached(SQL_SELECT_ACTIVE_DOWNLOADS)?;
         let records = dl_stmt
             .query_map([], DownloadRowRecord::from_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -827,10 +770,32 @@ impl CheckpointStore {
     }
 }
 
-const DOWNLOAD_SELECT_COLS: &str = "id, url, final_url, filename, dest_path, part_path, \
-    total_size, accept_ranges, etag, last_modified, category, referer, user_agent, cookies, \
-    expected_checksum, last_error, status, created_at, updated_at, bandwidth_limit_kbps, \
-    max_connections, proxy_mode, proxy_host, proxy_port, open_folder_on_complete";
+macro_rules! download_select_cols {
+    () => {
+        "id, url, final_url, filename, dest_path, part_path, \
+         total_size, accept_ranges, etag, last_modified, category, referer, user_agent, cookies, \
+         expected_checksum, last_error, status, created_at, updated_at, bandwidth_limit_kbps, \
+         max_connections, proxy_mode, proxy_host, proxy_port, open_folder_on_complete"
+    };
+}
+
+const SQL_SELECT_DOWNLOAD_BY_ID: &str = concat!(
+    "SELECT ",
+    download_select_cols!(),
+    " FROM downloads WHERE id = ?1"
+);
+
+const SQL_SELECT_ALL_DOWNLOADS: &str = concat!(
+    "SELECT ",
+    download_select_cols!(),
+    " FROM downloads ORDER BY created_at DESC, id ASC"
+);
+
+const SQL_SELECT_ACTIVE_DOWNLOADS: &str = concat!(
+    "SELECT ",
+    download_select_cols!(),
+    " FROM downloads WHERE status IN ('downloading', 'queued', 'paused') ORDER BY created_at DESC, id ASC"
+);
 
 fn split_proxy_columns(
     proxy: Option<&ProxySettings>,

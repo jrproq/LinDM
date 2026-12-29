@@ -4,8 +4,58 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ProxySettings, MAX_CONNECTIONS, MIN_CONNECTIONS};
-use crate::engine::{PersistedStatus, SegmentSnapshot};
 use crate::error::CoreError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl PersistedStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw {
+            "queued" => Ok(Self::Queued),
+            "downloading" => Ok(Self::Downloading),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            other => Err(CoreError::InvalidState(format!(
+                "unknown persisted download status `{other}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentSnapshot {
+    pub segment_id: u32,
+    pub start_byte: u64,
+    pub written_byte: u64,
+    pub end_byte: u64,
+    pub completed: bool,
+}
+
+pub fn sum_segment_bytes(segments: &[SegmentSnapshot]) -> u64 {
+    segments
+        .iter()
+        .map(|s| s.written_byte.saturating_sub(s.start_byte))
+        .sum()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {

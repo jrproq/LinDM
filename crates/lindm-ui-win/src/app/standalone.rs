@@ -160,9 +160,7 @@ impl MainWindowApp {
         if self.progress_window_ids.is_empty() {
             return;
         }
-        let ids = self.progress_window_ids.clone();
         let palette = self.palette;
-        let settings_snapshot = self.settings.clone();
         let mut to_close: Vec<String> = Vec::new();
         let mut to_pause: Vec<String> = Vec::new();
         let mut to_resume: Vec<String> = Vec::new();
@@ -171,32 +169,26 @@ impl MainWindowApp {
         let mut to_save_options: Vec<(String, DownloadOptions, bool, &'static str)> = Vec::new();
         let mut copied_url: Option<String> = None;
 
-        for id in ids {
-            let Some(view) = self.model.get(&id).cloned() else {
-                to_close.push(id);
+        for id in &self.progress_window_ids {
+            let Some(view) = self.model.get(id) else {
+                to_close.push(id.clone());
                 continue;
             };
             if view.item.status == PersistedStatus::Completed {
-                to_close.push(id);
+                to_close.push(id.clone());
                 continue;
             }
             let ui_state = self.progress_ui_states.entry(id.clone()).or_default();
-            ui_state.sync_from_item(
-                &view.item.options,
-                settings_snapshot.general.max_connections,
-            );
+            ui_state.sync_from_item(&view.item.options, self.settings.general.max_connections);
 
-            let raise_action = self
-                .progress_raise_pulses
-                .get_mut(&id)
-                .map(RaisePulse::step);
+            let raise_action = self.progress_raise_pulses.get_mut(id).map(RaisePulse::step);
             let window_level = if raise_action == Some(RaiseAction::RaiseTopmost) {
                 egui::WindowLevel::AlwaysOnTop
             } else {
                 egui::WindowLevel::Normal
             };
-            let title = format_progress_window_title(&view);
-            let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", &id));
+            let title = format_progress_window_title(view);
+            let vp_id = egui::ViewportId::from_hash_of(("lindm_progress_vp", id));
             let builder = progress_viewport_builder(title, window_level, app_icon());
 
             ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
@@ -208,11 +200,11 @@ impl MainWindowApp {
                 }
                 let actions = render_progress_contents(
                     vp_ctx,
-                    &view,
+                    view,
                     ui_state,
-                    &settings_snapshot,
+                    &self.settings,
                     &palette,
-                    &id,
+                    id,
                     false,
                 );
                 if actions.close {
@@ -243,7 +235,7 @@ impl MainWindowApp {
                 raise_action,
                 Some(RaiseAction::RestoreNormal | RaiseAction::Done)
             ) {
-                self.progress_raise_pulses.remove(&id);
+                self.progress_raise_pulses.remove(id);
             }
         }
 

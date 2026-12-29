@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    clamp_metric_column_width, drag_divider_from_anchor, matches_search, metric_widths_changed,
-    reset_divider_metrics, sanitize_disconnect_message, DownloadItem, DownloadTableModel,
-    DownloadView, SelectionSummary, SortColumn, SortDirection, UiLayoutPrefs,
-    DEFAULT_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT, MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
+    drag_divider_from_anchor, matches_search, metric_widths_changed, reset_divider_metrics,
+    sanitize_disconnect_message, DownloadItem, DownloadTableModel, DownloadView, SelectionSummary,
+    SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT,
+    MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
 };
 pub use lindm_client::{ColumnSpan, TableColumnLayout};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
@@ -411,7 +411,6 @@ pub struct ProgressWindowLayout {
     pub viewport_height: f32,
     pub footer_height: f32,
     pub footer_top: f32,
-    pub segments_bar_bottom: f32,
     pub body_required_height: f32,
 }
 
@@ -435,7 +434,6 @@ impl ProgressWindowLayout {
             viewport_height,
             footer_height,
             footer_top,
-            segments_bar_bottom,
             body_required_height,
         }
     }
@@ -449,15 +447,12 @@ impl ProgressWindowLayout {
 pub const TABLE_HEADER_HEIGHT: f32 = 32.0;
 pub const TABLE_ROW_HEIGHT: f32 = 34.0;
 pub const TABLE_CELL_PAD_X: f32 = 10.0;
-pub const TABLE_DIVIDER_HIT_W: f32 = 12.0;
-pub const TABLE_AUTO_FIT_PAD_X: f32 = 24.0;
 pub const TABLE_METRIC_DEFAULTS: [f32; METRIC_COLUMN_COUNT] = DEFAULT_METRIC_COLUMN_WIDTHS;
 pub const TABLE_METRIC_MINS: [f32; METRIC_COLUMN_COUNT] = MIN_METRIC_COLUMN_WIDTHS;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableViewState {
     pub metric_widths: [f32; METRIC_COLUMN_COUNT],
-    pub drag_anchor: Option<(usize, f32, [f32; METRIC_COLUMN_COUNT])>,
     pub visible_row_range: std::ops::Range<usize>,
     pub search_active: bool,
     pub queue_filter: QueueFilter,
@@ -467,7 +462,6 @@ impl Default for TableViewState {
     fn default() -> Self {
         Self {
             metric_widths: TABLE_METRIC_DEFAULTS,
-            drag_anchor: None,
             visible_row_range: 0..0,
             search_active: false,
             queue_filter: QueueFilter::All,
@@ -480,15 +474,10 @@ impl TableViewState {
         let clamped = prefs.clamped();
         Self {
             metric_widths: clamped.metric_widths,
-            drag_anchor: None,
             visible_row_range: 0..0,
             search_active: false,
             queue_filter: QueueFilter::All,
         }
-    }
-
-    pub fn dragging_divider(&self) -> Option<usize> {
-        self.drag_anchor.map(|(idx, _, _)| idx)
     }
 
     pub fn layout(&self, available_width: f32) -> TableColumnLayout {
@@ -508,21 +497,8 @@ impl TableViewState {
         changed
     }
 
-    pub fn set_metric_width(&mut self, metric_idx: usize, new_width: f32) {
-        if !new_width.is_finite() {
-            return;
-        }
-        if let Some(width) = self.metric_widths.get_mut(metric_idx) {
-            *width = clamp_metric_column_width(metric_idx, new_width);
-        }
-    }
-
     pub fn reset_divider(&mut self, divider_idx: usize) -> bool {
         reset_divider_metrics(&mut self.metric_widths, divider_idx)
-    }
-
-    pub fn reset_widths(&mut self) {
-        self.metric_widths = TABLE_METRIC_DEFAULTS;
     }
 
     pub fn to_prefs(

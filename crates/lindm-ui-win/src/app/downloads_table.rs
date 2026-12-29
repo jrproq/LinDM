@@ -24,9 +24,6 @@ impl MainWindowApp {
             self.model.toggle_sort(col);
             self.persist_ui_layout();
         }
-        if actions.layout_changed {
-            self.persist_ui_layout();
-        }
 
         if let Some((id, ctrl, shift)) = actions.click_event {
             self.selection

@@ -2445,15 +2445,41 @@ struct BoundTransferRow {
     primary_action_btn: Button,
 }
 
+fn set_label_if_changed(label: &Label, text: &str) {
+    if label.text().as_str() != text {
+        label.set_text(text);
+    }
+}
+
+fn set_visible_if_changed(widget: &impl IsA<gtk4::Widget>, visible: bool) {
+    if widget.is_visible() != visible {
+        widget.set_visible(visible);
+    }
+}
+
+fn set_css_class_state(widget: &impl IsA<gtk4::Widget>, class: &str, enabled: bool) {
+    if widget.has_css_class(class) != enabled {
+        if enabled {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
+}
+
+fn set_fraction_if_changed(bar: &ProgressBar, frac: f64) {
+    if (bar.fraction() - frac).abs() > f64::EPSILON {
+        bar.set_fraction(frac);
+    }
+}
+
 impl BoundTransferRow {
     fn apply_view(&self, view: &DownloadView) {
         let icon_name = icon_name_for_filename(&view.item.filename);
         if self.file_icon.icon_name().as_deref() != Some(icon_name) {
             self.file_icon.set_icon_name(Some(icon_name));
         }
-        if self.filename_label.text().as_str() != view.item.filename {
-            self.filename_label.set_text(&view.item.filename);
-        }
+        set_label_if_changed(&self.filename_label, &view.item.filename);
         let dest = view.item.dest_path.to_string_lossy();
         if self.filename_label.tooltip_text().as_deref() != Some(dest.as_ref()) {
             self.filename_label.set_tooltip_text(Some(dest.as_ref()));
@@ -2463,49 +2489,31 @@ impl BoundTransferRow {
     }
 
     fn apply_progress_view(&self, view: &DownloadView) {
-        let size_text = format_row_size_slot(view);
-        if self.size_label.text().as_str() != size_text {
-            self.size_label.set_text(&size_text);
-        }
+        set_label_if_changed(&self.size_label, &format_row_size_slot(view));
 
         let (metric_text, metric_active) = format_row_primary_metric(view);
-        if self.metric_label.text().as_str() != metric_text {
-            self.metric_label.set_text(&metric_text);
-        }
-        if metric_active {
-            if !self.metric_label.has_css_class("lindm-status-downloading") {
-                self.metric_label.add_css_class("lindm-status-downloading");
-            }
-            self.metric_label.remove_css_class("dim-label");
-        } else {
-            self.metric_label
-                .remove_css_class("lindm-status-downloading");
-            if !self.metric_label.has_css_class("dim-label") {
-                self.metric_label.add_css_class("dim-label");
-            }
-        }
+        set_label_if_changed(&self.metric_label, &metric_text);
+        set_css_class_state(
+            &self.metric_label,
+            "lindm-status-downloading",
+            metric_active,
+        );
+        set_css_class_state(&self.metric_label, "dim-label", !metric_active);
 
         if let Some(frac) = view.inline_progress_fraction() {
-            let is_paused = view.item.status == PersistedStatus::Paused;
-            if is_paused {
-                if !self.progress_bar.has_css_class("lindm-inline-paused") {
-                    self.progress_bar.add_css_class("lindm-inline-paused");
-                }
-            } else if self.progress_bar.has_css_class("lindm-inline-paused") {
-                self.progress_bar.remove_css_class("lindm-inline-paused");
-            }
-            self.progress_bar.set_fraction(frac);
-            if !self.progress_bar.is_visible() {
-                self.progress_bar.set_visible(true);
-            }
+            set_css_class_state(
+                &self.progress_bar,
+                "lindm-inline-paused",
+                view.item.status == PersistedStatus::Paused,
+            );
+            set_fraction_if_changed(&self.progress_bar, frac);
+            set_visible_if_changed(&self.progress_bar, true);
         } else {
             reset_status_bar_widget(&self.progress_bar);
         }
 
         let (meta_text, meta_cls) = format_row_metadata(view);
-        if self.meta_label.text().as_str() != meta_text {
-            self.meta_label.set_text(&meta_text);
-        }
+        set_label_if_changed(&self.meta_label, &meta_text);
         for cls in [
             "lindm-status-complete",
             "lindm-status-downloading",
@@ -2513,13 +2521,7 @@ impl BoundTransferRow {
             "lindm-status-error",
             "dim-label",
         ] {
-            if cls == meta_cls {
-                if !self.meta_label.has_css_class(cls) {
-                    self.meta_label.add_css_class(cls);
-                }
-            } else if self.meta_label.has_css_class(cls) {
-                self.meta_label.remove_css_class(cls);
-            }
+            set_css_class_state(&self.meta_label, cls, cls == meta_cls);
         }
         let error_tip = (view.item.status == PersistedStatus::Failed)
             .then_some(view.item.last_error.as_deref())
@@ -2698,7 +2700,7 @@ struct ProgressConnRow {
     status_label: Label,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProgressSegmentsRenderData {
     segments: Vec<SegmentSnapshot>,
     total_bytes: Option<u64>,
@@ -5656,17 +5658,20 @@ impl UiController {
         };
 
         let seg_count = view.item.segments.len();
-        self.drawer_title.set_text(&format!(
-            "{} ({} segment{})",
-            view.item.filename,
-            seg_count,
-            if seg_count == 1 { "" } else { "s" }
-        ));
+        set_label_if_changed(
+            &self.drawer_title,
+            &format!(
+                "{} ({} segment{})",
+                view.item.filename,
+                seg_count,
+                if seg_count == 1 { "" } else { "s" }
+            ),
+        );
         let subtitle = match (view.item.status, view.item.last_error.as_deref()) {
             (PersistedStatus::Failed, Some(err)) => format!("Error: {err}"),
             _ => format!("{}  ->  {}", view.item.url, view.item.dest_path.display()),
         };
-        self.drawer_subtitle.set_text(&subtitle);
+        set_label_if_changed(&self.drawer_subtitle, &subtitle);
 
         let mut rows = self.segment_rows.borrow_mut();
         while rows.len() > seg_count {
@@ -7838,21 +7843,21 @@ impl UiController {
         let Some(state) = state else {
             return;
         };
-        let settings_snapshot = self.settings.borrow().clone();
+        let settings = self.settings.borrow();
         if let Some(view) = self.model.borrow().get(id) {
-            apply_view_to_progress_window(&state, view, &settings_snapshot);
+            apply_view_to_progress_window(&state, view, &settings);
         }
     }
 
     fn sync_all_progress_windows(&self) {
         let open_ids: Vec<String> = self.progress_windows.borrow().keys().cloned().collect();
-        let settings_snapshot = self.settings.borrow().clone();
+        let settings = self.settings.borrow();
         for id in open_ids {
             let view_opt = self.model.borrow().get(&id).cloned();
             match view_opt {
                 Some(view) if view.item.status != PersistedStatus::Completed => {
                     if let Some(state) = self.progress_windows.borrow().get(&id).cloned() {
-                        apply_view_to_progress_window(&state, &view, &settings_snapshot);
+                        apply_view_to_progress_window(&state, &view, &settings);
                     }
                 }
                 _ => {
@@ -8596,26 +8601,25 @@ fn apply_view_to_progress_window(
             PersistedStatus::Failed => ("Failed", "lindm-pill-error"),
         }
     };
-    state.status_badge.set_text(badge_text);
+    set_label_if_changed(&state.status_badge, badge_text);
     for cls in [
         "lindm-pill-downloading",
         "lindm-pill-neutral",
         "lindm-pill-complete",
         "lindm-pill-error",
     ] {
-        state.status_badge.remove_css_class(cls);
+        set_css_class_state(&state.status_badge, cls, cls == badge_class);
     }
-    state.status_badge.add_css_class(badge_class);
 
     if view.item.status == PersistedStatus::Failed {
         if let Some(err) = view.item.last_error.as_deref().filter(|s| !s.is_empty()) {
-            state.error_detail_label.set_text(err);
-            state.error_detail_label.set_visible(true);
+            set_label_if_changed(&state.error_detail_label, err);
+            set_visible_if_changed(&state.error_detail_label, true);
         } else {
-            state.error_detail_label.set_visible(false);
+            set_visible_if_changed(&state.error_detail_label, false);
         }
     } else {
-        state.error_detail_label.set_visible(false);
+        set_visible_if_changed(&state.error_detail_label, false);
     }
 
     let det_frac = progress_window_determinate_fraction(view);
@@ -8627,80 +8631,78 @@ fn apply_view_to_progress_window(
         ),
         None => format_bytes_precise(view.item.downloaded_bytes),
     };
-    state.downloaded_label.set_text(&transferred);
+    set_label_if_changed(&state.downloaded_label, &transferred);
 
     if let Some(frac) = det_frac {
-        state
-            .percent_label
-            .set_text(&format!("{:.1}%", (frac * 100.0).clamp(0.0, 100.0)));
-        state.percent_label.set_visible(true);
-        state.progress_bar.set_fraction(frac);
+        set_label_if_changed(
+            &state.percent_label,
+            &format!("{:.1}%", (frac * 100.0).clamp(0.0, 100.0)),
+        );
+        set_visible_if_changed(&state.percent_label, true);
+        set_fraction_if_changed(&state.progress_bar, frac);
     } else if is_pausable_status(view.item.status) || view.verifying {
-        state.percent_label.set_text("");
-        state.percent_label.set_visible(false);
+        set_label_if_changed(&state.percent_label, "");
+        set_visible_if_changed(&state.percent_label, false);
         state.progress_bar.pulse();
     } else {
-        state.percent_label.set_text("");
-        state.percent_label.set_visible(false);
-        state.progress_bar.set_fraction(0.0);
+        set_label_if_changed(&state.percent_label, "");
+        set_visible_if_changed(&state.percent_label, false);
+        set_fraction_if_changed(&state.progress_bar, 0.0);
     }
-    state.progress_bar.remove_css_class("lindm-inline-paused");
-    state.progress_bar.remove_css_class("lindm-inline-complete");
-    if view.item.status == PersistedStatus::Paused {
-        state.progress_bar.add_css_class("lindm-inline-paused");
-    } else if view.item.status == PersistedStatus::Completed {
-        state.progress_bar.add_css_class("lindm-inline-complete");
-    }
+    set_css_class_state(
+        &state.progress_bar,
+        "lindm-inline-paused",
+        view.item.status == PersistedStatus::Paused,
+    );
+    set_css_class_state(
+        &state.progress_bar,
+        "lindm-inline-complete",
+        view.item.status == PersistedStatus::Completed,
+    );
 
-    let speed_text = if view.item.status == PersistedStatus::Downloading && view.speed_bps > 0 {
-        state.speed_label.add_css_class("lindm-status-downloading");
+    let speed_active = view.item.status == PersistedStatus::Downloading && view.speed_bps > 0;
+    set_css_class_state(&state.speed_label, "lindm-status-downloading", speed_active);
+    let speed_text = if speed_active {
         format_speed_precise(view.speed_bps)
     } else {
-        state
-            .speed_label
-            .remove_css_class("lindm-status-downloading");
         "-".to_string()
     };
-    state.speed_label.set_text(&speed_text);
+    set_label_if_changed(&state.speed_label, &speed_text);
 
     let eta_text = if view.item.status == PersistedStatus::Downloading {
         format_eta_verbose(view.eta_seconds)
     } else {
         "-".to_string()
     };
-    state.eta_label.set_text(&eta_text);
-
-    state
-        .resumable_label
-        .set_text(if view.item.resumable { "Yes" } else { "No" });
-    state
-        .connections_label
-        .set_text(&format!("{} active", view.active_connections()));
+    set_label_if_changed(&state.eta_label, &eta_text);
+    set_label_if_changed(
+        &state.resumable_label,
+        if view.item.resumable { "Yes" } else { "No" },
+    );
+    set_label_if_changed(
+        &state.connections_label,
+        &format!("{} active", view.active_connections()),
+    );
 
     // Unified single-line segments bar header & render payload
     let slices = segment_bar_slices(&view.item.segments, view.item.total_bytes);
-    if slices.is_empty() {
+    let (seg_title, seg_summary) = if slices.is_empty() {
         if view.item.total_bytes.filter(|&t| t > 0).is_none() {
-            state
-                .segments_title_label
-                .set_text("Segments: Single-stream");
-            state
-                .segments_summary_label
-                .set_text("Unknown total size (indeterminate)");
+            (
+                "Segments: Single-stream".to_string(),
+                "Unknown total size (indeterminate)".to_string(),
+            )
         } else {
-            state.segments_title_label.set_text("Segments: 1");
-            state
-                .segments_summary_label
-                .set_text(if view.item.resumable {
-                    "Single-stream · Resumable"
+            (
+                "Segments: 1".to_string(),
+                if view.item.resumable {
+                    "Single-stream · Resumable".to_string()
                 } else {
-                    "Single-stream"
-                });
+                    "Single-stream".to_string()
+                },
+            )
         }
     } else {
-        state
-            .segments_title_label
-            .set_text(&format!("Segments: {}", slices.len()));
         let active_cnt = view.active_connections();
         let done_cnt = slices.iter().filter(|s| s.completed).count();
         let summary = if view.item.status == PersistedStatus::Downloading {
@@ -8710,15 +8712,22 @@ fn apply_view_to_progress_window(
         } else {
             format!("{done_cnt}/{} done", slices.len())
         };
-        state.segments_summary_label.set_text(&summary);
-    }
-    *state.segments_data.borrow_mut() = ProgressSegmentsRenderData {
+        (format!("Segments: {}", slices.len()), summary)
+    };
+    set_label_if_changed(&state.segments_title_label, &seg_title);
+    set_label_if_changed(&state.segments_summary_label, &seg_summary);
+    let next_render_data = ProgressSegmentsRenderData {
         segments: view.item.segments.clone(),
         total_bytes: view.item.total_bytes,
         status: view.item.status,
         verifying: view.verifying,
     };
-    state.segment_strip.queue_draw();
+    let mut seg_data = state.segments_data.borrow_mut();
+    if *seg_data != next_render_data {
+        *seg_data = next_render_data;
+        drop(seg_data);
+        state.segment_strip.queue_draw();
+    }
 
     // Update destination path & Options tab (skip overwriting inputs while user is editing)
     *state.current_dest_path.borrow_mut() = view.item.dest_path.clone();
@@ -9050,8 +9059,7 @@ fn create_segment_row() -> SegmentRowWidgets {
 }
 
 fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
-    w.id_label
-        .set_text(&format!("Conn #{}", seg.segment_id + 1));
+    set_label_if_changed(&w.id_label, &format!("Conn #{}", seg.segment_id + 1));
 
     let range_text = if seg.end_byte > seg.start_byte {
         format!(
@@ -9062,10 +9070,10 @@ fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
     } else {
         format!("{} - stream", format_bytes(seg.start_byte))
     };
-    w.range_label.set_text(&range_text);
+    set_label_if_changed(&w.range_label, &range_text);
 
     let frac = segment_fraction(seg);
-    w.progress_bar.set_fraction(frac);
+    set_fraction_if_changed(&w.progress_bar, frac);
 
     let done = seg.written_byte.saturating_sub(seg.start_byte);
     let detail = if seg.completed {
@@ -9075,7 +9083,7 @@ fn apply_segment_to_row(w: &SegmentRowWidgets, seg: &SegmentSnapshot) {
     } else {
         format!("{} · Active", format_bytes(done))
     };
-    w.detail_label.set_text(&detail);
+    set_label_if_changed(&w.detail_label, &detail);
 }
 
 fn show_completion_dialog<F>(

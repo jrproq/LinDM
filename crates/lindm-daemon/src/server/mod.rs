@@ -82,10 +82,6 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    pub fn with_default_paths(port: u16) -> anyhow::Result<Self> {
-        Self::with_paths(port, None)
-    }
-
     pub fn with_paths(port: u16, config_dir: Option<PathBuf>) -> anyhow::Result<Self> {
         #[cfg(windows)]
         let exec_path = {

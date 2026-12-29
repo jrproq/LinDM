@@ -16,7 +16,7 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bytes = "1"
 getrandom = "0.2"
 httpdate = "1"
@@ -25,13 +25,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal"] }
+tokio = { version = "1", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 # Prefer rustls over OpenSSL for static portability across Kali Linux and Zorin OS.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
-lindm-core = { path = "crates/lindm-core" }
+reqwest = { version = "0.12", default-features = false }
+lindm-core = { path = "crates/lindm-core", default-features = false }
 lindm-client = { path = "crates/lindm-client" }
 
 [workspace.lints.rust]
@@ -45,4 +45,5 @@ expect_used = "deny"
 opt-level = 3
 lto = true
 codegen-units = 1
-strip = "symbols"
+strip = true
+panic = "abort"

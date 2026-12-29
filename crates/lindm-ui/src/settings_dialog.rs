@@ -57,7 +57,6 @@ pub struct InlineSettingsView {
     dirty: Rc<Cell<bool>>,
     sync_footer: Rc<dyn Fn()>,
     footer_revealer: Revealer,
-    cancel_btn: Button,
     save_btn: Button,
 }
 
@@ -74,10 +73,6 @@ impl InlineSettingsView {
         (self.sync_footer)();
     }
 
-    pub fn current_tab(&self) -> SettingsTab {
-        self.active_tab.get()
-    }
-
     pub fn is_dirty(&self) -> bool {
         self.dirty.get()
     }
@@ -88,10 +83,6 @@ impl InlineSettingsView {
 
     pub fn save_button(&self) -> &Button {
         &self.save_btn
-    }
-
-    pub fn cancel_button(&self) -> &Button {
-        &self.cancel_btn
     }
 
     pub fn footer_revealer(&self) -> &Revealer {
@@ -470,7 +461,6 @@ where
         dirty,
         sync_footer,
         footer_revealer,
-        cancel_btn,
         save_btn,
     }
 }

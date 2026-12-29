@@ -6,30 +6,45 @@ rust-version.workspace = true
 license.workspace = true
 description = "Core pure-Rust download engine types, config, and IPC protocol for lindm"
 
+[features]
+default = ["engine"]
+engine = [
+    "dep:bytes",
+    "dep:httpdate",
+    "dep:libc",
+    "dep:reqwest",
+    "dep:rusqlite",
+    "dep:rustix",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:uuid",
+]
+
 [dependencies]
-bytes.workspace = true
-httpdate.workspace = true
-reqwest.workspace = true
-rusqlite.workspace = true
+bytes = { workspace = true, optional = true }
+httpdate = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["rustls-tls", "socks"] }
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "sync", "time"] }
 url.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["fs"] }
+rustix = { version = "1", default-features = false, features = ["fs"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 dirs = "6"
 
 [dev-dependencies]
-axum = "0.7"
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
 
 [lints]
 workspace = true

@@ -194,7 +194,6 @@ pub struct DownloadsTableActions {
     pub row_pause_id: Option<String>,
     pub row_resume_id: Option<String>,
     pub sort_clicked: Option<SortColumn>,
-    pub layout_changed: bool,
     pub context_pause: Option<Vec<String>>,
     pub context_resume: Option<Vec<String>>,
     pub context_delete: Option<(Vec<String>, RemoveMode)>,

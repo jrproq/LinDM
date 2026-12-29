@@ -115,7 +115,6 @@ export function el<K extends keyof HTMLElementTagNameMap>(
     text?: string | undefined;
     title?: string | undefined;
     type?: string | undefined;
-    disabled?: boolean | undefined;
   },
   ...children: Array<Node | string>
 ): HTMLElementTagNameMap[K] {
@@ -131,9 +130,6 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   }
   if (props?.type && "type" in node) {
     (node as HTMLButtonElement).type = props.type as HTMLButtonElement["type"];
-  }
-  if (props?.disabled !== undefined && "disabled" in node) {
-    (node as HTMLButtonElement).disabled = props.disabled;
   }
   if (children.length > 0) {
     node.append(...children);

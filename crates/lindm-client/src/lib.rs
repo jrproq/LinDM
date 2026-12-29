@@ -1627,7 +1627,7 @@ impl DownloadTableModel {
             view.item.total_bytes = frame.total_bytes;
         }
         if !frame.segments.is_empty() {
-            view.item.segments = frame.segments.clone();
+            view.item.segments.clone_from(&frame.segments);
         }
         view.item.adaptive_concurrency_cap = frame.adaptive_concurrency_cap;
         if next_status == PersistedStatus::Completed {
@@ -1649,33 +1649,34 @@ impl DownloadTableModel {
             view.speed_bps = frame.total_speed_bps;
             view.eta_seconds = frame.eta_seconds;
             let now = Instant::now();
-            let cur_written: BTreeMap<u32, u64> = view
-                .item
-                .segments
-                .iter()
-                .map(|s| (s.segment_id, s.written_byte))
-                .collect();
-            if let Some((prev_at, prev_map)) = self.segment_samples.get(&frame.download_id) {
+            if let Some((prev_at, prev_map)) = self.segment_samples.get_mut(&frame.download_id) {
                 let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
                 if dt >= 0.05 {
-                    let mut next_speeds = BTreeMap::new();
+                    view.segment_speeds.clear();
                     for seg in &view.item.segments {
-                        if seg.completed {
-                            continue;
+                        if !seg.completed {
+                            let prev_w = prev_map
+                                .get(&seg.segment_id)
+                                .copied()
+                                .unwrap_or(seg.start_byte);
+                            let delta = seg.written_byte.saturating_sub(prev_w);
+                            let bps = (delta as f64 / dt).round().max(0.0) as u64;
+                            view.segment_speeds.insert(seg.segment_id, bps);
                         }
-                        let prev_w = prev_map
-                            .get(&seg.segment_id)
-                            .copied()
-                            .unwrap_or(seg.start_byte);
-                        let delta = seg.written_byte.saturating_sub(prev_w);
-                        let bps = (delta as f64 / dt).round().max(0.0) as u64;
-                        next_speeds.insert(seg.segment_id, bps);
                     }
-                    view.segment_speeds = next_speeds;
-                    self.segment_samples
-                        .insert(frame.download_id.clone(), (now, cur_written));
+                    prev_map.clear();
+                    for seg in &view.item.segments {
+                        prev_map.insert(seg.segment_id, seg.written_byte);
+                    }
+                    *prev_at = now;
                 }
             } else {
+                let cur_written: BTreeMap<u32, u64> = view
+                    .item
+                    .segments
+                    .iter()
+                    .map(|s| (s.segment_id, s.written_byte))
+                    .collect();
                 self.segment_samples
                     .insert(frame.download_id.clone(), (now, cur_written));
             }

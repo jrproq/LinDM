@@ -17,9 +17,6 @@ pub const WINDOWS_RUN_VALUE: &str = "LinDM";
 #[cfg(unix)]
 pub const DEFAULT_DAEMON_EXEC: &str = "/usr/bin/lindm-daemon";
 
-#[cfg(unix)]
-pub const DEFAULT_UI_EXEC: &str = "/usr/bin/lindm-ui";
-
 #[cfg(windows)]
 pub const DEFAULT_DAEMON_EXEC: &str = "lindm-tray.exe";
 

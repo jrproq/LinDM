@@ -141,7 +141,6 @@ pub struct ThemePalette {
     pub destructive: Rgb,
     pub destructive_text: Rgb,
     pub info_bg: Rgb,
-    pub info_border: Rgb,
 }
 
 impl ThemePalette {
@@ -181,7 +180,6 @@ impl ThemePalette {
         destructive: Rgb(0xC8, 0x23, 0x33),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
         info_bg: Rgb(0x15, 0x1B, 0x26),
-        info_border: Rgb(0xF1, 0x89, 0x2D),
     };
 
     // Clean Paper & Obsidian Ink with WCAG-compliant deepened tangerine accent.
@@ -220,7 +218,6 @@ impl ThemePalette {
         destructive: Rgb(0xB9, 0x1C, 0x1C),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
         info_bg: Rgb(0xFD, 0xF6, 0xEE),
-        info_border: Rgb(0xB5, 0x4D, 0x04),
     };
 
     pub const fn for_theme(theme: ResolvedTheme) -> Self {
@@ -1191,13 +1188,6 @@ pub mod egui_theme {
             arrow_color,
         );
         resp
-    }
-
-    pub fn styled_link(ui: &mut egui::Ui, label: &str, palette: &ThemePalette) -> egui::Response {
-        ui.add(egui::Link::new(
-            egui::RichText::new(label).color(palette.text.to_color32()),
-        ))
-        .on_hover_cursor(CursorIcon::PointingHand)
     }
 
     pub fn secondary_button(label: &str) -> egui::Button<'static> {

@@ -1,11 +1,15 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::CoreError;
+
+fn is_valid_http_header_value(raw: &str) -> bool {
+    raw.bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
 
 pub const DEFAULT_MAX_CONNECTIONS: u8 = 8;
 
@@ -127,7 +131,7 @@ impl GeneralSettings {
                 reason: "must not be empty".to_string(),
             });
         }
-        if HeaderValue::from_str(ua).is_err() {
+        if !is_valid_http_header_value(ua) {
             return Err(CoreError::InvalidConfig {
                 field: "general.default_ua",
                 reason: "contains invalid HTTP header characters".to_string(),
@@ -156,7 +160,7 @@ impl GeneralSettings {
             return self.default_ua.trim();
         }
         match override_ua.map(str::trim) {
-            Some(ua) if !ua.is_empty() && HeaderValue::from_str(ua).is_ok() => ua,
+            Some(ua) if !ua.is_empty() && is_valid_http_header_value(ua) => ua,
             _ => self.default_ua.trim(),
         }
     }

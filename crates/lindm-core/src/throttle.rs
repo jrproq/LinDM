@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{watch, Notify};
 
-pub const BYTES_PER_KB: u64 = 1024;
+pub use crate::BYTES_PER_KB;
 
 #[derive(Debug)]
 struct BucketState {

@@ -21,7 +21,7 @@ getrandom.workspace = true
 lindm-client.workspace = true
 lindm-core.workspace = true
 png.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
@@ -36,6 +36,7 @@ winresource = "0.1"
 egui_kittest = "0.31"
 lindm-daemon = { path = "../lindm-daemon" }
 tempfile = "3"
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true

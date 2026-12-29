@@ -3,37 +3,43 @@ use std::time::Duration;
 
 pub mod api;
 pub mod config;
+#[cfg(feature = "engine")]
 pub mod engine;
 pub mod error;
+#[cfg(feature = "engine")]
 pub mod probe;
+#[cfg(feature = "engine")]
 pub mod throttle;
 
 pub const DEFAULT_PORT: u16 = 47291;
+
+pub const BYTES_PER_KB: u64 = 1024;
 
 pub const AUTH_TOKEN_FILENAME: &str = "auth.token";
 
 pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
 
 pub use api::{
-    CancelResponse, CreateDownloadRequest, DownloadItem, DownloadOptions, ErrorBody,
-    HealthResponse, PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
-    PairingRequestedEvent, ProgressFrame, UpdateCheckResponse, UpdateDownloadUrlRequest,
+    sum_segment_bytes, CancelResponse, CreateDownloadRequest, DownloadItem, DownloadOptions,
+    ErrorBody, HealthResponse, PairDecisionResponse, PairRequestBody, PairRequestResponse,
+    PairStatusResponse, PairingRequestedEvent, PersistedStatus, ProgressFrame, SegmentSnapshot,
+    UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 pub use config::{
     default_config_dir, try_default_config_dir, GeneralSettings, PasswordStore, ProxyAuth,
     ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
+#[cfg(feature = "engine")]
 pub use engine::{
-    sum_segment_bytes, CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle,
-    DownloadOutcome, DownloadProgress, DownloadTaskSpec, PersistedDownload, PersistedStatus,
-    SegmentSnapshot, StartAbort,
+    CheckpointStore, CompletedDownload, DownloadEngine, DownloadHandle, DownloadOutcome,
+    DownloadProgress, DownloadTaskSpec, PersistedDownload, StartAbort,
 };
 pub use error::CoreError;
+#[cfg(feature = "engine")]
 pub use probe::{
     build_http_client, is_ignored_custom_header, parse_content_disposition, probe_url,
     probe_url_with_cancel, same_origin, sanitize_filename, ProbeOptions,
 };
-pub use throttle::BYTES_PER_KB;
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim();
