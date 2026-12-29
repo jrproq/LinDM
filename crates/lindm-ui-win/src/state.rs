@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lindm_client::{
-    drag_divider_from_anchor, matches_search, metric_widths_changed, reset_divider_metrics,
+    drag_divider_from_anchor, metric_widths_changed, reset_divider_metrics,
     sanitize_disconnect_message, DownloadItem, DownloadTableModel, DownloadView, SelectionSummary,
     SortColumn, SortDirection, UiLayoutPrefs, DEFAULT_METRIC_COLUMN_WIDTHS, METRIC_COLUMN_COUNT,
     MIN_METRIC_COLUMN_WIDTHS, UI_LAYOUT_VERSION,
 };
-pub use lindm_client::{ColumnSpan, TableColumnLayout};
+pub use lindm_client::{
+    matches_queue_and_search, ColumnSpan, QueueCounts, QueueFilter, TableColumnLayout,
+};
 use lindm_core::config::{MAX_CONCURRENT_DOWNLOADS, MIN_CONCURRENT_DOWNLOADS};
 use lindm_core::{
     DownloadOptions, PasswordStore, PersistedStatus, ProxyAuth, ProxyMode, ProxySettings, Settings,
@@ -107,92 +109,6 @@ pub const NARROW_RAIL_BREAKPOINT: f32 = 780.0;
 pub const TRANSFER_ROW_HEIGHT: f32 = 88.0;
 pub const COMPLETION_WINDOW_MIN_WIDTH: f32 = 480.0;
 pub const COMPLETION_WINDOW_MIN_HEIGHT: f32 = 235.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QueueFilter {
-    #[default]
-    All,
-    Active,
-    Paused,
-    Completed,
-    Failed,
-}
-
-impl QueueFilter {
-    pub const ALL: [Self; 5] = [
-        Self::All,
-        Self::Active,
-        Self::Paused,
-        Self::Completed,
-        Self::Failed,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All Downloads",
-            Self::Active => "Active",
-            Self::Paused => "Paused",
-            Self::Completed => "Completed",
-            Self::Failed => "Failed",
-        }
-    }
-
-    pub fn matches(self, view: &DownloadView) -> bool {
-        match self {
-            Self::All => true,
-            Self::Active => matches!(
-                view.item.status,
-                PersistedStatus::Downloading | PersistedStatus::Queued
-            ),
-            Self::Paused => view.item.status == PersistedStatus::Paused,
-            Self::Completed => view.item.status == PersistedStatus::Completed,
-            Self::Failed => view.item.status == PersistedStatus::Failed,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QueueCounts {
-    pub all: usize,
-    pub active: usize,
-    pub paused: usize,
-    pub completed: usize,
-    pub failed: usize,
-}
-
-impl QueueCounts {
-    pub fn from_model(model: &DownloadTableModel) -> Self {
-        let mut counts = Self::default();
-        for view in model.iter() {
-            counts.all += 1;
-            match view.item.status {
-                PersistedStatus::Downloading | PersistedStatus::Queued => counts.active += 1,
-                PersistedStatus::Paused => counts.paused += 1,
-                PersistedStatus::Completed => counts.completed += 1,
-                PersistedStatus::Failed => counts.failed += 1,
-            }
-        }
-        counts
-    }
-
-    pub const fn for_filter(self, filter: QueueFilter) -> usize {
-        match filter {
-            QueueFilter::All => self.all,
-            QueueFilter::Active => self.active,
-            QueueFilter::Paused => self.paused,
-            QueueFilter::Completed => self.completed,
-            QueueFilter::Failed => self.failed,
-        }
-    }
-}
-
-pub fn matches_queue_and_search(
-    view: &DownloadView,
-    filter: QueueFilter,
-    query_lower: &str,
-) -> bool {
-    filter.matches(view) && matches_search(view, query_lower)
-}
 
 pub const PROGRESS_WINDOW_WIDTH: f32 = 580.0;
 pub const PROGRESS_WINDOW_HEIGHT: f32 = 368.0;

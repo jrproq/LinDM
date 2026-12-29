@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use lindm_client::{load_ui_theme, save_ui_theme, UiTheme};
+use lindm_client::{load_ui_theme, palette, save_ui_theme, UiTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
@@ -81,6 +81,11 @@ pub enum ResolvedTheme {
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
+    pub const fn from_hex(hex: u32) -> Self {
+        let (r, g, b) = palette::hex_rgb_u8(hex);
+        Self(r, g, b)
+    }
+
     pub const fn to_color32(self) -> egui::Color32 {
         egui::Color32::from_rgb(self.0, self.1, self.2)
     }
@@ -146,7 +151,7 @@ pub struct ThemePalette {
 impl ThemePalette {
     // Obsidian Slate & Signal Tangerine Workbench (WCAG AA verified across all surfaces).
     pub const DARK: Self = Self {
-        canvas: Rgb(0x0F, 0x13, 0x1A),
+        canvas: Rgb::from_hex(palette::DARK_CANVAS),
         row_alt: Rgb(0x12, 0x17, 0x20),
         table_header: Rgb(0x0B, 0x0E, 0x13),
         chrome: Rgb(0x0B, 0x0E, 0x13),
@@ -162,21 +167,21 @@ impl ThemePalette {
         focus_ring: Rgb(0xCB, 0xD5, 0xE1),
         text: Rgb(0xED, 0xF1, 0xF7),
         text_muted: Rgb(0x9C, 0xA8, 0xBC),
-        accent: Rgb(0xF1, 0x89, 0x2D),
+        accent: Rgb::from_hex(palette::DARK_ACCENT),
         accent_hover: Rgb(0xF5, 0x9A, 0x47),
         accent_active: Rgb(0xD9, 0x75, 0x1E),
         accent_text: Rgb(0x0B, 0x0E, 0x13),
-        accent_link: Rgb(0xF1, 0x89, 0x2D),
-        accent_indicator: Rgb(0xF1, 0x89, 0x2D),
+        accent_link: Rgb::from_hex(palette::DARK_ACCENT),
+        accent_indicator: Rgb::from_hex(palette::DARK_ACCENT),
         toggle_on: Rgb(0x5E, 0x71, 0x8D),
         toggle_off: Rgb(0x20, 0x27, 0x36),
         toggle_thumb: Rgb(0xED, 0xF1, 0xF7),
-        progress_track: Rgb(0x22, 0x29, 0x38),
+        progress_track: Rgb::from_hex(palette::DARK_PROGRESS_TRACK),
         progress_track_selected: Rgb(0x11, 0x16, 0x21),
-        progress_paused: Rgb(0x90, 0x9E, 0xB2),
-        success: Rgb(0x4A, 0xDE, 0x80),
-        warning_text: Rgb(0xFB, 0xBF, 0x24),
-        error: Rgb(0xF8, 0x71, 0x71),
+        progress_paused: Rgb::from_hex(palette::DARK_PROGRESS_PAUSED),
+        success: Rgb::from_hex(palette::DARK_SUCCESS),
+        warning_text: Rgb::from_hex(palette::DARK_WARNING),
+        error: Rgb::from_hex(palette::DARK_ERROR),
         destructive: Rgb(0xC8, 0x23, 0x33),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
         info_bg: Rgb(0x15, 0x1B, 0x26),
@@ -184,7 +189,7 @@ impl ThemePalette {
 
     // Clean Paper & Obsidian Ink with WCAG-compliant deepened tangerine accent.
     pub const LIGHT: Self = Self {
-        canvas: Rgb(0xFF, 0xFF, 0xFF),
+        canvas: Rgb::from_hex(palette::LIGHT_CANVAS),
         row_alt: Rgb(0xFA, 0xFB, 0xFD),
         table_header: Rgb(0xF4, 0xF6, 0xF9),
         chrome: Rgb(0xF4, 0xF6, 0xF9),
@@ -200,22 +205,22 @@ impl ThemePalette {
         focus_ring: Rgb(0x33, 0x41, 0x55),
         text: Rgb(0x11, 0x16, 0x21),
         text_muted: Rgb(0x4E, 0x5B, 0x6E),
-        accent: Rgb(0xB5, 0x4D, 0x04),
+        accent: Rgb::from_hex(palette::LIGHT_ACCENT),
         accent_hover: Rgb(0x9E, 0x43, 0x03),
         accent_active: Rgb(0x86, 0x38, 0x02),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
         accent_link: Rgb(0xA8, 0x47, 0x04),
-        accent_indicator: Rgb(0xB5, 0x4D, 0x04),
+        accent_indicator: Rgb::from_hex(palette::LIGHT_ACCENT),
         toggle_on: Rgb(0x33, 0x41, 0x55),
         toggle_off: Rgb(0xCB, 0xD5, 0xE1),
         toggle_thumb: Rgb(0xFF, 0xFF, 0xFF),
-        progress_track: Rgb(0xDC, 0xE2, 0xEC),
+        progress_track: Rgb::from_hex(palette::LIGHT_PROGRESS_TRACK),
         progress_track_selected: Rgb(0xCE, 0xD6, 0xE4),
-        progress_paused: Rgb(0x5A, 0x67, 0x7A),
-        success: Rgb(0x13, 0x75, 0x38),
-        warning_text: Rgb(0x9A, 0x45, 0x06),
-        error: Rgb(0xB9, 0x1C, 0x1C),
-        destructive: Rgb(0xB9, 0x1C, 0x1C),
+        progress_paused: Rgb::from_hex(palette::LIGHT_PROGRESS_PAUSED),
+        success: Rgb::from_hex(palette::LIGHT_SUCCESS),
+        warning_text: Rgb::from_hex(palette::LIGHT_WARNING),
+        error: Rgb::from_hex(palette::LIGHT_ERROR),
+        destructive: Rgb::from_hex(palette::LIGHT_ERROR),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
         info_bg: Rgb(0xFD, 0xF6, 0xEE),
     };
