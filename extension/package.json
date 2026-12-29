@@ -1,6 +1,6 @@
 {
   "name": "lindm-extension",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "description": "TypeScript browser extension for LinDM (Chrome MV3 and Firefox MV2)",
