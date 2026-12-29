@@ -23,7 +23,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lindm-linux-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/lindm-linux-light.png" />
-    <img alt="LinDM desktop window on Linux showing the split navigation rail with queue filter counts, an active segmented download with progress bar and live speed, a paused transfer, completed files, and the Ready status bar" src="docs/assets/lindm-linux-light.png" width="980" />
+    <img alt="LinDM desktop window on Linux showing the split navigation rail with queue filter counts, an active segmented download with a slim orange progress bar and live speed, a paused transfer, and completed files" src="docs/assets/lindm-linux-light.png" width="980" />
   </picture>
 </p>
 

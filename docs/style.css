@@ -1,6 +1,5 @@
 /* LinDM Website Stylesheet
-   Anchored in LinDM's official icon palette (#FFFFFF, #0E162B, #5C6A79, #000000, #F1892D)
-   and aligned with the desktop Light (Arctic Paper) and Dark (Midnight Navy) themes. */
+   Aligned with the desktop Light (Clean Paper & Obsidian Ink) and Dark (Obsidian Slate & Signal Tangerine) themes. */
 
 @layer reset, tokens, base, layout, components, utilities;
 
@@ -16,41 +15,44 @@
   :root {
     color-scheme: light dark;
 
-    /* Primitive icon & workbench tokens */
+    /* Primitive obsidian, paper, slate, and tangerine tokens */
     --raw-white: #FFFFFF;
     --raw-black: #000000;
-    --raw-navy-950: #070C18;
-    --raw-navy-900: #0A1020;
-    --raw-navy-800: #0E162B;
-    --raw-navy-700: #15203B;
-    --raw-navy-600: #1B2847;
-    --raw-navy-500: #223256;
-    --raw-navy-400: #24355E;
-    --raw-navy-border: #1E2B48;
+    --raw-obsidian-950: #0B0E13;
+    --raw-obsidian-900: #0C1016;
+    --raw-obsidian-850: #0F131A;
+    --raw-obsidian-800: #111621;
+    --raw-obsidian-750: #141923;
+    --raw-obsidian-700: #181E2A;
+    --raw-obsidian-650: #1A202D;
+    --raw-obsidian-600: #1E2636;
+    --raw-obsidian-500: #242D40;
+    --raw-obsidian-border: #202736;
 
     --raw-paper-50: #F6F8FB;
-    --raw-paper-100: #F3F5F9;
-    --raw-paper-200: #E8EDF4;
-    --raw-paper-300: #DCE2EC;
-    --raw-paper-hover: #E2E8F0;
+    --raw-paper-100: #F4F6F9;
+    --raw-paper-200: #ECEFF5;
+    --raw-paper-300: #E2E7EF;
+    --raw-paper-hover: #E6ECF4;
 
-    --raw-slate-600: #4E5B6B;
-    --raw-slate-500: #5C6A79;
-    --raw-slate-400: #6F7F96;
-    --raw-slate-300: #97A6B8;
-    --raw-ink-dark: #F3F6FA;
+    --raw-slate-600: #334155;
+    --raw-slate-500: #4E5B6E;
+    --raw-slate-450: #687486;
+    --raw-slate-400: #6D7A8E;
+    --raw-slate-300: #9CA8BC;
+    --raw-ink-dark: #EDF1F7;
 
     --raw-tangerine-300: #F59A47;
     --raw-tangerine-400: #F1892D;
     --raw-tangerine-500: #D9751E;
-    --raw-tangerine-600: #C45A08;
-    --raw-tangerine-700: #AD4C05;
-    --raw-tangerine-tint: #FFF6EE;
+    --raw-tangerine-600: #B54D04;
+    --raw-tangerine-700: #A84704;
+    --raw-tangerine-tint: #FDF6EE;
 
     --raw-green-light: #137538;
     --raw-green-dark: #4ADE80;
 
-    /* Semantic Light theme (Arctic Paper & Midnight Ink) */
+    /* Semantic Light theme (Clean Paper & Obsidian Ink) */
     --bg: var(--raw-paper-50);
     --surface: var(--raw-white);
     --surface-chrome: var(--raw-paper-100);
@@ -58,16 +60,16 @@
     --surface-hover: var(--raw-paper-hover);
     --surface-code: var(--raw-paper-50);
 
-    --ink: var(--raw-navy-800);
+    --ink: var(--raw-obsidian-800);
     --ink-muted: var(--raw-slate-500);
     --ink-muted-strong: var(--raw-slate-600);
 
     --border-subtle: var(--raw-paper-300);
-    --border-strong: var(--raw-slate-500);
+    --border-strong: var(--raw-slate-450);
 
-    --accent-fill: var(--raw-navy-800);
-    --accent-fill-hover: #1A2748;
-    --accent-fill-active: var(--raw-navy-400);
+    --accent-fill: var(--raw-obsidian-800);
+    --accent-fill-hover: var(--raw-obsidian-600);
+    --accent-fill-active: var(--raw-obsidian-500);
     --accent-on-fill: var(--raw-white);
     --accent-link: var(--raw-tangerine-700);
     --accent-signal: var(--raw-tangerine-600);
@@ -78,9 +80,9 @@
 
     /* Calibrated window elevation used exclusively on the app screenshot stage */
     --shadow-window:
-      0 1px 2px rgba(14, 22, 43, 0.06),
-      0 18px 42px -16px rgba(14, 22, 43, 0.18);
-    --shadow-menu: 0 14px 32px -10px rgba(14, 22, 43, 0.22);
+      0 1px 2px rgba(17, 22, 33, 0.06),
+      0 18px 42px -16px rgba(17, 22, 33, 0.16);
+    --shadow-menu: 0 14px 32px -10px rgba(17, 22, 33, 0.20);
 
     /* Typography matching desktop GTK4 & Windows Segoe UI */
     --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -103,29 +105,29 @@
   :root:has(> head > meta[name="color-scheme"][content="dark"]),
   :root[data-theme="dark"] {
     color-scheme: dark;
-    --bg: var(--raw-navy-900);
-    --surface: var(--raw-navy-800);
-    --surface-chrome: var(--raw-navy-700);
-    --surface-recessed: var(--raw-navy-700);
-    --surface-hover: var(--raw-navy-600);
-    --surface-code: var(--raw-navy-950);
+    --bg: var(--raw-obsidian-950);
+    --surface: var(--raw-obsidian-850);
+    --surface-chrome: var(--raw-obsidian-750);
+    --surface-recessed: var(--raw-obsidian-700);
+    --surface-hover: var(--raw-obsidian-650);
+    --surface-code: var(--raw-obsidian-900);
 
     --ink: var(--raw-ink-dark);
     --ink-muted: var(--raw-slate-300);
     --ink-muted-strong: var(--raw-slate-300);
 
-    --border-subtle: var(--raw-navy-border);
+    --border-subtle: var(--raw-obsidian-border);
     --border-strong: var(--raw-slate-400);
 
     --accent-fill: var(--raw-tangerine-400);
     --accent-fill-hover: var(--raw-tangerine-300);
     --accent-fill-active: var(--raw-tangerine-500);
-    --accent-on-fill: var(--raw-navy-800);
+    --accent-on-fill: var(--raw-obsidian-950);
     --accent-link: var(--raw-tangerine-400);
     --accent-signal: var(--raw-tangerine-400);
 
     --status-ok: var(--raw-green-dark);
-    --callout-bg: #15213C;
+    --callout-bg: #151B26;
     --callout-border: var(--raw-tangerine-400);
 
     --shadow-window:
@@ -136,29 +138,29 @@
 
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"])) {
-      --bg: var(--raw-navy-900);
-      --surface: var(--raw-navy-800);
-      --surface-chrome: var(--raw-navy-700);
-      --surface-recessed: var(--raw-navy-700);
-      --surface-hover: var(--raw-navy-600);
-      --surface-code: var(--raw-navy-950);
+      --bg: var(--raw-obsidian-950);
+      --surface: var(--raw-obsidian-850);
+      --surface-chrome: var(--raw-obsidian-750);
+      --surface-recessed: var(--raw-obsidian-700);
+      --surface-hover: var(--raw-obsidian-650);
+      --surface-code: var(--raw-obsidian-900);
 
       --ink: var(--raw-ink-dark);
       --ink-muted: var(--raw-slate-300);
       --ink-muted-strong: var(--raw-slate-300);
 
-      --border-subtle: var(--raw-navy-border);
+      --border-subtle: var(--raw-obsidian-border);
       --border-strong: var(--raw-slate-400);
 
       --accent-fill: var(--raw-tangerine-400);
       --accent-fill-hover: var(--raw-tangerine-300);
       --accent-fill-active: var(--raw-tangerine-500);
-      --accent-on-fill: var(--raw-navy-800);
+      --accent-on-fill: var(--raw-obsidian-950);
       --accent-link: var(--raw-tangerine-400);
       --accent-signal: var(--raw-tangerine-400);
 
       --status-ok: var(--raw-green-dark);
-      --callout-bg: #15213C;
+      --callout-bg: #151B26;
       --callout-border: var(--raw-tangerine-400);
 
       --shadow-window:
@@ -544,7 +546,7 @@
     display: block;
   }
 
-  /* Buttons (Midnight Navy/White in Light; Signal Tangerine/Midnight Navy in Dark) */
+  /* Buttons (Obsidian Ink/White in Light; Signal Tangerine/Obsidian Ink in Dark) */
 
   .btn {
     display: inline-flex;
