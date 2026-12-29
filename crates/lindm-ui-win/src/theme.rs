@@ -112,6 +112,7 @@ pub struct ThemePalette {
     pub table_header: Rgb,
     pub chrome: Rgb,
     pub surface: Rgb,
+    pub elevated: Rgb,
     pub surface_hover: Rgb,
     pub surface_active: Rgb,
     pub input_bg: Rgb,
@@ -119,6 +120,7 @@ pub struct ThemePalette {
     pub row_selected: Rgb,
     pub border: Rgb,
     pub border_subtle: Rgb,
+    pub focus_ring: Rgb,
     pub text: Rgb,
     pub text_muted: Rgb,
     pub accent: Rgb,
@@ -127,6 +129,9 @@ pub struct ThemePalette {
     pub accent_text: Rgb,
     pub accent_link: Rgb,
     pub accent_indicator: Rgb,
+    pub toggle_on: Rgb,
+    pub toggle_off: Rgb,
+    pub toggle_thumb: Rgb,
     pub progress_track: Rgb,
     pub progress_track_selected: Rgb,
     pub progress_paused: Rgb,
@@ -140,72 +145,82 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    // Midnight Navy Workbench derived from LinDM's Tux-and-arrow icon palette (#FFFFFF, #0E162B, #5C6A79, #000000, #F1892D).
+    // Obsidian Slate & Signal Tangerine Workbench (WCAG AA verified across all surfaces).
     pub const DARK: Self = Self {
-        canvas: Rgb(0x0A, 0x10, 0x20),
-        row_alt: Rgb(0x0D, 0x14, 0x26),
-        table_header: Rgb(0x0E, 0x16, 0x2B),
-        chrome: Rgb(0x0E, 0x16, 0x2B),
-        surface: Rgb(0x15, 0x20, 0x3B),
-        surface_hover: Rgb(0x1B, 0x28, 0x47),
-        surface_active: Rgb(0x22, 0x32, 0x56),
-        input_bg: Rgb(0x08, 0x0D, 0x1B),
-        row_hover: Rgb(0x13, 0x1D, 0x36),
-        row_selected: Rgb(0x18, 0x26, 0x47),
-        border: Rgb(0x6F, 0x7F, 0x96),
-        border_subtle: Rgb(0x1E, 0x2B, 0x48),
-        text: Rgb(0xF3, 0xF6, 0xFA),
-        text_muted: Rgb(0x97, 0xA6, 0xB8),
+        canvas: Rgb(0x0F, 0x13, 0x1A),
+        row_alt: Rgb(0x12, 0x17, 0x20),
+        table_header: Rgb(0x0B, 0x0E, 0x13),
+        chrome: Rgb(0x0B, 0x0E, 0x13),
+        surface: Rgb(0x14, 0x19, 0x23),
+        elevated: Rgb(0x18, 0x1E, 0x2A),
+        surface_hover: Rgb(0x1A, 0x20, 0x2D),
+        surface_active: Rgb(0x24, 0x2D, 0x40),
+        input_bg: Rgb(0x0C, 0x10, 0x16),
+        row_hover: Rgb(0x14, 0x19, 0x23),
+        row_selected: Rgb(0x1E, 0x26, 0x36),
+        border: Rgb(0x6D, 0x7A, 0x8E),
+        border_subtle: Rgb(0x20, 0x27, 0x36),
+        focus_ring: Rgb(0xCB, 0xD5, 0xE1),
+        text: Rgb(0xED, 0xF1, 0xF7),
+        text_muted: Rgb(0x9C, 0xA8, 0xBC),
         accent: Rgb(0xF1, 0x89, 0x2D),
         accent_hover: Rgb(0xF5, 0x9A, 0x47),
         accent_active: Rgb(0xD9, 0x75, 0x1E),
-        accent_text: Rgb(0x0E, 0x16, 0x2B),
+        accent_text: Rgb(0x0B, 0x0E, 0x13),
         accent_link: Rgb(0xF1, 0x89, 0x2D),
         accent_indicator: Rgb(0xF1, 0x89, 0x2D),
-        progress_track: Rgb(0x22, 0x30, 0x4F),
-        progress_track_selected: Rgb(0x0F, 0x1A, 0x33),
-        progress_paused: Rgb(0x8F, 0xA0, 0xB3),
+        toggle_on: Rgb(0x5E, 0x71, 0x8D),
+        toggle_off: Rgb(0x20, 0x27, 0x36),
+        toggle_thumb: Rgb(0xED, 0xF1, 0xF7),
+        progress_track: Rgb(0x22, 0x29, 0x38),
+        progress_track_selected: Rgb(0x11, 0x16, 0x21),
+        progress_paused: Rgb(0x90, 0x9E, 0xB2),
         success: Rgb(0x4A, 0xDE, 0x80),
         warning_text: Rgb(0xFB, 0xBF, 0x24),
         error: Rgb(0xF8, 0x71, 0x71),
         destructive: Rgb(0xC8, 0x23, 0x33),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
-        info_bg: Rgb(0x15, 0x21, 0x3C),
+        info_bg: Rgb(0x15, 0x1B, 0x26),
         info_border: Rgb(0xF1, 0x89, 0x2D),
     };
 
-    // Arctic Paper & Midnight Ink derived from LinDM's Tux-and-arrow icon palette.
+    // Clean Paper & Obsidian Ink with WCAG-compliant deepened tangerine accent.
     pub const LIGHT: Self = Self {
         canvas: Rgb(0xFF, 0xFF, 0xFF),
-        row_alt: Rgb(0xFA, 0xFB, 0xFC),
-        table_header: Rgb(0xF3, 0xF5, 0xF9),
-        chrome: Rgb(0xF3, 0xF5, 0xF9),
-        surface: Rgb(0xFF, 0xFF, 0xFF),
-        surface_hover: Rgb(0xEC, 0xEF, 0xF4),
-        surface_active: Rgb(0xE4, 0xE9, 0xF0),
+        row_alt: Rgb(0xFA, 0xFB, 0xFD),
+        table_header: Rgb(0xF4, 0xF6, 0xF9),
+        chrome: Rgb(0xF4, 0xF6, 0xF9),
+        surface: Rgb(0xF6, 0xF8, 0xFB),
+        elevated: Rgb(0xFF, 0xFF, 0xFF),
+        surface_hover: Rgb(0xEC, 0xEF, 0xF5),
+        surface_active: Rgb(0xDD, 0xE4, 0xEE),
         input_bg: Rgb(0xFF, 0xFF, 0xFF),
-        row_hover: Rgb(0xF5, 0xF7, 0xFA),
-        row_selected: Rgb(0xEF, 0xF2, 0xF7),
-        border: Rgb(0x5C, 0x6A, 0x79),
-        border_subtle: Rgb(0xDC, 0xE2, 0xEC),
-        text: Rgb(0x0E, 0x16, 0x2B),
-        text_muted: Rgb(0x5C, 0x6A, 0x79),
-        accent: Rgb(0x0E, 0x16, 0x2B),
-        accent_hover: Rgb(0x1A, 0x27, 0x48),
-        accent_active: Rgb(0x24, 0x35, 0x5E),
+        row_hover: Rgb(0xF6, 0xF8, 0xFB),
+        row_selected: Rgb(0xE6, 0xEC, 0xF4),
+        border: Rgb(0x68, 0x74, 0x86),
+        border_subtle: Rgb(0xE2, 0xE7, 0xEF),
+        focus_ring: Rgb(0x33, 0x41, 0x55),
+        text: Rgb(0x11, 0x16, 0x21),
+        text_muted: Rgb(0x4E, 0x5B, 0x6E),
+        accent: Rgb(0xB5, 0x4D, 0x04),
+        accent_hover: Rgb(0x9E, 0x43, 0x03),
+        accent_active: Rgb(0x86, 0x38, 0x02),
         accent_text: Rgb(0xFF, 0xFF, 0xFF),
-        accent_link: Rgb(0xAD, 0x4C, 0x05),
-        accent_indicator: Rgb(0xC4, 0x5A, 0x08),
+        accent_link: Rgb(0xA8, 0x47, 0x04),
+        accent_indicator: Rgb(0xB5, 0x4D, 0x04),
+        toggle_on: Rgb(0x33, 0x41, 0x55),
+        toggle_off: Rgb(0xCB, 0xD5, 0xE1),
+        toggle_thumb: Rgb(0xFF, 0xFF, 0xFF),
         progress_track: Rgb(0xDC, 0xE2, 0xEC),
-        progress_track_selected: Rgb(0xCF, 0xD8, 0xE6),
-        progress_paused: Rgb(0x5C, 0x6A, 0x79),
+        progress_track_selected: Rgb(0xCE, 0xD6, 0xE4),
+        progress_paused: Rgb(0x5A, 0x67, 0x7A),
         success: Rgb(0x13, 0x75, 0x38),
-        warning_text: Rgb(0xA3, 0x4A, 0x08),
+        warning_text: Rgb(0x9A, 0x45, 0x06),
         error: Rgb(0xB9, 0x1C, 0x1C),
         destructive: Rgb(0xB9, 0x1C, 0x1C),
         destructive_text: Rgb(0xFF, 0xFF, 0xFF),
-        info_bg: Rgb(0xFF, 0xF6, 0xEE),
-        info_border: Rgb(0xC4, 0x5A, 0x08),
+        info_bg: Rgb(0xFD, 0xF6, 0xEE),
+        info_border: Rgb(0xB5, 0x4D, 0x04),
     };
 
     pub const fn for_theme(theme: ResolvedTheme) -> Self {
@@ -228,8 +243,75 @@ pub mod egui_theme {
     use super::{windows_font_candidates, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 
     const CONTROL_RADIUS: u8 = 6;
+    const GROUP_RADIUS: u8 = 8;
     const MODAL_RADIUS: u8 = 8;
     const BUTTON_MIN_HEIGHT: f32 = 28.0;
+    const DEFAULT_ANIMATION_TIME: f32 = 0.14;
+
+    pub fn set_reduced_motion(ctx: &egui::Context, reduced: bool) {
+        let mut style = (*ctx.style()).clone();
+        style.animation_time = if reduced { 0.0 } else { DEFAULT_ANIMATION_TIME };
+        ctx.set_style(style);
+    }
+
+    pub fn is_reduced_motion(ctx: &egui::Context) -> bool {
+        ctx.style().animation_time <= 0.001
+    }
+
+    pub fn motion_duration(ctx: &egui::Context, normal_secs: f32) -> f32 {
+        if is_reduced_motion(ctx) {
+            0.0
+        } else {
+            normal_secs
+        }
+    }
+
+    pub fn animate_bool_motion(
+        ctx: &egui::Context,
+        id: egui::Id,
+        value: bool,
+        normal_secs: f32,
+    ) -> f32 {
+        let dur = motion_duration(ctx, normal_secs);
+        if dur <= 0.0 {
+            if value {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            ctx.animate_bool_with_time(id, value, dur)
+        }
+    }
+
+    pub fn animate_value_motion(
+        ctx: &egui::Context,
+        id: egui::Id,
+        target: f32,
+        normal_secs: f32,
+    ) -> f32 {
+        let dur = motion_duration(ctx, normal_secs);
+        if dur <= 0.0 {
+            target
+        } else {
+            ctx.animate_value_with_time(id, target, dur)
+        }
+    }
+
+    pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |x: u8, y: u8| -> u8 {
+            (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgba_unmultiplied(
+            mix(a.r(), b.r()),
+            mix(a.g(), b.g()),
+            mix(a.b(), b.b()),
+            mix(a.a(), b.a()),
+        )
+    }
 
     fn load_first_font(windir: Option<&str>, names: &[&str]) -> Option<Vec<u8>> {
         for name in names {
@@ -305,6 +387,7 @@ pub mod egui_theme {
         ctx: &egui::Context,
         pref: ThemePreference,
     ) -> (ResolvedTheme, ThemePalette) {
+        let keep_reduced = is_reduced_motion(ctx);
         let resolved = pref.resolve_with_system(resolve_system_theme(ctx));
         ctx.set_theme(match resolved {
             ResolvedTheme::Dark => egui::Theme::Dark,
@@ -319,13 +402,13 @@ pub mod egui_theme {
         let text = palette.text.to_color32();
         let border = palette.border.to_color32();
         let border_subtle = palette.border_subtle.to_color32();
-        let focus_color = palette.accent_indicator.to_color32();
+        let focus_color = palette.focus_ring.to_color32();
         let radius_sm = CornerRadius::same(CONTROL_RADIUS);
         let radius_lg = CornerRadius::same(MODAL_RADIUS);
 
         visuals.override_text_color = None;
         visuals.panel_fill = palette.canvas.to_color32();
-        visuals.window_fill = palette.surface.to_color32();
+        visuals.window_fill = palette.elevated.to_color32();
         visuals.extreme_bg_color = palette.input_bg.to_color32();
         visuals.faint_bg_color = palette.row_alt.to_color32();
         visuals.code_bg_color = palette.chrome.to_color32();
@@ -340,8 +423,8 @@ pub mod egui_theme {
             blur: 10,
             spread: 0,
             color: match resolved {
-                ResolvedTheme::Dark => Color32::from_black_alpha(120),
-                ResolvedTheme::Light => Color32::from_black_alpha(24),
+                ResolvedTheme::Dark => Color32::from_black_alpha(110),
+                ResolvedTheme::Light => Color32::from_black_alpha(20),
             },
         };
         visuals.popup_shadow = Shadow {
@@ -349,13 +432,13 @@ pub mod egui_theme {
             blur: 8,
             spread: 0,
             color: match resolved {
-                ResolvedTheme::Dark => Color32::from_black_alpha(104),
-                ResolvedTheme::Light => Color32::from_black_alpha(18),
+                ResolvedTheme::Dark => Color32::from_black_alpha(96),
+                ResolvedTheme::Light => Color32::from_black_alpha(16),
             },
         };
 
         visuals.selection.bg_fill = palette.row_selected.to_color32();
-        visuals.selection.stroke = Stroke::new(2.0_f32, focus_color);
+        visuals.selection.stroke = Stroke::new(1.5_f32, focus_color);
 
         style_widget(
             &mut visuals.widgets.noninteractive,
@@ -368,8 +451,8 @@ pub mod egui_theme {
         );
         style_widget(
             &mut visuals.widgets.inactive,
-            palette.surface,
-            palette.surface,
+            palette.elevated,
+            palette.elevated,
             1.0_f32,
             border,
             text,
@@ -428,6 +511,11 @@ pub mod egui_theme {
             ),
         ]
         .into();
+        style.animation_time = if keep_reduced {
+            0.0
+        } else {
+            DEFAULT_ANIMATION_TIME
+        };
         style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.interact_size = egui::vec2(36.0, BUTTON_MIN_HEIGHT);
@@ -473,32 +561,50 @@ pub mod egui_theme {
     pub fn workspace_header_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
             .fill(palette.canvas.to_color32())
-            .inner_margin(Margin::symmetric(16, 10))
+            .inner_margin(Margin::symmetric(18, 10))
     }
 
     pub fn chrome_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
-            .fill(palette.chrome.to_color32())
-            .inner_margin(Margin::symmetric(16, 8))
+            .fill(palette.surface.to_color32())
+            .inner_margin(Margin::symmetric(18, 8))
+    }
+
+    pub fn pref_group_frame(palette: &ThemePalette) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(palette.surface.to_color32())
+            .corner_radius(CornerRadius::same(GROUP_RADIUS))
+            .inner_margin(Margin::ZERO)
     }
 
     pub fn status_bar_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
-            .fill(palette.canvas.to_color32())
-            .inner_margin(Margin::symmetric(16, 8))
+            .fill(palette.surface.to_color32())
+            .inner_margin(Margin::symmetric(18, 8))
     }
 
     pub fn banner_frame(palette: &ThemePalette) -> egui::Frame {
         egui::Frame::NONE
             .fill(palette.info_bg.to_color32())
-            .inner_margin(Margin::symmetric(16, 8))
+            .inner_margin(Margin::symmetric(18, 8))
+    }
+
+    pub fn disconnect_banner_frame(dark_mode: bool) -> egui::Frame {
+        let fill = if dark_mode {
+            Color32::from_rgb(0x1C, 0x15, 0x1A)
+        } else {
+            Color32::from_rgb(0xFE, 0xF2, 0xF2)
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .inner_margin(Margin::symmetric(18, 8))
     }
 
     pub fn pill_frame(fill: Color32) -> egui::Frame {
         egui::Frame::NONE
             .fill(fill)
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(7, 2))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 2))
     }
 
     pub fn paint_focus_ring(ui: &egui::Ui, resp: &egui::Response, radius: CornerRadius) {
@@ -506,7 +612,7 @@ pub mod egui_theme {
             ui.painter().rect_stroke(
                 resp.rect.expand(1.0),
                 radius,
-                Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
+                Stroke::new(1.5_f32, ui.visuals().selection.stroke.color),
                 egui::StrokeKind::Outside,
             );
         }
@@ -545,7 +651,7 @@ pub mod egui_theme {
         let is_dark = ui.visuals().dark_mode;
         ui.scope(|ui| {
             let radius = CornerRadius::same(CONTROL_RADIUS);
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
             let text = palette.accent_text.to_color32();
             let disabled_fill = if is_dark {
                 palette.surface.to_color32()
@@ -651,6 +757,154 @@ pub mod egui_theme {
         .inner
     }
 
+    pub fn add_subtle_danger_button(
+        ui: &mut egui::Ui,
+        enabled: bool,
+        label: &str,
+        palette: &ThemePalette,
+    ) -> egui::Response {
+        let is_dark = ui.visuals().dark_mode;
+        let fg = palette.error.to_color32();
+        let border = if is_dark {
+            Color32::from_rgb(0x4A, 0x25, 0x2C)
+        } else {
+            Color32::from_rgb(0xE5, 0xB8, 0xB8)
+        };
+        let hover_fill = if is_dark {
+            Color32::from_rgb(0x26, 0x16, 0x1B)
+        } else {
+            Color32::from_rgb(0xFE, 0xF2, 0xF2)
+        };
+        let active_fill = if is_dark {
+            Color32::from_rgb(0x34, 0x1A, 0x21)
+        } else {
+            Color32::from_rgb(0xFE, 0xE2, 0xE2)
+        };
+        ui.scope(|ui| {
+            let radius = CornerRadius::same(CONTROL_RADIUS);
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            w.inactive.bg_fill = Color32::TRANSPARENT;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+            w.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
+            w.inactive.corner_radius = radius;
+
+            w.hovered.weak_bg_fill = hover_fill;
+            w.hovered.bg_fill = hover_fill;
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, fg);
+            w.hovered.fg_stroke = Stroke::new(1.0_f32, fg);
+            w.hovered.corner_radius = radius;
+
+            w.active.weak_bg_fill = active_fill;
+            w.active.bg_fill = active_fill;
+            w.active.bg_stroke = Stroke::new(1.0_f32, fg);
+            w.active.fg_stroke = Stroke::new(1.0_f32, fg);
+            w.active.corner_radius = radius;
+
+            let resp = ui.add_enabled(
+                enabled,
+                egui::Button::new(egui::RichText::new(label).color(fg))
+                    .corner_radius(radius)
+                    .min_size(egui::vec2(0.0, BUTTON_MIN_HEIGHT)),
+            );
+            paint_focus_ring(ui, &resp, radius);
+            resp
+        })
+        .inner
+    }
+
+    pub fn dialog_callout_frame(palette: &ThemePalette) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(palette.surface.to_color32())
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+    }
+
+    pub fn dialog_notice_frame(palette: &ThemePalette, is_dark: bool, danger: bool) -> egui::Frame {
+        let (fill, stroke) = if danger {
+            if is_dark {
+                (
+                    Color32::from_rgb(0x1F, 0x15, 0x19),
+                    Color32::from_rgb(0x4A, 0x25, 0x2C),
+                )
+            } else {
+                (
+                    Color32::from_rgb(0xFE, 0xF2, 0xF2),
+                    Color32::from_rgb(0xFE, 0xCA, 0xCA),
+                )
+            }
+        } else {
+            (
+                palette.surface.to_color32(),
+                palette.border_subtle.to_color32(),
+            )
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(12, 9))
+    }
+
+    pub fn status_pill_colors(
+        palette: &ThemePalette,
+        is_dark: bool,
+        status: lindm_core::PersistedStatus,
+        verifying: bool,
+    ) -> (Color32, Color32, &'static str) {
+        if verifying {
+            let bg = if is_dark {
+                Color32::from_rgb(0x24, 0x1B, 0x14)
+            } else {
+                Color32::from_rgb(0xFD, 0xF1, 0xE6)
+            };
+            return (bg, palette.accent_link.to_color32(), "Verifying");
+        }
+        match status {
+            lindm_core::PersistedStatus::Downloading => {
+                let bg = if is_dark {
+                    Color32::from_rgb(0x24, 0x1B, 0x14)
+                } else {
+                    Color32::from_rgb(0xFD, 0xF1, 0xE6)
+                };
+                (bg, palette.accent_link.to_color32(), "Downloading")
+            }
+            lindm_core::PersistedStatus::Queued => {
+                let bg = if is_dark {
+                    palette.elevated.to_color32()
+                } else {
+                    palette.surface_hover.to_color32()
+                };
+                (bg, palette.text_muted.to_color32(), "Queued")
+            }
+            lindm_core::PersistedStatus::Paused => {
+                let bg = if is_dark {
+                    palette.elevated.to_color32()
+                } else {
+                    palette.surface_hover.to_color32()
+                };
+                (bg, palette.text_muted.to_color32(), "Paused")
+            }
+            lindm_core::PersistedStatus::Completed => {
+                let bg = if is_dark {
+                    Color32::from_rgb(0x13, 0x26, 0x1C)
+                } else {
+                    Color32::from_rgb(0xE8, 0xF6, 0xEE)
+                };
+                (bg, palette.success.to_color32(), "Completed")
+            }
+            lindm_core::PersistedStatus::Failed => {
+                let bg = if is_dark {
+                    Color32::from_rgb(0x2A, 0x17, 0x1B)
+                } else {
+                    Color32::from_rgb(0xFC, 0xEC, 0xEC)
+                };
+                (bg, palette.error.to_color32(), "Failed")
+            }
+        }
+    }
+
     pub fn add_toolbar_button(
         ui: &mut egui::Ui,
         label: &str,
@@ -671,12 +925,12 @@ pub mod egui_theme {
             let radius = CornerRadius::same(CONTROL_RADIUS);
             ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
             let text_color = if active {
-                palette.accent_link.to_color32()
-            } else {
                 palette.text.to_color32()
+            } else {
+                palette.text_muted.to_color32()
             };
             let rest_fill = if active {
-                palette.surface_active.to_color32()
+                palette.row_selected.to_color32()
             } else {
                 Color32::TRANSPARENT
             };
@@ -696,13 +950,13 @@ pub mod egui_theme {
             w.hovered.weak_bg_fill = palette.surface_hover.to_color32();
             w.hovered.bg_fill = palette.surface_hover.to_color32();
             w.hovered.bg_stroke = Stroke::NONE;
-            w.hovered.fg_stroke = Stroke::new(1.0_f32, text_color);
+            w.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text.to_color32());
             w.hovered.corner_radius = radius;
 
             w.active.weak_bg_fill = palette.surface_active.to_color32();
             w.active.bg_fill = palette.surface_active.to_color32();
             w.active.bg_stroke = Stroke::NONE;
-            w.active.fg_stroke = Stroke::new(1.0_f32, text_color);
+            w.active.fg_stroke = Stroke::new(1.0_f32, palette.text.to_color32());
             w.active.corner_radius = radius;
 
             let rich = if active {
@@ -729,25 +983,219 @@ pub mod egui_theme {
         active: bool,
         palette: &ThemePalette,
     ) -> egui::Response {
-        let resp = add_toolbar_button(ui, label, active, palette);
-        if active {
-            let y = resp.rect.bottom() - 1.0;
-            ui.painter().line_segment(
-                [
-                    egui::pos2(resp.rect.left() + 4.0, y),
-                    egui::pos2(resp.rect.right() - 4.0, y),
-                ],
-                Stroke::new(2.0_f32, palette.accent_indicator.to_color32()),
-            );
+        add_toolbar_button(ui, label, active, palette)
+    }
+
+    pub fn add_toggle_switch(
+        ui: &mut egui::Ui,
+        value: &mut bool,
+        accessible_label: &str,
+        enabled: bool,
+        palette: &ThemePalette,
+    ) -> egui::Response {
+        let desired_size = egui::vec2(38.0, 22.0);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, mut resp) = ui.allocate_exact_size(desired_size, sense);
+        if enabled {
+            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                *value = !*value;
+                resp.mark_changed();
+            }
         }
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                enabled,
+                *value,
+                accessible_label,
+            )
+        });
+
+        let anim_t = animate_bool_motion(ui.ctx(), resp.id, *value, 0.13);
+        let track_color = lerp_color(
+            palette.toggle_off.to_color32(),
+            palette.toggle_on.to_color32(),
+            anim_t,
+        );
+        let border_color = if *value {
+            palette.toggle_on.to_color32()
+        } else {
+            palette.border.to_color32()
+        };
+        let mut track = track_color;
+        let mut thumb = palette.toggle_thumb.to_color32();
+        if !enabled {
+            track = track.linear_multiply(0.5);
+            thumb = thumb.linear_multiply(0.6);
+        }
+        let radius = CornerRadius::same(11);
+        ui.painter().rect_filled(rect, radius, track);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+        let thumb_r = 7.5_f32;
+        let cx = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), anim_t);
+        ui.painter()
+            .circle_filled(egui::pos2(cx, rect.center().y), thumb_r, thumb);
+        paint_focus_ring(ui, &resp, radius);
+        resp
+    }
+
+    pub fn add_segmented_theme_control(
+        ui: &mut egui::Ui,
+        current: ThemePreference,
+        palette: &ThemePalette,
+    ) -> Option<ThemePreference> {
+        let mut next = None;
+        let container_bg = if ui.visuals().dark_mode {
+            palette.input_bg.to_color32()
+        } else {
+            palette.row_selected.to_color32()
+        };
+        egui::Frame::NONE
+            .fill(container_bg)
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for pref in [
+                        ThemePreference::System,
+                        ThemePreference::Light,
+                        ThemePreference::Dark,
+                    ] {
+                        let active = current == pref;
+                        let resp = ui
+                            .scope(|ui| {
+                                let radius = CornerRadius::same(5);
+                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                                let active_bg = if ui.visuals().dark_mode {
+                                    palette.row_selected.to_color32()
+                                } else {
+                                    palette.elevated.to_color32()
+                                };
+                                let fill = if active {
+                                    active_bg
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let fg = if active {
+                                    palette.text.to_color32()
+                                } else {
+                                    palette.text_muted.to_color32()
+                                };
+                                let w = &mut ui.visuals_mut().widgets;
+                                w.inactive.weak_bg_fill = fill;
+                                w.inactive.bg_fill = fill;
+                                w.inactive.bg_stroke = Stroke::NONE;
+                                w.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
+                                w.inactive.corner_radius = radius;
+
+                                w.hovered.weak_bg_fill = if active {
+                                    active_bg
+                                } else {
+                                    palette.surface_hover.to_color32()
+                                };
+                                w.hovered.bg_fill = w.hovered.weak_bg_fill;
+                                w.hovered.bg_stroke = Stroke::NONE;
+                                w.hovered.fg_stroke =
+                                    Stroke::new(1.0_f32, palette.text.to_color32());
+                                w.hovered.corner_radius = radius;
+
+                                w.active.weak_bg_fill = palette.surface_active.to_color32();
+                                w.active.bg_fill = palette.surface_active.to_color32();
+                                w.active.bg_stroke = Stroke::NONE;
+                                w.active.fg_stroke =
+                                    Stroke::new(1.0_f32, palette.text.to_color32());
+                                w.active.corner_radius = radius;
+
+                                let text = if active {
+                                    egui::RichText::new(pref.label()).strong()
+                                } else {
+                                    egui::RichText::new(pref.label())
+                                };
+                                let r = ui.add(
+                                    egui::Button::new(text)
+                                        .corner_radius(radius)
+                                        .min_size(egui::vec2(56.0, 26.0)),
+                                );
+                                paint_focus_ring(ui, &r, radius);
+                                r
+                            })
+                            .inner;
+                        if resp.clicked() && !active {
+                            next = Some(pref);
+                        }
+                    }
+                });
+            });
+        next
+    }
+
+    pub fn add_about_link_row(
+        ui: &mut egui::Ui,
+        label: &str,
+        url: &str,
+        palette: &ThemePalette,
+    ) -> egui::Response {
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::click());
+        let resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(url);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, label));
+
+        let hover_t = animate_bool_motion(ui.ctx(), resp.id, resp.hovered(), 0.12);
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(rect, 0.0, palette.surface_active.to_color32());
+        } else if hover_t > 0.0 {
+            let bg = lerp_color(
+                palette.surface.to_color32(),
+                palette.surface_hover.to_color32(),
+                hover_t,
+            );
+            ui.painter().rect_filled(rect, 0.0, bg);
+        }
+        paint_focus_ring(ui, &resp, CornerRadius::same(4));
+
+        let body_font = TextStyle::Body.resolve(ui.style());
+        let label_galley =
+            ui.fonts(|f| f.layout_no_wrap(label.to_string(), body_font, palette.text.to_color32()));
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + 14.0,
+                rect.center().y - label_galley.size().y * 0.5,
+            ),
+            label_galley,
+            palette.text.to_color32(),
+        );
+
+        let arrow_font = TextStyle::Body.resolve(ui.style());
+        let arrow_color = palette.text_muted.to_color32();
+        let arrow_galley = ui.fonts(|f| f.layout_no_wrap("↗".to_string(), arrow_font, arrow_color));
+        ui.painter().galley(
+            egui::pos2(
+                rect.right() - 14.0 - arrow_galley.size().x,
+                rect.center().y - arrow_galley.size().y * 0.5,
+            ),
+            arrow_galley,
+            arrow_color,
+        );
         resp
     }
 
     pub fn styled_link(ui: &mut egui::Ui, label: &str, palette: &ThemePalette) -> egui::Response {
         ui.add(egui::Link::new(
-            egui::RichText::new(label)
-                .color(palette.accent_link.to_color32())
-                .underline(),
+            egui::RichText::new(label).color(palette.text.to_color32()),
         ))
         .on_hover_cursor(CursorIcon::PointingHand)
     }
@@ -756,6 +1204,14 @@ pub mod egui_theme {
         egui::Button::new(label.to_string())
             .corner_radius(CornerRadius::same(CONTROL_RADIUS))
             .min_size(egui::vec2(0.0, BUTTON_MIN_HEIGHT))
+    }
+
+    pub fn ghost_action_button(label: &str, palette: &ThemePalette) -> egui::Button<'static> {
+        egui::Button::new(egui::RichText::new(label.to_string()).color(palette.text.to_color32()))
+            .fill(palette.surface.to_color32())
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+            .min_size(egui::vec2(0.0, 30.0))
     }
 
     pub fn hint_text(label: &str, palette: &ThemePalette) -> egui::RichText {

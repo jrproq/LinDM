@@ -59,6 +59,9 @@ impl MainWindowApp {
                 sort_column: self.model.sort_column(),
                 sort_direction: self.model.sort_direction(),
                 summary,
+                connection_state: self.connection_state.clone(),
+                active_count: self.model.active_count(),
+                aggregate_speed_bps: self.model.aggregate_speed_bps(),
                 palette: self.palette,
             },
         );
@@ -152,17 +155,13 @@ impl MainWindowApp {
         }
     }
 
-    pub(super) fn render_status_bar(&self, ctx: &egui::Context, selected_count: usize) {
-        crate::views::render_status_bar(
-            ctx,
-            self.status_toast.text(),
-            &self.connection_state,
-            selected_count,
-            self.show_settings,
-            self.model.active_count(),
-            self.model.len(),
-            self.model.aggregate_speed_bps(),
-            &self.palette,
-        );
+    pub(super) fn render_disconnected_banner(&mut self, ctx: &egui::Context) {
+        if crate::views::render_disconnected_banner(ctx, &self.connection_state, &self.palette) {
+            self.retry_daemon_connection(ctx);
+        }
+    }
+
+    pub(super) fn render_contextual_toast(&self, ctx: &egui::Context) {
+        crate::views::render_contextual_status_toast(ctx, self.status_toast.text(), &self.palette);
     }
 }

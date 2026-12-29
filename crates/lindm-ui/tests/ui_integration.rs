@@ -536,34 +536,54 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
         );
         for required_class in [
             ".lindm-rail",
+            ".lindm-nav-indicator",
             ".lindm-transfer-list",
             ".lindm-status-complete",
             ".lindm-status-downloading",
             ".lindm-status-warning",
             ".lindm-status-error",
             ".lindm-plain-list",
-            ".lindm-link",
+            ".lindm-pref-group",
+            ".lindm-segmented",
+            ".lindm-switch",
+            ".lindm-about-hero",
+            ".lindm-version-pill",
+            ".lindm-link-row",
             ".lindm-inline-progress",
+            ".lindm-header-throughput",
+            ".lindm-conn-bar",
+            ".lindm-toast-bar",
             ".lindm-status-dot",
-            ".lindm-dot-ready",
             ".lindm-dot-connecting",
             ".lindm-dot-error",
             ".lindm-empty-title",
+            ".lindm-kbd",
             ".lindm-tab-btn",
-            "#0E162B",
+            ".lindm-reduced-motion",
+            "#0B0E13",
+            "#0F131A",
+            "#141923",
+            "#EDF1F7",
+            "#111621",
             "#F1892D",
-            "#C45A08",
-            "#5C6A79",
+            "#B54D04",
         ] {
             assert!(
                 css.contains(required_class),
                 "COMPACT_CSS missing required class or palette token {required_class}"
             );
         }
-        for forbidden_blue in ["#1D4ED8", "#2558A8", "#3670BE", "#6EB4FF"] {
+        for forbidden_token in [
+            "#1D4ED8",
+            "#2558A8",
+            "#3670BE",
+            "#6EB4FF",
+            ".lindm-status-bar",
+            ".lindm-dot-ready",
+        ] {
             assert!(
-                !css.contains(forbidden_blue),
-                "COMPACT_CSS must drop generic blue {forbidden_blue}"
+                !css.contains(forbidden_token),
+                "COMPACT_CSS must drop legacy token/class {forbidden_token}"
             );
         }
         assert!(
@@ -858,7 +878,7 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
     use lindm_client::{load_ui_theme, save_ui_theme, SettingsTab, UiTheme};
     use std::sync::Arc;
 
-    // 1) Verify COMPACT_CSS includes the WCAG dark contrast rules for the Midnight Navy & Signal Tangerine palette.
+    // 1) Verify COMPACT_CSS includes the WCAG dark contrast rules for the Obsidian Slate & Signal Tangerine palette.
     let css = lindm_ui::window::app_css();
     assert!(
         css.contains("window.lindm-dark:not(.lindm-hc) button.destructive-action.flat"),
@@ -870,7 +890,7 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
     );
     assert!(
         css.contains("window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn"),
-        "COMPACT_CSS must pair Signal Tangerine button fill with #0E162B dark navy text"
+        "COMPACT_CSS must pair Signal Tangerine button fill with #0B0E13 obsidian ink text"
     );
 
     let dir = TempDir::new()?;
@@ -949,49 +969,80 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
         );
 
         let save_btn = settings_view.save_button().clone();
-        let close_btn = settings_view.close_button().clone();
+        let footer_rev = settings_view.footer_revealer().clone();
         assert!(
             !save_btn.is_sensitive(),
             "Save button must start insensitive when clean"
         );
+        assert!(
+            !footer_rev.reveals_child(),
+            "Conditional unsaved-changes footer must stay hidden when clean"
+        );
 
-        // About tab while clean must show Close button instead of hiding the entire footer.
+        // Verify modern GtkSwitch toggles and zero raw LinkButtons on About tab.
+        assert!(
+            widgets.iter().any(|w| w.is::<gtk4::Switch>()),
+            "Settings General tab must use native GtkSwitch toggles"
+        );
+        assert!(
+            !widgets.iter().any(|w| w.is::<gtk4::LinkButton>()),
+            "About page must use clickable link rows instead of raw underlined LinkButtons"
+        );
+        assert!(
+            widgets.iter().any(|w| w.has_css_class("lindm-link-row")),
+            "About page must expose full-width .lindm-link-row buttons"
+        );
+        assert!(
+            widgets
+                .iter()
+                .any(|w| w.has_css_class("lindm-version-pill")),
+            "About page must expose a version badge pill"
+        );
+
+        // About tab while clean keeps footer hidden.
         settings_view.set_tab(SettingsTab::About);
         while ctx.iteration(false) {}
         assert!(
-            close_btn.is_visible(),
-            "About tab must show Close button when clean"
+            !footer_rev.reveals_child(),
+            "About tab must keep unsaved-changes footer hidden when clean"
         );
         settings_view.set_tab(SettingsTab::General);
         while ctx.iteration(false) {}
 
-        // Find the Theme DropDown (3 choices: Light, Dark, System) and switch to Dark (index 1).
-        let theme_dd = widgets
+        // Find the segmented Theme control (System | Light | Dark) and select Dark.
+        let seg_buttons: Vec<gtk4::ToggleButton> = widgets
             .iter()
-            .filter_map(|w| w.downcast_ref::<gtk4::DropDown>())
-            .find(|dd| {
-                dd.model()
-                    .and_downcast::<gtk4::StringList>()
-                    .is_some_and(|list| {
-                        list.n_items() == 3
-                            && list.string(0).as_deref() == Some("Light")
-                            && list.string(1).as_deref() == Some("Dark")
-                            && list.string(2).as_deref() == Some("System")
-                    })
-            })
+            .filter_map(|w| w.downcast_ref::<gtk4::ToggleButton>())
+            .filter(|b| b.has_css_class("lindm-seg-btn"))
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("expected Theme DropDown in General tab"))?;
-
-        theme_dd.set_selected(1);
+            .collect();
+        let seg_labels: Vec<Option<String>> = seg_buttons
+            .iter()
+            .map(|b| b.label().map(|s| s.to_string()))
+            .collect();
+        assert_eq!(
+            seg_labels,
+            vec![
+                Some("System".to_string()),
+                Some("Light".to_string()),
+                Some("Dark".to_string()),
+            ],
+            "Theme segmented control must present System | Light | Dark"
+        );
+        seg_buttons[2].set_active(true);
         while ctx.iteration(false) {}
 
         assert!(
             save_btn.is_sensitive(),
-            "changing Theme dropdown must mark Settings dirty and enable Save"
+            "changing Theme segmented control must mark Settings dirty and enable Save"
+        );
+        assert!(
+            footer_rev.reveals_child(),
+            "unsaved-changes footer must reveal once Settings is dirty"
         );
         assert!(
             lindm_ui::window::is_gtk_dark_requested(&gtk_settings),
-            "changing Theme dropdown to Dark must live-preview dark theme"
+            "changing Theme segmented control to Dark must live-preview dark theme"
         );
         assert_eq!(
             load_ui_theme(&config_dir),
@@ -999,13 +1050,19 @@ fn dark_theme_contrast_and_settings_cancel_revert() -> anyhow::Result<()> {
             "Theme change must not persist to ui-theme.txt before Save"
         );
 
-        // Switching to About tab while dirty must keep Save/Cancel visible.
+        // Switching to About tab while dirty must keep Save/Cancel footer revealed.
         settings_view.set_tab(SettingsTab::About);
         while ctx.iteration(false) {}
         assert!(
-            save_btn.is_visible(),
-            "About tab must keep Save visible when Settings has unsaved changes"
+            footer_rev.reveals_child(),
+            "About tab must keep unsaved-changes footer visible when Settings has unsaved changes"
         );
+
+        // Reduced motion toggle disables Settings transitions cleanly.
+        settings_view.sync_animations(false);
+        assert_eq!(footer_rev.transition_duration(), 0);
+        settings_view.sync_animations(true);
+        assert!(footer_rev.transition_duration() > 0);
 
         // Reverting inline Settings without Save must revert dark color scheme and keep ui-theme.txt Light.
         settings_view.revert_preview_theme();

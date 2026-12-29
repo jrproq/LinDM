@@ -324,8 +324,7 @@ impl MainWindowApp {
             None => {}
         }
 
-        let mut status_toast = StatusToast::default();
-        status_toast.set_sticky("Connecting to LinDM...");
+        let status_toast = StatusToast::default();
 
         Self {
             endpoint,
@@ -1029,12 +1028,13 @@ impl eframe::App for MainWindowApp {
         self.render_left_rail(ctx);
         if !self.show_settings {
             self.render_workspace_header(ctx, selected_summary);
+            self.render_disconnected_banner(ctx);
             self.render_search_bar(ctx);
         }
         self.render_pairing_banner(ctx);
         self.render_update_banner(ctx);
         if !self.show_settings {
-            self.render_status_bar(ctx, selected_summary.total);
+            self.render_contextual_toast(ctx);
         }
         if self.show_settings {
             self.render_settings_view(ctx);

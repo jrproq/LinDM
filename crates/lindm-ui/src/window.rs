@@ -15,7 +15,7 @@ use gtk4::{
     Align, Application, ApplicationWindow, BitsetIter, Box as GtkBox, Button, CallbackAction,
     CheckButton, CssProvider, CustomFilter, CustomSorter, DrawingArea, DropDown, Entry,
     EventControllerKey, FilterChange, FilterListModel, GestureClick, Grid, Image, Label, ListItem,
-    ListView, MultiSelection, Orientation, PackType, PolicyType, PopoverMenu, ProgressBar,
+    ListView, MultiSelection, Orientation, Overlay, PackType, PolicyType, PopoverMenu, ProgressBar,
     PropagationPhase, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry, Separator,
     Shortcut, ShortcutController, ShortcutScope, ShortcutTrigger, SignalListItemFactory,
     SortListModel, SorterChange, Stack, StackTransitionType, StringList, StringObject,
@@ -24,18 +24,18 @@ use gtk4::{
 use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, compare_download_views,
     completion_dialog_subtitle, count_label, detect_newly_started_ids, filter_view_ids,
-    format_bandwidth, format_batch_status, format_bytes, format_eta_verbose, format_last_try,
-    format_pairing_banner_label, format_progress_downloaded, format_progress_file_size,
-    format_progress_status, format_progress_window_title, format_properties_file_size,
-    format_properties_status, format_remaining_time, format_speed, format_speed_precise,
-    format_table_size, format_timestamp_local, is_pausable_status, is_resumable_status,
-    last_try_timestamp, load_ui_layout, load_ui_theme, matches_search, non_empty_trimmed,
-    parent_folder, persist_disable_completion_dialog, redownload_request,
-    sanitize_disconnect_message, save_ui_layout, segment_bar_slices, segment_fraction,
-    should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
-    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
-    PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
-    UiLayoutPrefs, UiTheme, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    format_bandwidth, format_batch_status, format_bytes, format_bytes_precise, format_eta_verbose,
+    format_last_try, format_pairing_banner_label,
+    format_progress_window_title, format_properties_file_size, format_properties_status,
+    format_remaining_time, format_speed, format_speed_precise, format_table_size,
+    format_timestamp_local, is_pausable_status, is_resumable_status, last_try_timestamp,
+    load_ui_layout, load_ui_theme, matches_search, non_empty_trimmed, parent_folder,
+    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
+    save_ui_layout, segment_bar_slices, segment_fraction, should_delete_file_for,
+    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
+    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, PairingRequest, RemoveMode,
+    SelectionSummary, SettingsTab, SortColumn, SortDirection, UiLayoutPrefs, UiTheme,
+    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -50,12 +50,18 @@ pub const APP_ID: &str = "io.github.lindm.ui";
 pub const APP_ICON_NAME: &str = "lindm";
 pub const MAIN_WINDOW_DEFAULT_WIDTH: i32 = 980;
 pub const NARROW_RAIL_BREAKPOINT: i32 = 780;
-const RAIL_EXPANDED_WIDTH: i32 = 192;
+const RAIL_EXPANDED_WIDTH: i32 = 224;
 const RAIL_COMPACT_WIDTH: i32 = 56;
+const STACK_TRANSITION_MS: u32 = 140;
+const REVEALER_TRANSITION_MS: u32 = 160;
 const LINUX_UPDATE_COMMAND: &str =
     "curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash";
 const STATUS_TRANSIENT_TTL: Duration = Duration::from_secs(4);
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+pub(crate) fn animations_enabled() -> bool {
+    gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QueueFilter {
@@ -264,19 +270,19 @@ fn should_send_completion_notification(show_dialog: bool, app_active: bool) -> b
 }
 
 const COMPACT_CSS: &str = r#"
-/* LinDM Midnight Navy & Signal Tangerine Transfer Workbench (GTK4, Light/Dark/HighContrast) */
+/* LinDM Obsidian Slate & Signal Tangerine Transfer Workbench (GTK4, Light/Dark/HighContrast) */
 
-/* Base Light Theme (Arctic Paper & Midnight Ink) */
+/* Base Light Theme (Clean Paper & Obsidian Ink) */
 window.lindm-light:not(.lindm-hc) {
     background-color: #FFFFFF;
-    color: #0E162B;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) .dim-label {
-    color: #5C6A79;
+    color: #4E5B6E;
     opacity: 1.0;
 }
 window.lindm-light:not(.lindm-hc) separator {
-    background-color: rgba(14, 22, 43, 0.10);
+    background-color: #E2E7EF;
     min-height: 1px;
     min-width: 1px;
 }
@@ -285,151 +291,185 @@ window.lindm-light:not(.lindm-hc) passwordentry,
 window.lindm-light:not(.lindm-hc) spinbutton {
     background-image: none;
     background-color: #FFFFFF;
-    color: #0E162B;
-    border: 1px solid #5C6A79;
+    color: #111621;
+    border: 1px solid #687486;
     border-radius: 6px;
     box-shadow: none;
+    transition: border-color 120ms ease-out, box-shadow 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) entry:disabled,
 window.lindm-light:not(.lindm-hc) passwordentry:disabled,
 window.lindm-light:not(.lindm-hc) spinbutton:disabled {
-    background-color: #F3F5F9;
-    color: #5C6A79;
+    background-color: #F4F6F9;
+    color: #4E5B6E;
     border-color: #CBD5E1;
 }
 window.lindm-light:not(.lindm-hc) entry placeholder,
 window.lindm-light:not(.lindm-hc) passwordentry placeholder {
-    color: #5C6A79;
+    color: #4E5B6E;
 }
 window.lindm-light:not(.lindm-hc) spinbutton > text {
     background-color: transparent;
-    color: #0E162B;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) spinbutton > button {
     background-image: none;
     background-color: transparent;
-    color: #0E162B;
+    color: #111621;
     border: none;
     box-shadow: none;
+    transition: background-color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) spinbutton > button:hover {
-    background-color: #ECEFF4;
+    background-color: #ECEFF5;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button,
 window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link) {
     background-image: none;
-    background-color: #F3F5F9;
-    color: #0E162B;
-    border: 1px solid #5C6A79;
+    background-color: #F6F8FB;
+    color: #111621;
+    border: 1px solid #687486;
     border-radius: 6px;
     box-shadow: none;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:hover,
 window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):hover {
-    background-color: #E6EBF2;
-    border-color: #0E162B;
-    color: #0E162B;
+    background-color: #ECEFF5;
+    border-color: #111621;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:active,
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:checked,
 window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):active {
-    background-color: #DCE2EC;
-    border-color: #0E162B;
-    color: #0E162B;
+    background-color: #DDE4EE;
+    border-color: #111621;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:disabled,
 window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):disabled {
-    background-color: #F3F5F9;
-    color: #5C6A79;
+    background-color: #F4F6F9;
+    color: #4E5B6E;
     border-color: #CBD5E1;
     opacity: 0.72;
 }
 window.lindm-light:not(.lindm-hc) popover > contents {
     background-image: none;
     background-color: #FFFFFF;
-    color: #0E162B;
-    border: 1px solid #5C6A79;
+    color: #111621;
+    border: 1px solid #687486;
     border-radius: 8px;
 }
 window.lindm-light:not(.lindm-hc) popover listview,
 window.lindm-light:not(.lindm-hc) popover listview > row,
 window.lindm-light:not(.lindm-hc) popover.menu modelbutton {
     background-color: transparent;
-    color: #0E162B;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) popover listview > row:hover,
 window.lindm-light:not(.lindm-hc) popover.menu modelbutton:hover {
-    background-color: #ECEFF4;
-    color: #0E162B;
+    background-color: #ECEFF5;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) popover listview > row:selected,
 window.lindm-light:not(.lindm-hc) popover listview > row:selected:hover {
-    background-color: #E6EBF2;
-    color: #0E162B;
+    background-color: #E6ECF4;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) checkbutton > label {
-    color: #0E162B;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) checkbutton > check {
     background-image: none;
     background-color: #FFFFFF;
-    border: 1.5px solid #5C6A79;
+    border: 1.5px solid #687486;
     border-radius: 4px;
     color: transparent;
     box-shadow: none;
     min-width: 16px;
     min-height: 16px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) checkbutton:hover > check {
-    border-color: #0E162B;
-    background-color: #F3F5F9;
+    border-color: #111621;
+    background-color: #F4F6F9;
 }
 window.lindm-light:not(.lindm-hc) checkbutton:checked > check {
     background-image: none;
-    background-color: #0E162B;
-    border-color: #0E162B;
+    background-color: #334155;
+    border-color: #334155;
     color: #FFFFFF;
     -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
 }
 window.lindm-light:not(.lindm-hc) checkbutton:checked:hover > check {
-    background-color: #1A2748;
-    border-color: #1A2748;
+    background-color: #1E293B;
+    border-color: #1E293B;
     color: #FFFFFF;
 }
 window.lindm-light:not(.lindm-hc) checkbutton:disabled > check {
     opacity: 0.5;
 }
+window.lindm-light:not(.lindm-hc) switch.lindm-switch {
+    background-image: none;
+    background-color: #CBD5E1;
+    border: 1px solid #687486;
+    border-radius: 999px;
+    min-width: 38px;
+    min-height: 22px;
+    padding: 2px;
+    box-shadow: none;
+    color: transparent;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) switch.lindm-switch > slider {
+    background-image: none;
+    background-color: #FFFFFF;
+    border: none;
+    border-radius: 999px;
+    min-width: 16px;
+    min-height: 16px;
+    box-shadow: 0 1px 2px rgba(17, 22, 33, 0.20);
+    transition: transform 140ms ease-out, background-color 140ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) switch.lindm-switch:checked {
+    background-color: #334155;
+    border-color: #334155;
+}
+window.lindm-light:not(.lindm-hc) switch.lindm-switch:disabled {
+    opacity: 0.45;
+}
 window.lindm-light:not(.lindm-hc) .lindm-workspace-header windowcontrols > button {
     background-image: none;
     background-color: transparent;
-    color: #5C6A79;
+    color: #4E5B6E;
     border: none;
     border-radius: 6px;
     box-shadow: none;
     min-width: 26px;
     min-height: 26px;
     padding: 2px;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) .lindm-workspace-header windowcontrols > button:hover {
-    background-color: #ECEFF4;
-    color: #0E162B;
+    background-color: #ECEFF5;
+    color: #111621;
 }
 window.lindm-light:not(.lindm-hc) .lindm-workspace-header windowcontrols > button.close:hover {
     background-color: #B91C1C;
     color: #FFFFFF;
 }
 
-/* Base Dark Theme (Midnight Navy Workbench) */
+/* Base Dark Theme (Obsidian Slate Workbench) */
 window.lindm-dark:not(.lindm-hc) {
-    background-color: #0A1020;
-    color: #F3F6FA;
+    background-color: #0F131A;
+    color: #EDF1F7;
 }
 window.lindm-dark:not(.lindm-hc) .dim-label {
-    color: #97A6B8;
+    color: #9CA8BC;
     opacity: 1.0;
 }
 window.lindm-dark:not(.lindm-hc) separator {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: #202736;
     min-height: 1px;
     min-width: 1px;
 }
@@ -437,135 +477,169 @@ window.lindm-dark:not(.lindm-hc) entry,
 window.lindm-dark:not(.lindm-hc) passwordentry,
 window.lindm-dark:not(.lindm-hc) spinbutton {
     background-image: none;
-    background-color: #080D1B;
-    color: #F3F6FA;
-    border: 1px solid #6F7F96;
+    background-color: #0C1016;
+    color: #EDF1F7;
+    border: 1px solid #6D7A8E;
     border-radius: 6px;
     box-shadow: none;
+    transition: border-color 120ms ease-out, box-shadow 120ms ease-out;
 }
 window.lindm-dark:not(.lindm-hc) entry:disabled,
 window.lindm-dark:not(.lindm-hc) passwordentry:disabled,
 window.lindm-dark:not(.lindm-hc) spinbutton:disabled {
-    background-color: #0E162B;
-    color: #97A6B8;
-    border-color: rgba(255, 255, 255, 0.14);
+    background-color: #141923;
+    color: #9CA8BC;
+    border-color: rgba(255, 255, 255, 0.12);
 }
 window.lindm-dark:not(.lindm-hc) entry placeholder,
 window.lindm-dark:not(.lindm-hc) passwordentry placeholder {
-    color: #97A6B8;
+    color: #9CA8BC;
 }
 window.lindm-dark:not(.lindm-hc) spinbutton > text {
     background-color: transparent;
-    color: #F3F6FA;
+    color: #EDF1F7;
 }
 window.lindm-dark:not(.lindm-hc) spinbutton > button {
     background-image: none;
     background-color: transparent;
-    color: #F3F6FA;
+    color: #EDF1F7;
     border: none;
     box-shadow: none;
+    transition: background-color 120ms ease-out;
 }
 window.lindm-dark:not(.lindm-hc) spinbutton > button:hover {
-    background-color: #1B2847;
+    background-color: #1A202D;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button,
 window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link) {
     background-image: none;
-    background-color: #15203B;
-    color: #F3F6FA;
-    border: 1px solid #6F7F96;
+    background-color: #181E2A;
+    color: #EDF1F7;
+    border: 1px solid #6D7A8E;
     border-radius: 6px;
     box-shadow: none;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:hover,
 window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):hover {
-    background-color: #1B2847;
-    border-color: #F1892D;
+    background-color: #1E2636;
+    border-color: #9CA8BC;
     color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:active,
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:checked,
 window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):active {
-    background-color: #223256;
-    border-color: #F1892D;
+    background-color: #242D40;
+    border-color: #9CA8BC;
     color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:disabled,
 window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):disabled {
-    background-color: #101930;
-    color: #97A6B8;
-    border-color: rgba(255, 255, 255, 0.14);
+    background-color: #141923;
+    color: #9CA8BC;
+    border-color: rgba(255, 255, 255, 0.12);
     opacity: 0.72;
 }
 window.lindm-dark:not(.lindm-hc) popover > contents {
     background-image: none;
-    background-color: #15203B;
-    color: #F3F6FA;
-    border: 1px solid #6F7F96;
+    background-color: #181E2A;
+    color: #EDF1F7;
+    border: 1px solid #6D7A8E;
     border-radius: 8px;
 }
 window.lindm-dark:not(.lindm-hc) popover listview,
 window.lindm-dark:not(.lindm-hc) popover listview > row,
 window.lindm-dark:not(.lindm-hc) popover.menu modelbutton {
     background-color: transparent;
-    color: #F3F6FA;
+    color: #EDF1F7;
 }
 window.lindm-dark:not(.lindm-hc) popover listview > row:hover,
 window.lindm-dark:not(.lindm-hc) popover.menu modelbutton:hover {
-    background-color: #1B2847;
+    background-color: #1E2636;
     color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) popover listview > row:selected,
 window.lindm-dark:not(.lindm-hc) popover listview > row:selected:hover {
-    background-color: #223256;
+    background-color: #242D40;
     color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) checkbutton > label {
-    color: #F3F6FA;
+    color: #EDF1F7;
 }
 window.lindm-dark:not(.lindm-hc) checkbutton > check {
     background-image: none;
-    background-color: #080D1B;
-    border: 1.5px solid #6F7F96;
+    background-color: #0C1016;
+    border: 1.5px solid #6D7A8E;
     border-radius: 4px;
     color: transparent;
     box-shadow: none;
     min-width: 16px;
     min-height: 16px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 window.lindm-dark:not(.lindm-hc) checkbutton:hover > check {
-    border-color: #F1892D;
-    background-color: #15203B;
+    border-color: #EDF1F7;
+    background-color: #181E2A;
 }
 window.lindm-dark:not(.lindm-hc) checkbutton:checked > check {
     background-image: none;
-    background-color: #F1892D;
-    border-color: #F1892D;
-    color: #0E162B;
+    background-color: #5E718D;
+    border-color: #5E718D;
+    color: #EDF1F7;
     -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
 }
 window.lindm-dark:not(.lindm-hc) checkbutton:checked:hover > check {
-    background-color: #F59A47;
-    border-color: #F59A47;
-    color: #0E162B;
+    background-color: #6E82A0;
+    border-color: #6E82A0;
+    color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) checkbutton:disabled > check {
     opacity: 0.5;
 }
+window.lindm-dark:not(.lindm-hc) switch.lindm-switch {
+    background-image: none;
+    background-color: #202736;
+    border: 1px solid #6D7A8E;
+    border-radius: 999px;
+    min-width: 38px;
+    min-height: 22px;
+    padding: 2px;
+    box-shadow: none;
+    color: transparent;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+window.lindm-dark:not(.lindm-hc) switch.lindm-switch > slider {
+    background-image: none;
+    background-color: #EDF1F7;
+    border: none;
+    border-radius: 999px;
+    min-width: 16px;
+    min-height: 16px;
+    box-shadow: none;
+    transition: transform 140ms ease-out, background-color 140ms ease-out;
+}
+window.lindm-dark:not(.lindm-hc) switch.lindm-switch:checked {
+    background-color: #5E718D;
+    border-color: #6D7A8E;
+}
+window.lindm-dark:not(.lindm-hc) switch.lindm-switch:disabled {
+    opacity: 0.45;
+}
 window.lindm-dark:not(.lindm-hc) .lindm-workspace-header windowcontrols > button {
     background-image: none;
     background-color: transparent;
-    color: #97A6B8;
+    color: #9CA8BC;
     border: none;
     border-radius: 6px;
     box-shadow: none;
     min-width: 26px;
     min-height: 26px;
     padding: 2px;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-workspace-header windowcontrols > button:hover {
-    background-color: #1B2847;
-    color: #F3F6FA;
+    background-color: #1A202D;
+    color: #EDF1F7;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-workspace-header windowcontrols > button.close:hover {
     background-color: #C82333;
@@ -579,17 +653,17 @@ window.lindm-dark:not(.lindm-hc) .lindm-workspace-header windowcontrols > button
 }
 .lindm-rail-top,
 .lindm-rail {
-    border-right: 1px solid alpha(currentColor, 0.10);
+    border-right: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-rail-top,
 window.lindm-light:not(.lindm-hc) .lindm-rail {
-    background-color: #F3F5F9;
-    border-right-color: #DCE2EC;
+    background-color: #F4F6F9;
+    border-right-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-rail-top,
 window.lindm-dark:not(.lindm-hc) .lindm-rail {
-    background-color: #0E162B;
-    border-right-color: rgba(255, 255, 255, 0.08);
+    background-color: #0B0E13;
+    border-right-color: #1C2230;
 }
 .lindm-rail-top {
     padding: 8px 12px;
@@ -606,7 +680,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-rail {
 }
 .lindm-brand-wordmark {
     font-weight: 700;
-    font-size: 1.04em;
+    font-size: 1.02em;
     letter-spacing: -0.015em;
 }
 .lindm-rail-toggle-btn {
@@ -616,65 +690,75 @@ window.lindm-dark:not(.lindm-hc) .lindm-rail {
     border-radius: 6px;
 }
 
-/* Workspace Header */
+/* Workspace Header (open surface continuity, no harsh full-width bottom rule) */
 .lindm-workspace-header {
-    padding: 8px 16px;
+    padding: 8px 18px;
     min-height: 46px;
-    border-bottom: 1px solid alpha(currentColor, 0.10);
 }
 window.lindm-light:not(.lindm-hc) .lindm-workspace-header {
     background-color: #FFFFFF;
-    border-bottom-color: #DCE2EC;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-workspace-header {
-    background-color: #0A1020;
-    border-bottom-color: rgba(255, 255, 255, 0.08);
+    background-color: #0F131A;
 }
 .lindm-view-title {
     font-weight: 700;
-    font-size: 1.12em;
+    font-size: 1.10em;
     letter-spacing: -0.015em;
 }
 .lindm-count-pill {
     background-color: alpha(currentColor, 0.08);
     border-radius: 5px;
     padding: 1px 7px;
-    font-size: 0.82em;
+    font-size: 0.80em;
     font-weight: 600;
 }
 window.lindm-light:not(.lindm-hc) .lindm-count-pill {
-    background-color: #E8EDF4;
-    color: #5C6A79;
+    background-color: #ECEFF5;
+    color: #4E5B6E;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-count-pill {
-    background-color: #1B2847;
-    color: #97A6B8;
+    background-color: #181E2A;
+    color: #9CA8BC;
+}
+.lindm-header-throughput {
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 0.84em;
+}
+window.lindm-light:not(.lindm-hc) .lindm-header-throughput {
+    background-color: #F6F8FB;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-header-throughput {
+    background-color: #141923;
 }
 
-/* Primary CTA Button: Navy/White in Light, Signal Tangerine/Midnight Navy in Dark */
+/* Primary CTA Button: Deepened Tangerine in Light, Signal Tangerine/Obsidian Ink in Dark */
 button.suggested-action.lindm-primary-btn {
     border-radius: 6px;
     font-weight: 600;
-    padding: 5px 12px;
-    min-height: 32px;
+    padding: 4px 10px;
+    min-height: 30px;
+    transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) button.suggested-action.lindm-primary-btn {
     background-image: none;
-    background-color: #0E162B;
+    background-color: #B54D04;
     color: #FFFFFF;
-    border: 1px solid #0E162B;
+    border: 1px solid #B54D04;
 }
 window.lindm-light:not(.lindm-hc) button.suggested-action.lindm-primary-btn:hover {
-    background-color: #1A2748;
-    border-color: #1A2748;
+    background-color: #9E4303;
+    border-color: #9E4303;
 }
 window.lindm-light:not(.lindm-hc) button.suggested-action.lindm-primary-btn:active {
-    background-color: #24355E;
+    background-color: #863802;
+    border-color: #863802;
 }
 window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn {
     background-image: none;
     background-color: #F1892D;
-    color: #0E162B;
+    color: #0B0E13;
     border: 1px solid #F1892D;
 }
 window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn:hover {
@@ -683,6 +767,7 @@ window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn:hover
 }
 window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn:active {
     background-color: #D9751E;
+    border-color: #D9751E;
 }
 button.suggested-action.lindm-primary-btn:disabled,
 window.lindm-light:not(.lindm-hc) button.suggested-action.lindm-primary-btn:disabled,
@@ -693,93 +778,123 @@ window.lindm-dark:not(.lindm-hc) button.suggested-action.lindm-primary-btn:disab
     border-color: alpha(currentColor, 0.12);
 }
 
-/* Rail Navigation Buttons */
+/* Rail Navigation Buttons with Detached 3px x 16px Selection Pill */
 .lindm-nav-btn {
     border-radius: 6px;
-    padding: 6px 10px;
+    padding: 0;
     min-height: 34px;
+    -gtk-icon-palette: error currentColor, warning currentColor, success currentColor;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+window:not(.lindm-hc) .lindm-nav-btn {
     border: none;
     box-shadow: none;
     background-image: none;
     background-color: transparent;
-    -gtk-icon-palette: error currentColor, warning currentColor, success currentColor;
 }
-.lindm-rail-compact .lindm-nav-btn {
+.lindm-nav-inner {
+    padding: 6px 10px 6px 12px;
+}
+.lindm-rail-compact .lindm-nav-inner {
     padding: 6px;
 }
-.lindm-nav-btn:hover {
+.lindm-nav-indicator {
+    min-width: 3px;
+    min-height: 16px;
+    border-radius: 2px;
+    margin-left: 2px;
+    background-color: transparent;
+    opacity: 0.0;
+    transition: opacity 130ms ease-out, background-color 130ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-nav-btn:checked .lindm-nav-indicator {
+    background-color: #B54D04;
+    opacity: 1.0;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-nav-btn:checked .lindm-nav-indicator {
+    background-color: #F1892D;
+    opacity: 1.0;
+}
+window.lindm-hc .lindm-nav-btn:checked .lindm-nav-indicator {
+    background-color: currentColor;
+    opacity: 1.0;
+}
+.lindm-rail.lindm-settings-open .lindm-nav-btn:checked:not(.lindm-settings-nav) .lindm-nav-indicator {
+    opacity: 0.0;
+}
+window:not(.lindm-hc) .lindm-nav-btn:hover {
     background-color: alpha(currentColor, 0.06);
 }
 window.lindm-light:not(.lindm-hc) .lindm-nav-btn {
-    color: #0E162B;
+    color: #4E5B6E;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-nav-btn {
-    color: #F3F6FA;
+    color: #9CA8BC;
 }
 window.lindm-light:not(.lindm-hc) .lindm-nav-btn:hover {
-    background-color: #E6EBF2;
+    background-color: #ECEFF5;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-nav-btn:hover {
-    background-color: #15203B;
+    background-color: #1A202D;
+    color: #EDF1F7;
 }
 window.lindm-light:not(.lindm-hc) .lindm-nav-btn:active {
-    background-color: #DCE2EC;
+    background-color: #DDE4EE;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-nav-btn:active {
-    background-color: #1B2847;
+    background-color: #242D40;
+    color: #FFFFFF;
 }
 .lindm-nav-btn:checked {
     font-weight: 600;
-    box-shadow: inset 3px 0 0 #C45A08;
 }
 window.lindm-light:not(.lindm-hc) .lindm-nav-btn:checked {
-    background-color: #E6EBF2;
-    color: #0E162B;
-    box-shadow: inset 3px 0 0 #C45A08;
+    background-color: #E6ECF4;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-nav-btn:checked {
-    background-color: #182647;
-    color: #FFFFFF;
-    box-shadow: inset 3px 0 0 #F1892D;
+    background-color: #1E2636;
+    color: #EDF1F7;
 }
 window.lindm-light:not(.lindm-hc) .lindm-nav-btn:focus-visible {
-    outline: 1.5px solid #475569;
+    outline: 1.5px solid #334155;
     outline-offset: -2px;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-nav-btn:focus-visible {
-    outline: 1.5px solid rgba(243, 246, 250, 0.72);
+    outline: 1.5px solid #CBD5E1;
     outline-offset: -2px;
 }
 window.lindm-light:not(.lindm-hc) .lindm-rail.lindm-settings-open .lindm-nav-btn:checked:not(.lindm-settings-nav),
 window.lindm-dark:not(.lindm-hc) .lindm-rail.lindm-settings-open .lindm-nav-btn:checked:not(.lindm-settings-nav),
 .lindm-rail.lindm-settings-open .lindm-nav-btn:checked:not(.lindm-settings-nav) {
     background-color: transparent;
-    box-shadow: none;
     font-weight: 500;
 }
 .lindm-rail-compact .lindm-rail-top {
     padding: 0 10px;
 }
 window.lindm-dark:not(.lindm-hc) *:focus-visible {
-    outline-color: #F1892D;
+    outline-color: #CBD5E1;
 }
 window.lindm-light:not(.lindm-hc) *:focus-visible {
-    outline-color: #C45A08;
+    outline-color: #334155;
 }
 window.lindm-dark:not(.lindm-hc) entry:focus-within,
+window.lindm-dark:not(.lindm-hc) passwordentry:focus-within,
 window.lindm-dark:not(.lindm-hc) spinbutton:focus-within {
-    border-color: #F1892D;
-    outline-color: rgba(241, 137, 45, 0.35);
-    box-shadow: inset 0 0 0 1px #F1892D;
+    border-color: #9CA8BC;
+    box-shadow: inset 0 0 0 1px #9CA8BC;
 }
 window.lindm-light:not(.lindm-hc) entry:focus-within,
+window.lindm-light:not(.lindm-hc) passwordentry:focus-within,
 window.lindm-light:not(.lindm-hc) spinbutton:focus-within {
-    border-color: #0E162B;
-    outline-color: rgba(14, 22, 43, 0.28);
-    box-shadow: inset 0 0 0 1px #0E162B;
+    border-color: #334155;
+    box-shadow: inset 0 0 0 1px #334155;
 }
 .lindm-nav-count {
-    font-size: 0.80em;
+    font-size: 0.78em;
     font-weight: 600;
     padding: 1px 6px;
     border-radius: 4px;
@@ -794,38 +909,46 @@ window.lindm-light:not(.lindm-hc) spinbutton:focus-within {
     border: none;
     background-image: none;
     background-color: transparent;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
 }
 .lindm-header-flat-btn:hover {
     background-color: alpha(currentColor, 0.07);
 }
 window.lindm-light:not(.lindm-hc) .lindm-header-flat-btn {
-    color: #0E162B;
+    color: #4E5B6E;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-header-flat-btn {
-    color: #F3F6FA;
+    color: #9CA8BC;
 }
 window.lindm-light:not(.lindm-hc) .lindm-header-flat-btn:hover {
-    background-color: #ECEFF4;
+    background-color: #ECEFF5;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-header-flat-btn:hover {
-    background-color: #1B2847;
+    background-color: #1A202D;
+    color: #EDF1F7;
 }
 window.lindm-light:not(.lindm-hc) .lindm-header-flat-btn:active {
-    background-color: #DCE2EC;
+    background-color: #DDE4EE;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-header-flat-btn:active {
-    background-color: #223256;
+    background-color: #242D40;
+    color: #FFFFFF;
 }
 .lindm-header-flat-btn:disabled {
     opacity: 0.45;
 }
 .lindm-header-flat-btn:checked {
-    background-color: rgba(196, 90, 8, 0.12);
-    color: #AD4C05;
+    background-color: alpha(currentColor, 0.12);
+}
+window.lindm-light:not(.lindm-hc) .lindm-header-flat-btn:checked {
+    background-color: #E6ECF4;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-header-flat-btn:checked {
-    background-color: rgba(241, 137, 45, 0.18);
-    color: #F1892D;
+    background-color: #1E2636;
+    color: #EDF1F7;
 }
 .lindm-icon-btn {
     min-width: 28px;
@@ -840,116 +963,140 @@ window.lindm-dark:not(.lindm-hc) .lindm-header-flat-btn:checked {
     box-shadow: none;
     background-image: none;
     background-color: transparent;
+    transition: background-color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) dropdown.lindm-sort-dropdown > button {
     border: none;
     background-color: transparent;
-    color: #0E162B;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) dropdown.lindm-sort-dropdown > button {
     border: none;
     background-color: transparent;
-    color: #F3F6FA;
+    color: #EDF1F7;
 }
 .lindm-sort-dropdown > button:hover {
     background-color: alpha(currentColor, 0.07);
 }
 window.lindm-light:not(.lindm-hc) dropdown.lindm-sort-dropdown > button:hover {
-    background-color: #ECEFF4;
+    background-color: #ECEFF5;
 }
 window.lindm-dark:not(.lindm-hc) dropdown.lindm-sort-dropdown > button:hover {
-    background-color: #1B2847;
+    background-color: #1A202D;
 }
 
 /* Search Bar */
 .lindm-search-bar {
-    padding: 8px 16px;
-    border-bottom: 1px solid alpha(currentColor, 0.10);
+    padding: 8px 18px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-search-bar {
-    background-color: #F8FAFC;
-    border-bottom-color: #DCE2EC;
+    background-color: #F6F8FB;
+    border-bottom-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-search-bar {
-    background-color: #0E162B;
-    border-bottom-color: rgba(255, 255, 255, 0.08);
+    background-color: #141923;
+    border-bottom-color: #202736;
 }
 
-/* Transfer List (Transmission-inspired rows on open canvas) */
-listview.lindm-transfer-list {
+/* Transfer List (scannable dense rows, fixed slot geometry) */
+window:not(.lindm-hc) listview.lindm-transfer-list {
     background-color: transparent;
 }
 listview.lindm-transfer-list > row {
     padding: 0;
     margin: 0;
-    min-height: 68px;
-    border-bottom: 1px solid alpha(currentColor, 0.09);
-    background-color: transparent;
+    min-height: 88px;
+    border-bottom: 1px solid alpha(currentColor, 0.07);
+    transition: background-color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row {
-    border-bottom-color: #E6EBF2;
+    background-color: transparent;
+    border-bottom-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row {
-    border-bottom-color: rgba(255, 255, 255, 0.08);
-}
-listview.lindm-transfer-list > row:hover:not(:selected) {
-    background-color: alpha(currentColor, 0.04);
+    background-color: transparent;
+    border-bottom-color: #1C2230;
 }
 window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row:hover:not(:selected) {
-    background-color: #F5F7FA;
+    background-color: #F6F8FB;
 }
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row:hover:not(:selected) {
-    background-color: #131D36;
+    background-color: #141923;
 }
-listview.lindm-transfer-list > row:selected {
-    box-shadow: inset 3px 0 0 #C45A08;
+window.lindm-hc.lindm-light listview.lindm-transfer-list > row:selected {
+    background-color: #000000;
+    color: #FFFFFF;
+    box-shadow: inset 3px 0 0 #FFFFFF;
+}
+window.lindm-hc.lindm-dark listview.lindm-transfer-list > row:selected {
+    background-color: #FFFFFF;
+    color: #000000;
+    box-shadow: inset 3px 0 0 #000000;
+}
+window.lindm-hc listview.lindm-transfer-list > row:selected .dim-label,
+window.lindm-hc listview.lindm-transfer-list > row:selected .lindm-row-action-btn,
+window.lindm-hc listview.lindm-transfer-list > row:selected .lindm-file-icon-box,
+window.lindm-hc listview.lindm-transfer-list > row:selected .lindm-inline-progress {
+    color: inherit;
+    opacity: 1.0;
+}
+window.lindm-hc .lindm-inline-progress trough {
+    background-color: alpha(currentColor, 0.28);
 }
 window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row:selected {
-    background-color: #EFF2F7;
-    color: #0E162B;
-    box-shadow: inset 3px 0 0 #C45A08;
+    background-color: #E6ECF4;
+    color: #111621;
+    box-shadow: inset 3px 0 0 #B54D04;
 }
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row:selected {
-    background-color: #182647;
-    color: #F3F6FA;
+    background-color: #1E2636;
+    color: #EDF1F7;
     box-shadow: inset 3px 0 0 #F1892D;
 }
-listview.lindm-transfer-list > row:focus-visible {
-    outline: 2px solid #C45A08;
+window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row:focus-visible {
+    outline: 1.5px solid #334155;
     outline-offset: -2px;
 }
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row:focus-visible {
-    outline: 2px solid #F1892D;
+    outline: 1.5px solid #CBD5E1;
     outline-offset: -2px;
 }
 
 .lindm-transfer-row {
-    padding: 10px 16px;
+    padding: 12px 18px;
 }
 .lindm-file-icon-box {
-    min-width: 32px;
-    min-height: 32px;
+    min-width: 28px;
+    min-height: 28px;
     border-radius: 6px;
-    background-color: alpha(currentColor, 0.07);
+    background-color: alpha(currentColor, 0.05);
 }
 window.lindm-light:not(.lindm-hc) .lindm-file-icon-box {
-    background-color: #EEF2F7;
-    color: #5C6A79;
+    background-color: #F0F3F8;
+    color: #4E5B6E;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-file-icon-box {
-    background-color: #15203B;
-    color: #97A6B8;
+    background-color: #141923;
+    color: #9CA8BC;
 }
 .lindm-filename-label {
     font-weight: 600;
-    font-size: 0.97em;
+    font-size: 0.96em;
+}
+.lindm-row-size {
+    font-size: 0.85em;
+    font-weight: 500;
 }
 .lindm-row-metric {
-    font-size: 0.86em;
+    font-size: 0.84em;
     font-weight: 600;
 }
 .lindm-row-meta {
     font-size: 0.84em;
+}
+.lindm-row-progress-slot {
+    min-height: 8px;
 }
 .lindm-row-action-btn {
     min-width: 28px;
@@ -959,40 +1106,41 @@ window.lindm-dark:not(.lindm-hc) .lindm-file-icon-box {
     border: none;
     background-image: none;
     background-color: transparent;
+    transition: background-color 110ms ease-out, color 110ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) .lindm-row-action-btn {
-    color: #5C6A79;
+    color: #4E5B6E;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-row-action-btn {
-    color: #97A6B8;
+    color: #9CA8BC;
 }
 .lindm-row-action-btn:hover {
     background-color: alpha(currentColor, 0.10);
 }
 window.lindm-light:not(.lindm-hc) .lindm-row-action-btn:hover {
-    background-color: #E4E9F0;
-    color: #0E162B;
+    background-color: #ECEFF5;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-row-action-btn:hover {
-    background-color: #223256;
-    color: #F3F6FA;
+    background-color: #242D40;
+    color: #EDF1F7;
 }
 window.lindm-light:not(.lindm-hc) .lindm-row-action-btn:active {
-    background-color: #DCE2EC;
+    background-color: #DDE4EE;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-row-action-btn:active {
-    background-color: #2A3D66;
+    background-color: #2A3449;
 }
 .lindm-row-action-btn:disabled {
     opacity: 0.4;
 }
 window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row:selected .lindm-row-action-btn,
 window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row:selected .lindm-file-icon-box {
-    color: #0E162B;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row:selected .lindm-row-action-btn,
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row:selected .lindm-file-icon-box {
-    color: #F3F6FA;
+    color: #EDF1F7;
 }
 
 /* Inline Progress Track (4px sleek horizontal bar, exact P3 semantics) */
@@ -1015,7 +1163,7 @@ window.lindm-light:not(.lindm-hc) .lindm-inline-progress trough {
     background-color: #DCE2EC;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-inline-progress trough {
-    background-color: #22304F;
+    background-color: #222938;
 }
 .lindm-inline-progress progress {
     min-width: 0;
@@ -1023,48 +1171,52 @@ window.lindm-dark:not(.lindm-hc) .lindm-inline-progress trough {
     margin: 0;
     padding: 0;
     border-radius: 2px;
-    background-color: #C45A08;
+    background-color: currentColor;
     border: none;
+    transition: background-color 140ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-inline-progress progress {
+    background-color: #B54D04;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-inline-progress progress {
     background-color: #F1892D;
 }
-.lindm-inline-progress.lindm-inline-paused progress {
-    background-color: #5C6A79;
+window.lindm-light:not(.lindm-hc) .lindm-inline-progress.lindm-inline-paused progress {
+    background-color: #5A677A;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-inline-progress.lindm-inline-paused progress {
-    background-color: #8FA0B3;
+    background-color: #909EB2;
 }
 window.lindm-light:not(.lindm-hc) listview.lindm-transfer-list > row:selected .lindm-inline-progress trough {
-    background-color: #CFD8E6;
+    background-color: #CED6E4;
 }
 window.lindm-dark:not(.lindm-hc) listview.lindm-transfer-list > row:selected .lindm-inline-progress trough {
-    background-color: #0F1A33;
+    background-color: #111621;
 }
 
 /* Semantic Status Colors (WCAG AA Verified on Canvas, Rail, and Selected Row) */
 .lindm-numeric {
     font-variant-numeric: tabular-nums;
 }
-.lindm-status-complete {
+window.lindm-light:not(.lindm-hc) .lindm-status-complete {
     color: #137538;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-status-complete {
     color: #4ADE80;
 }
-.lindm-status-downloading {
-    color: #AD4C05;
+window.lindm-light:not(.lindm-hc) .lindm-status-downloading {
+    color: #A84704;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-status-downloading {
     color: #F1892D;
 }
-.lindm-status-warning {
-    color: #A34A08;
+window.lindm-light:not(.lindm-hc) .lindm-status-warning {
+    color: #9A4506;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-status-warning {
     color: #FBBF24;
 }
-.lindm-status-error {
+window.lindm-light:not(.lindm-hc) .lindm-status-error {
     color: #B91C1C;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-status-error {
@@ -1074,77 +1226,211 @@ window.lindm-dark:not(.lindm-hc) button.destructive-action.flat {
     color: #F87171;
 }
 
-/* Inline Unboxed Settings */
+/* Modern Inline Settings & Tonal Preference Groups */
 .lindm-settings-header {
-    padding: 8px 24px 0 24px;
-    border-bottom: 1px solid alpha(currentColor, 0.10);
-}
-window.lindm-light:not(.lindm-hc) .lindm-settings-header {
-    border-bottom-color: #DCE2EC;
-}
-window.lindm-dark:not(.lindm-hc) .lindm-settings-header {
-    border-bottom-color: rgba(255, 255, 255, 0.08);
+    padding: 4px 16px 8px 16px;
 }
 .lindm-tab-btn {
-    border-radius: 0;
-    padding: 8px 12px;
-    min-height: 32px;
+    border-radius: 6px;
+    padding: 6px 12px;
+    min-height: 30px;
     border: none;
     background-image: none;
     background-color: transparent;
     font-weight: 500;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) .lindm-tab-btn {
-    color: #5C6A79;
+    color: #4E5B6E;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-tab-btn {
-    color: #97A6B8;
+    color: #9CA8BC;
 }
 window.lindm-light:not(.lindm-hc) .lindm-tab-btn:hover {
-    color: #0E162B;
+    background-color: #ECEFF5;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-tab-btn:hover {
-    color: #F3F6FA;
+    background-color: #1A202D;
+    color: #EDF1F7;
 }
 .lindm-tab-btn:checked {
-    font-weight: 700;
-    color: #AD4C05;
-    box-shadow: inset 0 -2px 0 #C45A08;
+    font-weight: 600;
+}
+window.lindm-light:not(.lindm-hc) .lindm-tab-btn:checked {
+    background-color: #E6ECF4;
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-tab-btn:checked {
-    color: #F1892D;
-    box-shadow: inset 0 -2px 0 #F1892D;
+    background-color: #1E2636;
+    color: #EDF1F7;
 }
+.lindm-pref-group {
+    border-radius: 8px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-pref-group {
+    background-color: #F6F8FB;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.70);
+}
+window.lindm-dark:not(.lindm-hc) .lindm-pref-group {
+    background-color: #141923;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.lindm-pref-row {
+    padding: 12px 14px;
+    min-height: 44px;
+}
+.lindm-pref-title {
+    font-weight: 500;
+    font-size: 0.94em;
+}
+.lindm-pref-desc {
+    font-size: 0.82em;
+}
+.lindm-pref-sep {
+    margin: 0 14px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-pref-sep {
+    background-color: #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-pref-sep {
+    background-color: #202736;
+}
+
+/* Segmented Theme Control (System | Light | Dark) */
+.lindm-segmented {
+    border-radius: 7px;
+    padding: 2px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-segmented {
+    background-color: #E6ECF4;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-segmented {
+    background-color: #0C1016;
+}
+.lindm-seg-btn {
+    border-radius: 5px;
+    padding: 4px 12px;
+    min-height: 26px;
+    border: none;
+    box-shadow: none;
+    background-image: none;
+    background-color: transparent;
+    font-size: 0.88em;
+    font-weight: 500;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-seg-btn {
+    color: #4E5B6E;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-seg-btn {
+    color: #9CA8BC;
+}
+window.lindm-light:not(.lindm-hc) .lindm-seg-btn:hover {
+    color: #111621;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-seg-btn:hover {
+    color: #EDF1F7;
+}
+window.lindm-light:not(.lindm-hc) .lindm-seg-btn:checked {
+    background-color: #FFFFFF;
+    color: #111621;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(17, 22, 33, 0.08);
+}
+window.lindm-dark:not(.lindm-hc) .lindm-seg-btn:checked {
+    background-color: #1E2636;
+    color: #EDF1F7;
+    font-weight: 600;
+}
+
+/* Conditional Unsaved-Changes Settings Footer */
 .lindm-settings-footer {
-    padding: 10px 24px;
-    border-top: 1px solid alpha(currentColor, 0.10);
+    padding: 10px 16px;
+    border-top: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-settings-footer {
-    background-color: #F8FAFC;
-    border-top-color: #DCE2EC;
+    background-color: #F4F6F9;
+    border-top-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-settings-footer {
-    background-color: #0E162B;
-    border-top-color: rgba(255, 255, 255, 0.08);
+    background-color: #141923;
+    border-top-color: #202736;
 }
 .lindm-plain-list {
     background-color: transparent;
 }
 .lindm-plain-list > row {
-    padding: 2px 0;
+    padding: 0;
     border-bottom: 1px solid alpha(currentColor, 0.08);
     background-color: transparent;
 }
 .lindm-plain-list > row:last-child {
     border-bottom: none;
 }
+
+/* About Page Identity & Clickable Link Rows */
+.lindm-about-hero {
+    padding: 8px 0 16px 0;
+}
+.lindm-about-title {
+    font-weight: 700;
+    font-size: 1.32em;
+    letter-spacing: -0.02em;
+}
+.lindm-version-pill {
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 0.82em;
+    font-weight: 600;
+}
+window.lindm-light:not(.lindm-hc) .lindm-version-pill {
+    background-color: #E6ECF4;
+    color: #111621;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-version-pill {
+    background-color: #181E2A;
+    color: #EDF1F7;
+}
+.lindm-link-row {
+    border-radius: 0;
+    padding: 11px 14px;
+    min-height: 40px;
+    border: none;
+    background-image: none;
+    background-color: transparent;
+    transition: background-color 120ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-link-row {
+    color: #111621;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-link-row {
+    color: #EDF1F7;
+}
+window.lindm-light:not(.lindm-hc) .lindm-link-row:hover {
+    background-color: #ECEFF5;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-link-row:hover {
+    background-color: #1A202D;
+}
+window.lindm-light:not(.lindm-hc) .lindm-link-row:active {
+    background-color: #DDE4EE;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-link-row:active {
+    background-color: #242D40;
+}
+.lindm-link-arrow {
+    font-size: 0.92em;
+}
 .lindm-link {
     padding: 2px 0;
     min-height: 24px;
-    color: #AD4C05;
+}
+window.lindm-light:not(.lindm-hc) .lindm-link {
+    color: #111621;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-link {
-    color: #F1892D;
+    color: #EDF1F7;
 }
 
 /* Segments Drawer & Progress Strip */
@@ -1155,48 +1441,54 @@ window.lindm-dark:not(.lindm-hc) .lindm-link {
     border-radius: 3px;
 }
 .lindm-drawer {
-    border-top: 1px solid alpha(currentColor, 0.10);
-    padding: 12px 16px;
+    border-top: 1px solid alpha(currentColor, 0.08);
+    padding: 12px 18px;
 }
 window.lindm-light:not(.lindm-hc) .lindm-drawer {
-    background-color: #F8FAFC;
-    border-top-color: #DCE2EC;
+    background-color: #F6F8FB;
+    border-top-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-drawer {
-    background-color: #0E162B;
-    border-top-color: rgba(255, 255, 255, 0.08);
+    background-color: #141923;
+    border-top-color: #202736;
 }
 
-/* Calm Bottom Telemetry Strip */
-.lindm-status-bar {
-    padding: 8px 16px;
-    border-top: 1px solid alpha(currentColor, 0.10);
-    font-size: 0.85em;
+/* Contextual Connection Warning & Transient Toast Bars (hidden when idle & healthy) */
+.lindm-conn-bar {
+    padding: 8px 18px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
 }
-window.lindm-light:not(.lindm-hc) .lindm-status-bar {
-    background-color: #FFFFFF;
-    border-top-color: #DCE2EC;
+window.lindm-light:not(.lindm-hc) .lindm-conn-bar {
+    background-color: #FEF2F2;
+    border-bottom-color: #FECACA;
 }
-window.lindm-dark:not(.lindm-hc) .lindm-status-bar {
-    background-color: #0A1020;
-    border-top-color: rgba(255, 255, 255, 0.08);
+window.lindm-dark:not(.lindm-hc) .lindm-conn-bar {
+    background-color: #1C151A;
+    border-bottom-color: #3B232B;
+}
+.lindm-toast-bar {
+    padding: 8px 18px;
+    border-top: 1px solid alpha(currentColor, 0.08);
+    font-size: 0.86em;
+}
+window.lindm-light:not(.lindm-hc) .lindm-toast-bar {
+    background-color: #F6F8FB;
+    border-top-color: #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-toast-bar {
+    background-color: #141923;
+    border-top-color: #202736;
 }
 .lindm-speed-badge {
     font-weight: 700;
 }
 .lindm-status-dot {
-    min-width: 8px;
-    min-height: 8px;
+    min-width: 7px;
+    min-height: 7px;
     border-radius: 999px;
 }
-.lindm-dot-ready {
-    background-color: #15803D;
-}
-window.lindm-dark:not(.lindm-hc) .lindm-dot-ready {
-    background-color: #4ADE80;
-}
 .lindm-dot-connecting {
-    background-color: #B45309;
+    background-color: #9A4506;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-dot-connecting {
     background-color: #FBBF24;
@@ -1208,12 +1500,12 @@ window.lindm-dark:not(.lindm-hc) .lindm-dot-error {
     background-color: #F87171;
 }
 
-/* Quiet Unboxed Empty State */
+/* Restrained Unboxed Empty State */
 .lindm-empty-box {
     padding: 28px 32px;
 }
 .lindm-empty-icon {
-    opacity: 0.72;
+    opacity: 0.65;
 }
 .lindm-empty-icon.lindm-empty-icon-error {
     color: #B91C1C;
@@ -1224,27 +1516,65 @@ window.lindm-dark:not(.lindm-hc) .lindm-empty-icon.lindm-empty-icon-error {
 }
 .lindm-empty-title {
     font-weight: 700;
-    font-size: 1.18em;
+    font-size: 1.15em;
     letter-spacing: -0.015em;
+}
+.lindm-kbd {
+    font-family: monospace;
+    font-size: 0.82em;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-kbd {
+    background-color: #ECEFF5;
+    color: #111621;
+    border: 1px solid #D5DCE6;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-kbd {
+    background-color: #181E2A;
+    color: #EDF1F7;
+    border: 1px solid #2A3449;
+}
+.lindm-empty-action-btn {
+    border-radius: 6px;
+    padding: 5px 12px;
+    min-height: 30px;
+    font-weight: 500;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-empty-action-btn {
+    background-color: #F0F3F8;
+    color: #111621;
+}
+window.lindm-light:not(.lindm-hc) .lindm-empty-action-btn:hover {
+    background-color: #E6ECF4;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-empty-action-btn {
+    background-color: #181E2A;
+    color: #EDF1F7;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-empty-action-btn:hover {
+    background-color: #1E2636;
 }
 
 /* Pairing & Update Banners (3px Signal Tangerine Left Rail) */
 .lindm-pair-bar,
 .lindm-update-bar {
-    padding: 8px 16px;
-    border-bottom: 1px solid alpha(currentColor, 0.10);
-    box-shadow: inset 3px 0 0 #C45A08;
+    padding: 8px 18px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+    box-shadow: inset 3px 0 0 #B54D04;
 }
 window.lindm-light:not(.lindm-hc) .lindm-pair-bar,
 window.lindm-light:not(.lindm-hc) .lindm-update-bar {
-    background-color: #FFF6EE;
+    background-color: #FDF6EE;
     border-bottom-color: #F2D7BF;
-    box-shadow: inset 3px 0 0 #C45A08;
+    box-shadow: inset 3px 0 0 #B54D04;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-pair-bar,
 window.lindm-dark:not(.lindm-hc) .lindm-update-bar {
-    background-color: #15213C;
-    border-bottom-color: rgba(255, 255, 255, 0.08);
+    background-color: #151B26;
+    border-bottom-color: #202736;
     box-shadow: inset 3px 0 0 #F1892D;
 }
 .lindm-pair-code {
@@ -1255,10 +1585,10 @@ window.lindm-dark:not(.lindm-hc) .lindm-update-bar {
     background-color: alpha(currentColor, 0.08);
     border-radius: 4px;
     padding: 2px 8px;
-    color: #AD4C05;
+    color: #A84704;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-pair-code {
-    background-color: #0E162B;
+    background-color: #0C1016;
     color: #F1892D;
 }
 
@@ -1276,14 +1606,313 @@ window.lindm-dark:not(.lindm-hc) .lindm-pair-code {
     letter-spacing: -0.01em;
 }
 .lindm-section-heading {
-    font-weight: 700;
-    font-size: 0.96em;
-    letter-spacing: -0.01em;
+    font-weight: 600;
+    font-size: 0.88em;
+    letter-spacing: 0.01em;
+    opacity: 0.86;
 }
 .lindm-dialog-footer {
-    border-top: 1px solid alpha(currentColor, 0.12);
+    border-top: 1px solid alpha(currentColor, 0.10);
     padding-top: 10px;
     margin-top: 4px;
+}
+
+/* Semantic Destructive Buttons (solid for irreversible confirms, subtle for first-step cancel) */
+button.destructive-action:not(.flat) {
+    border-radius: 6px;
+    font-weight: 600;
+    padding: 4px 12px;
+    min-height: 30px;
+    transition: background-color 110ms ease-out, border-color 110ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) button.destructive-action:not(.flat) {
+    background-image: none;
+    background-color: #B91C1C;
+    color: #FFFFFF;
+    border: 1px solid #B91C1C;
+}
+window.lindm-light:not(.lindm-hc) button.destructive-action:not(.flat):hover {
+    background-color: #991B1B;
+    border-color: #991B1B;
+}
+window.lindm-light:not(.lindm-hc) button.destructive-action:not(.flat):active {
+    background-color: #7F1D1D;
+    border-color: #7F1D1D;
+}
+window.lindm-dark:not(.lindm-hc) button.destructive-action:not(.flat) {
+    background-image: none;
+    background-color: #C82333;
+    color: #FFFFFF;
+    border: 1px solid #C82333;
+}
+window.lindm-dark:not(.lindm-hc) button.destructive-action:not(.flat):hover {
+    background-color: #B21E2D;
+    border-color: #B21E2D;
+}
+window.lindm-dark:not(.lindm-hc) button.destructive-action:not(.flat):active {
+    background-color: #991926;
+    border-color: #991926;
+}
+button.destructive-action:not(.flat):disabled {
+    opacity: 0.45;
+}
+button.lindm-danger-subtle {
+    border-radius: 6px;
+    font-weight: 500;
+    padding: 4px 10px;
+    min-height: 30px;
+    transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) button.lindm-danger-subtle {
+    background-image: none;
+    background-color: transparent;
+    color: #B91C1C;
+    border: 1px solid #E5B8B8;
+}
+window.lindm-light:not(.lindm-hc) button.lindm-danger-subtle:hover {
+    background-color: #FEF2F2;
+    border-color: #B91C1C;
+}
+window.lindm-light:not(.lindm-hc) button.lindm-danger-subtle:active {
+    background-color: #FEE2E2;
+    border-color: #991B1B;
+}
+window.lindm-dark:not(.lindm-hc) button.lindm-danger-subtle {
+    background-image: none;
+    background-color: transparent;
+    color: #F87171;
+    border: 1px solid #4A252C;
+}
+window.lindm-dark:not(.lindm-hc) button.lindm-danger-subtle:hover {
+    background-color: #26161B;
+    border-color: #F87171;
+}
+window.lindm-dark:not(.lindm-hc) button.lindm-danger-subtle:active {
+    background-color: #341A21;
+    border-color: #F87171;
+}
+button.lindm-danger-subtle:disabled {
+    opacity: 0.45;
+}
+
+/* Download Progress Window Surfaces & Typography */
+.lindm-progress-title {
+    font-weight: 700;
+    font-size: 1.12em;
+    letter-spacing: -0.015em;
+}
+.lindm-status-pill {
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 0.78em;
+    font-weight: 600;
+}
+window.lindm-light:not(.lindm-hc) .lindm-pill-downloading {
+    background-color: #FDF1E6;
+    color: #A84704;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-pill-downloading {
+    background-color: #241B14;
+    color: #F1892D;
+}
+window.lindm-light:not(.lindm-hc) .lindm-pill-neutral {
+    background-color: #ECEFF5;
+    color: #4E5B6E;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-pill-neutral {
+    background-color: #181E2A;
+    color: #9CA8BC;
+}
+window.lindm-light:not(.lindm-hc) .lindm-pill-complete {
+    background-color: #E8F6EE;
+    color: #137538;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-pill-complete {
+    background-color: #13261C;
+    color: #4ADE80;
+}
+window.lindm-light:not(.lindm-hc) .lindm-pill-error {
+    background-color: #FCECEC;
+    color: #B91C1C;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-pill-error {
+    background-color: #2A171B;
+    color: #F87171;
+}
+.lindm-url-row {
+    border-radius: 7px;
+    padding: 4px 6px 4px 10px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-url-row {
+    background-color: #F6F8FB;
+    border: 1px solid #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-url-row {
+    background-color: #141923;
+    border: 1px solid #202736;
+}
+.lindm-progress-card {
+    border-radius: 8px;
+    padding: 14px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-progress-card {
+    background-color: #F6F8FB;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.70);
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-card {
+    background-color: #141923;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.lindm-progress-main {
+    min-width: 0;
+    min-height: 6px;
+    margin: 2px 0;
+    padding: 0;
+}
+.lindm-progress-main trough {
+    min-width: 0;
+    min-height: 6px;
+    margin: 0;
+    padding: 0;
+    border-radius: 3px;
+    background-color: alpha(currentColor, 0.14);
+    border: none;
+}
+window.lindm-light:not(.lindm-hc) .lindm-progress-main trough {
+    background-color: #DCE2EC;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-main trough {
+    background-color: #222938;
+}
+.lindm-progress-main progress {
+    min-width: 0;
+    min-height: 6px;
+    margin: 0;
+    padding: 0;
+    border-radius: 3px;
+    background-color: currentColor;
+    border: none;
+    transition: background-color 140ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-progress-main progress {
+    background-color: #B54D04;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-main progress {
+    background-color: #F1892D;
+}
+window.lindm-light:not(.lindm-hc) .lindm-progress-main.lindm-inline-paused progress {
+    background-color: #5A677A;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-main.lindm-inline-paused progress {
+    background-color: #909EB2;
+}
+.lindm-metric-primary {
+    font-size: 0.98em;
+    font-weight: 600;
+}
+.lindm-metric-pct {
+    font-size: 0.96em;
+    font-weight: 700;
+}
+.lindm-metric-label {
+    font-size: 0.78em;
+}
+.lindm-metric-value {
+    font-size: 0.92em;
+    font-weight: 600;
+}
+.lindm-details-toggle {
+    border-radius: 6px;
+    padding: 5px 8px;
+    min-height: 28px;
+    border: none;
+    background-image: none;
+    background-color: transparent;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) .lindm-details-toggle {
+    color: #4E5B6E;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-details-toggle {
+    color: #9CA8BC;
+}
+window.lindm-light:not(.lindm-hc) .lindm-details-toggle:hover {
+    background-color: #ECEFF5;
+    color: #111621;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-details-toggle:hover {
+    background-color: #1A202D;
+    color: #EDF1F7;
+}
+.lindm-details-body {
+    border-radius: 8px;
+    padding: 10px 14px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-details-body {
+    background-color: #F6F8FB;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-details-body {
+    background-color: #141923;
+}
+.lindm-progress-footer {
+    padding: 12px 18px;
+    border-top: 1px solid alpha(currentColor, 0.08);
+}
+window.lindm-light:not(.lindm-hc) .lindm-progress-footer {
+    background-color: #F4F6F9;
+    border-top-color: #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-progress-footer {
+    background-color: #0B0E13;
+    border-top-color: #1C2230;
+}
+
+/* Confirmation Dialog Callout & Consequence Notice */
+.lindm-dialog-callout {
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-dialog-callout {
+    background-color: #F6F8FB;
+    border: 1px solid #E2E7EF;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-dialog-callout {
+    background-color: #141923;
+    border: 1px solid #202736;
+}
+.lindm-dialog-notice {
+    border-radius: 7px;
+    padding: 9px 12px;
+    font-size: 0.88em;
+}
+window.lindm-light:not(.lindm-hc) .lindm-dialog-notice {
+    background-color: #F6F8FB;
+    border: 1px solid #E2E7EF;
+    color: #4E5B6E;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-dialog-notice {
+    background-color: #141923;
+    border: 1px solid #202736;
+    color: #9CA8BC;
+}
+window.lindm-light:not(.lindm-hc) .lindm-dialog-notice.lindm-dialog-notice-danger {
+    background-color: #FEF2F2;
+    border-color: #FECACA;
+    color: #B91C1C;
+}
+window.lindm-dark:not(.lindm-hc) .lindm-dialog-notice.lindm-dialog-notice-danger {
+    background-color: #1F1519;
+    border-color: #4A252C;
+    color: #F87171;
+}
+.lindm-radio-row {
+    padding: 8px 12px;
+    min-height: 36px;
+}
+
+/* Reduced Motion Override (synced with gtk-enable-animations=false) */
+window.lindm-reduced-motion * {
+    transition: none;
 }
 "#;
 
@@ -1377,6 +2006,7 @@ fn resolve_dark_mode(widget: &gtk4::Widget) -> bool {
 fn sync_theme_classes_from_widget(widget: &gtk4::Widget) {
     let is_hc = is_high_contrast_active();
     let is_dark = resolve_dark_mode(widget);
+    let reduced_motion = !animations_enabled();
 
     let set_cls = |cls: &str, active: bool| {
         if active {
@@ -1390,6 +2020,7 @@ fn sync_theme_classes_from_widget(widget: &gtk4::Widget) {
     set_cls("lindm-hc", is_hc);
     set_cls("lindm-dark", is_dark);
     set_cls("lindm-light", !is_dark);
+    set_cls("lindm-reduced-motion", reduced_motion);
 }
 
 fn sync_all_toplevel_theme_classes() {
@@ -1446,6 +2077,10 @@ pub(crate) fn attach_dark_class_sync(widget: &impl IsA<gtk4::Widget>) {
                 },
             ));
         }
+        let w_anim = w.downgrade();
+        handler_ids.push(settings.connect_gtk_enable_animations_notify(move |_| {
+            schedule_sync(w_anim.clone());
+        }));
         let ids = RefCell::new(Some((settings, handler_ids)));
         w.connect_destroy(move |_| {
             if let Some((s, ids)) = ids.borrow_mut().take() {
@@ -1691,9 +2326,10 @@ struct BoundTransferRow {
     row_id: Rc<RefCell<String>>,
     file_icon: Image,
     filename_label: Label,
-    metric_label: Label,
+    size_label: Label,
     progress_bar: ProgressBar,
     meta_label: Label,
+    metric_label: Label,
     primary_action_btn: Button,
 }
 
@@ -1715,6 +2351,11 @@ impl BoundTransferRow {
     }
 
     fn apply_progress_view(&self, view: &DownloadView) {
+        let size_text = format_row_size_slot(view);
+        if self.size_label.text().as_str() != size_text {
+            self.size_label.set_text(&size_text);
+        }
+
         let (metric_text, metric_active) = format_row_primary_metric(view);
         if self.metric_label.text().as_str() != metric_text {
             self.metric_label.set_text(&metric_text);
@@ -1821,6 +2462,39 @@ fn format_short_date(unix_secs: i64) -> String {
     }
 }
 
+fn extract_url_host(raw_url: &str) -> Option<&str> {
+    let rest = raw_url
+        .split_once("://")
+        .map_or(raw_url, |(_, after)| after);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let trimmed = host.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn format_row_size_slot(view: &DownloadView) -> String {
+    match view.item.status {
+        PersistedStatus::Completed => format_table_size(view),
+        _ => match view.item.total_bytes {
+            Some(total) if total > 0 => format!(
+                "{} / {}",
+                format_bytes(view.item.downloaded_bytes),
+                format_bytes(total)
+            ),
+            _ if view.item.downloaded_bytes > 0 => format_bytes(view.item.downloaded_bytes),
+            _ => format_table_size(view),
+        },
+    }
+}
+
 fn format_row_primary_metric(view: &DownloadView) -> (String, bool) {
     if view.verifying {
         return ("Verifying".to_string(), false);
@@ -1834,53 +2508,47 @@ fn format_row_primary_metric(view: &DownloadView) -> (String, bool) {
             (true, _) => ("Starting".to_string(), false),
         };
     }
-    let size = format_table_size(view);
     let date = format_short_date(last_try_timestamp(&view.item));
-    if date.is_empty() || size == "-" {
-        (size, false)
+    if date.is_empty() {
+        ("-".to_string(), false)
     } else {
-        (format!("{size} · {date}"), false)
+        (date, false)
     }
 }
 
 fn format_row_metadata(view: &DownloadView) -> (String, &'static str) {
+    let host_suffix = extract_url_host(&view.item.url)
+        .map(|h| format!(" · {h}"))
+        .unwrap_or_default();
     if view.verifying {
-        let size = format_table_size(view);
-        return (format!("{size} · Verifying..."), "dim-label");
+        return (format!("Verifying...{host_suffix}"), "dim-label");
     }
     match view.item.status {
         PersistedStatus::Downloading => match (view.item.total_bytes, view.progress_fraction()) {
             (Some(total), Some(frac)) if total > 0 => (
                 format!(
-                    "{} of {} ({:.1}%) · Downloading",
-                    format_bytes(view.item.downloaded_bytes),
-                    format_bytes(total),
+                    "Downloading · {:.1}%{host_suffix}",
                     (frac * 100.0).clamp(0.0, 100.0)
                 ),
                 "dim-label",
             ),
-            _ => (
-                format!("{} · Downloading", format_bytes(view.item.downloaded_bytes)),
-                "dim-label",
-            ),
+            _ => (format!("Downloading{host_suffix}"), "dim-label"),
         },
         PersistedStatus::Paused => match (view.item.total_bytes, view.progress_fraction()) {
             (Some(total), Some(frac)) if total > 0 => (
                 format!(
-                    "Paused · {:.0}% · {} of {}",
-                    (frac * 100.0).clamp(0.0, 100.0),
-                    format_bytes(view.item.downloaded_bytes),
-                    format_bytes(total)
+                    "Paused · {:.0}%{host_suffix}",
+                    (frac * 100.0).clamp(0.0, 100.0)
                 ),
                 "dim-label",
             ),
-            _ => ("Paused".to_string(), "dim-label"),
+            _ => (format!("Paused{host_suffix}"), "dim-label"),
         },
-        PersistedStatus::Queued => ("Queued".to_string(), "dim-label"),
+        PersistedStatus::Queued => (format!("Queued{host_suffix}"), "dim-label"),
         PersistedStatus::Completed if view.item.file_missing => {
-            ("File missing".to_string(), "lindm-status-warning")
+            (format!("File missing{host_suffix}"), "lindm-status-warning")
         }
-        PersistedStatus::Completed => ("Complete".to_string(), "lindm-status-complete"),
+        PersistedStatus::Completed => (format!("Complete{host_suffix}"), "lindm-status-complete"),
         PersistedStatus::Failed => {
             if let Some(err) = view
                 .item
@@ -1891,7 +2559,7 @@ fn format_row_metadata(view: &DownloadView) -> (String, &'static str) {
             {
                 (format!("Failed · {err}"), "lindm-status-error")
             } else {
-                ("Failed".to_string(), "lindm-status-error")
+                (format!("Failed{host_suffix}"), "lindm-status-error")
             }
         }
     }
@@ -1912,16 +2580,21 @@ struct SegmentRowWidgets {
 struct ProgressWindowState {
     window: Window,
     _window_group: WindowGroup,
+    filename_label: Label,
+    status_badge: Label,
+    error_detail_label: Label,
     url_label: Label,
-    status_label: Label,
-    size_label: Label,
     downloaded_label: Label,
+    percent_label: Label,
     speed_label: Label,
     eta_label: Label,
     resumable_label: Label,
+    connections_label: Label,
     progress_bar: ProgressBar,
-    segments_label: Label,
+    segments_section: GtkBox,
+    segments_count_label: Label,
     segment_strip: DrawingArea,
+    single_stream_label: Label,
     segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>>,
     pause_resume_btn: Button,
     action_error_label: Label,
@@ -1931,8 +2604,23 @@ struct ProgressWindowState {
 
 struct NavButtonWidgets {
     button: ToggleButton,
+    inner_row: GtkBox,
     label: Label,
     count_label: Label,
+}
+
+fn wrap_nav_button_with_pill(inner_row: &GtkBox) -> Overlay {
+    let overlay = Overlay::new();
+    overlay.set_child(Some(inner_row));
+    let indicator = GtkBox::new(Orientation::Vertical, 0);
+    indicator.set_size_request(3, 16);
+    indicator.set_halign(Align::Start);
+    indicator.set_valign(Align::Center);
+    indicator.set_can_target(false);
+    indicator.add_css_class("lindm-nav-indicator");
+    indicator.set_accessible_role(gtk4::AccessibleRole::Presentation);
+    overlay.add_overlay(&indicator);
+    overlay
 }
 
 struct UiController {
@@ -1961,6 +2649,7 @@ struct UiController {
     add_btn_label: Label,
     nav_buttons: [NavButtonWidgets; 5],
     settings_nav_btn: ToggleButton,
+    settings_nav_inner: GtkBox,
     settings_nav_label: Label,
     rail_manual_compact: Cell<Option<bool>>,
     rail_is_compact: Cell<bool>,
@@ -1972,7 +2661,10 @@ struct UiController {
     inline_settings: RefCell<Option<InlineSettingsView>>,
     view_title_label: Label,
     view_count_pill: Label,
-    back_to_downloads_btn: Button,
+    header_connecting_box: GtkBox,
+    header_throughput_box: GtkBox,
+    header_speed_label: Label,
+    header_active_label: Label,
     downloads_header_controls: GtkBox,
     selection_actions_box: GtkBox,
     pause_btn: Button,
@@ -2003,7 +2695,8 @@ struct UiController {
     empty_icon: Image,
     empty_label: Label,
     empty_subtitle_label: Label,
-    empty_add_btn: Button,
+    empty_hints_box: GtkBox,
+    empty_action_btn: Button,
     empty_clear_btn: Button,
     bound_rows: Rc<RefCell<HashMap<String, BoundTransferRow>>>,
     context_menu_cb: ContextMenuCallback,
@@ -2019,7 +2712,10 @@ struct UiController {
     segment_box: GtkBox,
     segment_rows: RefCell<Vec<SegmentRowWidgets>>,
 
-    // Pairing & Update banners
+    // Contextual connection & pairing & update banners
+    conn_revealer: Revealer,
+    conn_error_label: Label,
+    conn_retry_btn: Button,
     pair_revealer: Revealer,
     pair_label: Label,
     pair_code_label: Label,
@@ -2038,17 +2734,12 @@ struct UiController {
     pending_update: RefCell<Option<(String, String)>>,
     startup_update_checked: Cell<bool>,
 
-    // Telemetry footer
-    status_dot: GtkBox,
-    status_label: Label,
+    // Contextual transient status toast (silent when idle & healthy)
+    toast_revealer: Revealer,
+    toast_label: Label,
     status_generation: Rc<Cell<u64>>,
     footer_conn: Rc<Cell<FooterConnection>>,
     disconnected_reason: Rc<RefCell<Option<String>>>,
-    selection_count_label: Label,
-    selection_sep: Separator,
-    speed_label: Label,
-    speed_sep: Separator,
-    summary_count_label: Label,
 
     // Secondary windows & modals
     progress_windows: RefCell<HashMap<String, ProgressWindowState>>,
@@ -2107,14 +2798,47 @@ impl UiController {
         workspace_header.set_hexpand(true);
         workspace_header.add_css_class("lindm-workspace-header");
 
+        let anim = animations_enabled();
+        let rev_dur = if anim { REVEALER_TRANSITION_MS } else { 0 };
+
         let view_title_label = Label::new(Some("All Downloads"));
         view_title_label.set_halign(Align::Start);
         view_title_label.add_css_class("lindm-view-title");
 
-        let view_count_pill = Label::new(Some("0"));
+        let view_count_pill = Label::new(None);
         view_count_pill.set_valign(Align::Center);
         view_count_pill.add_css_class("lindm-count-pill");
         view_count_pill.add_css_class("lindm-numeric");
+        view_count_pill.set_visible(false);
+
+        // Contextual connecting indicator (vanishes once connected)
+        let header_connecting_box = GtkBox::new(Orientation::Horizontal, 6);
+        header_connecting_box.set_valign(Align::Center);
+        header_connecting_box.add_css_class("lindm-header-throughput");
+        let conn_dot = GtkBox::new(Orientation::Horizontal, 0);
+        conn_dot.set_valign(Align::Center);
+        conn_dot.add_css_class("lindm-status-dot");
+        conn_dot.add_css_class("lindm-dot-connecting");
+        conn_dot.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        let conn_lbl = Label::new(Some("Connecting..."));
+        conn_lbl.add_css_class("dim-label");
+        header_connecting_box.append(&conn_dot);
+        header_connecting_box.append(&conn_lbl);
+
+        // Contextual active transfer throughput pill (visible ONLY during active transfers)
+        let header_throughput_box = GtkBox::new(Orientation::Horizontal, 6);
+        header_throughput_box.set_valign(Align::Center);
+        header_throughput_box.add_css_class("lindm-header-throughput");
+        header_throughput_box.set_visible(false);
+        let header_speed_label = Label::new(None);
+        header_speed_label.add_css_class("lindm-numeric");
+        header_speed_label.add_css_class("lindm-status-downloading");
+        header_speed_label.add_css_class("lindm-speed-badge");
+        let header_active_label = Label::new(None);
+        header_active_label.add_css_class("dim-label");
+        header_active_label.add_css_class("lindm-numeric");
+        header_throughput_box.append(&header_speed_label);
+        header_throughput_box.append(&header_active_label);
 
         let header_spacer = GtkBox::new(Orientation::Horizontal, 0);
         header_spacer.set_hexpand(true);
@@ -2184,18 +2908,13 @@ impl UiController {
         downloads_header_controls.append(&sort_dir_btn);
         downloads_header_controls.append(&details_btn);
 
-        let back_to_downloads_btn = Button::with_label("Back to Downloads");
-        back_to_downloads_btn.add_css_class("flat");
-        back_to_downloads_btn.add_css_class("lindm-header-flat-btn");
-        back_to_downloads_btn.set_tooltip_text(Some("Return to Downloads (Esc)"));
-        back_to_downloads_btn.set_visible(false);
-
         let win_controls = WindowControls::new(PackType::End);
 
         workspace_header.append(&view_title_label);
         workspace_header.append(&view_count_pill);
+        workspace_header.append(&header_connecting_box);
+        workspace_header.append(&header_throughput_box);
         workspace_header.append(&header_spacer);
-        workspace_header.append(&back_to_downloads_btn);
         workspace_header.append(&downloads_header_controls);
         workspace_header.append(&win_controls);
 
@@ -2223,8 +2942,9 @@ impl UiController {
         rail_box.append(&add_btn);
 
         let nav_buttons: [NavButtonWidgets; 5] = QueueFilter::ALL.map(|filter| {
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            row.set_valign(Align::Center);
+            let inner_row = GtkBox::new(Orientation::Horizontal, 8);
+            inner_row.set_valign(Align::Center);
+            inner_row.add_css_class("lindm-nav-inner");
             let icon = Image::from_icon_name(filter.icon_name());
             icon.set_pixel_size(15);
             icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
@@ -2232,16 +2952,17 @@ impl UiController {
             label.set_halign(Align::Start);
             label.set_hexpand(true);
             label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            let count_label = Label::new(Some("0"));
+            let count_label = Label::new(None);
             count_label.add_css_class("lindm-nav-count");
             count_label.add_css_class("lindm-numeric");
-            count_label.set_visible(filter == QueueFilter::All);
-            row.append(&icon);
-            row.append(&label);
-            row.append(&count_label);
+            count_label.set_visible(false);
+            inner_row.append(&icon);
+            inner_row.append(&label);
+            inner_row.append(&count_label);
 
+            let overlay = wrap_nav_button_with_pill(&inner_row);
             let button = ToggleButton::new();
-            button.set_child(Some(&row));
+            button.set_child(Some(&overlay));
             button.add_css_class("flat");
             button.add_css_class("lindm-nav-btn");
             button.set_tooltip_text(Some(filter.label()));
@@ -2249,6 +2970,7 @@ impl UiController {
             rail_box.append(&button);
             NavButtonWidgets {
                 button,
+                inner_row,
                 label,
                 count_label,
             }
@@ -2269,19 +2991,21 @@ impl UiController {
         rail_bottom_sep.set_margin_bottom(6);
         rail_box.append(&rail_bottom_sep);
 
-        let settings_nav_row = GtkBox::new(Orientation::Horizontal, 8);
-        settings_nav_row.set_valign(Align::Center);
+        let settings_nav_inner = GtkBox::new(Orientation::Horizontal, 8);
+        settings_nav_inner.set_valign(Align::Center);
+        settings_nav_inner.add_css_class("lindm-nav-inner");
         let settings_icon = Image::from_icon_name("emblem-system-symbolic");
         settings_icon.set_pixel_size(15);
         settings_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
         let settings_nav_label = Label::new(Some("Settings"));
         settings_nav_label.set_halign(Align::Start);
         settings_nav_label.set_hexpand(true);
-        settings_nav_row.append(&settings_icon);
-        settings_nav_row.append(&settings_nav_label);
+        settings_nav_inner.append(&settings_icon);
+        settings_nav_inner.append(&settings_nav_label);
 
+        let settings_overlay = wrap_nav_button_with_pill(&settings_nav_inner);
         let settings_nav_btn = ToggleButton::new();
-        settings_nav_btn.set_child(Some(&settings_nav_row));
+        settings_nav_btn.set_child(Some(&settings_overlay));
         settings_nav_btn.add_css_class("flat");
         settings_nav_btn.add_css_class("lindm-nav-btn");
         settings_nav_btn.add_css_class("lindm-settings-nav");
@@ -2296,9 +3020,35 @@ impl UiController {
         downloads_page.set_vexpand(true);
         downloads_page.set_hexpand(true);
 
+        // Contextual Disconnected warning banner (hidden when healthy or connecting)
+        let conn_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideDown)
+            .transition_duration(rev_dur)
+            .reveal_child(false)
+            .build();
+        let conn_bar = GtkBox::new(Orientation::Horizontal, 10);
+        conn_bar.add_css_class("lindm-conn-bar");
+        let conn_err_dot = GtkBox::new(Orientation::Horizontal, 0);
+        conn_err_dot.set_valign(Align::Center);
+        conn_err_dot.add_css_class("lindm-status-dot");
+        conn_err_dot.add_css_class("lindm-dot-error");
+        conn_err_dot.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        let conn_error_label = Label::new(None);
+        conn_error_label.set_halign(Align::Start);
+        conn_error_label.set_hexpand(true);
+        conn_error_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        conn_error_label.add_css_class("lindm-status-error");
+        let conn_retry_btn = Button::with_label("Retry");
+        conn_retry_btn.set_tooltip_text(Some("Reconnect to LinDM background service"));
+        conn_bar.append(&conn_err_dot);
+        conn_bar.append(&conn_error_label);
+        conn_bar.append(&conn_retry_btn);
+        conn_revealer.set_child(Some(&conn_bar));
+        downloads_page.append(&conn_revealer);
+
         let pair_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideDown)
-            .transition_duration(120)
+            .transition_duration(rev_dur)
             .reveal_child(false)
             .build();
         let pair_bar = GtkBox::new(Orientation::Horizontal, 10);
@@ -2327,7 +3077,7 @@ impl UiController {
 
         let update_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideDown)
-            .transition_duration(120)
+            .transition_duration(rev_dur)
             .reveal_child(false)
             .build();
         let update_bar = GtkBox::new(Orientation::Horizontal, 8);
@@ -2354,7 +3104,7 @@ impl UiController {
 
         let search_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideDown)
-            .transition_duration(100)
+            .transition_duration(rev_dur)
             .reveal_child(false)
             .build();
         let search_bar = GtkBox::new(Orientation::Horizontal, 8);
@@ -2460,7 +3210,7 @@ impl UiController {
                 row_box.add_css_class("lindm-transfer-row");
 
                 let icon_box = GtkBox::new(Orientation::Horizontal, 0);
-                icon_box.set_size_request(32, 32);
+                icon_box.set_size_request(28, 28);
                 icon_box.set_hexpand(false);
                 icon_box.set_halign(Align::Start);
                 icon_box.set_valign(Align::Center);
@@ -2472,21 +3222,55 @@ impl UiController {
                 file_icon.set_hexpand(false);
                 file_icon.set_halign(Align::Center);
                 file_icon.set_valign(Align::Center);
-                file_icon.set_size_request(32, 32);
+                file_icon.set_size_request(28, 28);
                 file_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
                 icon_box.append(&file_icon);
 
-                let center = GtkBox::new(Orientation::Vertical, 3);
+                let center = GtkBox::new(Orientation::Vertical, 4);
                 center.set_hexpand(true);
                 center.set_valign(Align::Center);
 
-                let top_line = GtkBox::new(Orientation::Horizontal, 10);
+                // Tier 1: Filename (left) + Downloaded/Total size (right, tabular)
+                let top_line = GtkBox::new(Orientation::Horizontal, 12);
                 let filename_label = Label::new(None);
                 filename_label.set_xalign(0.0);
                 filename_label.set_hexpand(true);
                 filename_label.set_single_line_mode(true);
                 filename_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 filename_label.add_css_class("lindm-filename-label");
+
+                let size_label = Label::new(None);
+                size_label.set_xalign(1.0);
+                size_label.set_single_line_mode(true);
+                size_label.add_css_class("lindm-numeric");
+                size_label.add_css_class("lindm-row-size");
+                size_label.add_css_class("dim-label");
+
+                top_line.append(&filename_label);
+                top_line.append(&size_label);
+
+                // Tier 2: Fixed-height slot holding slim 4px progress bar (zero vertical jump)
+                let progress_slot = GtkBox::new(Orientation::Vertical, 0);
+                progress_slot.set_valign(Align::Center);
+                progress_slot.add_css_class("lindm-row-progress-slot");
+                let progress_bar = ProgressBar::new();
+                progress_bar.add_css_class("lindm-inline-progress");
+                progress_bar.set_hexpand(true);
+                progress_bar.set_valign(Align::Center);
+                progress_bar.set_visible(false);
+                progress_bar.set_accessible_role(gtk4::AccessibleRole::Presentation);
+                progress_slot.append(&progress_bar);
+
+                // Tier 3: Status + host (left) | Active speed & ETA or date (right, tabular)
+                let bottom_line = GtkBox::new(Orientation::Horizontal, 12);
+                let meta_label = Label::new(None);
+                meta_label.set_xalign(0.0);
+                meta_label.set_hexpand(true);
+                meta_label.set_single_line_mode(true);
+                meta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                meta_label.add_css_class("lindm-numeric");
+                meta_label.add_css_class("lindm-row-meta");
+                meta_label.add_css_class("dim-label");
 
                 let metric_label = Label::new(None);
                 metric_label.set_xalign(1.0);
@@ -2495,26 +3279,12 @@ impl UiController {
                 metric_label.add_css_class("lindm-row-metric");
                 metric_label.add_css_class("dim-label");
 
-                top_line.append(&filename_label);
-                top_line.append(&metric_label);
-
-                let progress_bar = ProgressBar::new();
-                progress_bar.add_css_class("lindm-inline-progress");
-                progress_bar.set_hexpand(true);
-                progress_bar.set_visible(false);
-                progress_bar.set_accessible_role(gtk4::AccessibleRole::Presentation);
-
-                let meta_label = Label::new(None);
-                meta_label.set_xalign(0.0);
-                meta_label.set_single_line_mode(true);
-                meta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                meta_label.add_css_class("lindm-numeric");
-                meta_label.add_css_class("lindm-row-meta");
-                meta_label.add_css_class("dim-label");
+                bottom_line.append(&meta_label);
+                bottom_line.append(&metric_label);
 
                 center.append(&top_line);
-                center.append(&progress_bar);
-                center.append(&meta_label);
+                center.append(&progress_slot);
+                center.append(&bottom_line);
 
                 let actions_box = GtkBox::new(Orientation::Horizontal, 2);
                 actions_box.set_valign(Align::Center);
@@ -2614,9 +3384,10 @@ impl UiController {
                     row_id,
                     file_icon,
                     filename_label,
-                    metric_label,
+                    size_label,
                     progress_bar,
                     meta_label,
+                    metric_label,
                     primary_action_btn,
                 };
                 // Store bound widget handles on the row widget via QData-free unsafe-free closure map?
@@ -2708,14 +3479,14 @@ impl UiController {
             .child(&list_view)
             .build();
 
-        // Quiet, unboxed Empty State (no nested card border)
+        // Quiet, restrained Empty State (no competing orange primary CTA)
         let empty_box = GtkBox::new(Orientation::Vertical, 10);
         empty_box.set_valign(Align::Center);
         empty_box.set_halign(Align::Center);
         empty_box.add_css_class("lindm-empty-box");
 
         let empty_icon = Image::from_icon_name("folder-download-symbolic");
-        empty_icon.set_pixel_size(36);
+        empty_icon.set_pixel_size(40);
         empty_icon.set_halign(Align::Center);
         empty_icon.add_css_class("lindm-empty-icon");
         empty_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
@@ -2732,14 +3503,34 @@ impl UiController {
         empty_subtitle_label.set_justify(gtk4::Justification::Center);
         empty_subtitle_label.set_visible(false);
 
-        let (empty_add_btn, _) = make_icon_text_button("list-add-symbolic", "Add URL");
-        empty_add_btn.add_css_class("suggested-action");
-        empty_add_btn.add_css_class("lindm-primary-btn");
-        empty_add_btn.set_tooltip_text(Some("Add download URL (Ctrl+N)"));
-        empty_add_btn.update_property(&[gtk4::accessible::Property::Label("Add URL")]);
-        empty_add_btn.set_halign(Align::Center);
-        empty_add_btn.set_margin_top(6);
-        empty_add_btn.set_visible(false);
+        // Verified working keyboard shortcut hints (Ctrl+N and Ctrl+V)
+        let empty_hints_box = GtkBox::new(Orientation::Horizontal, 8);
+        empty_hints_box.set_halign(Align::Center);
+        empty_hints_box.set_margin_top(4);
+        let kbd_new = Label::new(Some("Ctrl+N"));
+        kbd_new.add_css_class("lindm-kbd");
+        let kbd_new_desc = Label::new(Some("Add URL"));
+        kbd_new_desc.add_css_class("dim-label");
+        let kbd_sep = Label::new(Some("·"));
+        kbd_sep.add_css_class("dim-label");
+        let kbd_paste = Label::new(Some("Ctrl+V"));
+        kbd_paste.add_css_class("lindm-kbd");
+        let kbd_paste_desc = Label::new(Some("Paste link"));
+        kbd_paste_desc.add_css_class("dim-label");
+        empty_hints_box.append(&kbd_new);
+        empty_hints_box.append(&kbd_new_desc);
+        empty_hints_box.append(&kbd_sep);
+        empty_hints_box.append(&kbd_paste);
+        empty_hints_box.append(&kbd_paste_desc);
+        empty_hints_box.set_visible(false);
+
+        let empty_action_btn = Button::with_label("Add download URL...");
+        empty_action_btn.add_css_class("flat");
+        empty_action_btn.add_css_class("lindm-empty-action-btn");
+        empty_action_btn.set_tooltip_text(Some("Add download URL (Ctrl+N)"));
+        empty_action_btn.set_halign(Align::Center);
+        empty_action_btn.set_margin_top(6);
+        empty_action_btn.set_visible(false);
 
         let empty_clear_btn = Button::with_label("Clear Search");
         empty_clear_btn.set_halign(Align::Center);
@@ -2749,7 +3540,8 @@ impl UiController {
         empty_box.append(&empty_icon);
         empty_box.append(&empty_label);
         empty_box.append(&empty_subtitle_label);
-        empty_box.append(&empty_add_btn);
+        empty_box.append(&empty_hints_box);
+        empty_box.append(&empty_action_btn);
         empty_box.append(&empty_clear_btn);
 
         let table_stack = Stack::new();
@@ -2764,7 +3556,7 @@ impl UiController {
         // Segments Drawer
         let drawer_revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::SlideUp)
-            .transition_duration(120)
+            .transition_duration(rev_dur)
             .reveal_child(false)
             .build();
         let drawer_box = GtkBox::new(Orientation::Vertical, 6);
@@ -2800,55 +3592,34 @@ impl UiController {
         drawer_revealer.set_child(Some(&drawer_box));
         downloads_page.append(&drawer_revealer);
 
-        // Calm Bottom Telemetry Strip
-        let status_bar = GtkBox::new(Orientation::Horizontal, 8);
-        status_bar.add_css_class("lindm-status-bar");
-        let status_dot = GtkBox::new(Orientation::Horizontal, 0);
-        status_dot.set_valign(Align::Center);
-        status_dot.add_css_class("lindm-status-dot");
-        status_dot.add_css_class("lindm-dot-connecting");
-        status_dot.set_accessible_role(gtk4::AccessibleRole::Presentation);
-
-        let status_label = Label::new(Some("Connecting to LinDM..."));
-        status_label.set_halign(Align::Start);
-        status_label.set_hexpand(true);
-        status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        status_label.add_css_class("dim-label");
-
-        let selection_count_label = Label::new(None);
-        selection_count_label.add_css_class("dim-label");
-        selection_count_label.add_css_class("lindm-numeric");
-        selection_count_label.set_visible(false);
-        let selection_sep = Separator::new(Orientation::Vertical);
-        selection_sep.set_visible(false);
-
-        let speed_label = Label::new(None);
-        speed_label.add_css_class("lindm-numeric");
-        speed_label.add_css_class("lindm-status-downloading");
-        speed_label.add_css_class("lindm-speed-badge");
-        speed_label.set_visible(false);
-        let speed_sep = Separator::new(Orientation::Vertical);
-        speed_sep.set_visible(false);
-
-        let summary_count_label = Label::new(Some("0 active · 0 total"));
-        summary_count_label.add_css_class("dim-label");
-        summary_count_label.add_css_class("lindm-numeric");
-
-        status_bar.append(&status_dot);
-        status_bar.append(&status_label);
-        status_bar.append(&selection_count_label);
-        status_bar.append(&selection_sep);
-        status_bar.append(&speed_label);
-        status_bar.append(&speed_sep);
-        status_bar.append(&summary_count_label);
-        downloads_page.append(&status_bar);
+        // Contextual Transient Toast (silent and hidden when idle & healthy)
+        let toast_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideUp)
+            .transition_duration(rev_dur)
+            .reveal_child(false)
+            .build();
+        let toast_bar = GtkBox::new(Orientation::Horizontal, 8);
+        toast_bar.add_css_class("lindm-toast-bar");
+        let toast_label = Label::new(None);
+        toast_label.set_halign(Align::Start);
+        toast_label.set_hexpand(true);
+        toast_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        toast_label.add_css_class("dim-label");
+        toast_bar.append(&toast_label);
+        toast_revealer.set_child(Some(&toast_bar));
+        downloads_page.append(&toast_revealer);
 
         let settings_slot = GtkBox::new(Orientation::Vertical, 0);
         settings_slot.set_vexpand(true);
         settings_slot.set_hexpand(true);
 
         let workspace_stack = Stack::new();
-        workspace_stack.set_transition_type(StackTransitionType::None);
+        workspace_stack.set_transition_type(if anim {
+            StackTransitionType::Crossfade
+        } else {
+            StackTransitionType::None
+        });
+        workspace_stack.set_transition_duration(if anim { STACK_TRANSITION_MS } else { 0 });
         workspace_stack.set_vexpand(true);
         workspace_stack.set_hexpand(true);
         workspace_stack.add_named(&downloads_page, Some("downloads"));
@@ -2884,6 +3655,7 @@ impl UiController {
             add_btn_label,
             nav_buttons,
             settings_nav_btn,
+            settings_nav_inner,
             settings_nav_label,
             rail_manual_compact: Cell::new(None),
             rail_is_compact: Cell::new(false),
@@ -2893,7 +3665,10 @@ impl UiController {
             inline_settings: RefCell::new(None),
             view_title_label,
             view_count_pill,
-            back_to_downloads_btn,
+            header_connecting_box,
+            header_throughput_box,
+            header_speed_label,
+            header_active_label,
             downloads_header_controls,
             selection_actions_box,
             pause_btn,
@@ -2920,7 +3695,8 @@ impl UiController {
             empty_icon,
             empty_label,
             empty_subtitle_label,
-            empty_add_btn,
+            empty_hints_box,
+            empty_action_btn,
             empty_clear_btn,
             bound_rows,
             context_menu_cb,
@@ -2933,6 +3709,9 @@ impl UiController {
             drawer_subtitle,
             segment_box,
             segment_rows: RefCell::new(Vec::new()),
+            conn_revealer,
+            conn_error_label,
+            conn_retry_btn,
             pair_revealer,
             pair_label,
             pair_code_label,
@@ -2949,16 +3728,11 @@ impl UiController {
             update_dismiss_btn,
             pending_update: RefCell::new(None),
             startup_update_checked: Cell::new(false),
-            status_dot,
-            status_label,
+            toast_revealer,
+            toast_label,
             status_generation: Rc::new(Cell::new(0)),
             footer_conn: Rc::new(Cell::new(FooterConnection::Connecting)),
             disconnected_reason: Rc::new(RefCell::new(None)),
-            selection_count_label,
-            selection_sep,
-            speed_label,
-            speed_sep,
-            summary_count_label,
             progress_windows: RefCell::new(HashMap::new()),
             add_url_dialog: RefCell::new(None),
             delete_dialog: RefCell::new(None),
@@ -2967,6 +3741,29 @@ impl UiController {
 
         controller.wire_signals(&drawer_close, &search_close_btn);
         controller
+    }
+
+    fn sync_animations(&self, enabled: bool) {
+        let rev_dur = if enabled { REVEALER_TRANSITION_MS } else { 0 };
+        self.search_revealer.set_transition_duration(rev_dur);
+        self.drawer_revealer.set_transition_duration(rev_dur);
+        self.conn_revealer.set_transition_duration(rev_dur);
+        self.pair_revealer.set_transition_duration(rev_dur);
+        self.update_revealer.set_transition_duration(rev_dur);
+        self.toast_revealer.set_transition_duration(rev_dur);
+        if enabled {
+            self.workspace_stack
+                .set_transition_type(StackTransitionType::Crossfade);
+            self.workspace_stack
+                .set_transition_duration(STACK_TRANSITION_MS);
+        } else {
+            self.workspace_stack
+                .set_transition_type(StackTransitionType::None);
+            self.workspace_stack.set_transition_duration(0);
+        }
+        if let Some(view) = self.inline_settings.borrow().as_ref() {
+            view.sync_animations(enabled);
+        }
     }
 
     fn set_rail_compact(&self, compact: bool) {
@@ -3001,14 +3798,10 @@ impl UiController {
         let nav_row_align = if compact { Align::Center } else { Align::Fill };
         self.add_btn_label.set_visible(!compact);
         self.settings_nav_label.set_visible(!compact);
-        if let Some(child) = self.settings_nav_btn.child() {
-            child.set_halign(nav_row_align);
-        }
+        self.settings_nav_inner.set_halign(nav_row_align);
         for nav in &self.nav_buttons {
             nav.label.set_visible(!compact);
-            if let Some(child) = nav.button.child() {
-                child.set_halign(nav_row_align);
-            }
+            nav.inner_row.set_halign(nav_row_align);
             if compact {
                 nav.count_label.set_visible(false);
             }
@@ -3054,12 +3847,17 @@ impl UiController {
             if nav.count_label.text().as_str() != text {
                 nav.count_label.set_text(&text);
             }
-            let show_pill = !compact && (n > 0 || *filter == QueueFilter::All);
-            nav.count_label.set_visible(show_pill);
+            // Omit zero count badges to keep the sidebar calm when idle.
+            nav.count_label.set_visible(!compact && n > 0);
         }
         if !self.is_settings_open() {
             let active_count = counts.for_filter(self.active_filter.get());
-            self.view_count_pill.set_text(&active_count.to_string());
+            if active_count > 0 {
+                self.view_count_pill.set_text(&active_count.to_string());
+                self.view_count_pill.set_visible(true);
+            } else {
+                self.view_count_pill.set_visible(false);
+            }
         }
     }
 
@@ -3117,7 +3915,7 @@ impl UiController {
             });
         }
 
-        // Settings rail button & header Back to Downloads button
+        // Settings rail button (returning via sidebar filters or Escape)
         {
             let ctrl = self.clone();
             self.settings_nav_btn.connect_toggled(move |btn| {
@@ -3130,10 +3928,26 @@ impl UiController {
                 }
             });
         }
+        // Contextual Disconnected Retry action
         {
             let ctrl = self.clone();
-            self.back_to_downloads_btn.connect_clicked(move |_| {
-                ctrl.close_inline_settings();
+            self.conn_retry_btn.connect_clicked(move |_| {
+                ctrl.retry_daemon_connection();
+            });
+        }
+        // Sync transitions when desktop reduced-motion (gtk-enable-animations) toggles
+        if let Some(settings) = gtk4::Settings::default() {
+            let ctrl_w = Rc::downgrade(self);
+            let id = settings.connect_gtk_enable_animations_notify(move |s| {
+                if let Some(ctrl) = ctrl_w.upgrade() {
+                    ctrl.sync_animations(s.is_gtk_enable_animations());
+                }
+            });
+            let settings_drop = RefCell::new(Some((settings, id)));
+            self.window.connect_destroy(move |_| {
+                if let Some((s, hid)) = settings_drop.borrow_mut().take() {
+                    s.disconnect(hid);
+                }
             });
         }
 
@@ -3231,7 +4045,7 @@ impl UiController {
         }
         {
             let ctrl = self.clone();
-            self.empty_add_btn
+            self.empty_action_btn
                 .connect_clicked(move |_| ctrl.open_add_url_dialog(None));
         }
         {
@@ -3652,66 +4466,39 @@ impl UiController {
         }
     }
 
-    fn apply_footer_dot(dot: &GtkBox, conn: FooterConnection) {
-        let target = match conn {
-            FooterConnection::Ready => "lindm-dot-ready",
-            FooterConnection::Connecting => "lindm-dot-connecting",
-            FooterConnection::Disconnected => "lindm-dot-error",
-        };
-        for cls in ["lindm-dot-ready", "lindm-dot-connecting", "lindm-dot-error"] {
-            if cls == target {
-                if !dot.has_css_class(cls) {
-                    dot.add_css_class(cls);
-                }
-            } else if dot.has_css_class(cls) {
-                dot.remove_css_class(cls);
-            }
-        }
-    }
-
-    fn restore_idle_status_label(
-        lbl: &Label,
-        conn: FooterConnection,
-        disconnected_reason: Option<&str>,
-    ) {
-        match conn {
-            FooterConnection::Disconnected => {
-                Self::apply_status_style(lbl, true);
-                let text = match disconnected_reason {
-                    Some(reason) if !reason.is_empty() => format!("Disconnected: {reason}"),
-                    _ => "Disconnected".to_string(),
-                };
-                lbl.set_text(&text);
-            }
-            FooterConnection::Connecting => {
-                Self::apply_status_style(lbl, false);
-                lbl.set_text("Connecting to LinDM...");
-            }
-            FooterConnection::Ready => {
-                Self::apply_status_style(lbl, false);
-                lbl.set_text("Ready");
-            }
+    fn sync_connection_chrome(&self) {
+        let conn = self.footer_conn.get();
+        let in_settings = self.is_settings_open();
+        self.header_connecting_box
+            .set_visible(!in_settings && conn == FooterConnection::Connecting);
+        if conn == FooterConnection::Disconnected {
+            let text = match self.disconnected_reason.borrow().as_deref() {
+                Some(reason) if !reason.is_empty() => format!("Disconnected: {reason}"),
+                _ => "Disconnected from LinDM service".to_string(),
+            };
+            self.conn_error_label.set_text(&text);
+            self.conn_revealer.set_reveal_child(true);
+        } else {
+            self.conn_revealer.set_reveal_child(false);
         }
     }
 
     fn set_transient_status(&self, msg: &str) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
-        self.status_label.remove_css_class("lindm-status-error");
-        self.status_label.remove_css_class("dim-label");
-        self.status_label.set_text(msg);
+        Self::apply_status_style(&self.toast_label, false);
+        self.toast_label.set_text(msg);
+        self.toast_revealer.set_reveal_child(!msg.is_empty());
         let gen_ref = self.status_generation.clone();
-        let lbl_w = self.status_label.downgrade();
-        let conn_ref = self.footer_conn.clone();
-        let disc_ref = self.disconnected_reason.clone();
+        let rev_w = self.toast_revealer.downgrade();
+        let lbl_w = self.toast_label.downgrade();
         glib::timeout_add_local_once(STATUS_TRANSIENT_TTL, move || {
             if gen_ref.get() == next_gen {
+                if let Some(rev) = rev_w.upgrade() {
+                    rev.set_reveal_child(false);
+                }
                 if let Some(lbl) = lbl_w.upgrade() {
-                    Self::restore_idle_status_label(
-                        &lbl,
-                        conn_ref.get(),
-                        disc_ref.borrow().as_deref(),
-                    );
+                    lbl.set_text("");
                 }
             }
         });
@@ -3720,86 +4507,108 @@ impl UiController {
     fn set_sticky_status(&self, msg: &str) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
-        Self::apply_status_style(&self.status_label, false);
-        self.status_label.set_text(msg);
+        Self::apply_status_style(&self.toast_label, false);
+        self.toast_label.set_text(msg);
+        self.toast_revealer.set_reveal_child(!msg.is_empty());
     }
 
     fn set_error_status(&self, msg: &str) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
-        Self::apply_status_style(&self.status_label, true);
-        self.status_label.set_text(msg);
+        Self::apply_status_style(&self.toast_label, true);
+        self.toast_label.set_text(msg);
+        self.toast_revealer.set_reveal_child(!msg.is_empty());
     }
 
     fn clear_status(&self) {
         let next_gen = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(next_gen);
-        Self::restore_idle_status_label(
-            &self.status_label,
-            self.footer_conn.get(),
-            self.disconnected_reason.borrow().as_deref(),
-        );
+        self.toast_label.set_text("");
+        self.toast_revealer.set_reveal_child(false);
     }
 
     fn set_connection_disconnected(&self, reason: &str) {
         let sanitized = sanitize_disconnect_message(reason);
-        *self.disconnected_reason.borrow_mut() = Some(sanitized.clone());
+        *self.disconnected_reason.borrow_mut() = Some(sanitized);
         self.footer_conn.set(FooterConnection::Disconnected);
-        Self::apply_footer_dot(&self.status_dot, FooterConnection::Disconnected);
-        let text = if sanitized.is_empty() {
-            "Disconnected".to_string()
-        } else {
-            format!("Disconnected: {sanitized}")
-        };
-        self.set_error_status(&text);
+        self.conn_retry_btn.set_sensitive(true);
+        self.sync_connection_chrome();
         self.update_search_and_empty_state();
     }
 
     fn set_connection_connected(&self) {
         *self.disconnected_reason.borrow_mut() = None;
         self.footer_conn.set(FooterConnection::Ready);
-        Self::apply_footer_dot(&self.status_dot, FooterConnection::Ready);
+        self.conn_retry_btn.set_sensitive(true);
+        self.sync_connection_chrome();
         self.clear_status();
         self.update_search_and_empty_state();
     }
 
+    fn retry_daemon_connection(self: &Rc<Self>) {
+        self.conn_retry_btn.set_sensitive(false);
+        self.footer_conn.set(FooterConnection::Connecting);
+        self.sync_connection_chrome();
+        let endpoint = self.endpoint.clone();
+        let ctrl = self.clone();
+        spawn_rt_local(
+            &self.rt,
+            async move { DaemonClient::connect_or_spawn(endpoint).await },
+            move |res| match res {
+                Ok(Ok(client)) => {
+                    *ctrl.client.borrow_mut() = Some(client);
+                    ctrl.set_connection_connected();
+                    ctrl.refresh_downloads_async();
+                }
+                Ok(Err(err)) => {
+                    ctrl.set_connection_disconnected(&err.to_string());
+                }
+                Err(err) => {
+                    ctrl.set_connection_disconnected(&err.to_string());
+                }
+            },
+        );
+    }
+
     fn refresh_footer_speed(&self) {
-        let speed_bps = self.model.borrow().aggregate_speed_bps();
-        if speed_bps > 0 {
-            let text = format!("↓ {}", format_speed(speed_bps));
-            if self.speed_label.text().as_str() != text {
-                self.speed_label.set_text(&text);
+        let (active, speed_bps) = {
+            let model = self.model.borrow();
+            (model.active_count(), model.aggregate_speed_bps())
+        };
+        let show = !self.is_settings_open() && (active > 0 || speed_bps > 0);
+        if show {
+            if speed_bps > 0 {
+                let speed_txt = format!("↓ {}", format_speed(speed_bps));
+                if self.header_speed_label.text().as_str() != speed_txt {
+                    self.header_speed_label.set_text(&speed_txt);
+                }
+                self.header_speed_label.set_visible(true);
+            } else {
+                self.header_speed_label.set_visible(false);
             }
-            self.speed_label.set_visible(true);
-            self.speed_sep.set_visible(true);
+            if active > 0 {
+                let active_txt = if speed_bps > 0 {
+                    format!("· {active} active")
+                } else {
+                    format!("{active} active")
+                };
+                if self.header_active_label.text().as_str() != active_txt {
+                    self.header_active_label.set_text(&active_txt);
+                }
+                self.header_active_label.set_visible(true);
+            } else {
+                self.header_active_label.set_visible(false);
+            }
+            self.header_throughput_box.set_visible(true);
         } else {
-            if !self.speed_label.text().is_empty() {
-                self.speed_label.set_text("");
-            }
-            self.speed_label.set_visible(false);
-            self.speed_sep.set_visible(false);
+            self.header_speed_label.set_text("");
+            self.header_active_label.set_text("");
+            self.header_throughput_box.set_visible(false);
         }
     }
 
     fn refresh_status_counts(&self) {
-        let selected = self.selected_ids.borrow().len();
-        if selected > 0 {
-            self.selection_count_label
-                .set_text(&format!("{selected} selected"));
-            self.selection_count_label.set_visible(true);
-            self.selection_sep.set_visible(true);
-        } else {
-            self.selection_count_label.set_text("");
-            self.selection_count_label.set_visible(false);
-            self.selection_sep.set_visible(false);
-        }
         self.refresh_footer_speed();
-        let model = self.model.borrow();
-        let active = model.active_count();
-        let total = model.len();
-        self.summary_count_label
-            .set_text(&format!("{active} active · {total} total"));
-        drop(model);
         self.refresh_queue_counts();
     }
 
@@ -3985,7 +4794,8 @@ impl UiController {
                 self.empty_label.set_text("Cannot reach LinDM service");
                 self.empty_subtitle_label.set_text(reason);
                 self.empty_subtitle_label.set_visible(!reason.is_empty());
-                self.empty_add_btn.set_visible(false);
+                self.empty_hints_box.set_visible(false);
+                self.empty_action_btn.set_visible(false);
                 self.empty_clear_btn.set_visible(false);
             } else if !self.model.borrow().is_initialized() {
                 self.empty_icon
@@ -3995,7 +4805,8 @@ impl UiController {
                 self.empty_subtitle_label
                     .set_text("Loading your download list from the background service.");
                 self.empty_subtitle_label.set_visible(true);
-                self.empty_add_btn.set_visible(false);
+                self.empty_hints_box.set_visible(false);
+                self.empty_action_btn.set_visible(false);
                 self.empty_clear_btn.set_visible(false);
             } else if has_query {
                 self.empty_icon.set_icon_name(Some("edit-find-symbolic"));
@@ -4004,7 +4815,8 @@ impl UiController {
                 self.empty_subtitle_label
                     .set_text("No downloads match your search query.");
                 self.empty_subtitle_label.set_visible(true);
-                self.empty_add_btn.set_visible(false);
+                self.empty_hints_box.set_visible(false);
+                self.empty_action_btn.set_visible(false);
                 self.empty_clear_btn.set_label("Clear Search");
                 self.empty_clear_btn.set_visible(true);
             } else {
@@ -4013,9 +4825,10 @@ impl UiController {
                 self.empty_icon.remove_css_class("lindm-empty-icon-error");
                 self.empty_label.set_text("No downloads yet");
                 self.empty_subtitle_label
-                    .set_text("Add a link to start downloading, or press Ctrl+N.");
+                    .set_text("Add a link from the sidebar or paste a URL from your clipboard.");
                 self.empty_subtitle_label.set_visible(true);
-                self.empty_add_btn.set_visible(true);
+                self.empty_hints_box.set_visible(true);
+                self.empty_action_btn.set_visible(true);
                 self.empty_clear_btn.set_visible(false);
             }
             self.table_stack.set_visible_child_name("empty");
@@ -4041,7 +4854,8 @@ impl UiController {
                 self.empty_clear_btn.set_label("Show All Downloads");
             }
             self.empty_subtitle_label.set_visible(true);
-            self.empty_add_btn.set_visible(false);
+            self.empty_hints_box.set_visible(false);
+            self.empty_action_btn.set_visible(false);
             self.empty_clear_btn.set_visible(true);
             self.table_stack.set_visible_child_name("empty");
         } else {
@@ -4918,7 +5732,7 @@ impl UiController {
             existing.present();
             return;
         }
-        let (ids, completed_ids, single_name, summary) = {
+        let (ids, completed_ids, single_item, summary) = {
             let selected = self.selected_ids.borrow();
             let model = self.model.borrow();
             let views: Vec<&DownloadView> =
@@ -4928,36 +5742,48 @@ impl UiController {
             }
             let summary = SelectionSummary::from_views(&views);
             let completed_ids = snapshot_completed_ids(&views);
-            let single_name = (views.len() == 1).then(|| views[0].item.filename.clone());
+            let single_item = (views.len() == 1).then(|| {
+                let v = views[0];
+                let status_sub = format_remove_single_subtitle(v);
+                (v.item.filename.clone(), status_sub)
+            });
             (
                 views.iter().map(|v| v.item.id.clone()).collect::<Vec<_>>(),
                 completed_ids,
-                single_name,
+                single_item,
                 summary,
             )
         };
 
         let can_delete_disk = summary.completed_present > 0;
+        let has_incomplete = summary.pausable > 0 || summary.resumable > 0;
         let effective_mode = if can_delete_disk {
             initial_mode
         } else {
             RemoveMode::RemoveFromList
         };
 
-        let is_single = single_name.is_some();
-        let title_for_mode = move |mode: RemoveMode| -> &'static str {
-            match (mode, is_single) {
-                (RemoveMode::RemoveFromList, true) => "Remove Download",
-                (RemoveMode::RemoveFromList, false) => "Remove Downloads",
-                (RemoveMode::DeleteFileKeepHistory, true) => "Delete File",
-                (RemoveMode::DeleteFileKeepHistory, false) => "Delete Files",
-                (RemoveMode::RemoveAndDeleteFile, true) => "Remove and Delete File",
-                (RemoveMode::RemoveAndDeleteFile, false) => "Remove and Delete Files",
+        let total = summary.total;
+        let completed_present = summary.completed_present;
+        let completed_total = summary.completed;
+        let title_for_mode = move |mode: RemoveMode| -> String {
+            match (mode, total == 1) {
+                (RemoveMode::RemoveFromList, true) => "Remove Download".to_string(),
+                (RemoveMode::RemoveFromList, false) => format!("Remove {total} Downloads"),
+                (RemoveMode::DeleteFileKeepHistory, true) => "Delete File".to_string(),
+                (RemoveMode::DeleteFileKeepHistory, false) => {
+                    format!("Delete {completed_present} Files")
+                }
+                (RemoveMode::RemoveAndDeleteFile, true) => "Remove and Delete File".to_string(),
+                (RemoveMode::RemoveAndDeleteFile, false) => {
+                    format!("Remove and Delete {total} Downloads")
+                }
             }
         };
 
+        let initial_title = title_for_mode(effective_mode);
         let dialog = Window::builder()
-            .title(title_for_mode(effective_mode))
+            .title(&initial_title)
             .transient_for(&self.window)
             .modal(true)
             .default_width(440)
@@ -4965,43 +5791,69 @@ impl UiController {
             .build();
         attach_dark_class_sync(&dialog);
 
-        let root = GtkBox::new(Orientation::Vertical, 12);
-        set_margins(&root, 18);
+        let root = GtkBox::new(Orientation::Vertical, 14);
+        set_margins(&root, 20);
 
-        let (heading_text, heading_tooltip) = match single_name {
-            Some(name) => {
-                let display = middle_truncate_chars(&name, 72);
-                let tip = (display != name).then_some(name);
-                let text = if can_delete_disk {
-                    format!("Manage \"{display}\"?")
-                } else {
-                    format!("Remove \"{display}\" from list?")
-                };
-                (text, tip)
-            }
-            None => {
-                let text = if can_delete_disk {
-                    format!("Manage {} selected downloads?", summary.total)
-                } else {
-                    format!("Remove {} selected downloads from list?", summary.total)
-                };
-                (text, None)
-            }
-        };
         let heading = Label::builder()
-            .label(&heading_text)
+            .label(&initial_title)
             .halign(Align::Start)
             .wrap(true)
             .wrap_mode(gtk4::pango::WrapMode::WordChar)
-            .max_width_chars(46)
+            .max_width_chars(44)
             .build();
         heading.add_css_class("lindm-prop-title");
-        if let Some(tip) = heading_tooltip {
-            heading.set_tooltip_text(Some(&tip));
-        }
         root.append(&heading);
 
-        if summary.total > 1 {
+        // Target identity callout box
+        let callout = GtkBox::new(Orientation::Horizontal, 10);
+        callout.add_css_class("lindm-dialog-callout");
+        callout.set_valign(Align::Center);
+        if let Some((name, status_sub)) = single_item {
+            let icon_box = GtkBox::new(Orientation::Horizontal, 0);
+            icon_box.add_css_class("lindm-file-icon-box");
+            icon_box.set_size_request(28, 28);
+            icon_box.set_valign(Align::Center);
+            let icon = Image::from_icon_name(icon_name_for_filename(&name));
+            icon.set_pixel_size(16);
+            icon.set_halign(Align::Center);
+            icon.set_valign(Align::Center);
+            icon.set_size_request(28, 28);
+            icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+            icon_box.append(&icon);
+            callout.append(&icon_box);
+
+            let text_col = GtkBox::new(Orientation::Vertical, 2);
+            text_col.set_hexpand(true);
+            let display = middle_truncate_chars(&name, 52);
+            let name_lbl = Label::builder()
+                .label(&display)
+                .halign(Align::Start)
+                .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+                .max_width_chars(42)
+                .build();
+            name_lbl.add_css_class("lindm-filename-label");
+            if display != name {
+                name_lbl.set_tooltip_text(Some(&name));
+            }
+            let sub_lbl = Label::builder()
+                .label(&status_sub)
+                .halign(Align::Start)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            sub_lbl.add_css_class("dim-label");
+            sub_lbl.add_css_class("lindm-row-meta");
+            sub_lbl.add_css_class("lindm-numeric");
+            text_col.append(&name_lbl);
+            text_col.append(&sub_lbl);
+            callout.append(&text_col);
+        } else {
+            let text_col = GtkBox::new(Orientation::Vertical, 2);
+            text_col.set_hexpand(true);
+            let count_lbl = Label::builder()
+                .label(format!("{total} selected downloads"))
+                .halign(Align::Start)
+                .build();
+            count_lbl.add_css_class("lindm-filename-label");
             let parts: Vec<String> = [
                 (summary.pausable, "active/queued"),
                 (summary.resumable, "paused/failed"),
@@ -5011,13 +5863,18 @@ impl UiController {
             .filter(|(n, _)| *n > 0)
             .map(|(n, label)| format!("{n} {label}"))
             .collect();
-            let detail = Label::builder()
+            let detail_lbl = Label::builder()
                 .label(parts.join(" · "))
                 .halign(Align::Start)
                 .build();
-            detail.add_css_class("dim-label");
-            root.append(&detail);
+            detail_lbl.add_css_class("dim-label");
+            detail_lbl.add_css_class("lindm-row-meta");
+            detail_lbl.add_css_class("lindm-numeric");
+            text_col.append(&count_lbl);
+            text_col.append(&detail_lbl);
+            callout.append(&text_col);
         }
+        root.append(&callout);
 
         let selected_mode = Rc::new(Cell::new(effective_mode));
         let rb_remove_list = CheckButton::with_label(RemoveMode::RemoveFromList.option_label());
@@ -5033,59 +5890,76 @@ impl UiController {
             RemoveMode::RemoveAndDeleteFile => rb_remove_and_delete.set_active(true),
         }
         if can_delete_disk {
-            root.append(&rb_remove_list);
-            root.append(&rb_delete_file_only);
-            root.append(&rb_remove_and_delete);
+            let group = GtkBox::new(Orientation::Vertical, 0);
+            group.add_css_class("lindm-pref-group");
+            group.set_overflow(gtk4::Overflow::Hidden);
+            for (idx, rb) in [
+                &rb_remove_list,
+                &rb_delete_file_only,
+                &rb_remove_and_delete,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if idx > 0 {
+                    let sep = Separator::new(Orientation::Horizontal);
+                    sep.add_css_class("lindm-pref-sep");
+                    group.append(&sep);
+                }
+                let row = GtkBox::new(Orientation::Horizontal, 0);
+                row.add_css_class("lindm-radio-row");
+                rb.set_hexpand(true);
+                row.append(*rb);
+                group.append(&row);
+            }
+            root.append(&group);
         }
 
-        let has_incomplete = summary.pausable > 0 || summary.resumable > 0;
-        let warning_for_mode = move |mode: RemoveMode| -> String {
-            let base = mode.warning_text();
-            if has_incomplete && mode != RemoveMode::DeleteFileKeepHistory {
-                if base.is_empty() {
-                    "Active or paused downloads will be aborted and partial (.part) data deleted."
-                        .to_string()
-                } else {
-                    format!(
-                        "{base} Active or paused downloads will also be aborted and partial data deleted."
-                    )
-                }
-            } else {
-                base.to_string()
-            }
+        let consequence_for_mode = move |mode: RemoveMode| -> (String, bool) {
+            remove_consequence_copy(
+                mode,
+                total,
+                completed_total,
+                completed_present,
+                has_incomplete,
+            )
         };
-        let apply_confirm_style = |btn: &Button, mode: RemoveMode| match mode {
-            RemoveMode::DeleteFileKeepHistory | RemoveMode::RemoveAndDeleteFile => {
+        let apply_confirm_style = move |btn: &Button, mode: RemoveMode| {
+            let is_destructive = mode != RemoveMode::RemoveFromList || has_incomplete;
+            if is_destructive {
                 btn.remove_css_class("suggested-action");
                 btn.remove_css_class("lindm-primary-btn");
                 btn.add_css_class("destructive-action");
-            }
-            RemoveMode::RemoveFromList => {
+            } else {
                 btn.remove_css_class("destructive-action");
                 btn.add_css_class("suggested-action");
                 btn.add_css_class("lindm-primary-btn");
             }
         };
 
-        let initial_warn = warning_for_mode(effective_mode);
+        let (initial_copy, initial_danger) = consequence_for_mode(effective_mode);
+        let notice_box = GtkBox::new(Orientation::Horizontal, 8);
+        notice_box.add_css_class("lindm-dialog-notice");
+        if initial_danger {
+            notice_box.add_css_class("lindm-dialog-notice-danger");
+        }
         let warn_lbl = Label::builder()
-            .label(&initial_warn)
+            .label(&initial_copy)
             .halign(Align::Start)
             .wrap(true)
             .wrap_mode(gtk4::pango::WrapMode::WordChar)
             .max_width_chars(46)
-            .visible(!initial_warn.is_empty())
             .build();
-        warn_lbl.add_css_class("lindm-status-error");
-        root.append(&warn_lbl);
-
-        root.append(&Separator::new(Orientation::Horizontal));
+        warn_lbl.set_hexpand(true);
+        notice_box.append(&warn_lbl);
+        root.append(&notice_box);
 
         let buttons = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(8)
             .halign(Align::End)
             .build();
+        buttons.set_margin_top(4);
         let cancel_btn = Button::with_label("Cancel");
         let confirm_btn = Button::with_label(effective_mode.confirm_label());
         apply_confirm_style(&confirm_btn, effective_mode);
@@ -5097,22 +5971,34 @@ impl UiController {
         let wire_mode = |rb: &CheckButton, mode: RemoveMode| {
             let mode_cell = selected_mode.clone();
             let warn = warn_lbl.downgrade();
+            let notice = notice_box.downgrade();
             let confirm = confirm_btn.downgrade();
+            let heading_w = heading.downgrade();
             let dlg_title = dialog.downgrade();
             rb.connect_toggled(move |btn| {
                 if btn.is_active() {
                     mode_cell.set(mode);
-                    let txt = warning_for_mode(mode);
+                    let (txt, danger) = consequence_for_mode(mode);
                     if let Some(w) = warn.upgrade() {
                         w.set_text(&txt);
-                        w.set_visible(!txt.is_empty());
+                    }
+                    if let Some(n) = notice.upgrade() {
+                        if danger {
+                            n.add_css_class("lindm-dialog-notice-danger");
+                        } else {
+                            n.remove_css_class("lindm-dialog-notice-danger");
+                        }
                     }
                     if let Some(c) = confirm.upgrade() {
                         c.set_label(mode.confirm_label());
                         apply_confirm_style(&c, mode);
                     }
+                    let next_title = title_for_mode(mode);
+                    if let Some(h) = heading_w.upgrade() {
+                        h.set_text(&next_title);
+                    }
                     if let Some(d) = dlg_title.upgrade() {
-                        d.set_title(Some(title_for_mode(mode)));
+                        d.set_title(Some(&next_title));
                     }
                 }
             });
@@ -5361,7 +6247,8 @@ impl UiController {
             self.rail_box.add_css_class("lindm-settings-open");
             self.view_title_label.set_text("Settings");
             self.view_count_pill.set_visible(false);
-            self.back_to_downloads_btn.set_visible(true);
+            self.header_connecting_box.set_visible(false);
+            self.header_throughput_box.set_visible(false);
             self.downloads_header_controls.set_visible(false);
             if !self.settings_nav_btn.is_active() {
                 self.settings_nav_btn.set_active(true);
@@ -5404,7 +6291,8 @@ impl UiController {
         self.rail_box.add_css_class("lindm-settings-open");
         self.view_title_label.set_text("Settings");
         self.view_count_pill.set_visible(false);
-        self.back_to_downloads_btn.set_visible(true);
+        self.header_connecting_box.set_visible(false);
+        self.header_throughput_box.set_visible(false);
         self.downloads_header_controls.set_visible(false);
         if !self.settings_nav_btn.is_active() {
             self.settings_nav_btn.set_active(true);
@@ -5422,13 +6310,12 @@ impl UiController {
         self.rail_box.remove_css_class("lindm-settings-open");
         self.view_title_label
             .set_text(self.active_filter.get().label());
-        self.view_count_pill.set_visible(true);
-        self.back_to_downloads_btn.set_visible(false);
         self.downloads_header_controls.set_visible(true);
         if self.settings_nav_btn.is_active() {
             self.settings_nav_btn.set_active(false);
         }
-        self.refresh_queue_counts();
+        self.sync_connection_chrome();
+        self.refresh_status_counts();
     }
 
     fn run_startup_update_check(self: &Rc<Self>) {
@@ -5555,80 +6442,206 @@ impl UiController {
         let win = Window::builder()
             .application(&self.app)
             .title(format_progress_window_title(&view))
-            .default_width(510)
-            .default_height(390)
-            .height_request(320)
+            .default_width(580)
+            .default_height(355)
+            .height_request(310)
             .resizable(true)
             .build();
         attach_dark_class_sync(&win);
         let window_group = isolate_window_in_group(&win);
 
-        let root = GtkBox::new(Orientation::Vertical, 12);
-        set_margins(&root, 16);
+        let root = GtkBox::new(Orientation::Vertical, 0);
 
-        let body = GtkBox::new(Orientation::Vertical, 10);
+        let body_outer = GtkBox::new(Orientation::Vertical, 0);
+        body_outer.set_margin_top(18);
+        body_outer.set_margin_bottom(14);
+        body_outer.set_margin_start(18);
+        body_outer.set_margin_end(18);
 
-        let grid = Grid::new();
-        grid.set_row_spacing(6);
-        grid.set_column_spacing(12);
+        let body = GtkBox::new(Orientation::Vertical, 12);
+        body.set_halign(Align::Center);
+        body.set_width_request(544);
 
-        let url_row = GtkBox::new(Orientation::Horizontal, 6);
+        // 1. Download Identity (Top Group)
+        let identity_group = GtkBox::new(Orientation::Vertical, 8);
+        let title_row = GtkBox::new(Orientation::Horizontal, 10);
+        title_row.set_valign(Align::Center);
+        let filename_label = Label::new(Some(&view.item.filename));
+        filename_label.set_halign(Align::Start);
+        filename_label.set_hexpand(true);
+        filename_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        filename_label.set_tooltip_text(Some(&view.item.filename));
+        filename_label.add_css_class("lindm-progress-title");
+        let status_badge = Label::new(None);
+        status_badge.set_halign(Align::End);
+        status_badge.set_valign(Align::Center);
+        status_badge.add_css_class("lindm-status-pill");
+        title_row.append(&filename_label);
+        title_row.append(&status_badge);
+        identity_group.append(&title_row);
+
+        let error_detail_label = Label::new(None);
+        error_detail_label.set_halign(Align::Start);
+        error_detail_label.set_wrap(true);
+        error_detail_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        error_detail_label.add_css_class("lindm-status-error");
+        error_detail_label.add_css_class("lindm-row-meta");
+        error_detail_label.set_visible(false);
+        identity_group.append(&error_detail_label);
+
+        let url_row = GtkBox::new(Orientation::Horizontal, 8);
+        url_row.add_css_class("lindm-url-row");
         url_row.set_hexpand(true);
         let url_label = Label::new(Some(&view.item.url));
         url_label.set_halign(Align::Start);
         url_label.set_hexpand(true);
         url_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         url_label.set_tooltip_text(Some(&view.item.url));
-        let copy_url_btn = Button::with_label("Copy");
+        url_label.add_css_class("dim-label");
+        url_label.add_css_class("lindm-row-meta");
+        let copy_url_btn = Button::from_icon_name("edit-copy-symbolic");
         copy_url_btn.add_css_class("flat");
+        copy_url_btn.add_css_class("lindm-row-action-btn");
+        copy_url_btn.set_tooltip_text(Some("Copy download URL"));
+        copy_url_btn.update_property(&[gtk4::accessible::Property::Label("Copy URL")]);
         url_row.append(&url_label);
         url_row.append(&copy_url_btn);
+        identity_group.append(&url_row);
+        body.append(&identity_group);
 
-        let make_val_label = |mono: bool| {
-            let lbl = Label::new(None);
-            lbl.set_halign(Align::Start);
-            lbl.set_hexpand(true);
-            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            if mono {
-                lbl.add_css_class("lindm-mono");
-            }
-            lbl
-        };
+        // 2. Transfer Information (Primary Visual Focus)
+        let transfer_card = GtkBox::new(Orientation::Vertical, 10);
+        transfer_card.add_css_class("lindm-progress-card");
 
-        let status_label = make_val_label(false);
-        status_label.add_css_class("lindm-numeric");
-        let size_label = make_val_label(true);
-        let downloaded_label = make_val_label(true);
-        let speed_label = make_val_label(true);
-        let eta_label = make_val_label(true);
-        let resumable_label = make_val_label(false);
-
-        attach_kv_row(&grid, 0, "Download URL:", &url_row);
-        attach_kv_row(&grid, 1, "Status:", &status_label);
-        attach_kv_row(&grid, 2, "File Size:", &size_label);
-        attach_kv_row(&grid, 3, "Downloaded:", &downloaded_label);
-        attach_kv_row(&grid, 4, "Speed:", &speed_label);
-        attach_kv_row(&grid, 5, "Remaining Time:", &eta_label);
-        attach_kv_row(&grid, 6, "Resumable:", &resumable_label);
-        body.append(&grid);
+        let progress_header = GtkBox::new(Orientation::Horizontal, 8);
+        let downloaded_label = Label::new(None);
+        downloaded_label.set_halign(Align::Start);
+        downloaded_label.set_hexpand(true);
+        downloaded_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        downloaded_label.add_css_class("lindm-numeric");
+        downloaded_label.add_css_class("lindm-metric-primary");
+        let percent_label = Label::new(None);
+        percent_label.set_halign(Align::End);
+        percent_label.add_css_class("lindm-numeric");
+        percent_label.add_css_class("lindm-metric-pct");
+        progress_header.append(&downloaded_label);
+        progress_header.append(&percent_label);
+        transfer_card.append(&progress_header);
 
         let progress_bar = ProgressBar::new();
-        progress_bar.add_css_class("lindm-seg-progress");
-        progress_bar.add_css_class("lindm-inline-progress");
+        progress_bar.add_css_class("lindm-progress-main");
         progress_bar.set_hexpand(true);
-        body.append(&progress_bar);
+        transfer_card.append(&progress_bar);
 
-        let segments_label = Label::new(Some("Segments: 0"));
-        segments_label.set_halign(Align::Start);
-        segments_label.add_css_class("dim-label");
-        segments_label.add_css_class("lindm-numeric");
-        body.append(&segments_label);
+        let metrics_strip = GtkBox::new(Orientation::Horizontal, 16);
+        metrics_strip.set_homogeneous(true);
+        metrics_strip.set_margin_top(2);
+
+        let speed_col = GtkBox::new(Orientation::Vertical, 2);
+        let speed_title = Label::new(Some("Speed"));
+        speed_title.set_halign(Align::Start);
+        speed_title.add_css_class("dim-label");
+        speed_title.add_css_class("lindm-metric-label");
+        let speed_label = Label::new(None);
+        speed_label.set_halign(Align::Start);
+        speed_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        speed_label.add_css_class("lindm-numeric");
+        speed_label.add_css_class("lindm-metric-value");
+        speed_col.append(&speed_title);
+        speed_col.append(&speed_label);
+
+        let eta_col = GtkBox::new(Orientation::Vertical, 2);
+        let eta_title = Label::new(Some("Remaining"));
+        eta_title.set_halign(Align::Start);
+        eta_title.add_css_class("dim-label");
+        eta_title.add_css_class("lindm-metric-label");
+        let eta_label = Label::new(None);
+        eta_label.set_halign(Align::Start);
+        eta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        eta_label.add_css_class("lindm-numeric");
+        eta_label.add_css_class("lindm-metric-value");
+        eta_col.append(&eta_title);
+        eta_col.append(&eta_label);
+
+        metrics_strip.append(&speed_col);
+        metrics_strip.append(&eta_col);
+        transfer_card.append(&metrics_strip);
+        body.append(&transfer_card);
+
+        // 3. Technical Details (Secondary, Expandable Group)
+        let details_wrap = GtkBox::new(Orientation::Vertical, 6);
+        let details_toggle = Button::new();
+        details_toggle.add_css_class("flat");
+        details_toggle.add_css_class("lindm-details-toggle");
+        details_toggle.set_halign(Align::Start);
+        let toggle_inner = GtkBox::new(Orientation::Horizontal, 6);
+        let details_chevron = Image::from_icon_name("pan-end-symbolic");
+        details_chevron.set_pixel_size(14);
+        details_chevron.set_accessible_role(gtk4::AccessibleRole::Presentation);
+        let details_title = Label::new(Some("Details"));
+        details_title.add_css_class("lindm-section-heading");
+        toggle_inner.append(&details_chevron);
+        toggle_inner.append(&details_title);
+        details_toggle.set_child(Some(&toggle_inner));
+        details_toggle.update_property(&[gtk4::accessible::Property::Label("Details")]);
+        details_toggle.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
+        details_wrap.append(&details_toggle);
+
+        let details_body = GtkBox::new(Orientation::Vertical, 8);
+        details_body.add_css_class("lindm-details-body");
+
+        let tech_row = GtkBox::new(Orientation::Horizontal, 16);
+        tech_row.set_homogeneous(true);
+        let resumable_row = GtkBox::new(Orientation::Horizontal, 6);
+        let resumable_key = Label::new(Some("Resumable"));
+        resumable_key.set_halign(Align::Start);
+        resumable_key.add_css_class("dim-label");
+        resumable_key.add_css_class("lindm-row-meta");
+        let resumable_label = Label::new(None);
+        resumable_label.set_halign(Align::End);
+        resumable_label.set_hexpand(true);
+        resumable_label.add_css_class("lindm-row-meta");
+        resumable_row.append(&resumable_key);
+        resumable_row.append(&resumable_label);
+
+        let conn_row = GtkBox::new(Orientation::Horizontal, 6);
+        let conn_key = Label::new(Some("Connections"));
+        conn_key.set_halign(Align::Start);
+        conn_key.add_css_class("dim-label");
+        conn_key.add_css_class("lindm-row-meta");
+        let connections_label = Label::new(None);
+        connections_label.set_halign(Align::End);
+        connections_label.set_hexpand(true);
+        connections_label.add_css_class("lindm-numeric");
+        connections_label.add_css_class("lindm-row-meta");
+        conn_row.append(&conn_key);
+        conn_row.append(&connections_label);
+
+        tech_row.append(&resumable_row);
+        tech_row.append(&conn_row);
+        details_body.append(&tech_row);
+
+        let segments_section = GtkBox::new(Orientation::Vertical, 6);
+        let seg_header = GtkBox::new(Orientation::Horizontal, 8);
+        let seg_heading = Label::new(Some("Connection Segments"));
+        seg_heading.set_halign(Align::Start);
+        seg_heading.set_hexpand(true);
+        seg_heading.add_css_class("dim-label");
+        seg_heading.add_css_class("lindm-metric-label");
+        let segments_count_label = Label::new(None);
+        segments_count_label.set_halign(Align::End);
+        segments_count_label.add_css_class("dim-label");
+        segments_count_label.add_css_class("lindm-metric-label");
+        segments_count_label.add_css_class("lindm-numeric");
+        seg_header.append(&seg_heading);
+        seg_header.append(&segments_count_label);
+        segments_section.append(&seg_header);
 
         let segments_data: Rc<RefCell<(Vec<SegmentSnapshot>, Option<u64>)>> = Rc::new(
             RefCell::new((view.item.segments.clone(), view.item.total_bytes)),
         );
         let segment_strip = DrawingArea::new();
-        segment_strip.set_content_height(14);
+        segment_strip.set_content_height(8);
         segment_strip.set_hexpand(true);
         let strip_data = segments_data.clone();
         segment_strip.set_draw_func(move |area, cr, width, height| {
@@ -5650,25 +6663,21 @@ impl UiController {
                 let fill_w = slice.fill_frac * w;
                 if slice.completed {
                     if is_dark {
-                        // #4ADE80
-                        cr.set_source_rgba(0.290, 0.871, 0.502, 0.94);
+                        cr.set_source_rgba(0.290, 0.871, 0.502, 0.85);
                     } else {
-                        // #137538
-                        cr.set_source_rgba(0.075, 0.459, 0.220, 0.94);
+                        cr.set_source_rgba(0.075, 0.459, 0.220, 0.85);
                     }
                 } else if is_dark {
-                    // #F1892D Signal Tangerine
-                    cr.set_source_rgba(0.945, 0.537, 0.176, 0.96);
+                    cr.set_source_rgba(0.565, 0.620, 0.698, 0.90);
                 } else {
-                    // #C45A08 Burnt Tangerine
-                    cr.set_source_rgba(0.769, 0.353, 0.031, 0.96);
+                    cr.set_source_rgba(0.353, 0.404, 0.478, 0.90);
                 }
                 if fill_w > 0.0 {
                     cr.rectangle(x0, 0.0, fill_w, h);
                     let _ = cr.fill();
                 }
                 if i > 0 {
-                    cr.set_source_rgba(fg_r, fg_g, fg_b, 0.28);
+                    cr.set_source_rgba(fg_r, fg_g, fg_b, 0.26);
                     cr.set_line_width(1.0);
                     cr.move_to(x0, 0.0);
                     cr.line_to(x0, h);
@@ -5676,20 +6685,48 @@ impl UiController {
                 }
             }
 
-            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.40);
+            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.25);
             cr.set_line_width(1.0);
             cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
             let _ = cr.stroke();
         });
-        body.append(&segment_strip);
+        segments_section.append(&segment_strip);
+        details_body.append(&segments_section);
 
-        let body_scroller = ScrolledWindow::builder()
-            .vexpand(true)
-            .min_content_height(220)
-            .hscrollbar_policy(PolicyType::Never)
-            .child(&body)
+        let single_stream_label = Label::new(Some("Single-stream transfer (no range segments)"));
+        single_stream_label.set_halign(Align::Start);
+        single_stream_label.add_css_class("dim-label");
+        single_stream_label.add_css_class("lindm-metric-label");
+        details_body.append(&single_stream_label);
+
+        let details_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::SlideDown)
+            .transition_duration(if animations_enabled() { 160 } else { 0 })
+            .reveal_child(false)
+            .child(&details_body)
             .build();
-        root.append(&body_scroller);
+        details_wrap.append(&details_revealer);
+        body.append(&details_wrap);
+
+        {
+            let rev_w = details_revealer.downgrade();
+            let chev_w = details_chevron.downgrade();
+            details_toggle.connect_clicked(move |btn| {
+                if let Some(rev) = rev_w.upgrade() {
+                    rev.set_transition_duration(if animations_enabled() { 160 } else { 0 });
+                    let next = !rev.reveals_child();
+                    rev.set_reveal_child(next);
+                    btn.update_state(&[gtk4::accessible::State::Expanded(Some(next))]);
+                    if let Some(chev) = chev_w.upgrade() {
+                        chev.set_icon_name(Some(if next {
+                            "pan-down-symbolic"
+                        } else {
+                            "pan-end-symbolic"
+                        }));
+                    }
+                }
+            });
+        }
 
         let action_error_label = Label::new(None);
         action_error_label.set_halign(Align::Start);
@@ -5697,24 +6734,44 @@ impl UiController {
         action_error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         action_error_label.add_css_class("lindm-status-error");
         action_error_label.set_visible(false);
-        root.append(&action_error_label);
+        body.append(&action_error_label);
 
-        root.append(&Separator::new(Orientation::Horizontal));
+        body_outer.append(&body);
+
+        let body_scroller = ScrolledWindow::builder()
+            .vexpand(true)
+            .min_content_height(210)
+            .hscrollbar_policy(PolicyType::Automatic)
+            .child(&body_outer)
+            .build();
+        root.append(&body_scroller);
+
+        // 4. Pinned Action Bar (Visually separated Cancel Download | Close + Primary Pause/Resume)
+        let footer_outer = GtkBox::new(Orientation::Vertical, 0);
+        footer_outer.add_css_class("lindm-progress-footer");
+
+        let footer_inner = GtkBox::new(Orientation::Vertical, 0);
+        footer_inner.set_halign(Align::Center);
+        footer_inner.set_width_request(544);
 
         let actions = GtkBox::new(Orientation::Horizontal, 8);
-        actions.set_halign(Align::End);
         let cancel_btn = Button::with_label("Cancel Download");
-        cancel_btn.add_css_class("destructive-action");
+        cancel_btn.add_css_class("lindm-danger-subtle");
         cancel_btn.set_tooltip_text(Some("Abort download and remove partial data"));
+        let action_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        action_spacer.set_hexpand(true);
         let close_btn = Button::with_label("Close");
         close_btn.set_tooltip_text(Some("Close this window without stopping the download"));
         let pause_resume_btn = Button::with_label("Pause");
+        pause_resume_btn.add_css_class("suggested-action");
+        pause_resume_btn.add_css_class("lindm-primary-btn");
         actions.append(&cancel_btn);
+        actions.append(&action_spacer);
         actions.append(&close_btn);
         actions.append(&pause_resume_btn);
-        root.append(&actions);
+        footer_inner.append(&actions);
 
-        let confirm_box = GtkBox::new(Orientation::Vertical, 6);
+        let confirm_box = GtkBox::new(Orientation::Vertical, 8);
         confirm_box.set_visible(false);
         let confirm_warn = Label::new(Some("Cancel download and delete partial data?"));
         confirm_warn.set_halign(Align::Start);
@@ -5729,7 +6786,10 @@ impl UiController {
         confirm_actions.append(&confirm_cancel_btn);
         confirm_box.append(&confirm_warn);
         confirm_box.append(&confirm_actions);
-        root.append(&confirm_box);
+        footer_inner.append(&confirm_box);
+
+        footer_outer.append(&footer_inner);
+        root.append(&footer_outer);
 
         win.set_child(Some(&root));
 
@@ -5738,16 +6798,21 @@ impl UiController {
         let state = ProgressWindowState {
             window: win.clone(),
             _window_group: window_group,
+            filename_label,
+            status_badge,
+            error_detail_label,
             url_label: url_label.clone(),
-            status_label,
-            size_label,
             downloaded_label,
+            percent_label,
             speed_label,
             eta_label,
             resumable_label,
+            connections_label,
             progress_bar,
-            segments_label,
+            segments_section,
+            segments_count_label,
             segment_strip,
+            single_stream_label,
             segments_data,
             pause_resume_btn: pause_resume_btn.clone(),
             action_error_label: action_error_label.clone(),
@@ -5763,11 +6828,15 @@ impl UiController {
                 if let Some(lbl) = url_lbl.upgrade() {
                     if copy_to_clipboard(&lbl.text()) {
                         ctrl.set_transient_status("URL copied to clipboard");
-                        btn.set_label("Copied");
+                        btn.set_icon_name("object-select-symbolic");
+                        btn.set_tooltip_text(Some("URL copied"));
+                        btn.update_property(&[gtk4::accessible::Property::Label("Copied")]);
                         let btn_reset = btn.downgrade();
                         glib::timeout_add_local_once(Duration::from_secs(2), move || {
                             if let Some(b) = btn_reset.upgrade() {
-                                b.set_label("Copy");
+                                b.set_icon_name("edit-copy-symbolic");
+                                b.set_tooltip_text(Some("Copy download URL"));
+                                b.update_property(&[gtk4::accessible::Property::Label("Copy URL")]);
                             }
                         });
                     }
@@ -6388,10 +7457,102 @@ fn attach_kv_row(grid: &Grid, row: i32, key: &str, widget: &impl IsA<gtk4::Widge
     grid.attach(widget, 1, row, 1, 1);
 }
 
+fn progress_window_determinate_fraction(view: &DownloadView) -> Option<f64> {
+    if view.verifying {
+        return None;
+    }
+    if view.item.total_bytes.is_none_or(|t| t == 0) {
+        return None;
+    }
+    view.progress_fraction()
+}
+
+fn format_remove_single_subtitle(view: &DownloadView) -> String {
+    let status = if view.verifying {
+        "Verifying"
+    } else {
+        match view.item.status {
+            PersistedStatus::Downloading => "Downloading",
+            PersistedStatus::Queued => "Queued",
+            PersistedStatus::Paused => "Paused",
+            PersistedStatus::Completed => "Completed",
+            PersistedStatus::Failed => "Failed",
+        }
+    };
+    let size = format_row_size_slot(view);
+    if size.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} · {size}")
+    }
+}
+
+fn remove_consequence_copy(
+    mode: RemoveMode,
+    total: usize,
+    completed_total: usize,
+    completed_present: usize,
+    has_incomplete: bool,
+) -> (String, bool) {
+    match mode {
+        RemoveMode::RemoveFromList => {
+            if !has_incomplete {
+                let text = if total == 1 {
+                    "Removes the entry from your download list. The downloaded file on disk will be kept."
+                } else {
+                    "Removes these entries from your download list. Downloaded files on disk will be kept."
+                };
+                (text.to_string(), false)
+            } else if completed_total == 0 {
+                let text = if total == 1 {
+                    "Stops any active transfer, deletes partial (.part) data, and removes the entry from your download list."
+                } else {
+                    "Stops any active transfers, deletes partial (.part) data, and removes these entries from your download list."
+                };
+                (text.to_string(), true)
+            } else {
+                (
+                    "Active or paused transfers will be stopped and partial (.part) data deleted. Completed files on disk will be kept."
+                        .to_string(),
+                    true,
+                )
+            }
+        }
+        RemoveMode::DeleteFileKeepHistory => {
+            let text = if has_incomplete {
+                "Permanent: deletes completed file(s) from disk while keeping history marked File missing. Active or paused downloads in this selection are not affected."
+            } else if completed_present == 1 {
+                "Permanent: deletes the completed file from disk. The history entry stays in the list marked File missing."
+            } else {
+                "Permanent: deletes the completed files from disk. History entries stay in the list marked File missing."
+            };
+            (text.to_string(), true)
+        }
+        RemoveMode::RemoveAndDeleteFile => {
+            let text = if has_incomplete {
+                "Permanent: removes selected entries from your list and deletes completed file(s) from disk. Active or paused downloads will also be stopped and partial (.part) data deleted."
+            } else if total == 1 {
+                "Permanent: removes the entry from your list and deletes the completed file from disk."
+            } else {
+                "Permanent: removes these entries from your list and deletes the completed files from disk."
+            };
+            (text.to_string(), true)
+        }
+    }
+}
+
 fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadView) {
     let title = format_progress_window_title(view);
     if state.window.title().as_deref() != Some(title.as_str()) {
         state.window.set_title(Some(&title));
+    }
+    if state.filename_label.text().as_str() != view.item.filename {
+        state.filename_label.set_text(&view.item.filename);
+    }
+    if state.filename_label.tooltip_text().as_deref() != Some(view.item.filename.as_str()) {
+        state
+            .filename_label
+            .set_tooltip_text(Some(&view.item.filename));
     }
     if state.url_label.text().as_str() != view.item.url {
         state.url_label.set_text(&view.item.url);
@@ -6399,35 +7560,109 @@ fn apply_view_to_progress_window(state: &ProgressWindowState, view: &DownloadVie
     if state.url_label.tooltip_text().as_deref() != Some(view.item.url.as_str()) {
         state.url_label.set_tooltip_text(Some(&view.item.url));
     }
-    state.status_label.set_text(&format_progress_status(view));
-    state
-        .size_label
-        .set_text(&format_progress_file_size(view.item.total_bytes));
-    state
-        .downloaded_label
-        .set_text(&format_progress_downloaded(view));
-    state
-        .speed_label
-        .set_text(&format_speed_precise(view.speed_bps));
-    state
-        .eta_label
-        .set_text(&format_eta_verbose(view.eta_seconds));
+
+    let (badge_text, badge_class) = if view.verifying {
+        ("Verifying", "lindm-pill-downloading")
+    } else {
+        match view.item.status {
+            PersistedStatus::Downloading => ("Downloading", "lindm-pill-downloading"),
+            PersistedStatus::Queued => ("Queued", "lindm-pill-neutral"),
+            PersistedStatus::Paused => ("Paused", "lindm-pill-neutral"),
+            PersistedStatus::Completed => ("Completed", "lindm-pill-complete"),
+            PersistedStatus::Failed => ("Failed", "lindm-pill-error"),
+        }
+    };
+    state.status_badge.set_text(badge_text);
+    for cls in [
+        "lindm-pill-downloading",
+        "lindm-pill-neutral",
+        "lindm-pill-complete",
+        "lindm-pill-error",
+    ] {
+        state.status_badge.remove_css_class(cls);
+    }
+    state.status_badge.add_css_class(badge_class);
+
+    if view.item.status == PersistedStatus::Failed {
+        if let Some(err) = view.item.last_error.as_deref().filter(|s| !s.is_empty()) {
+            state.error_detail_label.set_text(err);
+            state.error_detail_label.set_visible(true);
+        } else {
+            state.error_detail_label.set_visible(false);
+        }
+    } else {
+        state.error_detail_label.set_visible(false);
+    }
+
+    let det_frac = progress_window_determinate_fraction(view);
+    let transferred = match view.item.total_bytes.filter(|&t| t > 0) {
+        Some(total) => format!(
+            "{} of {}",
+            format_bytes_precise(view.item.downloaded_bytes),
+            format_bytes_precise(total)
+        ),
+        None => format_bytes_precise(view.item.downloaded_bytes),
+    };
+    state.downloaded_label.set_text(&transferred);
+
+    if let Some(frac) = det_frac {
+        state
+            .percent_label
+            .set_text(&format!("{:.1}%", (frac * 100.0).clamp(0.0, 100.0)));
+        state.percent_label.set_visible(true);
+        state.progress_bar.set_fraction(frac);
+    } else if is_pausable_status(view.item.status) || view.verifying {
+        state.percent_label.set_text("");
+        state.percent_label.set_visible(false);
+        state.progress_bar.pulse();
+    } else {
+        state.percent_label.set_text("");
+        state.percent_label.set_visible(false);
+        state.progress_bar.set_fraction(0.0);
+    }
+    if view.item.status == PersistedStatus::Paused {
+        state.progress_bar.add_css_class("lindm-inline-paused");
+    } else {
+        state.progress_bar.remove_css_class("lindm-inline-paused");
+    }
+
+    let speed_text = if view.item.status == PersistedStatus::Downloading && view.speed_bps > 0 {
+        state.speed_label.add_css_class("lindm-status-downloading");
+        format_speed_precise(view.speed_bps)
+    } else {
+        state
+            .speed_label
+            .remove_css_class("lindm-status-downloading");
+        "-".to_string()
+    };
+    state.speed_label.set_text(&speed_text);
+
+    let eta_text = if view.item.status == PersistedStatus::Downloading {
+        match view.eta_seconds {
+            Some(secs) => format!("{} remaining", format_eta_verbose(Some(secs))),
+            None => "-".to_string(),
+        }
+    } else {
+        "-".to_string()
+    };
+    state.eta_label.set_text(&eta_text);
 
     state
         .resumable_label
         .set_text(if view.item.resumable { "Yes" } else { "No" });
-
-    match view.progress_fraction() {
-        Some(frac) => state.progress_bar.set_fraction(frac),
-        None if is_pausable_status(view.item.status) || view.verifying => {
-            state.progress_bar.pulse();
-        }
-        None => state.progress_bar.set_fraction(0.0),
-    }
-
     state
-        .segments_label
-        .set_text(&format!("Segments: {}", view.item.segments.len()));
+        .connections_label
+        .set_text(&format!("{} active", view.active_connections()));
+
+    let slices = segment_bar_slices(&view.item.segments, view.item.total_bytes);
+    let has_segments = !slices.is_empty();
+    state.segments_section.set_visible(has_segments);
+    state.single_stream_label.set_visible(!has_segments);
+    if has_segments {
+        state
+            .segments_count_label
+            .set_text(&format!("{} segments", view.item.segments.len()));
+    }
     *state.segments_data.borrow_mut() = (view.item.segments.clone(), view.item.total_bytes);
     state.segment_strip.queue_draw();
 
@@ -6866,10 +8101,9 @@ pub fn exercise_transfer_list_and_redesign_lifecycle(
         Some("list")
     );
     assert_eq!(ctrl.selection_model.n_items(), 4);
-    assert_eq!(
-        ctrl.summary_count_label.text().as_str(),
-        "1 active · 4 total"
-    );
+    assert!(ctrl.header_throughput_box.is_visible());
+    assert!(ctrl.header_speed_label.text().starts_with("↓ "));
+    assert_eq!(ctrl.header_active_label.text().as_str(), "· 1 active");
     assert_eq!(ctrl.nav_buttons[0].count_label.text().as_str(), "4");
     assert_eq!(ctrl.nav_buttons[1].count_label.text().as_str(), "1");
     assert_eq!(ctrl.nav_buttons[2].count_label.text().as_str(), "1");
@@ -6917,27 +8151,21 @@ pub fn exercise_transfer_list_and_redesign_lifecycle(
     ctrl.apply_sort_selection(SortColumn::FileName, SortDirection::Desc, true);
     assert_eq!(visible_ids(&ctrl), vec!["a", "c", "d", "b"]);
 
-    // Responsive narrow width <= 780px collapses rail to 56px; wider restores 192px.
+    // Responsive narrow width <= 780px collapses rail to 56px; wider restores 224px.
     ctrl.sync_rail_for_window_width(780);
     assert!(ctrl.rail_is_compact.get());
     assert_eq!(ctrl.rail_box.width_request(), RAIL_COMPACT_WIDTH);
     for nav in &ctrl.nav_buttons {
-        assert_eq!(nav.button.child().map(|w| w.halign()), Some(Align::Center));
+        assert_eq!(nav.inner_row.halign(), Align::Center);
     }
-    assert_eq!(
-        ctrl.settings_nav_btn.child().map(|w| w.halign()),
-        Some(Align::Center)
-    );
+    assert_eq!(ctrl.settings_nav_inner.halign(), Align::Center);
     ctrl.sync_rail_for_window_width(980);
     assert!(!ctrl.rail_is_compact.get());
     assert_eq!(ctrl.rail_box.width_request(), RAIL_EXPANDED_WIDTH);
     for nav in &ctrl.nav_buttons {
-        assert_eq!(nav.button.child().map(|w| w.halign()), Some(Align::Fill));
+        assert_eq!(nav.inner_row.halign(), Align::Fill);
     }
-    assert_eq!(
-        ctrl.settings_nav_btn.child().map(|w| w.halign()),
-        Some(Align::Fill)
-    );
+    assert_eq!(ctrl.settings_nav_inner.halign(), Align::Fill);
 
     // Inline Settings opens inside workspace_stack (not a modal window) and reverts preview theme on close.
     let fake_client = DaemonClient::with_token(endpoint, "a".repeat(64))?;
@@ -7338,7 +8566,7 @@ mod tests {
     }
 
     #[test]
-    fn priority3_inline_progress_footer_telemetry_and_empty_state_isolation() -> anyhow::Result<()>
+    fn priority3_inline_progress_contextual_status_and_empty_state_isolation() -> anyhow::Result<()>
     {
         crate::run_on_gtk_thread(|| {
             let dir = tempfile::tempdir()?;
@@ -7358,28 +8586,59 @@ mod tests {
             let ctrl = UiController::new(&app, endpoint, rt);
             ctrl.window.present();
 
-            assert!(ctrl.status_dot.has_css_class("lindm-dot-connecting"));
-            assert!(!ctrl.empty_add_btn.is_visible());
-            assert!(!ctrl.speed_label.is_visible());
+            // Connecting state: compact header connecting pill visible; no disconnected banner or active speed.
+            assert!(ctrl.header_connecting_box.is_visible());
+            assert!(!ctrl.conn_revealer.reveals_child());
+            assert!(!ctrl.empty_action_btn.is_visible());
+            assert!(!ctrl.header_throughput_box.is_visible());
+            assert!(!ctrl.toast_revealer.reveals_child());
 
+            // Disconnected state: contextual warning banner reveals with Retry button; connecting pill hides.
             ctrl.set_connection_disconnected("connection refused");
-            assert!(ctrl.status_dot.has_css_class("lindm-dot-error"));
-            assert!(ctrl.status_label.has_css_class("lindm-status-error"));
-            assert!(ctrl.status_label.text().contains("Disconnected"));
-            assert!(!ctrl.empty_add_btn.is_visible());
+            assert!(!ctrl.header_connecting_box.is_visible());
+            assert!(ctrl.conn_revealer.reveals_child());
+            assert!(ctrl.conn_error_label.text().contains("Disconnected"));
+            assert!(ctrl.conn_retry_btn.is_sensitive());
+            assert!(!ctrl.empty_action_btn.is_visible());
 
+            // Connected & idle: silent chrome (no connecting pill, no disconnected banner, no toast, no speed).
             ctrl.set_connection_connected();
-            assert!(ctrl.status_dot.has_css_class("lindm-dot-ready"));
-            assert_eq!(ctrl.status_label.text().as_str(), "Ready");
+            ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(Vec::new()));
+            assert!(!ctrl.header_connecting_box.is_visible());
+            assert!(!ctrl.conn_revealer.reveals_child());
+            assert!(!ctrl.toast_revealer.reveals_child());
+            assert!(!ctrl.header_throughput_box.is_visible());
+            assert!(ctrl.empty_hints_box.is_visible());
+            assert!(ctrl.empty_action_btn.is_visible());
+            assert!(!ctrl.empty_action_btn.has_css_class("lindm-primary-btn"));
 
+            // Active download: contextual throughput pill appears in workspace header.
             let mut active = sample_download_item("dl-active");
             active.speed_bps = 1_500_000;
             let mut done = sample_download_item("dl-done");
             done.status = PersistedStatus::Completed;
             done.speed_bps = 0;
             ctrl.handle_daemon_event(DaemonEvent::DownloadsLoaded(vec![active, done]));
-            assert!(ctrl.speed_label.is_visible());
-            assert!(ctrl.speed_label.text().starts_with("↓ "));
+            assert!(ctrl.header_throughput_box.is_visible());
+            assert!(ctrl.header_speed_label.text().starts_with("↓ "));
+            assert_eq!(ctrl.header_active_label.text().as_str(), "· 1 active");
+
+            // Reduced-motion toggle disables transitions cleanly.
+            ctrl.sync_animations(false);
+            assert_eq!(
+                ctrl.workspace_stack.transition_type(),
+                StackTransitionType::None
+            );
+            assert_eq!(ctrl.search_revealer.transition_duration(), 0);
+            ctrl.sync_animations(true);
+            assert_eq!(
+                ctrl.workspace_stack.transition_type(),
+                StackTransitionType::Crossfade
+            );
+            assert_eq!(
+                ctrl.search_revealer.transition_duration(),
+                REVEALER_TRANSITION_MS
+            );
 
             ctrl.window.destroy();
             Ok(())

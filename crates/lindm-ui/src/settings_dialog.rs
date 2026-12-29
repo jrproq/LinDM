@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Grid, Label,
-    LinkButton, ListBox, Orientation, PasswordEntry, ScrolledWindow, SelectionMode, Separator,
-    SizeGroup, SizeGroupMode, SpinButton, Stack, StackTransitionType, StringList, ToggleButton,
-    Window,
+    Align, Box as GtkBox, Button, DropDown, Entry, FileDialog, Image, Label, ListBox, Orientation,
+    PasswordEntry, Revealer, RevealerTransitionType, ScrolledWindow, SelectionMode, Separator,
+    SpinButton, Stack, StackTransitionType, StringList, Switch, ToggleButton, Window,
 };
 pub use lindm_client::SettingsTab;
 use lindm_client::{load_ui_theme, save_ui_theme, UiTheme, ABOUT_LINKS};
@@ -19,9 +18,14 @@ use lindm_core::{
 };
 
 use crate::client::{DaemonClient, DaemonEndpoint};
-use crate::window::{apply_gtk_theme, copy_to_clipboard, spawn_rt_local};
+use crate::tray::open_http_url;
+use crate::window::{
+    animations_enabled, apply_gtk_theme, copy_to_clipboard, spawn_rt_local, APP_ICON_NAME,
+};
 
-const SETTINGS_CONTENT_WIDTH: i32 = 640;
+const SETTINGS_CONTENT_WIDTH: i32 = 680;
+const TAB_TRANSITION_MS: u32 = 140;
+const FOOTER_TRANSITION_MS: u32 = 150;
 
 fn tab_name(tab: SettingsTab) -> &'static str {
     match tab {
@@ -51,8 +55,9 @@ pub struct InlineSettingsView {
     active_tab: Rc<Cell<SettingsTab>>,
     committed_theme: Rc<Cell<UiTheme>>,
     dirty: Rc<Cell<bool>>,
-    sync_footer: Rc<dyn Fn(SettingsTab)>,
-    close_btn: Button,
+    sync_footer: Rc<dyn Fn()>,
+    footer_revealer: Revealer,
+    cancel_btn: Button,
     save_btn: Button,
 }
 
@@ -66,7 +71,7 @@ impl InlineSettingsView {
                 btn.set_active(true);
             }
         }
-        (self.sync_footer)(tab);
+        (self.sync_footer)();
     }
 
     pub fn current_tab(&self) -> SettingsTab {
@@ -85,8 +90,27 @@ impl InlineSettingsView {
         &self.save_btn
     }
 
-    pub fn close_button(&self) -> &Button {
-        &self.close_btn
+    pub fn cancel_button(&self) -> &Button {
+        &self.cancel_btn
+    }
+
+    pub fn footer_revealer(&self) -> &Revealer {
+        &self.footer_revealer
+    }
+
+    pub fn sync_animations(&self, enabled: bool) {
+        if enabled {
+            self.tab_stack
+                .set_transition_type(StackTransitionType::Crossfade);
+            self.tab_stack.set_transition_duration(TAB_TRANSITION_MS);
+            self.footer_revealer
+                .set_transition_duration(FOOTER_TRANSITION_MS);
+        } else {
+            self.tab_stack
+                .set_transition_type(StackTransitionType::None);
+            self.tab_stack.set_transition_duration(0);
+            self.footer_revealer.set_transition_duration(0);
+        }
     }
 }
 
@@ -106,6 +130,7 @@ where
     C: Fn() + 'static,
     U: Fn(String, String) + 'static,
 {
+    let anim = animations_enabled();
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.set_vexpand(true);
     root.set_hexpand(true);
@@ -118,7 +143,7 @@ where
     header_inner.set_halign(Align::Center);
     header_inner.set_width_request(SETTINGS_CONTENT_WIDTH);
 
-    let tab_bar = GtkBox::new(Orientation::Horizontal, 6);
+    let tab_bar = GtkBox::new(Orientation::Horizontal, 4);
     tab_bar.add_css_class("lindm-tab-bar");
 
     let tab_specs = [
@@ -144,31 +169,42 @@ where
     root.append(&header_wrap);
 
     let tab_stack = Stack::new();
-    tab_stack.set_transition_type(StackTransitionType::None);
+    tab_stack.set_transition_type(if anim {
+        StackTransitionType::Crossfade
+    } else {
+        StackTransitionType::None
+    });
+    tab_stack.set_transition_duration(if anim { TAB_TRANSITION_MS } else { 0 });
     tab_stack.set_vexpand(true);
     tab_stack.set_hexpand(true);
 
     let active_tab = Rc::new(Cell::new(initial_tab));
     let dirty = Rc::new(Cell::new(false));
+    let has_error = Rc::new(Cell::new(false));
     let applying = Rc::new(Cell::new(false));
     let theme_cfg_dir = client.endpoint().config_dir.clone();
     let initial_theme = load_ui_theme(&theme_cfg_dir);
     let committed_theme = Rc::new(Cell::new(initial_theme));
 
-    let status_label = Label::new(Some("Loading current settings..."));
+    let status_label = Label::new(None);
     status_label.set_halign(Align::Start);
     status_label.set_hexpand(true);
     status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     status_label.add_css_class("dim-label");
 
+    let footer_revealer = Revealer::builder()
+        .transition_type(RevealerTransitionType::SlideUp)
+        .transition_duration(if anim { FOOTER_TRANSITION_MS } else { 0 })
+        .reveal_child(false)
+        .build();
+
     let footer_wrap = GtkBox::new(Orientation::Horizontal, 0);
     footer_wrap.add_css_class("lindm-settings-footer");
 
-    let footer = GtkBox::new(Orientation::Horizontal, 8);
+    let footer = GtkBox::new(Orientation::Horizontal, 10);
     footer.set_halign(Align::Center);
     footer.set_width_request(SETTINGS_CONTENT_WIDTH);
 
-    let close_btn = Button::with_label("Close");
     let cancel_btn = Button::with_label("Cancel");
     let save_btn = Button::with_label("Save");
     save_btn.add_css_class("suggested-action");
@@ -176,40 +212,50 @@ where
     save_btn.set_sensitive(false);
     save_btn.set_tooltip_text(Some("No unsaved changes"));
 
-    let sync_footer_for_tab: Rc<dyn Fn(SettingsTab)> = {
+    let sync_footer: Rc<dyn Fn()> = {
         let dirty_ref = dirty.clone();
-        let cancel_w = cancel_btn.downgrade();
+        let err_ref = has_error.clone();
+        let rev_w = footer_revealer.downgrade();
         let save_w = save_btn.downgrade();
-        let close_w = close_btn.downgrade();
-        Rc::new(move |tab: SettingsTab| {
-            let is_about = tab == SettingsTab::About;
-            let show_save_cancel = !is_about || dirty_ref.get();
-            if let Some(btn) = cancel_w.upgrade() {
-                btn.set_visible(show_save_cancel);
+        let status_w = status_label.downgrade();
+        Rc::new(move || {
+            let is_dirty = dirty_ref.get();
+            let is_err = err_ref.get();
+            if let Some(rev) = rev_w.upgrade() {
+                rev.set_reveal_child(is_dirty || is_err);
             }
             if let Some(btn) = save_w.upgrade() {
-                btn.set_visible(show_save_cancel);
+                btn.set_sensitive(is_dirty);
+                btn.set_tooltip_text(if is_dirty {
+                    None
+                } else {
+                    Some("No unsaved changes")
+                });
             }
-            if let Some(btn) = close_w.upgrade() {
-                btn.set_visible(!show_save_cancel);
+            if is_dirty && !is_err {
+                if let Some(lbl) = status_w.upgrade() {
+                    if lbl.text().is_empty() {
+                        set_settings_status(&lbl, "Unsaved changes", false);
+                    }
+                }
             }
         })
     };
 
     let mark_dirty: Rc<dyn Fn()> = {
         let dirty_ref = dirty.clone();
+        let err_ref = has_error.clone();
         let applying_ref = applying.clone();
-        let save_w = save_btn.downgrade();
-        let active_ref = active_tab.clone();
-        let sync_footer = sync_footer_for_tab.clone();
+        let status_w = status_label.downgrade();
+        let sync = sync_footer.clone();
         Rc::new(move || {
             if !applying_ref.get() {
                 dirty_ref.set(true);
-                if let Some(btn) = save_w.upgrade() {
-                    btn.set_sensitive(true);
-                    btn.set_tooltip_text(None);
+                err_ref.set(false);
+                if let Some(lbl) = status_w.upgrade() {
+                    set_settings_status(&lbl, "Unsaved changes", false);
                 }
-                sync_footer(active_ref.get());
+                sync();
             }
         })
     };
@@ -239,24 +285,24 @@ where
     root.append(&tab_stack);
 
     footer.append(&status_label);
-    footer.append(&close_btn);
     footer.append(&cancel_btn);
     footer.append(&save_btn);
     footer_wrap.append(&footer);
-    root.append(&footer_wrap);
+    footer_revealer.set_child(Some(&footer_wrap));
+    root.append(&footer_revealer);
 
     for (idx, (tab, _)) in tab_specs.iter().enumerate() {
         let tab = *tab;
         let stack_w = tab_stack.downgrade();
         let active_ref = active_tab.clone();
-        let sync_footer = sync_footer_for_tab.clone();
+        let sync = sync_footer.clone();
         tab_buttons[idx].connect_toggled(move |btn| {
             if btn.is_active() {
                 active_ref.set(tab);
                 if let Some(st) = stack_w.upgrade() {
                     st.set_visible_child_name(tab_name(tab));
                 }
-                sync_footer(tab);
+                sync();
             }
         });
     }
@@ -264,13 +310,13 @@ where
     let initial_idx = initial_tab.page_index() as usize;
     tab_buttons[initial_idx].set_active(true);
     tab_stack.set_visible_child_name(tab_name(initial_tab));
-    sync_footer_for_tab(initial_tab);
+    sync_footer();
 
     let on_close = Rc::new(on_close);
-    for btn in [&cancel_btn, &close_btn] {
+    {
         let on_close_cb = on_close.clone();
         let committed = committed_theme.clone();
-        btn.connect_clicked(move |_| {
+        cancel_btn.connect_clicked(move |_| {
             apply_gtk_theme(committed.get());
             on_close_cb();
         });
@@ -286,7 +332,9 @@ where
         let passwords_apply = passwords_ui.clone();
         let status_get = status_label.downgrade();
         let dirty_get = dirty.clone();
+        let err_get = has_error.clone();
         let applying_get = applying.clone();
+        let sync_get = sync_footer.clone();
 
         spawn_rt_local(
             &rt,
@@ -301,11 +349,16 @@ where
                         passwords_apply.apply(&fresh.passwords);
                         applying_get.set(false);
                     }
+                    err_get.set(false);
                     if let Some(lbl) = status_get.upgrade() {
-                        set_settings_status(&lbl, "", false);
+                        if !dirty_get.get() {
+                            set_settings_status(&lbl, "", false);
+                        }
                     }
+                    sync_get();
                 }
                 Ok(Err(err)) => {
+                    err_get.set(true);
                     if let Some(lbl) = status_get.upgrade() {
                         set_settings_status(
                             &lbl,
@@ -313,11 +366,14 @@ where
                             true,
                         );
                     }
+                    sync_get();
                 }
                 Err(err) => {
+                    err_get.set(true);
                     if let Some(lbl) = status_get.upgrade() {
                         set_settings_status(&lbl, &format!("Settings task failed: {err}"), true);
                     }
+                    sync_get();
                 }
             },
         );
@@ -329,6 +385,8 @@ where
     let base_save = base_settings.clone();
     let committed_save = committed_theme.clone();
     let dirty_save = dirty.clone();
+    let err_save = has_error.clone();
+    let sync_save = sync_footer.clone();
     let on_close_save = on_close.clone();
     save_btn.connect_clicked(move |_| {
         let mut candidate = base_save.borrow().clone();
@@ -338,12 +396,15 @@ where
         let chosen_theme = general_ui.selected_theme();
 
         if let Err(err) = candidate.validate() {
+            err_save.set(true);
             if let Some(lbl) = save_status.upgrade() {
                 set_settings_status(&lbl, &format!("Invalid settings: {err}"), true);
             }
+            sync_save();
             return;
         }
 
+        err_save.set(false);
         if let Some(btn) = save_btn_weak.upgrade() {
             btn.set_sensitive(false);
         }
@@ -359,6 +420,8 @@ where
         let theme_dir_put = theme_cfg_dir.clone();
         let committed_put = committed_save.clone();
         let dirty_put = dirty_save.clone();
+        let err_put = err_save.clone();
+        let sync_put = sync_save.clone();
 
         spawn_rt_local(
             &rt,
@@ -368,25 +431,31 @@ where
                     let _ = save_ui_theme(&theme_dir_put, chosen_theme);
                     committed_put.set(chosen_theme);
                     dirty_put.set(false);
+                    err_put.set(false);
                     apply_gtk_theme(chosen_theme);
+                    sync_put();
                     on_saved_put(saved);
                     on_close_put();
                 }
                 Ok(Err(err)) => {
+                    err_put.set(true);
                     if let Some(lbl) = status_put.upgrade() {
                         set_settings_status(&lbl, &format!("Save failed: {err}"), true);
                     }
                     if let Some(btn) = btn_put.upgrade() {
                         btn.set_sensitive(true);
                     }
+                    sync_put();
                 }
                 Err(err) => {
+                    err_put.set(true);
                     if let Some(lbl) = status_put.upgrade() {
                         set_settings_status(&lbl, &format!("Save task failed: {err}"), true);
                     }
                     if let Some(btn) = btn_put.upgrade() {
                         btn.set_sensitive(true);
                     }
+                    sync_put();
                 }
             },
         );
@@ -399,8 +468,9 @@ where
         active_tab,
         committed_theme,
         dirty,
-        sync_footer: sync_footer_for_tab,
-        close_btn,
+        sync_footer,
+        footer_revealer,
+        cancel_btn,
         save_btn,
     }
 }
@@ -408,30 +478,31 @@ where
 #[derive(Clone)]
 struct GeneralTab {
     container: ScrolledWindow,
-    theme_dropdown: DropDown,
+    theme_buttons: [(UiTheme, ToggleButton); 3],
     max_connections: SpinButton,
     max_concurrent_downloads: SpinButton,
     spawn_mode: DropDown,
     bandwidth_limit: SpinButton,
     default_ua: Entry,
-    force_default_ua: CheckButton,
+    force_default_ua: Switch,
     download_dir: Entry,
-    create_category_folders: CheckButton,
+    create_category_folders: Switch,
     temp_dir: Entry,
-    preserve_server_mtime: CheckButton,
-    show_progress_window: CheckButton,
-    show_completion_dialog: CheckButton,
-    autostart: CheckButton,
-    check_updates_on_startup: CheckButton,
+    preserve_server_mtime: Switch,
+    show_progress_window: Switch,
+    show_completion_dialog: Switch,
+    autostart: Switch,
+    check_updates_on_startup: Switch,
 }
 
 impl GeneralTab {
     fn selected_theme(&self) -> UiTheme {
-        match self.theme_dropdown.selected() {
-            1 => UiTheme::Dark,
-            2 => UiTheme::System,
-            _ => UiTheme::Light,
+        for (theme, btn) in &self.theme_buttons {
+            if btn.is_active() {
+                return *theme;
+            }
         }
+        UiTheme::Light
     }
 
     fn apply(&self, g: &GeneralSettings) {
@@ -462,9 +533,13 @@ impl GeneralTab {
     }
 
     fn connect_dirty(&self, mark_dirty: &Rc<dyn Fn()>) {
-        {
+        for (_, btn) in &self.theme_buttons {
             let mark = mark_dirty.clone();
-            self.theme_dropdown.connect_selected_notify(move |_| mark());
+            btn.connect_toggled(move |b| {
+                if b.is_active() {
+                    mark();
+                }
+            });
         }
         for spin in [
             &self.max_connections,
@@ -484,7 +559,7 @@ impl GeneralTab {
             let mark = mark_dirty.clone();
             entry.connect_changed(move |_| mark());
         }
-        for cb in [
+        for sw in [
             &self.force_default_ua,
             &self.create_category_folders,
             &self.preserve_server_mtime,
@@ -494,7 +569,7 @@ impl GeneralTab {
             &self.check_updates_on_startup,
         ] {
             let mark = mark_dirty.clone();
-            cb.connect_toggled(move |_| mark());
+            sw.connect_active_notify(move |_| mark());
         }
     }
 
@@ -541,21 +616,83 @@ fn make_tab_content_box(spacing: i32) -> GtkBox {
     content.set_hexpand(false);
     content.set_width_request(SETTINGS_CONTENT_WIDTH);
     content.set_margin_top(20);
-    content.set_margin_bottom(34);
+    content.set_margin_bottom(56);
     content.set_margin_start(16);
     content.set_margin_end(16);
     content
 }
 
-fn append_section(parent: &GtkBox, title: &str, body: &impl IsA<gtk4::Widget>, first: bool) {
-    if !first {
+fn make_pref_group() -> GtkBox {
+    let group = GtkBox::new(Orientation::Vertical, 0);
+    group.set_overflow(gtk4::Overflow::Hidden);
+    group.add_css_class("lindm-pref-group");
+    group
+}
+
+fn append_group_row(group: &GtkBox, row: &impl IsA<gtk4::Widget>) {
+    if group.first_child().is_some() {
         let sep = Separator::new(Orientation::Horizontal);
-        sep.add_css_class("lindm-hairline");
-        sep.set_margin_top(14);
-        sep.set_margin_bottom(6);
-        parent.append(&sep);
+        sep.add_css_class("lindm-pref-sep");
+        group.append(&sep);
     }
-    let section = GtkBox::new(Orientation::Vertical, 10);
+    group.append(row);
+}
+
+fn make_pref_row(title: &str, description: &str, control: &impl IsA<gtk4::Widget>) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 16);
+    row.set_valign(Align::Center);
+    row.add_css_class("lindm-pref-row");
+
+    let text_col = GtkBox::new(Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    text_col.set_valign(Align::Center);
+
+    let title_lbl = Label::new(Some(title));
+    title_lbl.set_halign(Align::Start);
+    title_lbl.set_xalign(0.0);
+    title_lbl.add_css_class("lindm-pref-title");
+    text_col.append(&title_lbl);
+
+    if !description.is_empty() {
+        let desc_lbl = Label::new(Some(description));
+        desc_lbl.set_halign(Align::Start);
+        desc_lbl.set_xalign(0.0);
+        desc_lbl.set_wrap(true);
+        desc_lbl.add_css_class("dim-label");
+        desc_lbl.add_css_class("lindm-pref-desc");
+        text_col.append(&desc_lbl);
+    }
+
+    let control_widget: &gtk4::Widget = control.as_ref();
+    control_widget.set_valign(Align::Center);
+    control_widget.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        title_lbl.upcast_ref()
+    ])]);
+    if let Some(child) = control_widget.first_child() {
+        if child.is::<Entry>() || child.is::<PasswordEntry>() || child.is::<SpinButton>() {
+            child.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+                title_lbl.upcast_ref()
+            ])]);
+        }
+    }
+
+    row.append(&text_col);
+    row.append(control);
+    row
+}
+
+fn make_switch() -> Switch {
+    let sw = Switch::new();
+    sw.set_valign(Align::Center);
+    sw.add_css_class("lindm-switch");
+    sw
+}
+
+fn append_section(parent: &GtkBox, title: &str, body: &impl IsA<gtk4::Widget>, first: bool) {
+    let section = GtkBox::new(Orientation::Vertical, 8);
+    if !first {
+        section.set_margin_top(16);
+    }
     section.append(&make_section_heading(title));
     section.append(body);
     parent.append(&section);
@@ -567,77 +704,210 @@ fn build_general_tab(
     endpoint: DaemonEndpoint,
     initial_theme: UiTheme,
 ) -> GeneralTab {
-    let content = make_tab_content_box(10);
+    let content = make_tab_content_box(0);
 
-    let theme_choices = StringList::new(&["Light", "Dark", "System"]);
-    let theme_dropdown = DropDown::new(Some(theme_choices), gtk4::Expression::NONE);
-    theme_dropdown.set_halign(Align::Start);
-    theme_dropdown.set_selected(match initial_theme {
-        UiTheme::Light => 0,
-        UiTheme::Dark => 1,
-        UiTheme::System => 2,
+    // 1. Appearance: compact segmented System | Light | Dark control
+    let theme_segmented = GtkBox::new(Orientation::Horizontal, 2);
+    theme_segmented.add_css_class("lindm-segmented");
+    let theme_specs = [
+        (UiTheme::System, "System"),
+        (UiTheme::Light, "Light"),
+        (UiTheme::Dark, "Dark"),
+    ];
+    let theme_buttons: [(UiTheme, ToggleButton); 3] = theme_specs.map(|(theme, label)| {
+        let btn = ToggleButton::with_label(label);
+        btn.add_css_class("flat");
+        btn.add_css_class("lindm-seg-btn");
+        btn.set_active(theme == initial_theme);
+        (theme, btn)
     });
-    // Live-preview theme selection; persisted only on Save and reverted on Cancel/Escape.
-    theme_dropdown.connect_selected_notify(move |dd| {
-        let next = match dd.selected() {
-            1 => UiTheme::Dark,
-            2 => UiTheme::System,
-            _ => UiTheme::Light,
-        };
-        apply_gtk_theme(next);
-    });
+    for i in 1..theme_buttons.len() {
+        theme_buttons[i].1.set_group(Some(&theme_buttons[0].1));
+    }
+    for (theme, btn) in &theme_buttons {
+        let target = *theme;
+        // Live-preview theme selection; persisted only on Save and reverted on Cancel/Escape.
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                apply_gtk_theme(target);
+            }
+        });
+        theme_segmented.append(btn);
+    }
 
+    let appearance_group = make_pref_group();
+    append_group_row(
+        &appearance_group,
+        &make_pref_row(
+            "Theme",
+            "Follow your desktop theme or pick a fixed appearance",
+            &theme_segmented,
+        ),
+    );
+    append_section(&content, "Appearance", &appearance_group, true);
+
+    // 2. Folders
+    let download_dir = Entry::new();
+    download_dir.set_width_chars(24);
+    download_dir.set_hexpand(false);
+    let download_dir_row = make_dir_picker_row(parent, &download_dir, "Select Download Folder");
+
+    let temp_dir = Entry::new();
+    temp_dir.set_width_chars(24);
+    temp_dir.set_hexpand(false);
+    let temp_dir_row = make_dir_picker_row(parent, &temp_dir, "Select Temporary Folder");
+
+    let create_category_folders = make_switch();
+
+    let folders_group = make_pref_group();
+    append_group_row(
+        &folders_group,
+        &make_pref_row(
+            "Download folder",
+            "Where completed downloads are saved",
+            &download_dir_row,
+        ),
+    );
+    append_group_row(
+        &folders_group,
+        &make_pref_row(
+            "Temporary folder",
+            "Where in-progress partial files are stored",
+            &temp_dir_row,
+        ),
+    );
+    append_group_row(
+        &folders_group,
+        &make_pref_row(
+            "Sort into category folders",
+            "Organize downloads into subfolders by file type",
+            &create_category_folders,
+        ),
+    );
+    append_section(&content, "Folders", &folders_group, false);
+
+    // 3. Connections and Speed
     let max_connections =
         SpinButton::with_range(f64::from(MIN_CONNECTIONS), f64::from(MAX_CONNECTIONS), 1.0);
-    max_connections.set_halign(Align::Start);
+    max_connections.set_halign(Align::End);
 
     let max_concurrent_downloads = SpinButton::with_range(
         f64::from(MIN_CONCURRENT_DOWNLOADS),
         f64::from(MAX_CONCURRENT_DOWNLOADS),
         1.0,
     );
-    max_concurrent_downloads.set_halign(Align::Start);
+    max_concurrent_downloads.set_halign(Align::End);
 
     let spawn_modes = StringList::new(&["All at once", "One by one"]);
     let spawn_mode = DropDown::new(Some(spawn_modes), gtk4::Expression::NONE);
-    spawn_mode.set_halign(Align::Start);
+    spawn_mode.set_halign(Align::End);
 
     let bandwidth_limit = SpinButton::with_range(0.0, 1_000_000.0, 64.0);
-    bandwidth_limit.set_halign(Align::Start);
+    bandwidth_limit.set_halign(Align::End);
     bandwidth_limit.set_tooltip_text(Some("Global speed limit in KB/s (0 = unlimited)"));
 
+    let conn_group = make_pref_group();
+    append_group_row(
+        &conn_group,
+        &make_pref_row(
+            "Max connections",
+            "Parallel HTTP range connections per download",
+            &max_connections,
+        ),
+    );
+    append_group_row(
+        &conn_group,
+        &make_pref_row(
+            "Max concurrent downloads",
+            "Maximum active transfers running at once",
+            &max_concurrent_downloads,
+        ),
+    );
+    append_group_row(
+        &conn_group,
+        &make_pref_row(
+            "Start connections",
+            "Open range workers immediately or stagger one by one",
+            &spawn_mode,
+        ),
+    );
+    append_group_row(
+        &conn_group,
+        &make_pref_row(
+            "Speed limit (KB/s)",
+            "Global bandwidth cap across all active transfers (0 = unlimited)",
+            &bandwidth_limit,
+        ),
+    );
+    append_section(&content, "Connections and Speed", &conn_group, false);
+
+    // 4. Download Behavior
     let default_ua = Entry::new();
-    default_ua.set_hexpand(true);
+    default_ua.set_width_chars(24);
+    let force_default_ua = make_switch();
+    let preserve_server_mtime = make_switch();
 
-    let force_default_ua = CheckButton::with_label("Always use default User-Agent");
+    let behavior_group = make_pref_group();
+    append_group_row(
+        &behavior_group,
+        &make_pref_row(
+            "Default User-Agent",
+            "HTTP User-Agent sent when a request does not specify one",
+            &default_ua,
+        ),
+    );
+    append_group_row(
+        &behavior_group,
+        &make_pref_row(
+            "Always use default User-Agent",
+            "Override browser-supplied User-Agent headers",
+            &force_default_ua,
+        ),
+    );
+    append_group_row(
+        &behavior_group,
+        &make_pref_row(
+            "Keep original file date from server",
+            "Apply Last-Modified timestamps returned by the server",
+            &preserve_server_mtime,
+        ),
+    );
+    append_section(&content, "Download Behavior", &behavior_group, false);
 
-    let download_dir = Entry::new();
-    download_dir.set_hexpand(true);
-    let download_dir_row = make_dir_picker_row(parent, &download_dir, "Select Download Folder");
+    // 5. Notifications
+    let show_progress_window = make_switch();
+    let show_completion_dialog = make_switch();
 
-    let create_category_folders =
-        CheckButton::with_label("Sort downloads into category subfolders");
+    let notif_group = make_pref_group();
+    append_group_row(
+        &notif_group,
+        &make_pref_row(
+            "Compact progress window",
+            "Show a compact progress window when a download starts",
+            &show_progress_window,
+        ),
+    );
+    append_group_row(
+        &notif_group,
+        &make_pref_row(
+            "Completion dialog",
+            "Show a summary dialog when a download finishes",
+            &show_completion_dialog,
+        ),
+    );
+    append_section(&content, "Notifications", &notif_group, false);
 
-    let temp_dir = Entry::new();
-    temp_dir.set_hexpand(true);
-    let temp_dir_row = make_dir_picker_row(parent, &temp_dir, "Select Temporary Folder");
-
-    let preserve_server_mtime = CheckButton::with_label("Keep original file date from server");
-    let show_progress_window =
-        CheckButton::with_label("Show compact progress window when download starts");
-    let show_completion_dialog = CheckButton::with_label("Show completion dialog when finished");
-    let autostart = CheckButton::with_label("Start LinDM automatically on login");
-    let check_updates_on_startup = CheckButton::with_label("Check for updates on startup");
-
-    let token_row = GtkBox::new(Orientation::Horizontal, 8);
+    // 6. Browser Integration
+    let token_control = GtkBox::new(Orientation::Horizontal, 8);
+    token_control.set_valign(Align::Center);
+    let copy_feedback = Label::new(None);
+    copy_feedback.add_css_class("dim-label");
     let copy_token_btn = Button::with_label("Copy Extension Token");
     copy_token_btn.set_tooltip_text(Some(
         "Copy connection token to paste into browser extension Settings",
     ));
-    let copy_feedback = Label::new(None);
-    copy_feedback.add_css_class("dim-label");
-    token_row.append(&copy_token_btn);
-    token_row.append(&copy_feedback);
+    token_control.append(&copy_feedback);
+    token_control.append(&copy_token_btn);
 
     let copy_feedback_gen = Rc::new(Cell::new(0u64));
     let feedback_weak = copy_feedback.downgrade();
@@ -650,13 +920,13 @@ fn build_general_tab(
         match endpoint.read_extension_token() {
             Ok(ext_token) => {
                 if copy_to_clipboard(&ext_token) {
-                    lbl.set_text("Copied to clipboard");
+                    lbl.set_text("Copied");
                 } else {
                     lbl.set_text("Clipboard unavailable");
                 }
             }
             Err(_) => {
-                lbl.set_text("Extension token unavailable");
+                lbl.set_text("Token unavailable");
             }
         }
         let lbl_clear = lbl.downgrade();
@@ -670,84 +940,39 @@ fn build_general_tab(
         });
     });
 
-    let label_group = SizeGroup::new(SizeGroupMode::Horizontal);
+    let browser_group = make_pref_group();
+    append_group_row(
+        &browser_group,
+        &make_pref_row(
+            "Extension token",
+            "Paste into the LinDM browser extension to authorize downloads",
+            &token_control,
+        ),
+    );
+    append_section(&content, "Browser Integration", &browser_group, false);
 
-    let appearance_grid = make_section_grid();
-    attach_row_grouped(
-        &appearance_grid,
-        0,
-        "Theme:",
-        &theme_dropdown,
-        Some(&label_group),
-    );
-    append_section(&content, "Appearance", &appearance_grid, true);
+    // 7. Startup and Updates
+    let autostart = make_switch();
+    let check_updates_on_startup = make_switch();
 
-    let folders_grid = make_section_grid();
-    attach_row_grouped(
-        &folders_grid,
-        0,
-        "Download folder:",
-        &download_dir_row,
-        Some(&label_group),
+    let startup_group = make_pref_group();
+    append_group_row(
+        &startup_group,
+        &make_pref_row(
+            "Start on login",
+            "Launch LinDM automatically when your desktop session starts",
+            &autostart,
+        ),
     );
-    attach_row_grouped(
-        &folders_grid,
-        1,
-        "Temporary folder:",
-        &temp_dir_row,
-        Some(&label_group),
+    append_group_row(
+        &startup_group,
+        &make_pref_row(
+            "Check for updates on startup",
+            "Check GitHub releases when LinDM starts",
+            &check_updates_on_startup,
+        ),
     );
-    append_section(&content, "Folders", &folders_grid, false);
-
-    let conn_grid = make_section_grid();
-    attach_row_grouped(
-        &conn_grid,
-        0,
-        "Max connections:",
-        &max_connections,
-        Some(&label_group),
-    );
-    attach_row_grouped(
-        &conn_grid,
-        1,
-        "Max concurrent downloads:",
-        &max_concurrent_downloads,
-        Some(&label_group),
-    );
-    attach_row_grouped(
-        &conn_grid,
-        2,
-        "Start connections:",
-        &spawn_mode,
-        Some(&label_group),
-    );
-    attach_row_grouped(
-        &conn_grid,
-        3,
-        "Speed limit (KB/s):",
-        &bandwidth_limit,
-        Some(&label_group),
-    );
-    attach_row_grouped(
-        &conn_grid,
-        4,
-        "Default User-Agent:",
-        &default_ua,
-        Some(&label_group),
-    );
-    append_section(&content, "Connections and Speed", &conn_grid, false);
-
-    let behavior_box = GtkBox::new(Orientation::Vertical, 6);
-    behavior_box.append(&create_category_folders);
-    behavior_box.append(&preserve_server_mtime);
-    behavior_box.append(&force_default_ua);
-    behavior_box.append(&show_progress_window);
-    behavior_box.append(&show_completion_dialog);
-    behavior_box.append(&autostart);
-    behavior_box.append(&check_updates_on_startup);
-    append_section(&content, "Behavior", &behavior_box, false);
-
-    append_section(&content, "Browser Extension", &token_row, false);
+    append_section(&content, "Startup and Updates", &startup_group, false);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -757,7 +982,7 @@ fn build_general_tab(
 
     let tab = GeneralTab {
         container: scroller,
-        theme_dropdown,
+        theme_buttons,
         max_connections,
         max_concurrent_downloads,
         spawn_mode,
@@ -783,7 +1008,7 @@ struct ProxyTab {
     mode: DropDown,
     host: Entry,
     port: SpinButton,
-    use_auth: CheckButton,
+    use_auth: Switch,
     username: Entry,
     password: PasswordEntry,
 }
@@ -836,7 +1061,7 @@ impl ProxyTab {
         }
         {
             let mark = mark_dirty.clone();
-            self.use_auth.connect_toggled(move |_| mark());
+            self.use_auth.connect_active_notify(move |_| mark());
         }
         {
             let mark = mark_dirty.clone();
@@ -873,40 +1098,61 @@ impl ProxyTab {
 }
 
 fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
-    let content = make_tab_content_box(10);
-    let label_group = SizeGroup::new(SizeGroupMode::Horizontal);
+    let content = make_tab_content_box(0);
 
-    let server_grid = make_section_grid();
     let modes = StringList::new(&["No Proxy", "HTTP Proxy", "SOCKS5 Proxy"]);
     let mode = DropDown::new(Some(modes), gtk4::Expression::NONE);
-    mode.set_halign(Align::Start);
 
     let host = Entry::new();
-    host.set_hexpand(true);
+    host.set_width_chars(24);
     host.set_placeholder_text(Some("127.0.0.1"));
 
     let port = SpinButton::with_range(0.0, 65535.0, 1.0);
-    port.set_halign(Align::Start);
 
-    attach_row_grouped(&server_grid, 0, "Proxy type:", &mode, Some(&label_group));
-    attach_row_grouped(&server_grid, 1, "Host:", &host, Some(&label_group));
-    attach_row_grouped(&server_grid, 2, "Port:", &port, Some(&label_group));
-    append_section(&content, "Proxy Server", &server_grid, true);
+    let server_group = make_pref_group();
+    append_group_row(
+        &server_group,
+        &make_pref_row(
+            "Proxy type",
+            "Route downloads through a proxy server",
+            &mode,
+        ),
+    );
+    append_group_row(
+        &server_group,
+        &make_pref_row("Host", "Proxy hostname or IP address", &host),
+    );
+    append_group_row(
+        &server_group,
+        &make_pref_row("Port", "Proxy TCP port (1 to 65535)", &port),
+    );
+    append_section(&content, "Proxy Server", &server_group, true);
 
-    let auth_grid = make_section_grid();
-    let use_auth = CheckButton::with_label("Proxy requires authentication");
-
+    let use_auth = make_switch();
     let username = Entry::new();
-    username.set_hexpand(true);
-
+    username.set_width_chars(24);
     let password = PasswordEntry::new();
-    password.set_hexpand(true);
+    password.set_width_chars(24);
     password.set_show_peek_icon(true);
 
-    auth_grid.attach(&use_auth, 1, 0, 1, 1);
-    attach_row_grouped(&auth_grid, 1, "Username:", &username, Some(&label_group));
-    attach_row_grouped(&auth_grid, 2, "Password:", &password, Some(&label_group));
-    append_section(&content, "Authentication", &auth_grid, false);
+    let auth_group = make_pref_group();
+    append_group_row(
+        &auth_group,
+        &make_pref_row(
+            "Require authentication",
+            "Send proxy credentials when connecting",
+            &use_auth,
+        ),
+    );
+    append_group_row(
+        &auth_group,
+        &make_pref_row("Username", "Proxy account username", &username),
+    );
+    append_group_row(
+        &auth_group,
+        &make_pref_row("Password", "Proxy account password", &password),
+    );
+    append_section(&content, "Authentication", &auth_group, false);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -954,7 +1200,7 @@ fn build_proxy_tab(initial: &ProxySettings) -> ProxyTab {
     let sync_mode = wire_sync();
     mode.connect_selected_notify(move |_| sync_mode());
     let sync_auth = wire_sync();
-    use_auth.connect_toggled(move |_| sync_auth());
+    use_auth.connect_active_notify(move |_| sync_auth());
 
     tab
 }
@@ -1012,8 +1258,10 @@ fn rebuild_passwords_list(
         let empty = Label::new(Some("No saved site logins."));
         empty.set_halign(Align::Start);
         empty.add_css_class("dim-label");
-        empty.set_margin_top(10);
-        empty.set_margin_bottom(10);
+        empty.set_margin_top(12);
+        empty.set_margin_bottom(12);
+        empty.set_margin_start(14);
+        empty.set_margin_end(14);
         list.append(&empty);
         if restore_focus {
             domain_entry.grab_focus();
@@ -1023,15 +1271,14 @@ fn rebuild_passwords_list(
 
     let mut first_remove_btn: Option<Button> = None;
     for entry in entries {
-        let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.set_margin_top(6);
-        row.set_margin_bottom(6);
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.add_css_class("lindm-pref-row");
 
         let domain_lbl = Label::new(Some(&entry.domain));
         domain_lbl.set_halign(Align::Start);
         domain_lbl.set_hexpand(true);
         domain_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        domain_lbl.add_css_class("lindm-kv-key");
+        domain_lbl.add_css_class("lindm-pref-title");
 
         let user_lbl = Label::new(Some(&entry.username));
         user_lbl.set_halign(Align::Start);
@@ -1079,21 +1326,28 @@ fn rebuild_passwords_list(
 }
 
 fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> PasswordsTab {
-    let content = make_tab_content_box(10);
+    let content = make_tab_content_box(0);
 
     let saved_body = GtkBox::new(Orientation::Vertical, 6);
-    let hint = Label::new(Some("Matched automatically by domain during downloads."));
+    let hint = Label::new(Some(
+        "Matched automatically by HTTPS domain during downloads.",
+    ));
     hint.set_halign(Align::Start);
     hint.add_css_class("dim-label");
+    hint.add_css_class("lindm-pref-desc");
     saved_body.append(&hint);
 
+    let list_group = make_pref_group();
     let list = ListBox::new();
     list.set_selection_mode(SelectionMode::None);
     list.add_css_class("lindm-plain-list");
-    saved_body.append(&list);
+    list_group.append(&list);
+    saved_body.append(&list_group);
     append_section(&content, "Saved Site Logins", &saved_body, true);
 
-    let form = GtkBox::new(Orientation::Horizontal, 6);
+    let form_group = make_pref_group();
+    let form = GtkBox::new(Orientation::Horizontal, 8);
+    form.add_css_class("lindm-pref-row");
     let domain_entry = Entry::builder()
         .placeholder_text("Domain (e.g. downloads.example.com)")
         .hexpand(true)
@@ -1109,8 +1363,6 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
     pass_entry.set_show_peek_icon(true);
     pass_entry.update_property(&[gtk4::accessible::Property::Label("Password")]);
     let add_btn = Button::with_label("Add");
-    add_btn.add_css_class("suggested-action");
-    add_btn.add_css_class("lindm-primary-btn");
     add_btn.set_sensitive(false);
     add_btn.set_tooltip_text(Some("Enter a domain to add credentials"));
 
@@ -1135,7 +1387,8 @@ fn build_passwords_tab(initial: &PasswordStore, mark_dirty: &Rc<dyn Fn()>) -> Pa
     form.append(&user_entry);
     form.append(&pass_entry);
     form.append(&add_btn);
-    append_section(&content, "Add Credential", &form, false);
+    form_group.append(&form);
+    append_section(&content, "Add Credential", &form_group, false);
 
     let store = Rc::new(RefCell::new(initial.clone()));
     rebuild_passwords_list(&store, &list, &domain_entry, mark_dirty, false);
@@ -1210,46 +1463,88 @@ struct AboutTab {
     container: ScrolledWindow,
 }
 
+fn make_kv_pref_row(key: &str, value_widget: &impl IsA<gtk4::Widget>) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 16);
+    row.set_valign(Align::Center);
+    row.add_css_class("lindm-pref-row");
+
+    let key_lbl = Label::new(Some(key));
+    key_lbl.set_halign(Align::Start);
+    key_lbl.set_hexpand(true);
+    key_lbl.add_css_class("lindm-pref-title");
+
+    value_widget.as_ref().set_halign(Align::End);
+    value_widget.as_ref().set_valign(Align::Center);
+
+    row.append(&key_lbl);
+    row.append(value_widget);
+    row
+}
+
 fn build_about_tab(
     client: DaemonClient,
     rt: Arc<tokio::runtime::Runtime>,
     on_update_available: Rc<dyn Fn(String, String)>,
 ) -> AboutTab {
-    let content = make_tab_content_box(10);
+    let content = make_tab_content_box(0);
 
-    let about_box = GtkBox::new(Orientation::Vertical, 8);
+    // Centered identity hero: existing Tux app icon + LinDM wordmark + subtitle + version pill
+    let hero = GtkBox::new(Orientation::Vertical, 8);
+    hero.set_halign(Align::Center);
+    hero.add_css_class("lindm-about-hero");
+
+    let tux_icon = Image::from_icon_name(APP_ICON_NAME);
+    tux_icon.set_pixel_size(64);
+    tux_icon.set_halign(Align::Center);
+    tux_icon.set_accessible_role(gtk4::AccessibleRole::Presentation);
+
+    let title = Label::new(Some("LinDM"));
+    title.set_halign(Align::Center);
+    title.add_css_class("lindm-about-title");
+
     let summary = Label::new(Some(
         "Open-source desktop download manager for Linux and Windows",
     ));
-    summary.set_halign(Align::Start);
+    summary.set_halign(Align::Center);
+    summary.set_justify(gtk4::Justification::Center);
     summary.set_wrap(true);
     summary.add_css_class("dim-label");
-    about_box.append(&summary);
 
-    let info_grid = Grid::new();
-    info_grid.set_row_spacing(6);
-    info_grid.set_column_spacing(12);
+    let version_badge = Label::new(Some(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    version_badge.set_halign(Align::Center);
+    version_badge.add_css_class("lindm-version-pill");
+    version_badge.add_css_class("lindm-mono");
 
+    hero.append(&tux_icon);
+    hero.append(&title);
+    hero.append(&summary);
+    hero.append(&version_badge);
+    content.append(&hero);
+
+    // Structured runtime metadata group
     let app_ver = Label::new(Some(&format!("v{}", env!("CARGO_PKG_VERSION"))));
-    app_ver.set_halign(Align::Start);
     app_ver.add_css_class("lindm-mono");
+    app_ver.add_css_class("dim-label");
 
     let daemon_ver = Label::new(Some("Checking..."));
-    daemon_ver.set_halign(Align::Start);
     daemon_ver.add_css_class("lindm-mono");
+    daemon_ver.add_css_class("dim-label");
 
     let platform = Label::new(Some("Linux (GTK4)"));
-    platform.set_halign(Align::Start);
+    platform.add_css_class("dim-label");
 
     let license = Label::new(Some("MIT License"));
-    license.set_halign(Align::Start);
+    license.add_css_class("dim-label");
 
-    attach_row(&info_grid, 0, "App version:", &app_ver);
-    attach_row(&info_grid, 1, "Daemon version:", &daemon_ver);
-    attach_row(&info_grid, 2, "Platform:", &platform);
-    attach_row(&info_grid, 3, "License:", &license);
-    about_box.append(&info_grid);
-    append_section(&content, "LinDM", &about_box, true);
+    let info_group = make_pref_group();
+    append_group_row(&info_group, &make_kv_pref_row("App version", &app_ver));
+    append_group_row(
+        &info_group,
+        &make_kv_pref_row("Daemon version", &daemon_ver),
+    );
+    append_group_row(&info_group, &make_kv_pref_row("Platform", &platform));
+    append_group_row(&info_group, &make_kv_pref_row("License", &license));
+    append_section(&content, "Details", &info_group, false);
 
     {
         let client_health = client.clone();
@@ -1268,33 +1563,44 @@ fn build_about_tab(
         );
     }
 
-    let update_row = GtkBox::new(Orientation::Horizontal, 8);
-    let check_now_btn = Button::with_label("Check Now");
+    // Updates group
+    let update_control = GtkBox::new(Orientation::Horizontal, 10);
+    update_control.set_valign(Align::Center);
     let update_result_lbl = Label::new(None);
-    update_result_lbl.set_halign(Align::Start);
-    update_result_lbl.set_hexpand(true);
-    update_result_lbl.set_wrap(true);
+    update_result_lbl.set_halign(Align::End);
     update_result_lbl.add_css_class("dim-label");
-    update_row.append(&check_now_btn);
-    update_row.append(&update_result_lbl);
-    append_section(&content, "Updates", &update_row, false);
+    let check_now_btn = Button::with_label("Check Now");
+    update_control.append(&update_result_lbl);
+    update_control.append(&check_now_btn);
+
+    let updates_group = make_pref_group();
+    append_group_row(
+        &updates_group,
+        &make_pref_row(
+            "Software updates",
+            "Check GitHub for the latest LinDM release",
+            &update_control,
+        ),
+    );
+    append_section(&content, "Updates", &updates_group, false);
 
     {
         let btn_weak = check_now_btn.downgrade();
         let result_weak = update_result_lbl.downgrade();
+        let rt_upd = rt.clone();
         check_now_btn.connect_clicked(move |_| {
             if let Some(btn) = btn_weak.upgrade() {
                 btn.set_sensitive(false);
             }
             if let Some(lbl) = result_weak.upgrade() {
-                lbl.set_text("Checking for updates...");
+                lbl.set_text("Checking...");
             }
             let client_chk = client.clone();
             let btn_done = btn_weak.clone();
             let result_done = result_weak.clone();
             let on_update = on_update_available.clone();
             spawn_rt_local(
-                &rt,
+                &rt_upd,
                 async move { client_chk.check_updates(true).await },
                 move |res| {
                     if let Some(lbl) = result_done.upgrade() {
@@ -1327,14 +1633,42 @@ fn build_about_tab(
         });
     }
 
-    let links_box = GtkBox::new(Orientation::Vertical, 2);
+    // Full-width clickable project link rows (no raw underlined orange links)
+    let links_group = make_pref_group();
     for &(label, uri) in ABOUT_LINKS {
-        let link = LinkButton::with_label(uri, label);
-        link.set_halign(Align::Start);
-        link.add_css_class("lindm-link");
-        links_box.append(&link);
+        let row_content = GtkBox::new(Orientation::Horizontal, 12);
+        row_content.set_valign(Align::Center);
+        let text_lbl = Label::new(Some(label));
+        text_lbl.set_halign(Align::Start);
+        text_lbl.set_hexpand(true);
+        text_lbl.add_css_class("lindm-pref-title");
+
+        let arrow_lbl = Label::new(Some("↗"));
+        arrow_lbl.add_css_class("dim-label");
+        arrow_lbl.add_css_class("lindm-link-arrow");
+        arrow_lbl.set_accessible_role(gtk4::AccessibleRole::Presentation);
+
+        row_content.append(&text_lbl);
+        row_content.append(&arrow_lbl);
+
+        let link_btn = Button::new();
+        link_btn.set_child(Some(&row_content));
+        link_btn.add_css_class("flat");
+        link_btn.add_css_class("lindm-link-row");
+        link_btn.set_tooltip_text(Some(uri));
+        link_btn.update_property(&[gtk4::accessible::Property::Label(label)]);
+
+        let rt_link = rt.clone();
+        let target_uri = uri.to_string();
+        link_btn.connect_clicked(move |_| {
+            let url = target_uri.clone();
+            rt_link.spawn(async move {
+                open_http_url(&url).await;
+            });
+        });
+        append_group_row(&links_group, &link_btn);
     }
-    append_section(&content, "Links", &links_box, false);
+    append_section(&content, "Project", &links_group, false);
 
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1347,47 +1681,9 @@ fn build_about_tab(
     }
 }
 
-fn make_section_grid() -> Grid {
-    let grid = Grid::new();
-    grid.set_row_spacing(8);
-    grid.set_column_spacing(12);
-    grid
-}
-
-fn attach_row(grid: &Grid, row: i32, label_text: &str, widget: &impl IsA<gtk4::Widget>) {
-    attach_row_grouped(grid, row, label_text, widget, None);
-}
-
-fn attach_row_grouped(
-    grid: &Grid,
-    row: i32,
-    label_text: &str,
-    widget: &impl IsA<gtk4::Widget>,
-    size_group: Option<&SizeGroup>,
-) {
-    let label = Label::new(Some(label_text));
-    label.set_halign(Align::End);
-    if let Some(group) = size_group {
-        group.add_widget(&label);
-    }
-    let widget_ref: &gtk4::Widget = widget.as_ref();
-    widget_ref.update_relation(&[gtk4::accessible::Relation::LabelledBy(
-        &[label.upcast_ref()],
-    )]);
-    if let Some(child) = widget_ref.first_child() {
-        if child.is::<Entry>() || child.is::<PasswordEntry>() || child.is::<SpinButton>() {
-            child.update_relation(&[gtk4::accessible::Relation::LabelledBy(
-                &[label.upcast_ref()],
-            )]);
-        }
-    }
-    grid.attach(&label, 0, row, 1, 1);
-    grid.attach(widget, 1, row, 1, 1);
-}
-
 fn make_dir_picker_row(parent: &Window, entry: &Entry, title: &'static str) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 6);
-    row.set_hexpand(true);
+    row.set_valign(Align::Center);
     row.append(entry);
 
     let browse = Button::with_label("Browse...");
@@ -1445,13 +1741,11 @@ mod tests {
     }
 
     #[test]
-    fn attach_row_and_passwords_tab_wire_at_spi_accessibility_metadata() -> anyhow::Result<()> {
+    fn pref_row_and_passwords_tab_wire_at_spi_accessibility_metadata() -> anyhow::Result<()> {
         crate::run_on_gtk_thread(|| {
-            let grid = make_section_grid();
             let entry = Entry::new();
-            attach_row(&grid, 0, "Host:", &entry);
-            assert!(grid.child_at(0, 0).is_some());
-            assert!(grid.child_at(1, 0).is_some());
+            let row = make_pref_row("Host", "Proxy hostname", &entry);
+            assert!(row.first_child().is_some());
 
             let mark_dirty: Rc<dyn Fn()> = Rc::new(|| {});
             let pw = build_passwords_tab(&PasswordStore::default(), &mark_dirty);

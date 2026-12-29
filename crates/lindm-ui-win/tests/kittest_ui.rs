@@ -18,16 +18,17 @@ use lindm_ui_win::state::{
     STATUS_TOAST_TTL,
 };
 use lindm_ui_win::theme::egui_theme::{
-    add_primary_button_enabled, apply_theme, sync_system_theme_if_needed,
+    add_primary_button_enabled, apply_theme, is_reduced_motion, set_reduced_motion,
+    sync_system_theme_if_needed,
 };
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 use lindm_ui_win::views::{
     can_handle_global_activation_key, render_add_url_modal, render_completion_modal,
-    render_completion_window, render_downloads_table, render_left_rail, render_pairing_banner,
-    render_progress_contents, render_properties_modal, render_quit_modal, render_remove_modal,
-    render_search_bar, render_settings_panel, render_status_bar, render_update_banner,
-    render_workspace_header, AddUrlModalAction, LeftRailState, RemoveModalState, SettingsViewState,
-    WorkspaceHeaderState,
+    render_completion_window, render_contextual_status_toast, render_disconnected_banner,
+    render_downloads_table, render_left_rail, render_pairing_banner, render_progress_contents,
+    render_properties_modal, render_quit_modal, render_remove_modal, render_search_bar,
+    render_settings_panel, render_update_banner, render_workspace_header, AddUrlModalAction,
+    LeftRailState, RemoveModalState, SettingsViewState, WorkspaceHeaderState,
 };
 
 const SCALE_FACTORS: [f32; 3] = [1.0, 1.25, 1.5];
@@ -169,17 +170,6 @@ fn settings_general_with_banners_never_clips_footer_at_768x440() {
                         let (_resolved, palette) = apply_theme(ctx, st.theme);
                         let _ = render_pairing_banner(ctx, &st.pairing, true, false, &palette);
                         let _ = render_update_banner(ctx, "0.7.2", &palette);
-                        render_status_bar(
-                            ctx,
-                            "",
-                            &ConnectionState::Connected,
-                            0,
-                            true,
-                            1,
-                            3,
-                            0,
-                            &palette,
-                        );
                         let mut view_state = SettingsViewState {
                             tab: &mut st.tab,
                             draft: &mut st.draft,
@@ -578,25 +568,39 @@ fn settings_about_is_read_only_and_general_has_update_checkbox_and_browse_button
     // About tab is on screen (presence check before absence checks).
     assert!(harness.query_by_label("GitHub Repository").is_some());
     assert!(
+        harness.query_by_label("Back to Downloads").is_none(),
+        "Redundant Back to Downloads button must be removed from Settings header"
+    );
+    assert!(
         harness.query_by_label("Save").is_none(),
-        "Save button must be hidden on read-only About tab"
+        "Save button must be hidden when Settings is clean"
     );
     assert!(
         harness.query_by_label("Cancel").is_none(),
-        "Cancel button must be hidden on read-only About tab"
+        "Cancel button must be hidden when Settings is clean"
     );
     assert!(
         harness
             .query_by_label("Check for updates on startup")
             .is_none(),
-        "Check for updates on startup should move from About to General -> Behavior"
+        "Check for updates on startup should live in General -> Startup and Updates"
     );
 
-    // Switch to General tab and verify update checkbox + Browse... buttons.
+    // Switch to General tab and verify update toggle + segmented theme + Browse... buttons + hidden clean footer.
     harness.get_by_label("General").click();
     harness.run();
+    assert!(
+        harness.query_by_label("Save").is_none(),
+        "Conditional unsaved-changes footer must stay hidden on clean General tab"
+    );
+    assert!(harness.query_by_label("System").is_some());
+    assert!(harness.query_by_label("Light").is_some());
+    assert!(harness.query_by_label("Dark").is_some());
     assert!(harness
-        .query_by_label("Check for updates on startup")
+        .query_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            "Check for updates on startup"
+        )
         .is_some());
     let browse_buttons: Vec<_> = harness.query_all_by_label("Browse...").collect();
     assert_eq!(
@@ -657,8 +661,8 @@ fn settings_passwords_bounded_to_720px_at_1920x1080() {
     let remove_rect = remove.raw_bounds().expect("remove bounds");
     let row_span = remove_rect.x1 - domain_rect.x0;
     assert!(
-        row_span <= 680.0,
-        "Settings Passwords row stretched to {row_span:.1}px at 1920px viewport; expected <= 660px"
+        row_span <= 740.0,
+        "Settings Passwords row stretched to {row_span:.1}px at 1920px viewport; expected <= 720px"
     );
 }
 
@@ -982,6 +986,9 @@ fn left_rail_and_workspace_header_expose_filters_counts_sort_and_selection_actio
                         sort_column: st.sort_col,
                         sort_direction: st.sort_dir,
                         summary: st.summary,
+                        connection_state: ConnectionState::Connected,
+                        active_count: st.counts.active,
+                        aggregate_speed_bps: 0,
                         palette,
                     },
                 );
@@ -1110,28 +1117,37 @@ fn status_toast_auto_clears_after_ttl_and_disconnect_stays_sticky() {
     assert!(toast.prune(t0 + STATUS_TOAST_TTL).is_none());
     assert_eq!(toast.text(), "");
 
-    // Verify status bar still shows sticky disconnect message even when toast is empty.
+    // Verify contextual disconnected banner shows sanitized error and Retry action.
     let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
-    let mut harness = Harness::builder().with_size(size).build(|ctx| {
-        let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-        render_status_bar(
-            ctx,
-            toast.text(),
-            &ConnectionState::Disconnected("Cannot reach LinDM background service.".to_string()),
-            0,
-            false,
-            0,
-            2,
-            0,
-            &palette,
-        );
-        egui::CentralPanel::default().show(ctx, |_| {});
-    });
+    let mut retried = false;
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, retry_flag: &mut bool| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            if render_disconnected_banner(
+                ctx,
+                &ConnectionState::Disconnected(
+                    "Cannot reach LinDM background service.".to_string(),
+                ),
+                &palette,
+            ) {
+                *retry_flag = true;
+            }
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        retried,
+    );
     harness.run();
     assert!(harness
-        .query_by_label("Cannot reach LinDM background service.")
+        .query_by_label_contains("Cannot reach LinDM background service.")
         .is_some());
-    assert!(harness.query_by_label("Disconnected").is_some());
+    assert!(harness.query_by_label("Retry").is_some());
+    harness.get_by_label("Retry").click();
+    harness.run();
+    retried = *harness.state();
+    assert!(
+        retried,
+        "clicking Retry on disconnected banner must return true"
+    );
 }
 
 #[test]
@@ -1247,7 +1263,10 @@ fn transfer_rows_expose_direct_quick_actions_for_pause_resume_open_and_remove() 
     harness.run();
     assert!(harness.state().opened_folder.is_some());
 
-    harness.get_by_label("Remove dl-done.tar.gz").click();
+    // Overflow menu exposes Remove from list cleanly without cluttering the row.
+    harness.get_by_label("More actions dl-done.tar.gz").click();
+    harness.run();
+    harness.get_by_label("Remove from list").click();
     harness.run();
     assert_eq!(harness.state().deleted_id.as_deref(), Some("dl-done"));
 }
@@ -1452,7 +1471,12 @@ fn about_tab_after_disconnect_clears_version_loading_and_disables_update_check()
 
     assert!(harness.query_by_label("Unavailable").is_some());
     assert!(harness.query_by_label("Refreshing...").is_none());
-    assert!(harness.query_by_label("v0.7.2").is_some()); // App version stays shown
+    let app_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        harness.query_all_by_label(&app_ver).count(),
+        2,
+        "About page should show app version in both hero badge and Details row"
+    );
     harness.get_by_label("Check Now").click();
     harness.run();
     assert!(
@@ -1516,21 +1540,13 @@ fn settings_footer_and_status_bar_keep_right_controls_visible_at_768px_with_long
     let status_copy = long_status.clone();
     let mut status_harness = Harness::builder().with_size(size).build(move |ctx| {
         let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-        render_status_bar(
-            ctx,
-            &status_copy,
-            &ConnectionState::Connected,
-            2,
-            false,
-            1,
-            5,
-            0,
-            &palette,
-        );
+        render_contextual_status_toast(ctx, &status_copy, &palette);
+        egui::CentralPanel::default().show(ctx, |_| {});
     });
     status_harness.run();
-    let summary_node = status_harness.get_by_label("1 active · 5 total");
-    assert_node_within_viewport(&summary_node, size, "1 active · 5 total");
+    assert!(status_harness
+        .query_by_label_contains("Completed:")
+        .is_some());
 }
 
 #[test]
@@ -1719,6 +1735,9 @@ fn workspace_sort_selector_changes_column_and_direction() {
                     sort_column: st.sort_column,
                     sort_direction: st.sort_direction,
                     summary: SelectionSummary::default(),
+                    connection_state: ConnectionState::Connected,
+                    active_count: 0,
+                    aggregate_speed_bps: 0,
                     palette,
                 },
             );
@@ -1805,9 +1824,9 @@ fn transfer_list_25_rows_uses_non_floating_scrollbar() {
         "non-floating scrollbar must reserve positive horizontal width"
     );
     let action_btn = harness
-        .get_by_label("Remove dl-scroll-00.tar.gz")
+        .get_by_label("More actions dl-scroll-00.tar.gz")
         .raw_bounds()
-        .expect("first row remove button bounds");
+        .expect("first row overflow menu button bounds");
     let expected_right = f64::from(size.x - reserve);
     assert!(
         action_btn.x1 <= expected_right + 1.0,
@@ -1996,7 +2015,7 @@ fn focused_table_row_enter_opens_properties_and_space_toggles_pause() {
     harness.run();
 
     // Focus the row (simulating keyboard Tab navigation onto the row).
-    let row_label = "dl-row-kb.tar.gz, 1.0 MB, 512.0 KB of 1.0 MB (50.0%) · Downloading";
+    let row_label = "dl-row-kb.tar.gz, 1.0 MB, Downloading · 50.0% · cdn.example.com";
     harness.get_by_label(row_label).focus();
     harness.run();
 
@@ -2230,7 +2249,7 @@ fn multi_select_context_menu_exposes_actions_for_entire_selection() {
 
     // Right-click the Paused row while both Downloading and Paused rows are selected.
     let bounds = harness
-        .get_by_label("dl-paused.tar.gz, 1.0 MB, Paused · 50% · 512.0 KB of 1.0 MB")
+        .get_by_label("dl-paused.tar.gz, 1.0 MB, Paused · 50% · cdn.example.com")
         .raw_bounds()
         .expect("paused row bounds");
     let click_pos = egui::pos2(
@@ -2530,31 +2549,35 @@ fn footer_telemetry_states_speed_visibility_and_idle_repaints() {
     model.sync_downloads(vec![dl1, dl2, paused]);
     assert_eq!(model.aggregate_speed_bps(), 2_000_000);
 
-    // 1) Connecting state
+    // 1) Connecting state shows compact contextual Connecting... pill in workspace header
     let size = egui::vec2(768.0, 440.0);
     let mut conn_harness = Harness::builder().with_size(size).build(|ctx| {
         let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-        render_status_bar(
+        let _ = render_workspace_header(
             ctx,
-            "",
-            &ConnectionState::Connecting,
-            0,
-            false,
-            0,
-            0,
-            0,
-            &palette,
+            &WorkspaceHeaderState {
+                active_filter: QueueFilter::All,
+                visible_count: 0,
+                search_open: false,
+                sort_column: SortColumn::LastTry,
+                sort_direction: SortDirection::Desc,
+                summary: SelectionSummary::default(),
+                connection_state: ConnectionState::Connecting,
+                active_count: 0,
+                aggregate_speed_bps: 0,
+                palette,
+            },
         );
+        render_contextual_status_toast(ctx, "", &palette);
         egui::CentralPanel::default().show(ctx, |_| {});
     });
     conn_harness.run();
-    assert!(conn_harness
-        .query_by_label("Connecting to LinDM...")
-        .is_some());
+    assert!(conn_harness.query_by_label("Connecting...").is_some());
+    assert!(conn_harness.query_by_label("Ready").is_none());
     assert!(conn_harness.query_by_label_contains("↓").is_none());
     assert!(!conn_harness.ctx.has_requested_repaint());
 
-    // 2) Ready + active aggregate speed at 768x440 @ 150% zoom
+    // 2) Active transfers show contextual aggregate speed + active count in workspace header (no Ready footer)
     let speed = model.aggregate_speed_bps();
     let active = model.active_count();
     let total = model.len();
@@ -2563,49 +2586,63 @@ fn footer_telemetry_states_speed_visibility_and_idle_repaints() {
         .with_pixels_per_point(1.5)
         .build(move |ctx| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
-            render_status_bar(
+            let _ = render_workspace_header(
                 ctx,
-                "",
-                &ConnectionState::Connected,
-                0,
-                false,
-                active,
-                total,
-                speed,
-                &palette,
+                &WorkspaceHeaderState {
+                    active_filter: QueueFilter::All,
+                    visible_count: total,
+                    search_open: false,
+                    sort_column: SortColumn::LastTry,
+                    sort_direction: SortDirection::Desc,
+                    summary: SelectionSummary::default(),
+                    connection_state: ConnectionState::Connected,
+                    active_count: active,
+                    aggregate_speed_bps: speed,
+                    palette,
+                },
             );
+            render_contextual_status_toast(ctx, "", &palette);
             egui::CentralPanel::default().show(ctx, |_| {});
         });
     active_harness.run();
-    assert!(active_harness.query_by_label("Ready").is_some());
+    assert!(
+        active_harness.query_by_label("Ready").is_none(),
+        "Permanent Ready bar must be removed"
+    );
     let speed_node = active_harness.get_by_label_contains("↓ ");
     assert_node_within_viewport(&speed_node, size, "aggregate speed @ 1.5x");
-    let summary_node = active_harness.get_by_label("2 active · 3 total");
-    assert_node_within_viewport(&summary_node, size, "summary @ 1.5x");
+    let active_node = active_harness.get_by_label("· 2 active");
+    assert_node_within_viewport(&active_node, size, "active count @ 1.5x");
     assert!(!active_harness.ctx.has_requested_repaint());
 
-    // 3) Ready + idle (speed == 0) hides speed and shows transient toast without obscuring it
-    let mut idle_harness = Harness::builder().with_size(size).build(|ctx| {
+    // 3) Connected & idle with transient toast shows toast and hides speed/Ready
+    let mut toast_harness = Harness::builder().with_size(size).build(|ctx| {
         let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
-        render_status_bar(
+        let _ = render_workspace_header(
             ctx,
-            "URL copied to clipboard",
-            &ConnectionState::Connected,
-            0,
-            false,
-            0,
-            3,
-            0,
-            &palette,
+            &WorkspaceHeaderState {
+                active_filter: QueueFilter::All,
+                visible_count: 3,
+                search_open: false,
+                sort_column: SortColumn::LastTry,
+                sort_direction: SortDirection::Desc,
+                summary: SelectionSummary::default(),
+                connection_state: ConnectionState::Connected,
+                active_count: 0,
+                aggregate_speed_bps: 0,
+                palette,
+            },
         );
+        render_contextual_status_toast(ctx, "URL copied to clipboard", &palette);
         egui::CentralPanel::default().show(ctx, |_| {});
     });
-    idle_harness.run();
-    assert!(idle_harness
+    toast_harness.run();
+    assert!(toast_harness
         .query_by_label("URL copied to clipboard")
         .is_some());
-    assert!(idle_harness.query_by_label_contains("↓").is_none());
-    assert!(!idle_harness.ctx.has_requested_repaint());
+    assert!(toast_harness.query_by_label("Ready").is_none());
+    assert!(toast_harness.query_by_label_contains("↓").is_none());
+    assert!(!toast_harness.ctx.has_requested_repaint());
 }
 
 #[test]
@@ -2662,6 +2699,9 @@ fn empty_state_cta_isolation_and_toolbar_label_uniqueness() {
                         sort_column: SortColumn::LastTry,
                         sort_direction: SortDirection::Desc,
                         summary: SelectionSummary::default(),
+                        connection_state: st.conn.clone(),
+                        active_count: st.model.active_count(),
+                        aggregate_speed_bps: st.model.aggregate_speed_bps(),
                         palette,
                     },
                 );
@@ -2766,7 +2806,8 @@ fn empty_state_cta_isolation_and_toolbar_label_uniqueness() {
     assert_eq!(h_empty_search.query_all_by_label("+ Add URL").count(), 1);
 
     // 6) Truly empty (connected + initialized + 0 downloads + empty search):
-    //    Empty-state CTA matches rail "+ Add URL" label and opens Add modal.
+    //    Single primary "+ Add URL" stays exclusively in the sidebar; empty state shows verified
+    //    shortcut hints (Ctrl+N, Ctrl+V) and quiet secondary "Add download URL..." action.
     let mut h_truly_empty = build_case(
         true,
         false,
@@ -2776,17 +2817,18 @@ fn empty_state_cta_isolation_and_toolbar_label_uniqueness() {
     );
     h_truly_empty.run();
     assert!(h_truly_empty.query_by_label("No downloads yet").is_some());
-    let add_buttons: Vec<_> = h_truly_empty.query_all_by_label("+ Add URL").collect();
+    assert!(h_truly_empty.query_by_label("Ctrl+N").is_some());
+    assert!(h_truly_empty.query_by_label("Ctrl+V").is_some());
     assert_eq!(
-        add_buttons.len(),
-        2,
-        "truly empty state must show both rail and empty-state '+ Add URL' buttons"
+        h_truly_empty.query_all_by_label("+ Add URL").count(),
+        1,
+        "sidebar + Add URL must remain the sole primary CTA"
     );
-    add_buttons[1].click();
+    h_truly_empty.get_by_label("Add download URL...").click();
     h_truly_empty.run();
     assert!(
         h_truly_empty.state().open_add_clicked,
-        "clicking empty-state + Add URL CTA must trigger open_add_clicked"
+        "clicking quiet empty-state Add download URL... button must trigger open_add_clicked"
     );
 }
 
@@ -2890,20 +2932,13 @@ fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
                                 sort_column: SortColumn::LastTry,
                                 sort_direction: SortDirection::Desc,
                                 summary,
+                                connection_state: ConnectionState::Connected,
+                                active_count: st.model.active_count(),
+                                aggregate_speed_bps: st.model.aggregate_speed_bps(),
                                 palette,
                             },
                         );
-                        render_status_bar(
-                            ctx,
-                            "",
-                            &ConnectionState::Connected,
-                            summary.total,
-                            false,
-                            st.model.active_count(),
-                            st.model.len(),
-                            st.model.aggregate_speed_bps(),
-                            &palette,
-                        );
+                        render_contextual_status_toast(ctx, "", &palette);
                         let _ = render_downloads_table(
                             ctx,
                             &st.model,
@@ -2924,14 +2959,7 @@ fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
                     },
                 );
             harness.run();
-            for label in [
-                "+ Add URL",
-                "Pause",
-                "Delete",
-                "Search",
-                "Settings",
-                "Ready",
-            ] {
+            for label in ["+ Add URL", "Pause", "Delete", "Search", "Settings"] {
                 let node = harness.get_by_label(label);
                 assert_node_within_viewport(
                     &node,
@@ -2940,9 +2968,218 @@ fn redesigned_workbench_narrow_zoom_contrast_and_idle_repaints() {
                 );
             }
             assert!(
+                harness.query_by_label("Ready").is_none(),
+                "Permanent Ready footer must not render in redesigned shell"
+            );
+            assert!(
                 !harness.ctx.has_requested_repaint(),
                 "redesigned shell ({theme:?} @ {ppp}x) must not request idle repaints"
             );
         }
     }
+}
+
+#[test]
+fn rail_detached_pill_geometry_focus_distinction_and_reduced_motion_settle() {
+    let size = egui::vec2(MAIN_WINDOW_DEFAULT_WIDTH, 560.0);
+    for theme in THEMES {
+        let mut harness = Harness::builder().with_size(size).build(|ctx| {
+            let (_resolved, palette) = apply_theme(ctx, theme);
+            let _ = render_left_rail(
+                ctx,
+                &LeftRailState {
+                    active_filter: QueueFilter::All,
+                    counts: QueueCounts {
+                        all: 2,
+                        active: 1,
+                        paused: 0,
+                        completed: 1,
+                        failed: 0,
+                    },
+                    show_settings: false,
+                    compact_override: Some(false),
+                    palette,
+                },
+            );
+            egui::CentralPanel::default().show(ctx, |_| {});
+        });
+        harness.run();
+        // Focus an unselected item ("Active") to verify distinct focus vs selected paint.
+        harness.get_by_label("Active").focus();
+        harness.run();
+
+        let palette = ThemePalette::for_theme(theme.resolve());
+        let accent = palette.accent_indicator.to_color32();
+        let focus = palette.focus_ring.to_color32();
+        assert_ne!(
+            accent, focus,
+            "{theme:?}: keyboard focus ring must differ from orange selected indicator"
+        );
+
+        let ctx_copy = harness.ctx.clone();
+        let output = ctx_copy.run(egui::RawInput::default(), |ctx| {
+            let (_resolved, p) = apply_theme(ctx, theme);
+            let _ = render_left_rail(
+                ctx,
+                &LeftRailState {
+                    active_filter: QueueFilter::All,
+                    counts: QueueCounts {
+                        all: 2,
+                        active: 1,
+                        paused: 0,
+                        completed: 1,
+                        failed: 0,
+                    },
+                    show_settings: false,
+                    compact_override: Some(false),
+                    palette: p,
+                },
+            );
+            egui::CentralPanel::default().show(ctx, |_| {});
+        });
+
+        let mut found_detached_pill = false;
+        let mut found_neutral_focus = false;
+        for clipped in &output.shapes {
+            if let egui::Shape::Rect(r) = &clipped.shape {
+                if r.fill == accent
+                    && (r.rect.width() - 3.0).abs() <= 0.25
+                    && (r.rect.height() - 16.0).abs() <= 0.5
+                {
+                    found_detached_pill = true;
+                }
+                if r.stroke.color == focus && r.stroke.width >= 1.0 {
+                    found_neutral_focus = true;
+                }
+            }
+        }
+        assert!(
+            found_detached_pill,
+            "{theme:?}: selected rail item must paint a detached 3px x 16px orange pill"
+        );
+        assert!(
+            found_neutral_focus,
+            "{theme:?}: focused unselected rail item must paint a distinct neutral focus outline"
+        );
+        assert!(
+            !harness.ctx.has_requested_repaint(),
+            "{theme:?}: rail animations must settle to zero idle repaints"
+        );
+    }
+
+    // Verify reduced motion collapses transition durations to 0.0 and settles in 1 step.
+    let mut rm_harness = Harness::builder().with_size(size).build_state(
+        |ctx, compact: &mut bool| {
+            set_reduced_motion(ctx, true);
+            assert!(is_reduced_motion(ctx));
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            assert!(
+                is_reduced_motion(ctx),
+                "apply_theme must preserve reduced_motion setting"
+            );
+            let _ = render_left_rail(
+                ctx,
+                &LeftRailState {
+                    active_filter: QueueFilter::All,
+                    counts: QueueCounts::default(),
+                    show_settings: false,
+                    compact_override: Some(*compact),
+                    palette,
+                },
+            );
+            egui::CentralPanel::default().show(ctx, |_| {});
+        },
+        false,
+    );
+    rm_harness.run();
+    *rm_harness.state_mut() = true;
+    // SidePanel width change triggers a single layout settle pass, then zero repaints.
+    rm_harness.run_steps(3);
+    assert!(
+        !rm_harness.ctx.has_requested_repaint(),
+        "with reduced motion active, rail collapse must settle without ongoing animation repaints"
+    );
+}
+
+#[test]
+fn download_rows_keep_aligned_slot_geometry_across_all_states() {
+    let size = egui::vec2(1040.0, 480.0);
+    let mut model = DownloadTableModel::default();
+    model.sync_downloads(vec![
+        sample_download("row-dl", PersistedStatus::Downloading),
+        sample_download("row-pa", PersistedStatus::Paused),
+        sample_download("row-ok", PersistedStatus::Completed),
+        sample_download("row-er", PersistedStatus::Failed),
+    ]);
+    let visible_ids: Vec<String> = vec![
+        "row-dl".into(),
+        "row-pa".into(),
+        "row-ok".into(),
+        "row-er".into(),
+    ];
+
+    struct State {
+        model: DownloadTableModel,
+        visible_ids: Vec<String>,
+        selection: SelectionState,
+        table_state: TableViewState,
+    }
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, st: &mut State| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            let _ = render_downloads_table(
+                ctx,
+                &st.model,
+                &st.visible_ids,
+                &mut st.selection,
+                &mut st.table_state,
+                &ConnectionState::Connected,
+                &palette,
+                true,
+            );
+        },
+        State {
+            model,
+            visible_ids,
+            selection: SelectionState::default(),
+            table_state: TableViewState::default(),
+        },
+    );
+    harness.run();
+
+    // Primary and overflow action buttons must stay aligned on the exact same X column across all 4 states.
+    let action_labels = [
+        ("Pause row-dl.tar.gz", "More actions row-dl.tar.gz"),
+        ("Resume row-pa.tar.gz", "More actions row-pa.tar.gz"),
+        ("Open Folder row-ok.tar.gz", "More actions row-ok.tar.gz"),
+        ("Resume row-er.tar.gz", "More actions row-er.tar.gz"),
+    ];
+    let mut first_primary_x: Option<f64> = None;
+    let mut first_more_x: Option<f64> = None;
+    for (primary, more) in action_labels {
+        let p_rect = harness.get_by_label(primary).raw_bounds().expect(primary);
+        let m_rect = harness.get_by_label(more).raw_bounds().expect(more);
+        if let Some(px) = first_primary_x {
+            assert!(
+                (p_rect.x0 - px).abs() <= 0.5,
+                "primary action '{primary}' drifted horizontally ({:.1} vs {px:.1})",
+                p_rect.x0
+            );
+        } else {
+            first_primary_x = Some(p_rect.x0);
+        }
+        if let Some(mx) = first_more_x {
+            assert!(
+                (m_rect.x0 - mx).abs() <= 0.5,
+                "overflow action '{more}' drifted horizontally ({:.1} vs {mx:.1})",
+                m_rect.x0
+            );
+        } else {
+            first_more_x = Some(m_rect.x0);
+        }
+    }
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "4-state download list must settle to zero idle repaints"
+    );
 }

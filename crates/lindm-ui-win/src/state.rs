@@ -101,10 +101,10 @@ pub const MAIN_WINDOW_DEFAULT_WIDTH: f32 = 980.0;
 pub const MAIN_WINDOW_DEFAULT_HEIGHT: f32 = 560.0;
 pub const MAIN_WINDOW_MIN_WIDTH: f32 = 768.0;
 pub const MAIN_WINDOW_MIN_HEIGHT: f32 = 440.0;
-pub const RAIL_EXPANDED_WIDTH: f32 = 192.0;
+pub const RAIL_EXPANDED_WIDTH: f32 = 224.0;
 pub const RAIL_COMPACT_WIDTH: f32 = 56.0;
 pub const NARROW_RAIL_BREAKPOINT: f32 = 780.0;
-pub const TRANSFER_ROW_HEIGHT: f32 = 68.0;
+pub const TRANSFER_ROW_HEIGHT: f32 = 88.0;
 pub const COMPLETION_WINDOW_MIN_WIDTH: f32 = 480.0;
 pub const COMPLETION_WINDOW_MIN_HEIGHT: f32 = 235.0;
 
@@ -194,23 +194,22 @@ pub fn matches_queue_and_search(
     filter.matches(view) && matches_search(view, query_lower)
 }
 
-pub const PROGRESS_WINDOW_WIDTH: f32 = 540.0;
+pub const PROGRESS_WINDOW_WIDTH: f32 = 580.0;
 pub const PROGRESS_WINDOW_HEIGHT: f32 = 436.0;
 pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 480.0;
 pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 420.0;
-pub const PROGRESS_BODY_MARGIN: i8 = 14;
+pub const PROGRESS_MAX_CONTENT_WIDTH: f32 = 640.0;
+pub const PROGRESS_BODY_MARGIN: i8 = 16;
 pub const PROGRESS_FOOTER_PAD_Y: i8 = 10;
 pub const PROGRESS_BUTTON_MIN_H: f32 = 30.0;
-pub const PROGRESS_GRID_ROWS: usize = 7;
-pub const PROGRESS_GRID_URL_ROW_H: f32 = 30.0;
-pub const PROGRESS_GRID_ROW_H: f32 = 28.0;
-pub const PROGRESS_GRID_SPACING_Y: f32 = 6.0;
-pub const PROGRESS_ITEM_SPACING_Y: f32 = 6.0;
-pub const PROGRESS_SECTION_GAP_MAIN: f32 = 10.0;
-pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 8.0;
-pub const PROGRESS_MAIN_BAR_H: f32 = 10.0;
-pub const PROGRESS_SEGMENTS_LABEL_H: f32 = 18.0;
-pub const PROGRESS_SEGMENTS_BAR_H: f32 = 14.0;
+pub const PROGRESS_IDENTITY_H: f32 = 68.0;
+pub const PROGRESS_TRANSFER_CARD_H: f32 = 104.0;
+pub const PROGRESS_DETAILS_HEADER_H: f32 = 28.0;
+pub const PROGRESS_DETAILS_BODY_H: f32 = 76.0;
+pub const PROGRESS_SECTION_GAP_MAIN: f32 = 12.0;
+pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 10.0;
+pub const PROGRESS_MAIN_BAR_H: f32 = 6.0;
+pub const PROGRESS_SEGMENTS_BAR_H: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProgressWindowLayout {
@@ -225,21 +224,15 @@ impl ProgressWindowLayout {
     pub fn compute(viewport_height: f32) -> Self {
         let footer_height = f32::from(PROGRESS_FOOTER_PAD_Y) * 2.0 + PROGRESS_BUTTON_MIN_H + 2.0;
         let footer_top = (viewport_height - footer_height).max(0.0);
-        let non_url_rows = PROGRESS_GRID_ROWS.saturating_sub(1) as f32;
-        let grid_height = PROGRESS_GRID_URL_ROW_H
-            + non_url_rows * PROGRESS_GRID_ROW_H
-            + non_url_rows * PROGRESS_GRID_SPACING_Y;
         let body_margin = f32::from(PROGRESS_BODY_MARGIN);
         let segments_bar_bottom = body_margin
-            + grid_height
+            + PROGRESS_IDENTITY_H
             + PROGRESS_SECTION_GAP_MAIN
-            + PROGRESS_ITEM_SPACING_Y * 2.0
-            + PROGRESS_MAIN_BAR_H
+            + PROGRESS_TRANSFER_CARD_H
             + PROGRESS_SECTION_GAP_SEGMENTS
-            + PROGRESS_ITEM_SPACING_Y * 2.0
-            + PROGRESS_SEGMENTS_LABEL_H
-            + PROGRESS_ITEM_SPACING_Y
-            + PROGRESS_SEGMENTS_BAR_H;
+            + PROGRESS_DETAILS_HEADER_H
+            + 6.0
+            + PROGRESS_DETAILS_BODY_H;
         let body_required_height = segments_bar_bottom + body_margin;
 
         Self {

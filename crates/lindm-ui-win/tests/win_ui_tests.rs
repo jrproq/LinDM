@@ -811,9 +811,14 @@ fn theme_preferences_wcag_contrast_and_ipc_startup_commands_work() -> anyhow::Re
             ),
             ("error_dot/chrome", palette.error, palette.chrome),
             ("border/surface", palette.border, palette.surface),
+            ("border/elevated", palette.border, palette.elevated),
             ("border/input_bg", palette.border, palette.input_bg),
             ("border/chrome", palette.border, palette.chrome),
             ("border/canvas", palette.border, palette.canvas),
+            ("toggle_on/surface", palette.toggle_on, palette.surface),
+            ("toggle_on/canvas", palette.toggle_on, palette.canvas),
+            ("focus_ring/surface", palette.focus_ring, palette.surface),
+            ("focus_ring/chrome", palette.focus_ring, palette.chrome),
         ] {
             let ratio = contrast_ratio(fg, bg);
             assert!(

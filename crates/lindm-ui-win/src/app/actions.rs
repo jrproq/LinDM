@@ -1,6 +1,31 @@
 use super::*;
 
 impl MainWindowApp {
+    pub(super) fn retry_daemon_connection(&mut self, ctx: &egui::Context) {
+        self.connection_state = ConnectionState::Connecting;
+        let endpoint = self.endpoint.clone();
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            match DaemonClient::connect_or_spawn(endpoint).await {
+                Ok(client) => {
+                    let items = client.list_downloads().await.ok();
+                    let _ = tx.send(UiMessage::Daemon(DaemonEvent::ClientUpdated(client)));
+                    let _ = tx.send(UiMessage::Daemon(DaemonEvent::Connected));
+                    if let Some(items) = items {
+                        let _ = tx.send(UiMessage::Daemon(DaemonEvent::DownloadsLoaded(items)));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiMessage::Daemon(DaemonEvent::Disconnected(
+                        err.to_string(),
+                    )));
+                }
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
     pub(super) fn refresh_daemon_health(&self, ctx: &egui::Context) {
         let Some(client) = self.client.clone() else {
             return;
@@ -269,6 +294,11 @@ impl MainWindowApp {
             .first()
             .map(|v| v.item.filename.clone())
             .unwrap_or_default();
+        let first_status_subtitle = views
+            .first()
+            .map(|v| crate::views::format_remove_single_subtitle(v))
+            .unwrap_or_default();
+        let summary = SelectionSummary::from_views(&views);
         let completed_snapshot = snapshot_completed_ids(&views);
         let mode = if completed_snapshot.is_empty() {
             RemoveMode::RemoveFromList
@@ -278,6 +308,8 @@ impl MainWindowApp {
         self.remove_modal = Some(RemoveModalState {
             ids,
             first_filename,
+            first_status_subtitle,
+            summary,
             completed_snapshot,
             mode,
         });
