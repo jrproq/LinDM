@@ -36,7 +36,7 @@ uuid = { workspace = true, optional = true }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["fs"], optional = true }
+rustix = { version = "1", default-features = false, features = ["fs", "std"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 dirs = "6"

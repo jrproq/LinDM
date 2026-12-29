@@ -58,9 +58,15 @@ if ($ManifestObj.path -ne "lindm-native-host.exe" -or
 
 Push-Location $RepoRoot
 try {
-    & cargo build --release --locked -p lindm-daemon --bin lindm-daemon --bin lindm-native-host -p lindm-ui-win --bin lindm-ui-win --bin lindm-tray
+    # Build each package separately so Cargo feature unification does not pull
+    # lindm-daemon's reqwest/rustls-tls and lindm-core/engine into lindm-ui-win/lindm-tray.
+    & cargo build --release --locked -p lindm-daemon --bin lindm-daemon --bin lindm-native-host
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed with exit code $LASTEXITCODE"
+        throw "cargo build (lindm-daemon) failed with exit code $LASTEXITCODE"
+    }
+    & cargo build --release --locked -p lindm-ui-win --bin lindm-ui-win --bin lindm-tray
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build (lindm-ui-win) failed with exit code $LASTEXITCODE"
     }
 } finally {
     Pop-Location

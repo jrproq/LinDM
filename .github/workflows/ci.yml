@@ -3,18 +3,63 @@ name: Linux & Extension CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
+  quick-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting and packaging shell scripts
+        run: |
+          cargo fmt --all --check
+          bash -n install.sh packaging/build-deb.sh packaging/debian/postinst packaging/debian/postrm
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Build and lint browser extensions
+        working-directory: extension
+        run: |
+          npm ci
+          npm run build:all
+          npm run lint
+
   linux-and-extension-check:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install system build and headless GTK test dependencies
         run: |
@@ -22,7 +67,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config xvfb
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -31,28 +76,34 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
-      - name: Check formatting and Clippy
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-ci"
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Check Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test Rust workspace (with Xvfb for GTK4)
-        run: xvfb-run -a cargo test --workspace -- --test-threads=2
+        run: |
+          xvfb-run -a cargo nextest run --workspace --all-targets --locked
+          cargo test --workspace --doc --locked
 
-      - name: Build daemon binary for extension contract tests
-        run: cargo build --locked --bin lindm-daemon
+      - name: Ensure daemon binary for extension contract tests
+        run: test -x target/debug/lindm-daemon || cargo build --locked -p lindm-daemon --bin lindm-daemon
 
-      - name: Build, lint, and test browser extensions
+      - name: Test browser extensions against daemon
         working-directory: extension
         env:
           LINDM_DAEMON_BIN: ${{ github.workspace }}/target/debug/lindm-daemon
         run: |
           npm ci
-          npm run build:all
-          npm run lint
           npm test
-
-      - name: Check packaging shell scripts
-        run: bash -n install.sh packaging/build-deb.sh packaging/debian/postinst packaging/debian/postrm

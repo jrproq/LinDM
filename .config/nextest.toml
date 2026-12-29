@@ -1,0 +1,7 @@
+[test-groups]
+# Serialize GTK4 UI tests so Xvfb/GTK global display state cannot race.
+gtk-ui = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(lindm-ui)'
+test-group = 'gtk-ui'

@@ -20,7 +20,10 @@ require_cmd dpkg-deb
 require_cmd npm
 require_cmd node
 
-cargo build --release --bin lindm-daemon --bin lindm-ui
+# Build each package separately so Cargo feature unification does not pull
+# lindm-daemon's reqwest/rustls-tls and lindm-core/engine into lindm-ui.
+cargo build --release -p lindm-daemon --bin lindm-daemon
+cargo build --release -p lindm-ui --bin lindm-ui
 npm --prefix extension run build:all
 
 chmod 0755 packaging/debian/postinst packaging/debian/postrm packaging/native-messaging/lindm-native-host
