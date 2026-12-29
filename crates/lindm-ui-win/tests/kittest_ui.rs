@@ -15,8 +15,8 @@ use lindm_ui_win::state::{
     ProxyOverrideChoice, QueueCounts, QueueFilter, SelectionState, SettingsDraft, StatusToast,
     TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
     MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH,
-    STATUS_TOAST_TTL,
+    PROGRESS_WINDOW_HEIGHT, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
+    PROGRESS_WINDOW_WIDTH, RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, STATUS_TOAST_TTL,
 };
 use lindm_ui_win::theme::egui_theme::{
     add_primary_button_enabled, apply_theme, is_reduced_motion, set_reduced_motion,
@@ -251,10 +251,14 @@ fn properties_modal_worst_case_never_clips_footer_at_768x440() {
 }
 
 #[test]
-fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
-    let size = egui::vec2(PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT);
-    let active_view =
-        DownloadView::from_item(sample_download("dl-prog", PersistedStatus::Downloading));
+fn progress_view_fits_compact_default_and_stops_animation_when_paused_or_failed() {
+    let size = egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT);
+    let mut item = sample_download("dl-prog", PersistedStatus::Downloading);
+    item.total_bytes = Some(7_240_000_000);
+    item.downloaded_bytes = 3_280_000_000;
+    item.speed_bps = 48_500_000;
+    let mut active_view = DownloadView::from_item(item);
+    active_view.eta_seconds = Some(80);
 
     for theme in THEMES {
         for ppp in SCALE_FACTORS {
@@ -287,11 +291,13 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
                 "Download",
                 "Options",
                 "Connections",
+                "1 min 20 sec",
+                "Download segments bar",
                 "Cancel Download",
                 "Close",
                 "Pause",
             ] {
-                // The Connections tab button shares its text with a heading label.
+                // The Connections tab button shares its text with a metric column heading.
                 let node = if label == "Connections" {
                     harness.get_by_role_and_label(egui::accesskit::Role::Button, label)
                 } else {
@@ -299,6 +305,10 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
                 };
                 assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
+            assert!(
+                harness.query_by_label_contains("remaining").is_none(),
+                "Remaining metric must not repeat the word 'remaining'"
+            );
         }
     }
 
@@ -3269,7 +3279,7 @@ fn download_rows_keep_aligned_slot_geometry_across_all_states() {
 }
 
 #[test]
-fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
+fn progress_window_compact_single_surface_viewport_flags_and_tabs() {
     // 1. Strict P3 determinate progress: never infer verification progress from downloaded bytes.
     let mut verifying_view =
         DownloadView::from_item(sample_download("dl-verify", PersistedStatus::Downloading));
@@ -3283,34 +3293,44 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
         None
     );
 
-    let wide = egui::vec2(1920.0, 1080.0);
+    let compact = egui::vec2(PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT);
     let mut item = sample_download("dl-seg-prog", PersistedStatus::Downloading);
-    item.filename = "debian-12.9.0-amd64-netinst.iso".to_string();
-    item.total_bytes = Some(664_000_000);
-    item.downloaded_bytes = 332_000_000;
-    item.speed_bps = 14_800_000;
+    item.filename = "ubuntu-24.04.2-desktop-amd64.iso".to_string();
+    item.total_bytes = Some(7_240_000_000);
+    item.downloaded_bytes = 3_280_000_000;
+    item.speed_bps = 48_500_000;
+    item.active_workers = 7;
     item.adaptive_concurrency_cap = Some(4);
-    item.segments = vec![
-        SegmentSnapshot {
-            segment_id: 0,
-            start_byte: 0,
-            end_byte: 332_000_000,
-            written_byte: 332_000_000,
-            completed: true,
-        },
-        SegmentSnapshot {
-            segment_id: 1,
-            start_byte: 332_000_000,
-            end_byte: 664_000_000,
-            written_byte: 452_000_000,
-            completed: false,
-        },
-    ];
-    let view = DownloadView::from_item(item);
+    let seg_span = 7_240_000_000u64 / 8;
+    item.segments = (0..8u32)
+        .map(|i| {
+            let start = u64::from(i) * seg_span;
+            let end = if i == 7 {
+                7_240_000_000
+            } else {
+                start + seg_span
+            };
+            let completed = i == 0;
+            let written = if completed {
+                end
+            } else {
+                start + (end - start) / 2
+            };
+            SegmentSnapshot {
+                segment_id: i,
+                start_byte: start,
+                end_byte: end,
+                written_byte: written,
+                completed,
+            }
+        })
+        .collect();
+    let mut view = DownloadView::from_item(item);
+    view.eta_seconds = Some(80);
 
-    // 1. Verify taskbar-visible independent viewport builder configuration.
+    // 1. Verify compact non-maximizable, non-resizable, taskbar-visible viewport builder configuration.
     let vp_builder = progress_viewport_builder(
-        "50% debian-12.9.0-amd64-netinst.iso".to_string(),
+        "45% ubuntu-24.04.2-desktop-amd64.iso".to_string(),
         egui::WindowLevel::Normal,
         std::sync::Arc::new(egui::IconData::default()),
     );
@@ -3319,10 +3339,31 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
         Some(true),
         "Windows progress viewport must explicitly set with_taskbar(true)"
     );
+    assert_eq!(
+        vp_builder.maximize_button,
+        Some(false),
+        "Windows progress viewport must disable maximize button"
+    );
+    assert_eq!(
+        vp_builder.resizable,
+        Some(false),
+        "Windows progress viewport must disable resizing for compact utility footprint"
+    );
+    assert_eq!(
+        vp_builder.minimize_button,
+        Some(true),
+        "Windows progress viewport must preserve minimize button"
+    );
+    assert_eq!(
+        vp_builder.close_button,
+        Some(true),
+        "Windows progress viewport must preserve close button"
+    );
+    assert_eq!(vp_builder.inner_size, Some(compact));
 
-    // 2. Verify 3-tab Download / Options / Connections architecture, directly visible segments bar,
-    // no Details expander, fluid 1920x1080 layout, and zero idle repaints.
-    let mut harness = Harness::builder().with_size(wide).build_state(
+    // 2. Verify compact 580x368 single-surface Download tab, zero outer scrolling, top-aligned layout,
+    // concise Remaining value without truncation, and zero idle repaints.
+    let mut harness = Harness::builder().with_size(compact).build_state(
         |ctx, st: &mut (DownloadView, ProgressUiState, Settings)| {
             let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
             let _ = render_progress_contents(
@@ -3340,43 +3381,63 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
     harness.run();
 
     assert!(harness.query_by_label("Downloading").is_some());
-    assert!(harness.query_by_label("50.0%").is_some());
+    assert!(harness.query_by_label("45.3%").is_some());
+    assert!(harness.query_by_label("1 min 20 sec").is_some());
+    assert!(
+        harness.query_by_label_contains("remaining").is_none(),
+        "Remaining metric must omit redundant 'remaining' wording"
+    );
     assert!(harness.query_by_label("Resumable").is_some());
-    assert!(harness.query_by_label("Segments: 2").is_some());
+    assert!(harness.query_by_label("Segments: 8").is_some());
+    assert!(harness.query_by_label("7 active · 1/8 done").is_some());
     assert!(
         harness.query_by_label("Details").is_none(),
         "Details expander must be removed"
     );
 
-    // Verify fluid maximized layout: footer and segments bar expand well past the old 640px lock.
-    let cancel_rect = harness
-        .get_by_label("Cancel Download")
+    // Top-aligned directly beneath tab bar (never vertically centered into mid-window).
+    let filename_rect = harness
+        .get_by_label("ubuntu-24.04.2-desktop-amd64.iso")
         .raw_bounds()
-        .expect("cancel bounds");
-    let pause_rect = harness
-        .get_by_label("Pause")
-        .raw_bounds()
-        .expect("pause bounds");
-    let footer_span = pause_rect.x1 - cancel_rect.x0;
+        .expect("filename bounds");
     assert!(
-        footer_span > 1400.0,
-        "maximized 1920px layout must expand fluidly without narrow 640px cap (got {footer_span:.1}px)"
+        filename_rect.y0 <= 72.0,
+        "Download tab content must be top-aligned directly beneath tab bar (got y0={:.1}px)",
+        filename_rect.y0
     );
-    let seg_rect = harness
-        .get_by_label("Download segments bar")
-        .raw_bounds()
-        .expect("segments bar bounds");
+
+    // Segments bar and pinned footer fit completely within compact 580x368 bounds without overlap.
+    let seg_node = harness.get_by_label("Download segments bar");
+    assert_node_within_viewport(&seg_node, compact, "Download segments bar");
+    let seg_rect = seg_node.raw_bounds().expect("segments bar bounds");
+    let cancel_node = harness.get_by_label("Cancel Download");
+    assert_node_within_viewport(&cancel_node, compact, "Cancel Download");
+    let cancel_rect = cancel_node.raw_bounds().expect("cancel bounds");
+    let pause_node = harness.get_by_label("Pause");
+    assert_node_within_viewport(&pause_node, compact, "Pause");
+    let pause_rect = pause_node.raw_bounds().expect("pause bounds");
     assert!(
-        (seg_rect.x1 - seg_rect.x0) > 1400.0,
-        "unified segments bar must scale across maximized width (got {:.1}px)",
+        seg_rect.y1 < cancel_rect.y0,
+        "Segments bar bottom ({:.1}) must sit cleanly above pinned footer ({:.1})",
+        seg_rect.y1,
+        cancel_rect.y0
+    );
+    assert!(
+        (seg_rect.x1 - seg_rect.x0) >= f64::from(compact.x - 42.0),
+        "Segments bar should span full unified content width (got {:.1}px)",
         seg_rect.x1 - seg_rect.x0
+    );
+    assert!(
+        pause_rect.x1 - cancel_rect.x0 >= f64::from(compact.x - 42.0),
+        "Pinned footer should span full compact width (got {:.1}px)",
+        pause_rect.x1 - cancel_rect.x0
     );
     assert!(
         !harness.ctx.has_requested_repaint(),
         "Download tab must settle to zero idle repaints"
     );
 
-    // Switch to Options tab and verify real controls + zero idle repaints.
+    // Switch to Options tab and verify real controls fit cleanly + zero idle repaints.
     harness.get_by_label("Options").click();
     harness.run();
     assert_eq!(harness.state().1.active_tab, ProgressTab::Options);
@@ -3384,13 +3445,14 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
         .query_by_label("Speed limit for this download")
         .is_some());
     assert!(harness.query_by_label("Proxy override").is_some());
-    assert!(harness.query_by_label("Apply Options").is_some());
+    let apply_opts = harness.get_by_label("Apply Options");
+    assert_node_within_viewport(&apply_opts, compact, "Apply Options");
     assert!(
         !harness.ctx.has_requested_repaint(),
         "Options tab must settle to zero idle repaints"
     );
 
-    // Switch to Connections tab and verify adaptive cap notice + live segment rows + zero idle repaints.
+    // Switch to Connections tab and verify adaptive cap notice + 8-segment internal scroll list + zero idle repaints.
     harness
         .get_by_role_and_label(egui::accesskit::Role::Button, "Connections")
         .click();
@@ -3401,7 +3463,12 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
         .query_by_label_contains("Adaptive limit active")
         .is_some());
     assert!(harness.query_by_label("Conn #1").is_some());
-    assert!(harness.query_by_label("Conn #2").is_some());
+    assert!(harness.query_by_label("Conn #8").is_some());
+    assert_node_within_viewport(
+        &harness.get_by_label("Cancel Download"),
+        compact,
+        "Connections Cancel Download footer",
+    );
     assert!(
         !harness.ctx.has_requested_repaint(),
         "Connections tab must settle to zero idle repaints"

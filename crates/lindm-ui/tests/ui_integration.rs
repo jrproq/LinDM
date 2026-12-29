@@ -576,10 +576,9 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
             ".lindm-progress-header",
             ".lindm-progress-title",
             ".lindm-status-pill",
-            ".lindm-url-row",
-            ".lindm-progress-card",
+            ".lindm-progress-divider",
+            ".lindm-progress-opt-row",
             ".lindm-progress-main",
-            ".lindm-segments-card",
             ".lindm-adaptive-notice",
             ".lindm-conn-table",
             ".lindm-conn-header",
@@ -612,6 +611,9 @@ fn gtk_css_loads_without_parse_warnings_or_libadwaita_tokens() -> anyhow::Result
             ".lindm-details-body",
             ".lindm-link {",
             ".lindm-dialog-footer",
+            ".lindm-url-row",
+            ".lindm-progress-card",
+            ".lindm-segments-card",
         ] {
             assert!(
                 !css.contains(forbidden_token),

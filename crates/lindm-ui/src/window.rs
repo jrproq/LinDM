@@ -51,6 +51,8 @@ use crate::tray::{
 pub const APP_ID: &str = "io.github.lindm.ui";
 pub const APP_ICON_NAME: &str = "lindm";
 pub const MAIN_WINDOW_DEFAULT_WIDTH: i32 = 980;
+pub const PROGRESS_WINDOW_DEFAULT_WIDTH: i32 = 580;
+pub const PROGRESS_WINDOW_DEFAULT_HEIGHT: i32 = 384;
 pub const NARROW_RAIL_BREAKPOINT: i32 = 780;
 const RAIL_EXPANDED_WIDTH: i32 = 224;
 const RAIL_COMPACT_WIDTH: i32 = 56;
@@ -1751,7 +1753,7 @@ button.lindm-danger-subtle:disabled {
 
 /* Download Progress Window Surfaces & Typography */
 .lindm-progress-header {
-    padding: 10px 20px;
+    padding: 8px 18px;
     border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-progress-header {
@@ -1764,7 +1766,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-progress-header {
 }
 .lindm-progress-title {
     font-weight: 700;
-    font-size: 1.12em;
+    font-size: 1.10em;
     letter-spacing: -0.015em;
 }
 .lindm-status-pill {
@@ -1805,36 +1807,23 @@ window.lindm-dark:not(.lindm-hc) .lindm-pill-error {
     background-color: #2A171B;
     color: #F87171;
 }
-.lindm-url-row {
-    border-radius: 7px;
-    padding: 4px 6px 4px 10px;
+.lindm-progress-divider {
+    min-height: 1px;
+    background-color: alpha(currentColor, 0.12);
 }
-window.lindm-light:not(.lindm-hc) .lindm-url-row {
-    background-color: #F6F8FB;
-    border: 1px solid #E2E7EF;
+window.lindm-light:not(.lindm-hc) .lindm-progress-divider {
+    background-color: #E2E7EF;
 }
-window.lindm-dark:not(.lindm-hc) .lindm-url-row {
-    background-color: #141923;
-    border: 1px solid #202736;
+window.lindm-dark:not(.lindm-hc) .lindm-progress-divider {
+    background-color: #202736;
 }
-.lindm-progress-card {
-    border-radius: 8px;
-    padding: 14px 16px;
-}
-window.lindm-light:not(.lindm-hc) .lindm-progress-card {
-    background-color: #F6F8FB;
-    border: 1px solid #E2E7EF;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.70);
-}
-window.lindm-dark:not(.lindm-hc) .lindm-progress-card {
-    background-color: #141923;
-    border: 1px solid #202736;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+.lindm-progress-opt-row {
+    padding: 5px 0;
 }
 .lindm-progress-main {
     min-width: 0;
     min-height: 11px;
-    margin: 2px 0;
+    margin: 0;
     padding: 0;
 }
 .lindm-progress-main trough {
@@ -1895,22 +1884,10 @@ window.lindm-dark:not(.lindm-hc) .lindm-progress-main.lindm-inline-complete prog
     font-size: 0.92em;
     font-weight: 600;
 }
-.lindm-segments-card {
-    border-radius: 8px;
-    padding: 10px 16px 12px 16px;
-}
-window.lindm-light:not(.lindm-hc) .lindm-segments-card {
-    background-color: #F6F8FB;
-    border: 1px solid #E2E7EF;
-}
-window.lindm-dark:not(.lindm-hc) .lindm-segments-card {
-    background-color: #141923;
-    border: 1px solid #202736;
-}
 .lindm-adaptive-notice {
-    border-radius: 7px;
-    padding: 8px 12px;
-    font-size: 0.85em;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 0.84em;
 }
 window.lindm-light:not(.lindm-hc) .lindm-adaptive-notice {
     background-color: #FDF6EE;
@@ -1923,34 +1900,32 @@ window.lindm-dark:not(.lindm-hc) .lindm-adaptive-notice {
     color: #FBBF24;
 }
 .lindm-conn-table {
-    border-radius: 8px;
+    border-top: 1px solid alpha(currentColor, 0.10);
 }
 window.lindm-light:not(.lindm-hc) .lindm-conn-table {
-    background-color: #F6F8FB;
-    border: 1px solid #E2E7EF;
+    border-top-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-conn-table {
-    background-color: #141923;
-    border: 1px solid #202736;
+    border-top-color: #202736;
 }
 .lindm-conn-header {
-    padding: 7px 12px;
+    padding: 6px 8px;
     font-size: 0.78em;
     font-weight: 600;
     border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-conn-header {
-    background-color: #EEF2F7;
+    background-color: #F4F6F9;
     color: #4E5B6E;
     border-bottom-color: #E2E7EF;
 }
 window.lindm-dark:not(.lindm-hc) .lindm-conn-header {
-    background-color: #0F131A;
+    background-color: #0B0E13;
     color: #9CA8BC;
-    border-bottom-color: #202736;
+    border-bottom-color: #1C2230;
 }
 .lindm-conn-row {
-    padding: 7px 12px;
+    padding: 6px 8px;
     border-bottom: 1px solid alpha(currentColor, 0.05);
 }
 window.lindm-light:not(.lindm-hc) .lindm-conn-row {
@@ -1992,7 +1967,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-conn-progress.lindm-conn-done progress {
     background-color: #4ADE80;
 }
 .lindm-progress-footer {
-    padding: 12px 20px;
+    padding: 10px 18px;
     border-top: 1px solid alpha(currentColor, 0.08);
 }
 window.lindm-light:not(.lindm-hc) .lindm-progress-footer {
@@ -6704,7 +6679,7 @@ impl UiController {
         };
         let settings_snapshot = self.settings.borrow().clone();
 
-        // Independent top-level taskbar window: no transient_for, not modal, not hide_on_close.
+        // Independent compact top-level taskbar utility window: no transient_for, non-resizable.
         let win = Window::builder()
             .application(&self.app)
             .title(format_progress_window_title(&view))
@@ -6712,17 +6687,21 @@ impl UiController {
             .decorated(true)
             .modal(false)
             .hide_on_close(false)
-            .default_width(600)
-            .default_height(400)
-            .resizable(true)
+            .default_width(PROGRESS_WINDOW_DEFAULT_WIDTH)
+            .default_height(PROGRESS_WINDOW_DEFAULT_HEIGHT)
+            .resizable(false)
             .build();
-        win.set_size_request(480, 340);
         attach_dark_class_sync(&win);
         let window_group = isolate_window_in_group(&win);
 
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
+        // Pin client dimensions so tab switches keep a steady compact utility footprint.
+        root.set_size_request(
+            PROGRESS_WINDOW_DEFAULT_WIDTH,
+            PROGRESS_WINDOW_DEFAULT_HEIGHT,
+        );
 
         // Top Segmented Tab Strip: Download | Options | Connections
         let tab_header = GtkBox::new(Orientation::Horizontal, 0);
@@ -6755,7 +6734,7 @@ impl UiController {
         let tab_stack = Stack::new();
         tab_stack.set_hexpand(true);
         tab_stack.set_vexpand(true);
-        tab_stack.set_vhomogeneous(false);
+        tab_stack.set_vhomogeneous(true);
         if animations_enabled() {
             tab_stack.set_transition_type(StackTransitionType::Crossfade);
             tab_stack.set_transition_duration(STACK_TRANSITION_MS);
@@ -6764,24 +6743,18 @@ impl UiController {
             tab_stack.set_transition_duration(0);
         }
 
-        // ==================== TAB 1: DOWNLOAD ====================
-        let dl_outer = GtkBox::new(Orientation::Vertical, 0);
-        dl_outer.set_hexpand(true);
-        dl_outer.set_vexpand(true);
-        dl_outer.set_halign(Align::Fill);
-        dl_outer.set_valign(Align::Center);
-        dl_outer.set_margin_top(16);
-        dl_outer.set_margin_bottom(14);
-        dl_outer.set_margin_start(20);
-        dl_outer.set_margin_end(20);
-
-        let dl_body = GtkBox::new(Orientation::Vertical, 12);
+        // ==================== TAB 1: DOWNLOAD (SINGLE SEAMLESS SURFACE, NO SCROLL) ====================
+        let dl_body = GtkBox::new(Orientation::Vertical, 0);
         dl_body.set_hexpand(true);
+        dl_body.set_vexpand(true);
         dl_body.set_halign(Align::Fill);
+        dl_body.set_valign(Align::Start);
+        dl_body.set_margin_top(14);
+        dl_body.set_margin_bottom(12);
+        dl_body.set_margin_start(18);
+        dl_body.set_margin_end(18);
 
-        // 1. Download Identity & URL
-        let identity_group = GtkBox::new(Orientation::Vertical, 8);
-        identity_group.set_hexpand(true);
+        // 1. Identity & URL block (compact, borderless)
         let title_row = GtkBox::new(Orientation::Horizontal, 10);
         title_row.set_valign(Align::Center);
         title_row.set_hexpand(true);
@@ -6797,20 +6770,22 @@ impl UiController {
         status_badge.add_css_class("lindm-status-pill");
         title_row.append(&filename_label);
         title_row.append(&status_badge);
-        identity_group.append(&title_row);
+        dl_body.append(&title_row);
 
         let error_detail_label = Label::new(None);
         error_detail_label.set_halign(Align::Start);
+        error_detail_label.set_margin_top(4);
         error_detail_label.set_wrap(true);
         error_detail_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         error_detail_label.add_css_class("lindm-status-error");
         error_detail_label.add_css_class("lindm-row-meta");
         error_detail_label.set_visible(false);
-        identity_group.append(&error_detail_label);
+        dl_body.append(&error_detail_label);
 
-        let url_row = GtkBox::new(Orientation::Horizontal, 8);
-        url_row.add_css_class("lindm-url-row");
+        let url_row = GtkBox::new(Orientation::Horizontal, 6);
         url_row.set_hexpand(true);
+        url_row.set_valign(Align::Center);
+        url_row.set_margin_top(2);
         let url_label = Label::new(Some(&view.item.url));
         url_label.set_halign(Align::Start);
         url_label.set_hexpand(true);
@@ -6825,14 +6800,15 @@ impl UiController {
         copy_url_btn.update_property(&[gtk4::accessible::Property::Label("Copy URL")]);
         url_row.append(&url_label);
         url_row.append(&copy_url_btn);
-        identity_group.append(&url_row);
-        dl_body.append(&identity_group);
+        dl_body.append(&url_row);
 
-        // 2. Primary Transfer Card (Overall Progress Bar + 4-Column Metrics)
-        let transfer_card = GtkBox::new(Orientation::Vertical, 10);
-        transfer_card.add_css_class("lindm-progress-card");
-        transfer_card.set_hexpand(true);
+        let identity_sep = Separator::new(Orientation::Horizontal);
+        identity_sep.add_css_class("lindm-progress-divider");
+        identity_sep.set_margin_top(10);
+        identity_sep.set_margin_bottom(12);
+        dl_body.append(&identity_sep);
 
+        // 2. Compact progress summary and four-column metrics
         let progress_header = GtkBox::new(Orientation::Horizontal, 8);
         progress_header.set_hexpand(true);
         let downloaded_label = Label::new(None);
@@ -6847,17 +6823,12 @@ impl UiController {
         percent_label.add_css_class("lindm-metric-pct");
         progress_header.append(&downloaded_label);
         progress_header.append(&percent_label);
-        transfer_card.append(&progress_header);
+        dl_body.append(&progress_header);
 
-        let progress_bar = ProgressBar::new();
-        progress_bar.add_css_class("lindm-progress-main");
-        progress_bar.set_hexpand(true);
-        transfer_card.append(&progress_bar);
-
-        let metrics_strip = GtkBox::new(Orientation::Horizontal, 16);
+        let metrics_strip = GtkBox::new(Orientation::Horizontal, 12);
         metrics_strip.set_homogeneous(true);
         metrics_strip.set_hexpand(true);
-        metrics_strip.set_margin_top(2);
+        metrics_strip.set_margin_top(10);
 
         let make_metric_col = |title: &str| -> (GtkBox, Label) {
             let col = GtkBox::new(Orientation::Vertical, 2);
@@ -6883,16 +6854,19 @@ impl UiController {
         metrics_strip.append(&eta_col);
         metrics_strip.append(&resumable_col);
         metrics_strip.append(&conn_col);
-        transfer_card.append(&metrics_strip);
-        dl_body.append(&transfer_card);
+        dl_body.append(&metrics_strip);
 
-        // 3. Directly Visible Single-Line Unified Segments Bar
-        let segments_card = GtkBox::new(Orientation::Vertical, 6);
-        segments_card.add_css_class("lindm-segments-card");
-        segments_card.set_hexpand(true);
+        // 3. Overall Progress bar directly on the unified canvas
+        let progress_bar = ProgressBar::new();
+        progress_bar.add_css_class("lindm-progress-main");
+        progress_bar.set_hexpand(true);
+        progress_bar.set_margin_top(12);
+        dl_body.append(&progress_bar);
 
+        // 4. Unified Segments visualization directly beneath the overall progress bar
         let seg_header = GtkBox::new(Orientation::Horizontal, 8);
         seg_header.set_hexpand(true);
+        seg_header.set_margin_top(14);
         let segments_title_label = Label::new(Some("Segments: 1"));
         segments_title_label.set_halign(Align::Start);
         segments_title_label.set_hexpand(true);
@@ -6905,7 +6879,7 @@ impl UiController {
         segments_summary_label.add_css_class("lindm-numeric");
         seg_header.append(&segments_title_label);
         seg_header.append(&segments_summary_label);
-        segments_card.append(&seg_header);
+        dl_body.append(&seg_header);
 
         let segments_data: Rc<RefCell<ProgressSegmentsRenderData>> =
             Rc::new(RefCell::new(ProgressSegmentsRenderData {
@@ -6915,8 +6889,9 @@ impl UiController {
                 verifying: view.verifying,
             }));
         let segment_strip = DrawingArea::new();
-        segment_strip.set_content_height(10);
+        segment_strip.set_content_height(9);
         segment_strip.set_hexpand(true);
+        segment_strip.set_margin_top(6);
         segment_strip
             .update_property(&[gtk4::accessible::Property::Label("Download segments bar")]);
         let strip_data = segments_data.clone();
@@ -7048,44 +7023,32 @@ impl UiController {
             cr.set_line_width(1.0);
             let _ = cr.stroke();
         });
-        segments_card.append(&segment_strip);
-        dl_body.append(&segments_card);
+        dl_body.append(&segment_strip);
 
         let action_error_label = Label::new(None);
         action_error_label.set_halign(Align::Start);
+        action_error_label.set_margin_top(8);
         action_error_label.set_wrap(true);
         action_error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         action_error_label.add_css_class("lindm-status-error");
         action_error_label.set_visible(false);
         dl_body.append(&action_error_label);
 
-        dl_outer.append(&dl_body);
+        tab_stack.add_named(&dl_body, Some("download"));
 
-        let dl_scroller = ScrolledWindow::builder()
-            .hexpand(true)
-            .vexpand(true)
-            .hscrollbar_policy(PolicyType::Never)
-            .vscrollbar_policy(PolicyType::Automatic)
-            .child(&dl_outer)
-            .build();
-        tab_stack.add_named(&dl_scroller, Some("download"));
-
-        // ==================== TAB 2: OPTIONS ====================
-        let opt_outer = GtkBox::new(Orientation::Vertical, 12);
+        // ==================== TAB 2: OPTIONS (SINGLE-SURFACE WITH HAIRLINES) ====================
+        let opt_outer = GtkBox::new(Orientation::Vertical, 0);
         opt_outer.set_hexpand(true);
         opt_outer.set_halign(Align::Fill);
-        opt_outer.set_margin_top(16);
-        opt_outer.set_margin_bottom(14);
-        opt_outer.set_margin_start(20);
-        opt_outer.set_margin_end(20);
+        opt_outer.set_valign(Align::Start);
+        opt_outer.set_margin_top(6);
+        opt_outer.set_margin_bottom(8);
+        opt_outer.set_margin_start(18);
+        opt_outer.set_margin_end(18);
 
-        // Speed Limit Preference Group
-        let speed_group = GtkBox::new(Orientation::Vertical, 0);
-        speed_group.add_css_class("lindm-pref-group");
-        speed_group.set_hexpand(true);
-
+        // Speed Limit Row
         let speed_row = GtkBox::new(Orientation::Horizontal, 12);
-        speed_row.add_css_class("lindm-pref-row");
+        speed_row.add_css_class("lindm-progress-opt-row");
         speed_row.set_hexpand(true);
         let speed_text_col = GtkBox::new(Orientation::Vertical, 2);
         speed_text_col.set_hexpand(true);
@@ -7094,6 +7057,7 @@ impl UiController {
         speed_row_title.add_css_class("lindm-pref-title");
         let opt_speed_hint = Label::new(None);
         opt_speed_hint.set_halign(Align::Start);
+        opt_speed_hint.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         opt_speed_hint.add_css_class("dim-label");
         opt_speed_hint.add_css_class("lindm-pref-desc");
         speed_text_col.append(&speed_row_title);
@@ -7122,16 +7086,18 @@ impl UiController {
 
         speed_row.append(&speed_text_col);
         speed_row.append(&speed_ctrl_box);
-        speed_group.append(&speed_row);
-        opt_outer.append(&speed_group);
+        opt_outer.append(&speed_row);
 
-        // Proxy / SOCKS Override Group
-        let proxy_group = GtkBox::new(Orientation::Vertical, 0);
-        proxy_group.add_css_class("lindm-pref-group");
-        proxy_group.set_hexpand(true);
+        let opt_sep_1 = Separator::new(Orientation::Horizontal);
+        opt_sep_1.add_css_class("lindm-progress-divider");
+        opt_outer.append(&opt_sep_1);
+
+        // Proxy / SOCKS Override Section
+        let proxy_section = GtkBox::new(Orientation::Vertical, 5);
+        proxy_section.add_css_class("lindm-progress-opt-row");
+        proxy_section.set_hexpand(true);
 
         let proxy_mode_row = GtkBox::new(Orientation::Horizontal, 12);
-        proxy_mode_row.add_css_class("lindm-pref-row");
         proxy_mode_row.set_hexpand(true);
         let proxy_mode_col = GtkBox::new(Orientation::Vertical, 2);
         proxy_mode_col.set_hexpand(true);
@@ -7140,6 +7106,7 @@ impl UiController {
         proxy_mode_title.add_css_class("lindm-pref-title");
         let opt_proxy_note = Label::new(Some("Applies on connect or next resume."));
         opt_proxy_note.set_halign(Align::Start);
+        opt_proxy_note.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         opt_proxy_note.add_css_class("dim-label");
         opt_proxy_note.add_css_class("lindm-pref-desc");
         proxy_mode_col.append(&proxy_mode_title);
@@ -7158,14 +7125,9 @@ impl UiController {
         opt_proxy_dropdown.update_property(&[gtk4::accessible::Property::Label("Proxy mode")]);
         proxy_mode_row.append(&proxy_mode_col);
         proxy_mode_row.append(&opt_proxy_dropdown);
-        proxy_group.append(&proxy_mode_row);
+        proxy_section.append(&proxy_mode_row);
 
-        let proxy_sep = Separator::new(Orientation::Horizontal);
-        proxy_sep.add_css_class("lindm-pref-sep");
-        proxy_group.append(&proxy_sep);
-
-        let proxy_addr_row = GtkBox::new(Orientation::Horizontal, 10);
-        proxy_addr_row.add_css_class("lindm-pref-row");
+        let proxy_addr_row = GtkBox::new(Orientation::Horizontal, 8);
         proxy_addr_row.set_hexpand(true);
         let host_lbl = Label::new(Some("Host"));
         host_lbl.add_css_class("dim-label");
@@ -7186,16 +7148,19 @@ impl UiController {
         proxy_addr_row.append(&opt_proxy_host);
         proxy_addr_row.append(&port_lbl);
         proxy_addr_row.append(&opt_proxy_port);
-        proxy_group.append(&proxy_addr_row);
-        opt_outer.append(&proxy_group);
+        proxy_section.append(&proxy_addr_row);
+        opt_outer.append(&proxy_section);
 
-        // Save Location & Completion Behavior Group
-        let dest_group = GtkBox::new(Orientation::Vertical, 0);
-        dest_group.add_css_class("lindm-pref-group");
-        dest_group.set_hexpand(true);
+        let opt_sep_2 = Separator::new(Orientation::Horizontal);
+        opt_sep_2.add_css_class("lindm-progress-divider");
+        opt_outer.append(&opt_sep_2);
+
+        // Save Location & Completion Behavior Section
+        let dest_section = GtkBox::new(Orientation::Vertical, 4);
+        dest_section.add_css_class("lindm-progress-opt-row");
+        dest_section.set_hexpand(true);
 
         let dest_row = GtkBox::new(Orientation::Horizontal, 12);
-        dest_row.add_css_class("lindm-pref-row");
         dest_row.set_hexpand(true);
         let dest_col = GtkBox::new(Orientation::Vertical, 2);
         dest_col.set_hexpand(true);
@@ -7214,34 +7179,30 @@ impl UiController {
         open_folder_btn.set_valign(Align::Center);
         dest_row.append(&dest_col);
         dest_row.append(&open_folder_btn);
-        dest_group.append(&dest_row);
+        dest_section.append(&dest_row);
 
-        let dest_sep = Separator::new(Orientation::Horizontal);
-        dest_sep.add_css_class("lindm-pref-sep");
-        dest_group.append(&dest_sep);
-
-        let done_row = GtkBox::new(Orientation::Horizontal, 12);
-        done_row.add_css_class("lindm-pref-row");
-        done_row.set_hexpand(true);
         let opt_open_folder_check =
             CheckButton::with_label("Open destination folder when download completes");
-        opt_open_folder_check.set_hexpand(true);
-        done_row.append(&opt_open_folder_check);
-        dest_group.append(&done_row);
-        opt_outer.append(&dest_group);
+        opt_open_folder_check.set_halign(Align::Start);
+        dest_section.append(&opt_open_folder_check);
+        opt_outer.append(&dest_section);
 
         let opt_save_row = GtkBox::new(Orientation::Horizontal, 10);
         opt_save_row.set_hexpand(true);
+        opt_save_row.set_margin_top(4);
+        let opt_feedback_slot = GtkBox::new(Orientation::Horizontal, 0);
+        opt_feedback_slot.set_hexpand(true);
         let opt_feedback_label = Label::new(None);
         opt_feedback_label.set_halign(Align::Start);
         opt_feedback_label.set_hexpand(true);
         opt_feedback_label.set_wrap(true);
         opt_feedback_label.add_css_class("lindm-row-meta");
         opt_feedback_label.set_visible(false);
+        opt_feedback_slot.append(&opt_feedback_label);
         let opt_apply_btn = Button::with_label("Apply Options");
         opt_apply_btn.add_css_class("suggested-action");
         opt_apply_btn.add_css_class("lindm-primary-btn");
-        opt_save_row.append(&opt_feedback_label);
+        opt_save_row.append(&opt_feedback_slot);
         opt_save_row.append(&opt_apply_btn);
         opt_outer.append(&opt_save_row);
 
@@ -7254,21 +7215,17 @@ impl UiController {
             .build();
         tab_stack.add_named(&opt_scroller, Some("options"));
 
-        // ==================== TAB 3: CONNECTIONS ====================
-        let conn_page = GtkBox::new(Orientation::Vertical, 12);
+        // ==================== TAB 3: CONNECTIONS (FLAT HEADER + INTERNAL SCROLL) ====================
+        let conn_page = GtkBox::new(Orientation::Vertical, 8);
         conn_page.set_hexpand(true);
         conn_page.set_vexpand(true);
-        conn_page.set_margin_top(14);
-        conn_page.set_margin_bottom(12);
-        conn_page.set_margin_start(20);
-        conn_page.set_margin_end(20);
-
-        let conn_ctrl_card = GtkBox::new(Orientation::Vertical, 8);
-        conn_ctrl_card.add_css_class("lindm-pref-group");
-        conn_ctrl_card.set_hexpand(true);
+        conn_page.set_valign(Align::Fill);
+        conn_page.set_margin_top(10);
+        conn_page.set_margin_bottom(8);
+        conn_page.set_margin_start(18);
+        conn_page.set_margin_end(18);
 
         let conn_ctrl_row = GtkBox::new(Orientation::Horizontal, 10);
-        conn_ctrl_row.add_css_class("lindm-pref-row");
         conn_ctrl_row.set_hexpand(true);
         let conn_ctrl_text = GtkBox::new(Orientation::Vertical, 2);
         conn_ctrl_text.set_hexpand(true);
@@ -7298,8 +7255,7 @@ impl UiController {
         conn_ctrl_row.append(&conn_ctrl_text);
         conn_ctrl_row.append(&conn_max_spin);
         conn_ctrl_row.append(&conn_apply_btn);
-        conn_ctrl_card.append(&conn_ctrl_row);
-        conn_page.append(&conn_ctrl_card);
+        conn_page.append(&conn_ctrl_row);
 
         let conn_feedback_label = Label::new(None);
         conn_feedback_label.set_halign(Align::Start);
@@ -7318,12 +7274,12 @@ impl UiController {
         adaptive_notice_box.append(&adaptive_notice_label);
         conn_page.append(&adaptive_notice_box);
 
-        let conn_table_card = GtkBox::new(Orientation::Vertical, 0);
-        conn_table_card.add_css_class("lindm-conn-table");
-        conn_table_card.set_hexpand(true);
-        conn_table_card.set_vexpand(true);
+        let conn_table = GtkBox::new(Orientation::Vertical, 0);
+        conn_table.add_css_class("lindm-conn-table");
+        conn_table.set_hexpand(true);
+        conn_table.set_vexpand(true);
 
-        let conn_header = GtkBox::new(Orientation::Horizontal, 10);
+        let conn_header = GtkBox::new(Orientation::Horizontal, 8);
         conn_header.add_css_class("lindm-conn-header");
         conn_header.set_hexpand(true);
         let mk_hdr = |text: &str, width: i32, hexpand: bool, align: Align| {
@@ -7335,13 +7291,13 @@ impl UiController {
             }
             l
         };
-        conn_header.append(&mk_hdr("Conn", 60, false, Align::Start));
-        conn_header.append(&mk_hdr("Byte Range", 136, false, Align::Start));
-        conn_header.append(&mk_hdr("Progress", 80, true, Align::Start));
-        conn_header.append(&mk_hdr("Downloaded", 110, false, Align::End));
-        conn_header.append(&mk_hdr("Speed", 84, false, Align::End));
-        conn_header.append(&mk_hdr("Status", 72, false, Align::End));
-        conn_table_card.append(&conn_header);
+        conn_header.append(&mk_hdr("Conn", 52, false, Align::Start));
+        conn_header.append(&mk_hdr("Byte Range", 128, false, Align::Start));
+        conn_header.append(&mk_hdr("Progress", 56, true, Align::Start));
+        conn_header.append(&mk_hdr("Downloaded", 126, false, Align::End));
+        conn_header.append(&mk_hdr("Speed", 68, false, Align::End));
+        conn_header.append(&mk_hdr("Status", 48, false, Align::End));
+        conn_table.append(&conn_header);
 
         let conn_list_box = GtkBox::new(Orientation::Vertical, 0);
         conn_list_box.set_hexpand(true);
@@ -7350,8 +7306,8 @@ impl UiController {
         conn_empty_label.set_halign(Align::Start);
         conn_empty_label.set_margin_top(12);
         conn_empty_label.set_margin_bottom(12);
-        conn_empty_label.set_margin_start(12);
-        conn_empty_label.set_margin_end(12);
+        conn_empty_label.set_margin_start(8);
+        conn_empty_label.set_margin_end(8);
         conn_empty_label.add_css_class("dim-label");
         conn_empty_label.add_css_class("lindm-row-meta");
         conn_list_box.append(&conn_empty_label);
@@ -7359,12 +7315,12 @@ impl UiController {
         let conn_scroller = ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
-            .hscrollbar_policy(PolicyType::Automatic)
+            .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
             .child(&conn_list_box)
             .build();
-        conn_table_card.append(&conn_scroller);
-        conn_page.append(&conn_table_card);
+        conn_table.append(&conn_scroller);
+        conn_page.append(&conn_table);
 
         tab_stack.add_named(&conn_page, Some("connections"));
         root.append(&tab_stack);
@@ -8544,20 +8500,20 @@ fn remove_consequence_copy(
 }
 
 fn create_progress_conn_row() -> ProgressConnRow {
-    let container = GtkBox::new(Orientation::Horizontal, 10);
+    let container = GtkBox::new(Orientation::Horizontal, 8);
     container.add_css_class("lindm-conn-row");
     container.set_hexpand(true);
     container.set_valign(Align::Center);
 
     let id_label = Label::new(None);
     id_label.set_halign(Align::Start);
-    id_label.set_width_request(60);
+    id_label.set_width_request(52);
     id_label.add_css_class("lindm-numeric");
     id_label.add_css_class("lindm-row-meta");
 
     let range_label = Label::new(None);
     range_label.set_halign(Align::Start);
-    range_label.set_width_request(136);
+    range_label.set_width_request(128);
     range_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     range_label.add_css_class("dim-label");
     range_label.add_css_class("lindm-numeric");
@@ -8567,24 +8523,24 @@ fn create_progress_conn_row() -> ProgressConnRow {
     progress_bar.add_css_class("lindm-conn-progress");
     progress_bar.set_hexpand(true);
     progress_bar.set_valign(Align::Center);
-    progress_bar.set_width_request(80);
+    progress_bar.set_width_request(56);
 
     let downloaded_label = Label::new(None);
     downloaded_label.set_halign(Align::End);
-    downloaded_label.set_width_request(110);
+    downloaded_label.set_width_request(126);
     downloaded_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     downloaded_label.add_css_class("lindm-numeric");
     downloaded_label.add_css_class("lindm-row-meta");
 
     let speed_label = Label::new(None);
     speed_label.set_halign(Align::End);
-    speed_label.set_width_request(84);
+    speed_label.set_width_request(68);
     speed_label.add_css_class("lindm-numeric");
     speed_label.add_css_class("lindm-row-meta");
 
     let status_label = Label::new(None);
     status_label.set_halign(Align::End);
-    status_label.set_width_request(72);
+    status_label.set_width_request(48);
     status_label.add_css_class("lindm-row-meta");
 
     container.append(&id_label);
@@ -8708,10 +8664,7 @@ fn apply_view_to_progress_window(
     state.speed_label.set_text(&speed_text);
 
     let eta_text = if view.item.status == PersistedStatus::Downloading {
-        match view.eta_seconds {
-            Some(secs) => format!("{} remaining", format_eta_verbose(Some(secs))),
-            None => "-".to_string(),
-        }
+        format_eta_verbose(view.eta_seconds)
     } else {
         "-".to_string()
     };
@@ -9981,7 +9934,23 @@ mod tests {
                     completed: false,
                 },
             ];
+            let segments = item.segments.clone();
             ctrl.model.borrow_mut().upsert_item(item);
+            let _ = ctrl
+                .model
+                .borrow_mut()
+                .apply_progress(&lindm_client::ProgressFrame {
+                    download_id: "dl-prog-gtk".to_string(),
+                    status: "downloading".to_string(),
+                    downloaded_bytes: 332_000_000,
+                    total_bytes: Some(664_000_000),
+                    total_speed_bps: 14_800_000,
+                    eta_seconds: Some(80),
+                    segments,
+                    last_error: None,
+                    file_missing: false,
+                    adaptive_concurrency_cap: None,
+                });
             ctrl.open_or_focus_progress_window("dl-prog-gtk");
 
             let state = ctrl
@@ -9992,15 +9961,29 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("expected open progress window"))?;
             assert_eq!(state.status_badge.text().as_str(), "Downloading");
             assert_eq!(state.percent_label.text().as_str(), "50.0%");
+            assert_eq!(
+                state.eta_label.text().as_str(),
+                "1 min 20 sec",
+                "Remaining value must omit redundant 'remaining' suffix"
+            );
             assert_eq!(state.segments_title_label.text().as_str(), "Segments: 2");
             assert!(state.segment_strip.is_visible());
             assert!(state.pause_resume_btn.has_css_class("lindm-primary-btn"));
 
-            // Independent taskbar window: no transient_for, not modal, not hide_on_close.
+            // Independent compact non-resizable taskbar window: no transient_for, not modal, not hide_on_close.
             assert!(state.window.transient_for().is_none());
             assert!(!state.window.is_modal());
             assert!(!state.window.hides_on_close());
             assert!(state.window.is_decorated());
+            assert!(
+                !state.window.is_resizable(),
+                "compact progress utility window must disable resizing/maximizing via set_resizable(false)"
+            );
+            assert_eq!(state.window.default_width(), PROGRESS_WINDOW_DEFAULT_WIDTH);
+            assert_eq!(
+                state.window.default_height(),
+                PROGRESS_WINDOW_DEFAULT_HEIGHT
+            );
 
             // 3-tab switcher present, zero Details expander arrow/revealer.
             let tab_labels: Vec<String> = state
@@ -10012,6 +9995,59 @@ mod tests {
             assert_eq!(
                 state.tab_stack.visible_child_name().as_deref(),
                 Some("download")
+            );
+
+            // Download tab must be top-aligned directly on single surface with zero outer ScrolledWindow.
+            let dl_page = state
+                .tab_stack
+                .child_by_name("download")
+                .ok_or_else(|| anyhow::anyhow!("expected download stack page"))?;
+            assert!(
+                dl_page.downcast_ref::<ScrolledWindow>().is_none(),
+                "Download tab must not be wrapped in a ScrolledWindow"
+            );
+            assert_eq!(
+                dl_page.valign(),
+                Align::Start,
+                "Download tab content must be top-aligned"
+            );
+            let mut dl_widgets = Vec::new();
+            collect_descendants(&dl_page, &mut dl_widgets);
+            assert!(
+                !dl_widgets
+                    .iter()
+                    .any(|w| w.downcast_ref::<ScrolledWindow>().is_some()),
+                "Download tab must contain zero ScrolledWindow descendants"
+            );
+            assert!(
+                dl_widgets
+                    .iter()
+                    .any(|w| w.has_css_class("lindm-progress-divider")),
+                "Download tab should use subtle single-surface hairline separator"
+            );
+            for card_class in [
+                "lindm-url-row",
+                "lindm-progress-card",
+                "lindm-segments-card",
+            ] {
+                assert!(
+                    !dl_widgets.iter().any(|w| w.has_css_class(card_class)),
+                    "Download tab must not use stacked card class {card_class}"
+                );
+            }
+
+            // Connections tab retains internal ScrolledWindow for the live segment list.
+            let conn_page = state
+                .tab_stack
+                .child_by_name("connections")
+                .ok_or_else(|| anyhow::anyhow!("expected connections stack page"))?;
+            let mut conn_widgets = Vec::new();
+            collect_descendants(&conn_page, &mut conn_widgets);
+            assert!(
+                conn_widgets
+                    .iter()
+                    .any(|w| w.downcast_ref::<ScrolledWindow>().is_some()),
+                "Connections tab must keep an internal ScrolledWindow for segment rows"
             );
 
             let mut prog_widgets = Vec::new();

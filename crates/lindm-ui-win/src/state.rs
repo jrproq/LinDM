@@ -194,20 +194,22 @@ pub fn matches_queue_and_search(
     filter.matches(view) && matches_search(view, query_lower)
 }
 
-pub const PROGRESS_WINDOW_WIDTH: f32 = 600.0;
-pub const PROGRESS_WINDOW_HEIGHT: f32 = 420.0;
-pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 480.0;
-pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 400.0;
+pub const PROGRESS_WINDOW_WIDTH: f32 = 580.0;
+pub const PROGRESS_WINDOW_HEIGHT: f32 = 368.0;
+pub const PROGRESS_WINDOW_MIN_WIDTH: f32 = 560.0;
+pub const PROGRESS_WINDOW_MIN_HEIGHT: f32 = 360.0;
 pub const PROGRESS_BODY_MARGIN: i8 = 18;
+pub const PROGRESS_BODY_PAD_Y: i8 = 14;
 pub const PROGRESS_FOOTER_PAD_Y: i8 = 10;
 pub const PROGRESS_HEADER_H: f32 = 44.0;
 pub const PROGRESS_BUTTON_MIN_H: f32 = 30.0;
-pub const PROGRESS_IDENTITY_H: f32 = 66.0;
-pub const PROGRESS_TRANSFER_CARD_H: f32 = 112.0;
-pub const PROGRESS_SEGMENTS_CARD_H: f32 = 54.0;
+pub const PROGRESS_IDENTITY_H: f32 = 54.0;
+pub const PROGRESS_DIVIDER_BLOCK_H: f32 = 21.0;
+pub const PROGRESS_METRICS_BLOCK_H: f32 = 66.0;
 pub const PROGRESS_SECTION_GAP_MAIN: f32 = 12.0;
-pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 10.0;
+pub const PROGRESS_SECTION_GAP_SEGMENTS: f32 = 14.0;
 pub const PROGRESS_MAIN_BAR_H: f32 = 11.0;
+pub const PROGRESS_SEGMENTS_BLOCK_H: f32 = 32.0;
 pub const PROGRESS_SEGMENTS_BAR_H: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -394,7 +396,10 @@ pub fn progress_viewport_builder(
         .with_title(title)
         .with_inner_size([PROGRESS_WINDOW_WIDTH, PROGRESS_WINDOW_HEIGHT])
         .with_min_inner_size([PROGRESS_WINDOW_MIN_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT])
-        .with_resizable(true)
+        .with_resizable(false)
+        .with_minimize_button(true)
+        .with_maximize_button(false)
+        .with_close_button(true)
         .with_visible(true)
         .with_taskbar(true)
         .with_window_level(window_level)
@@ -414,15 +419,17 @@ impl ProgressWindowLayout {
     pub fn compute(viewport_height: f32) -> Self {
         let footer_height = f32::from(PROGRESS_FOOTER_PAD_Y) * 2.0 + PROGRESS_BUTTON_MIN_H + 2.0;
         let footer_top = (viewport_height - footer_height).max(0.0);
-        let body_margin = f32::from(PROGRESS_BODY_MARGIN);
+        let body_pad_y = f32::from(PROGRESS_BODY_PAD_Y);
         let segments_bar_bottom = PROGRESS_HEADER_H
-            + body_margin
+            + body_pad_y
             + PROGRESS_IDENTITY_H
+            + PROGRESS_DIVIDER_BLOCK_H
+            + PROGRESS_METRICS_BLOCK_H
             + PROGRESS_SECTION_GAP_MAIN
-            + PROGRESS_TRANSFER_CARD_H
+            + PROGRESS_MAIN_BAR_H
             + PROGRESS_SECTION_GAP_SEGMENTS
-            + PROGRESS_SEGMENTS_CARD_H;
-        let body_required_height = segments_bar_bottom + body_margin;
+            + PROGRESS_SEGMENTS_BLOCK_H;
+        let body_required_height = segments_bar_bottom + body_pad_y;
 
         Self {
             viewport_height,

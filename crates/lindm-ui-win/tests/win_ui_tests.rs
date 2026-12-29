@@ -1185,6 +1185,12 @@ fn progress_window_layout_fits_segments_bar_and_pinned_footer_without_clipping()
         "expected comfortable vertical breathing room above pinned footer"
     );
 
+    // Verify compact default dimensions fall in the snug floating-utility target band.
+    const {
+        assert!(PROGRESS_WINDOW_WIDTH >= 560.0 && PROGRESS_WINDOW_WIDTH <= 600.0);
+        assert!(PROGRESS_WINDOW_HEIGHT >= 360.0 && PROGRESS_WINDOW_HEIGHT <= 410.0);
+    }
+
     // Verify the legacy 320px height would have clipped so the geometry check is non-tautological.
     assert!(!ProgressWindowLayout::compute(320.0).fits_without_clipping());
 
