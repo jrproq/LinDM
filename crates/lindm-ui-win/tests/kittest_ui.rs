@@ -291,7 +291,12 @@ fn progress_view_fits_at_480x420_and_stops_animation_when_paused_or_failed() {
                 "Close",
                 "Pause",
             ] {
-                let node = harness.get_by_label(label);
+                // The Connections tab button shares its text with a heading label.
+                let node = if label == "Connections" {
+                    harness.get_by_role_and_label(egui::accesskit::Role::Button, label)
+                } else {
+                    harness.get_by_label(label)
+                };
                 assert_node_within_viewport(&node, size, &format!("{label} ({theme:?} @ {ppp}x)"));
             }
         }
