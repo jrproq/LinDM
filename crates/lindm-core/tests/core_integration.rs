@@ -30,9 +30,11 @@ fn settings_validation_proxy_and_password_store() -> Result<(), CoreError> {
     assert_eq!(settings.general.max_connections, 8);
     assert_eq!(settings.general.spawn_mode, SpawnMode::AllAtOnce);
     assert_eq!(settings.general.bandwidth_limit_kbps, 0);
+    let expected_temp_suffix = std::path::Path::new("lindm").join("parts");
     assert!(
-        settings.general.temp_dir.ends_with("lindm/parts"),
-        "expected default temp_dir to end with lindm/parts, got {}",
+        settings.general.temp_dir.ends_with(&expected_temp_suffix),
+        "expected default temp_dir to end with {}, got {}",
+        expected_temp_suffix.display(),
         settings.general.temp_dir.display()
     );
     settings.validate()?;

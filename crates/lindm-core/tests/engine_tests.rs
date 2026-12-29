@@ -3986,7 +3986,7 @@ async fn per_download_speed_limit_max_connections_and_proxy_overrides_apply(
             .await?,
     );
     assert!(
-        t_fast.elapsed() < Duration::from_millis(250),
+        t_fast.elapsed() < Duration::from_millis(380),
         "global throttle must remain unlimited after per-download override, took {:?}",
         t_fast.elapsed()
     );

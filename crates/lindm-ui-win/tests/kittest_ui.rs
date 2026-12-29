@@ -3283,8 +3283,6 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
         None
     );
 
-    // 2. Wide window (1200x700) clamps inner content and footer to PROGRESS_MAX_CONTENT_WIDTH,
-    // starts with Details collapsed, expands smoothly to show genuine Connection Segments, and settles.
     let wide = egui::vec2(1920.0, 1080.0);
     let mut item = sample_download("dl-seg-prog", PersistedStatus::Downloading);
     item.filename = "debian-12.9.0-amd64-netinst.iso".to_string();
@@ -3393,7 +3391,9 @@ fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
     );
 
     // Switch to Connections tab and verify adaptive cap notice + live segment rows + zero idle repaints.
-    harness.get_by_label("Connections").click();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Connections")
+        .click();
     harness.run();
     assert_eq!(harness.state().1.active_tab, ProgressTab::Connections);
     assert!(harness.query_by_label("Max connections").is_some());

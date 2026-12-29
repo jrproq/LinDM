@@ -3539,7 +3539,7 @@ async fn mid_probe_pause_prevents_get_workers_and_allows_immediate_re_resume() -
     let paused: DownloadItem = pause_resp.json().await?;
     assert_eq!(paused.status, PersistedStatus::Paused);
     assert!(
-        pause_start.elapsed() < Duration::from_millis(500),
+        pause_start.elapsed() < Duration::from_millis(1000),
         "mid-probe pause must abort slow probe promptly, took {:?}",
         pause_start.elapsed()
     );

@@ -742,7 +742,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-rail {
     min-height: 46px;
 }
 .lindm-rail-compact .lindm-rail-top {
-    padding: 8px 6px;
+    padding: 0 10px;
 }
 .lindm-rail {
     padding: 8px 10px 10px 10px;
@@ -943,9 +943,6 @@ window.lindm-dark:not(.lindm-hc) .lindm-rail.lindm-settings-open .lindm-nav-btn:
 .lindm-rail.lindm-settings-open .lindm-nav-btn:checked:not(.lindm-settings-nav) {
     background-color: transparent;
     font-weight: 500;
-}
-.lindm-rail-compact .lindm-rail-top {
-    padding: 0 10px;
 }
 window.lindm-dark:not(.lindm-hc) *:focus-visible {
     outline-color: #CBD5E1;
@@ -1494,16 +1491,6 @@ window.lindm-dark:not(.lindm-hc) .lindm-link-row:active {
 .lindm-link-arrow {
     font-size: 0.92em;
 }
-.lindm-link {
-    padding: 2px 0;
-    min-height: 24px;
-}
-window.lindm-light:not(.lindm-hc) .lindm-link {
-    color: #111621;
-}
-window.lindm-dark:not(.lindm-hc) .lindm-link {
-    color: #EDF1F7;
-}
 
 /* Segments Drawer & Progress Strip */
 .lindm-seg-progress trough,
@@ -1682,11 +1669,6 @@ window.lindm-dark:not(.lindm-hc) .lindm-pair-code {
     font-size: 0.88em;
     letter-spacing: 0.01em;
     opacity: 0.86;
-}
-.lindm-dialog-footer {
-    border-top: 1px solid alpha(currentColor, 0.10);
-    padding-top: 10px;
-    margin-top: 4px;
 }
 
 /* Semantic Destructive Buttons (solid for irreversible confirms, subtle for first-step cancel) */
@@ -1977,36 +1959,36 @@ window.lindm-light:not(.lindm-hc) .lindm-conn-row {
 window.lindm-dark:not(.lindm-hc) .lindm-conn-row {
     border-bottom-color: #1B2230;
 }
-.lindm-conn-bar {
+.lindm-conn-progress {
     min-width: 0;
     min-height: 6px;
 }
-.lindm-conn-bar trough {
-    min-width: 0;
-    min-height: 6px;
-    border-radius: 3px;
-}
-.lindm-conn-bar progress {
+.lindm-conn-progress trough {
     min-width: 0;
     min-height: 6px;
     border-radius: 3px;
 }
-window.lindm-light:not(.lindm-hc) .lindm-conn-bar trough {
+.lindm-conn-progress progress {
+    min-width: 0;
+    min-height: 6px;
+    border-radius: 3px;
+}
+window.lindm-light:not(.lindm-hc) .lindm-conn-progress trough {
     background-color: #DCE2EC;
 }
-window.lindm-dark:not(.lindm-hc) .lindm-conn-bar trough {
+window.lindm-dark:not(.lindm-hc) .lindm-conn-progress trough {
     background-color: #222938;
 }
-window.lindm-light:not(.lindm-hc) .lindm-conn-bar progress {
+window.lindm-light:not(.lindm-hc) .lindm-conn-progress progress {
     background-color: #2563EB;
 }
-window.lindm-dark:not(.lindm-hc) .lindm-conn-bar progress {
+window.lindm-dark:not(.lindm-hc) .lindm-conn-progress progress {
     background-color: #60A5FA;
 }
-window.lindm-light:not(.lindm-hc) .lindm-conn-bar.lindm-conn-done progress {
+window.lindm-light:not(.lindm-hc) .lindm-conn-progress.lindm-conn-done progress {
     background-color: #137538;
 }
-window.lindm-dark:not(.lindm-hc) .lindm-conn-bar.lindm-conn-done progress {
+window.lindm-dark:not(.lindm-hc) .lindm-conn-progress.lindm-conn-done progress {
     background-color: #4ADE80;
 }
 .lindm-progress-footer {
@@ -8582,7 +8564,7 @@ fn create_progress_conn_row() -> ProgressConnRow {
     range_label.add_css_class("lindm-row-meta");
 
     let progress_bar = ProgressBar::new();
-    progress_bar.add_css_class("lindm-conn-bar");
+    progress_bar.add_css_class("lindm-conn-progress");
     progress_bar.set_hexpand(true);
     progress_bar.set_valign(Align::Center);
     progress_bar.set_width_request(80);

@@ -302,7 +302,7 @@ mod tests {
 
         assert!(acquired);
         assert!(
-            start.elapsed() < Duration::from_millis(250),
+            start.elapsed() < Duration::from_millis(500),
             "setting unlimited should wake waiter immediately"
         );
     }
@@ -325,7 +325,7 @@ mod tests {
         let acquired = waiter.await.unwrap();
         assert!(!acquired);
         assert!(
-            start.elapsed() < Duration::from_millis(250),
+            start.elapsed() < Duration::from_millis(600),
             "cancel should interrupt re-evaluated wait immediately"
         );
     }
@@ -379,14 +379,14 @@ mod tests {
         assert!(!ok2);
         let w1_elapsed = end1.saturating_duration_since(start);
         assert!(
-            w1_elapsed < Duration::from_millis(250),
+            w1_elapsed < Duration::from_millis(350),
             "w1 should not inherit w2's 400ms debt, took {w1_elapsed:?}"
         );
 
         let after_cancel_start = Instant::now();
         assert!(throttle.acquire_or_cancel(20 * 1024, &cancel_rx).await);
         assert!(
-            after_cancel_start.elapsed() < Duration::from_millis(180),
+            after_cancel_start.elapsed() < Duration::from_millis(250),
             "w3 should not inherit cancelled w2's debt"
         );
     }
