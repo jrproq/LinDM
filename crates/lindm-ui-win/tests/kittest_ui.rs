@@ -14,8 +14,8 @@ use lindm_ui_win::state::{
     EscapeTarget, PropertiesDraft, QueueCounts, QueueFilter, SelectionState, SettingsDraft,
     StatusToast, TableViewState, COMPLETION_WINDOW_MIN_HEIGHT, COMPLETION_WINDOW_MIN_WIDTH,
     MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
-    PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH, RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH,
-    STATUS_TOAST_TTL,
+    PROGRESS_MAX_CONTENT_WIDTH, PROGRESS_WINDOW_MIN_HEIGHT, PROGRESS_WINDOW_MIN_WIDTH,
+    RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, STATUS_TOAST_TTL,
 };
 use lindm_ui_win::theme::egui_theme::{
     add_primary_button_enabled, apply_theme, is_reduced_motion, set_reduced_motion,
@@ -23,7 +23,8 @@ use lindm_ui_win::theme::egui_theme::{
 };
 use lindm_ui_win::theme::{contrast_ratio, ResolvedTheme, Rgb, ThemePalette, ThemePreference};
 use lindm_ui_win::views::{
-    can_handle_global_activation_key, render_add_url_modal, render_completion_modal,
+    can_handle_global_activation_key, progress_window_determinate_fraction,
+    remove_consequence_copy, render_add_url_modal, render_completion_modal,
     render_completion_window, render_contextual_status_toast, render_disconnected_banner,
     render_downloads_table, render_left_rail, render_pairing_banner, render_progress_contents,
     render_properties_modal, render_quit_modal, render_remove_modal, render_search_bar,
@@ -395,6 +396,13 @@ fn remove_modal_fixed_id_and_escape_close_and_status_chrome_sanitization() {
     let modal = RemoveModalState {
         ids: vec!["dl-1".to_string()],
         first_filename: "archive.tar.gz".to_string(),
+        first_status_subtitle: "Completed · 1.0 MB".to_string(),
+        summary: SelectionSummary {
+            total: 1,
+            completed: 1,
+            completed_present: 1,
+            ..SelectionSummary::default()
+        },
         completed_snapshot: HashSet::from(["dl-1".to_string()]),
         mode: RemoveMode::RemoveFromList,
     };
@@ -676,6 +684,13 @@ fn remove_and_properties_modals_stay_within_768x440_with_140_char_filename_at_15
     let modal = RemoveModalState {
         ids: vec!["dl-long".to_string()],
         first_filename: long_name.clone(),
+        first_status_subtitle: "Completed · 1.0 MB".to_string(),
+        summary: SelectionSummary {
+            total: 1,
+            completed: 1,
+            completed_present: 1,
+            ..SelectionSummary::default()
+        },
         completed_snapshot: HashSet::from(["dl-long".to_string()]),
         mode: RemoveMode::RemoveAndDeleteFile,
     };
@@ -735,25 +750,31 @@ fn progress_window_url_is_left_aligned_and_copy_shows_copied_feedback() {
     );
     harness.run();
 
-    let lbl_rect = harness
-        .get_by_label("Download URL:")
-        .raw_bounds()
-        .expect("label bounds");
     let url_rect = harness
         .get_by_label("https://a.co/x")
         .raw_bounds()
         .expect("url bounds");
-    let gap = url_rect.x0 - lbl_rect.x1;
     assert!(
-        gap <= 48.0,
-        "Download URL text gap after label is {gap:.1}px (centered instead of left-aligned!)"
+        url_rect.x0 <= 40.0,
+        "Download URL text should be left-aligned in the tonal URL row (got x0={:.1}px)",
+        url_rect.x0
     );
 
-    harness.get_by_label("Copy").click();
+    let copy_rect_before = harness
+        .get_by_label("Copy URL")
+        .raw_bounds()
+        .expect("copy button bounds");
+    harness.get_by_label("Copy URL").click();
     harness.run_steps(2);
+    let copied_node = harness.get_by_label("Copied");
+    let copy_rect_after = copied_node.raw_bounds().expect("copied button bounds");
     assert!(
-        harness.query_by_label("Copied").is_some(),
-        "clicking Copy in Progress window should show brief 'Copied' feedback"
+        (copy_rect_before.x0 - copy_rect_after.x0).abs() <= 0.5
+            && ((copy_rect_before.x1 - copy_rect_before.x0)
+                - (copy_rect_after.x1 - copy_rect_after.x0))
+                .abs()
+                <= 0.5,
+        "Copy URL feedback must not cause layout jump"
     );
 }
 
@@ -2121,8 +2142,8 @@ fn standalone_progress_cancel_in_flight_close_request_keeps_ui_painted() {
         "progress window must stay painted while cancelling on close_requested"
     );
     assert!(
-        harness.query_by_label("Download URL:").is_some(),
-        "progress body labels must remain in AccessKit tree instead of blanking out"
+        harness.query_by_label("Speed").is_some(),
+        "progress body metrics must remain in AccessKit tree instead of blanking out"
     );
     assert!(
         harness.query_by_label("Pause").is_some(),
@@ -3181,5 +3202,222 @@ fn download_rows_keep_aligned_slot_geometry_across_all_states() {
     assert!(
         !harness.ctx.has_requested_repaint(),
         "4-state download list must settle to zero idle repaints"
+    );
+}
+
+#[test]
+fn progress_window_identity_details_expand_p3_rules_and_wide_width_clamp() {
+    // 1. Strict P3 determinate progress: never infer verification progress from downloaded bytes.
+    let mut verifying_view =
+        DownloadView::from_item(sample_download("dl-verify", PersistedStatus::Downloading));
+    verifying_view.verifying = true;
+    assert_eq!(progress_window_determinate_fraction(&verifying_view), None);
+
+    let mut zero_total_item = sample_download("dl-zero", PersistedStatus::Downloading);
+    zero_total_item.total_bytes = Some(0);
+    assert_eq!(
+        progress_window_determinate_fraction(&DownloadView::from_item(zero_total_item)),
+        None
+    );
+
+    // 2. Wide window (1200x700) clamps inner content and footer to PROGRESS_MAX_CONTENT_WIDTH,
+    // starts with Details collapsed, expands smoothly to show genuine Connection Segments, and settles.
+    let wide = egui::vec2(1200.0, 700.0);
+    let mut item = sample_download("dl-seg-prog", PersistedStatus::Downloading);
+    item.filename = "debian-12.9.0-amd64-netinst.iso".to_string();
+    item.total_bytes = Some(664_000_000);
+    item.downloaded_bytes = 332_000_000;
+    item.speed_bps = 14_800_000;
+    item.segments = vec![
+        SegmentSnapshot {
+            segment_id: 0,
+            start_byte: 0,
+            end_byte: 331_999_999,
+            written_byte: 332_000_000,
+            completed: true,
+        },
+        SegmentSnapshot {
+            segment_id: 1,
+            start_byte: 332_000_000,
+            end_byte: 663_999_999,
+            written_byte: 452_000_000,
+            completed: false,
+        },
+    ];
+    let view = DownloadView::from_item(item);
+
+    let mut harness = Harness::builder().with_size(wide).build_state(
+        |ctx, v: &mut DownloadView| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            let _ = render_progress_contents(ctx, v, &palette, "dl-seg-prog", false);
+        },
+        view,
+    );
+    harness.run();
+
+    assert!(harness.query_by_label("Downloading").is_some());
+    assert!(harness.query_by_label("50.0%").is_some());
+    assert!(
+        harness.query_by_label("Connection Segments").is_none(),
+        "Details must start collapsed"
+    );
+
+    // Verify footer action separation and centered max-width clamping on wide windows.
+    let cancel_rect = harness
+        .get_by_label("Cancel Download")
+        .raw_bounds()
+        .expect("cancel bounds");
+    let pause_rect = harness
+        .get_by_label("Pause")
+        .raw_bounds()
+        .expect("pause bounds");
+    let footer_span = pause_rect.x1 - cancel_rect.x0;
+    assert!(
+        footer_span <= PROGRESS_MAX_CONTENT_WIDTH as f64 + 4.0,
+        "footer controls stretched to {footer_span:.1}px beyond PROGRESS_MAX_CONTENT_WIDTH"
+    );
+    assert!(
+        cancel_rect.x0 >= 240.0,
+        "footer should be centered on wide 1200px viewport (cancel x0={:.1})",
+        cancel_rect.x0
+    );
+
+    // Expand Details and confirm genuine segments + resumability appear and settle to zero repaints.
+    harness.get_by_label("Details").click();
+    harness.run();
+    assert!(harness.query_by_label("Resumable").is_some());
+    assert!(harness.query_by_label("Connection Segments").is_some());
+    assert!(harness.query_by_label("2 segments").is_some());
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "expanded Details must settle to zero idle repaints"
+    );
+
+    // 3. Single-stream transfer without segments omits fabricated segment bar, and reduced motion settles instantly.
+    let mut single_item = sample_download("dl-single", PersistedStatus::Paused);
+    single_item.segments.clear();
+    let single_view = DownloadView::from_item(single_item);
+    let mut rm_harness = Harness::builder()
+        .with_size(egui::vec2(
+            PROGRESS_WINDOW_MIN_WIDTH,
+            PROGRESS_WINDOW_MIN_HEIGHT,
+        ))
+        .build_state(
+            |ctx, v: &mut DownloadView| {
+                set_reduced_motion(ctx, true);
+                let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+                let _ = render_progress_contents(ctx, v, &palette, "dl-single", false);
+            },
+            single_view,
+        );
+    rm_harness.run();
+    rm_harness.get_by_label("Details").click();
+    rm_harness.run_steps(2);
+    assert!(rm_harness
+        .query_by_label("Single-stream transfer (no range segments)")
+        .is_some());
+    assert!(rm_harness.query_by_label("Connection Segments").is_none());
+    rm_harness.step();
+    assert!(
+        !rm_harness.ctx.has_requested_repaint(),
+        "reduced-motion Details toggle must settle immediately with zero idle repaints"
+    );
+}
+
+#[test]
+fn remove_modal_consequence_copy_matches_single_incomplete_and_multi_mixed_states() {
+    // Verify exact consequence truth table matches daemon cancel/delete semantics.
+    let (completed_only, danger) =
+        remove_consequence_copy(RemoveMode::RemoveFromList, 1, 1, 1, false);
+    assert!(!danger);
+    assert!(completed_only.contains("will be kept"));
+
+    let (incomplete_only, danger) =
+        remove_consequence_copy(RemoveMode::RemoveFromList, 1, 0, 0, true);
+    assert!(danger);
+    assert!(incomplete_only.contains(".part"));
+
+    let (mixed_delete, danger) =
+        remove_consequence_copy(RemoveMode::RemoveAndDeleteFile, 3, 1, 1, true);
+    assert!(danger);
+    assert!(mixed_delete.contains("Permanent") && mixed_delete.contains(".part"));
+
+    // 1. Single incomplete download hides disk-delete radios and warns about .part deletion.
+    let size = egui::vec2(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+    let incomplete_modal = RemoveModalState {
+        ids: vec!["dl-inc".to_string()],
+        first_filename: "ubuntu-24.04.iso".to_string(),
+        first_status_subtitle: "Downloading · 420.0 MB / 2.4 GB".to_string(),
+        summary: SelectionSummary {
+            total: 1,
+            pausable: 1,
+            ..SelectionSummary::default()
+        },
+        completed_snapshot: HashSet::new(),
+        mode: RemoveMode::RemoveFromList,
+    };
+    let mut harness = Harness::builder().with_size(size).build_state(
+        |ctx, state: &mut RemoveModalState| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Dark);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            let _ = render_remove_modal(ctx, state, &palette);
+        },
+        incomplete_modal,
+    );
+    harness.run();
+    assert!(harness.query_by_label("Remove Download").is_some());
+    assert!(harness.query_by_label("ubuntu-24.04.iso").is_some());
+    assert!(harness
+        .query_by_label("Delete file (keep in history)")
+        .is_none());
+    assert!(harness.query_by_label_contains(".part").is_some());
+
+    // 2. Multi-select mixed modal displays count heading, breakdown, radios, and updates copy.
+    let multi_modal = RemoveModalState {
+        ids: vec!["dl-1".to_string(), "dl-2".to_string(), "dl-3".to_string()],
+        first_filename: "a.iso".to_string(),
+        first_status_subtitle: String::new(),
+        summary: SelectionSummary {
+            total: 3,
+            pausable: 1,
+            resumable: 1,
+            completed: 1,
+            completed_present: 1,
+            ..SelectionSummary::default()
+        },
+        completed_snapshot: HashSet::from(["dl-3".to_string()]),
+        mode: RemoveMode::RemoveFromList,
+    };
+    let mut multi_harness = Harness::builder().with_size(size).build_state(
+        |ctx, state: &mut RemoveModalState| {
+            let (_resolved, palette) = apply_theme(ctx, ThemePreference::Light);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            let _ = render_remove_modal(ctx, state, &palette);
+        },
+        multi_modal,
+    );
+    multi_harness.run();
+    assert!(multi_harness.query_by_label("Remove 3 Downloads").is_some());
+    assert!(multi_harness
+        .query_by_label("3 selected downloads")
+        .is_some());
+    assert!(multi_harness
+        .query_by_label("1 active/queued · 1 paused/failed · 1 completed")
+        .is_some());
+    assert!(multi_harness
+        .query_by_label_contains("Completed files on disk will be kept")
+        .is_some());
+
+    multi_harness
+        .get_by_label("Delete file (keep in history)")
+        .click();
+    multi_harness.run();
+    assert!(multi_harness.query_by_label("Delete File").is_some());
+    assert!(multi_harness
+        .query_by_label_contains("File missing")
+        .is_some());
+    assert!(
+        !multi_harness.ctx.has_requested_repaint(),
+        "remove modal must settle to zero idle repaints"
     );
 }

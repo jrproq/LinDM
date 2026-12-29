@@ -25,17 +25,16 @@ use lindm_client::{
     apply_never_show_completion_dialog, clipboard_download_url, compare_download_views,
     completion_dialog_subtitle, count_label, detect_newly_started_ids, filter_view_ids,
     format_bandwidth, format_batch_status, format_bytes, format_bytes_precise, format_eta_verbose,
-    format_last_try, format_pairing_banner_label,
-    format_progress_window_title, format_properties_file_size, format_properties_status,
-    format_remaining_time, format_speed, format_speed_precise, format_table_size,
-    format_timestamp_local, is_pausable_status, is_resumable_status, last_try_timestamp,
-    load_ui_layout, load_ui_theme, matches_search, non_empty_trimmed, parent_folder,
-    persist_disable_completion_dialog, redownload_request, sanitize_disconnect_message,
-    save_ui_layout, segment_bar_slices, segment_fraction, should_delete_file_for,
-    snapshot_completed_ids, CreateDownloadRequest, DaemonClient, DaemonEndpoint, DaemonEvent,
-    DownloadItem, DownloadTableModel, DownloadView, PairingQueue, PairingRequest, RemoveMode,
-    SelectionSummary, SettingsTab, SortColumn, SortDirection, UiLayoutPrefs, UiTheme,
-    PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
+    format_last_try, format_pairing_banner_label, format_progress_window_title,
+    format_properties_file_size, format_properties_status, format_remaining_time, format_speed,
+    format_speed_precise, format_table_size, format_timestamp_local, is_pausable_status,
+    is_resumable_status, last_try_timestamp, load_ui_layout, load_ui_theme, matches_search,
+    non_empty_trimmed, parent_folder, persist_disable_completion_dialog, redownload_request,
+    sanitize_disconnect_message, save_ui_layout, segment_bar_slices, segment_fraction,
+    should_delete_file_for, snapshot_completed_ids, CreateDownloadRequest, DaemonClient,
+    DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, PairingQueue,
+    PairingRequest, RemoveMode, SelectionSummary, SettingsTab, SortColumn, SortDirection,
+    UiLayoutPrefs, UiTheme, PAIRING_APPROVE_DELAY, PAIRING_BANNER_TTL,
 };
 use lindm_core::{validate_download_url, PersistedStatus, SegmentSnapshot, Settings};
 use tokio::sync::{mpsc, watch};
@@ -324,7 +323,7 @@ window.lindm-light:not(.lindm-hc) spinbutton > button:hover {
     background-color: #ECEFF5;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button,
-window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link) {
+window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link) {
     background-image: none;
     background-color: #F6F8FB;
     color: #111621;
@@ -334,20 +333,20 @@ window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action)
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:hover,
-window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):hover {
+window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link):hover {
     background-color: #ECEFF5;
     border-color: #111621;
     color: #111621;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:active,
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:checked,
-window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):active {
+window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link):active {
     background-color: #DDE4EE;
     border-color: #111621;
     color: #111621;
 }
 window.lindm-light:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:disabled,
-window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):disabled {
+window.lindm-light:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link):disabled {
     background-color: #F4F6F9;
     color: #4E5B6E;
     border-color: #CBD5E1;
@@ -406,8 +405,34 @@ window.lindm-light:not(.lindm-hc) checkbutton:checked:hover > check {
     border-color: #1E293B;
     color: #FFFFFF;
 }
-window.lindm-light:not(.lindm-hc) checkbutton:disabled > check {
+window.lindm-light:not(.lindm-hc) checkbutton:disabled > check,
+window.lindm-light:not(.lindm-hc) checkbutton:disabled > radio {
     opacity: 0.5;
+}
+window.lindm-light:not(.lindm-hc) checkbutton > radio {
+    background-image: none;
+    background-color: #FFFFFF;
+    border: 1.5px solid #687486;
+    border-radius: 999px;
+    box-shadow: none;
+    min-width: 16px;
+    min-height: 16px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+window.lindm-light:not(.lindm-hc) checkbutton:hover > radio {
+    border-color: #111621;
+    background-color: #F4F6F9;
+}
+window.lindm-light:not(.lindm-hc) checkbutton:checked > radio {
+    background-image: none;
+    background-color: #334155;
+    border-color: #334155;
+    color: #FFFFFF;
+}
+window.lindm-light:not(.lindm-hc) checkbutton:checked:hover > radio {
+    background-color: #1E293B;
+    border-color: #1E293B;
+    color: #FFFFFF;
 }
 window.lindm-light:not(.lindm-hc) switch.lindm-switch {
     background-image: none;
@@ -511,7 +536,7 @@ window.lindm-dark:not(.lindm-hc) spinbutton > button:hover {
     background-color: #1A202D;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button,
-window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link) {
+window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link) {
     background-image: none;
     background-color: #181E2A;
     color: #EDF1F7;
@@ -521,20 +546,20 @@ window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:hover,
-window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):hover {
+window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link):hover {
     background-color: #1E2636;
     border-color: #9CA8BC;
     color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:active,
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:checked,
-window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):active {
+window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link):active {
     background-color: #242D40;
     border-color: #9CA8BC;
     color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) dropdown:not(.lindm-sort-dropdown) > button:disabled,
-window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.link):disabled {
+window.lindm-dark:not(.lindm-hc) box > button:not(.flat):not(.suggested-action):not(.destructive-action):not(.lindm-danger-subtle):not(.link):disabled {
     background-color: #141923;
     color: #9CA8BC;
     border-color: rgba(255, 255, 255, 0.12);
@@ -593,8 +618,34 @@ window.lindm-dark:not(.lindm-hc) checkbutton:checked:hover > check {
     border-color: #6E82A0;
     color: #FFFFFF;
 }
-window.lindm-dark:not(.lindm-hc) checkbutton:disabled > check {
+window.lindm-dark:not(.lindm-hc) checkbutton:disabled > check,
+window.lindm-dark:not(.lindm-hc) checkbutton:disabled > radio {
     opacity: 0.5;
+}
+window.lindm-dark:not(.lindm-hc) checkbutton > radio {
+    background-image: none;
+    background-color: #0C1016;
+    border: 1.5px solid #6D7A8E;
+    border-radius: 999px;
+    box-shadow: none;
+    min-width: 16px;
+    min-height: 16px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+window.lindm-dark:not(.lindm-hc) checkbutton:hover > radio {
+    border-color: #EDF1F7;
+    background-color: #181E2A;
+}
+window.lindm-dark:not(.lindm-hc) checkbutton:checked > radio {
+    background-image: none;
+    background-color: #5E718D;
+    border-color: #5E718D;
+    color: #EDF1F7;
+}
+window.lindm-dark:not(.lindm-hc) checkbutton:checked:hover > radio {
+    background-color: #6E82A0;
+    border-color: #6E82A0;
+    color: #FFFFFF;
 }
 window.lindm-dark:not(.lindm-hc) switch.lindm-switch {
     background-image: none;
@@ -5772,7 +5823,11 @@ impl UiController {
                 (RemoveMode::RemoveFromList, false) => format!("Remove {total} Downloads"),
                 (RemoveMode::DeleteFileKeepHistory, true) => "Delete File".to_string(),
                 (RemoveMode::DeleteFileKeepHistory, false) => {
-                    format!("Delete {completed_present} Files")
+                    if completed_present == 1 {
+                        "Delete File".to_string()
+                    } else {
+                        format!("Delete {completed_present} Files")
+                    }
                 }
                 (RemoveMode::RemoveAndDeleteFile, true) => "Remove and Delete File".to_string(),
                 (RemoveMode::RemoveAndDeleteFile, false) => {
@@ -5893,13 +5948,9 @@ impl UiController {
             let group = GtkBox::new(Orientation::Vertical, 0);
             group.add_css_class("lindm-pref-group");
             group.set_overflow(gtk4::Overflow::Hidden);
-            for (idx, rb) in [
-                &rb_remove_list,
-                &rb_delete_file_only,
-                &rb_remove_and_delete,
-            ]
-            .into_iter()
-            .enumerate()
+            for (idx, rb) in [&rb_remove_list, &rb_delete_file_only, &rb_remove_and_delete]
+                .into_iter()
+                .enumerate()
             {
                 if idx > 0 {
                     let sep = Separator::new(Orientation::Horizontal);
@@ -5909,7 +5960,7 @@ impl UiController {
                 let row = GtkBox::new(Orientation::Horizontal, 0);
                 row.add_css_class("lindm-radio-row");
                 rb.set_hexpand(true);
-                row.append(*rb);
+                row.append(rb);
                 group.append(&row);
             }
             root.append(&group);
@@ -6443,8 +6494,6 @@ impl UiController {
             .application(&self.app)
             .title(format_progress_window_title(&view))
             .default_width(580)
-            .default_height(355)
-            .height_request(310)
             .resizable(true)
             .build();
         attach_dark_class_sync(&win);
@@ -6711,6 +6760,7 @@ impl UiController {
         {
             let rev_w = details_revealer.downgrade();
             let chev_w = details_chevron.downgrade();
+            let win_w = win.downgrade();
             details_toggle.connect_clicked(move |btn| {
                 if let Some(rev) = rev_w.upgrade() {
                     rev.set_transition_duration(if animations_enabled() { 160 } else { 0 });
@@ -6723,6 +6773,15 @@ impl UiController {
                         } else {
                             "pan-end-symbolic"
                         }));
+                    }
+                    if let Some(w) = win_w.upgrade() {
+                        let cur_w = w.width().max(580);
+                        let cur_h = w.height();
+                        if next && cur_h < 430 {
+                            w.set_default_size(cur_w, 435);
+                        } else if !next && cur_h <= 445 {
+                            w.set_default_size(cur_w, 330);
+                        }
                     }
                 }
             });
@@ -6740,7 +6799,8 @@ impl UiController {
 
         let body_scroller = ScrolledWindow::builder()
             .vexpand(true)
-            .min_content_height(210)
+            .propagate_natural_height(true)
+            .max_content_height(520)
             .hscrollbar_policy(PolicyType::Automatic)
             .child(&body_outer)
             .build();
@@ -8640,6 +8700,136 @@ mod tests {
                 REVEALER_TRANSITION_MS
             );
 
+            ctrl.window.destroy();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn progress_window_and_remove_dialog_refine_hierarchy_p3_rules_and_copy() -> anyhow::Result<()>
+    {
+        // 1. Strict P3 determinate progress helper never infers verification progress.
+        let mut verifying_view = DownloadView::from_item(sample_download_item("dl-ver"));
+        verifying_view.verifying = true;
+        assert_eq!(progress_window_determinate_fraction(&verifying_view), None);
+
+        let mut zero_item = sample_download_item("dl-zero");
+        zero_item.total_bytes = Some(0);
+        assert_eq!(
+            progress_window_determinate_fraction(&DownloadView::from_item(zero_item)),
+            None
+        );
+
+        // 2. Remove consequence copy matches verified daemon behavior across all modes.
+        let (safe_copy, safe_danger) =
+            remove_consequence_copy(RemoveMode::RemoveFromList, 1, 1, 1, false);
+        assert!(!safe_danger);
+        assert!(safe_copy.contains("will be kept"));
+
+        let (inc_copy, inc_danger) =
+            remove_consequence_copy(RemoveMode::RemoveFromList, 1, 0, 0, true);
+        assert!(inc_danger);
+        assert!(inc_copy.contains(".part"));
+
+        let (del_copy, del_danger) =
+            remove_consequence_copy(RemoveMode::DeleteFileKeepHistory, 2, 1, 1, true);
+        assert!(del_danger);
+        assert!(del_copy.contains("File missing") && del_copy.contains("not affected"));
+
+        // 3. Live GTK4 Progress Window & Remove Download dialog structure checks.
+        crate::run_on_gtk_thread(|| {
+            let dir = tempfile::tempdir()?;
+            let endpoint = DaemonEndpoint {
+                port: 47292,
+                config_dir: dir.path().to_path_buf(),
+                daemon_bin: None,
+            };
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            );
+            let app = Application::builder()
+                .flags(ApplicationFlags::NON_UNIQUE)
+                .build();
+            let ctrl = UiController::new(&app, endpoint, rt);
+
+            let mut item = sample_download_item("dl-prog-gtk");
+            item.filename = "debian-12.9.0-amd64-netinst.iso".to_string();
+            item.total_bytes = Some(664_000_000);
+            item.downloaded_bytes = 332_000_000;
+            item.speed_bps = 14_800_000;
+            item.segments = vec![
+                SegmentSnapshot {
+                    segment_id: 0,
+                    start_byte: 0,
+                    end_byte: 331_999_999,
+                    written_byte: 332_000_000,
+                    completed: true,
+                },
+                SegmentSnapshot {
+                    segment_id: 1,
+                    start_byte: 332_000_000,
+                    end_byte: 663_999_999,
+                    written_byte: 452_000_000,
+                    completed: false,
+                },
+            ];
+            ctrl.model.borrow_mut().upsert_item(item);
+            ctrl.open_or_focus_progress_window("dl-prog-gtk");
+
+            let state = ctrl
+                .progress_windows
+                .borrow()
+                .get("dl-prog-gtk")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("expected open progress window"))?;
+            assert_eq!(state.status_badge.text().as_str(), "Downloading");
+            assert_eq!(state.percent_label.text().as_str(), "50.0%");
+            assert!(state.segments_section.is_visible());
+            assert!(!state.single_stream_label.is_visible());
+            assert!(state.pause_resume_btn.has_css_class("lindm-primary-btn"));
+
+            // Details revealer starts collapsed.
+            let mut prog_widgets = Vec::new();
+            collect_descendants(state.window.upcast_ref::<gtk4::Widget>(), &mut prog_widgets);
+            let details_rev = prog_widgets
+                .iter()
+                .find_map(|w| w.downcast_ref::<Revealer>())
+                .ok_or_else(|| anyhow::anyhow!("expected Details revealer in progress window"))?;
+            assert!(!details_rev.reveals_child());
+
+            let cancel_btn = prog_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .find(|b| b.label().as_deref() == Some("Cancel Download"))
+                .ok_or_else(|| anyhow::anyhow!("expected Cancel Download button"))?;
+            assert!(cancel_btn.has_css_class("lindm-danger-subtle"));
+            assert!(!cancel_btn.has_css_class("lindm-primary-btn"));
+
+            ctrl.close_progress_window("dl-prog-gtk");
+
+            // Open Remove Download dialog for incomplete item and verify danger confirm button.
+            *ctrl.selected_ids.borrow_mut() = vec!["dl-prog-gtk".to_string()];
+            ctrl.open_delete_confirm_dialog(RemoveMode::RemoveFromList);
+            let dlg = ctrl
+                .delete_dialog
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("expected open remove dialog"))?;
+            assert_eq!(dlg.title().as_deref(), Some("Remove Download"));
+            let mut dlg_widgets = Vec::new();
+            collect_descendants(dlg.upcast_ref::<gtk4::Widget>(), &mut dlg_widgets);
+            let confirm_btn = dlg_widgets
+                .iter()
+                .filter_map(|w| w.downcast_ref::<Button>())
+                .find(|b| b.label().as_deref() == Some("Remove from list"))
+                .ok_or_else(|| anyhow::anyhow!("expected Remove from list confirm button"))?;
+            assert!(
+                confirm_btn.has_css_class("destructive-action"),
+                "removing an incomplete download must style confirm button as destructive"
+            );
+            dlg.destroy();
             ctrl.window.destroy();
             Ok(())
         })

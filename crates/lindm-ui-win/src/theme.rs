@@ -818,7 +818,7 @@ pub mod egui_theme {
             .fill(palette.surface.to_color32())
             .stroke(Stroke::new(1.0_f32, palette.border_subtle.to_color32()))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .inner_margin(egui::Margin::symmetric(10, 7))
     }
 
     pub fn dialog_notice_frame(palette: &ThemePalette, is_dark: bool, danger: bool) -> egui::Frame {

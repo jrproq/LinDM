@@ -3,9 +3,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use lindm_client::{
-    completion_dialog_subtitle, count_label, format_bandwidth, format_bytes, format_eta_verbose,
-    format_last_try, format_pairing_banner_label, format_progress_downloaded,
-    format_progress_file_size, format_progress_status, format_properties_file_size,
+    completion_dialog_subtitle, count_label, format_bandwidth, format_bytes, format_bytes_precise,
+    format_eta_verbose, format_last_try, format_pairing_banner_label, format_properties_file_size,
     format_properties_status, format_remaining_time, format_speed, format_speed_precise,
     format_table_size, format_timestamp_local, is_pausable_status, last_try_timestamp,
     middle_truncate, segment_bar_slices, DownloadItem, DownloadTableModel, DownloadView,
@@ -20,17 +19,18 @@ use lindm_core::{
 use crate::state::{
     AddUrlModalState, ConnectionState, PropertiesDraft, QueueCounts, QueueFilter, SelectionState,
     SettingsDraft, TableViewState, NARROW_RAIL_BREAKPOINT, PROGRESS_BODY_MARGIN,
-    PROGRESS_FOOTER_PAD_Y, PROGRESS_GRID_SPACING_Y, PROGRESS_MAIN_BAR_H, PROGRESS_SECTION_GAP_MAIN,
-    PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H, RAIL_COMPACT_WIDTH,
-    RAIL_EXPANDED_WIDTH, TRANSFER_ROW_HEIGHT,
+    PROGRESS_FOOTER_PAD_Y, PROGRESS_MAIN_BAR_H, PROGRESS_MAX_CONTENT_WIDTH,
+    PROGRESS_SECTION_GAP_MAIN, PROGRESS_SECTION_GAP_SEGMENTS, PROGRESS_SEGMENTS_BAR_H,
+    RAIL_COMPACT_WIDTH, RAIL_EXPANDED_WIDTH, TRANSFER_ROW_HEIGHT,
 };
 use crate::theme::egui_theme::{
     add_about_link_row, add_destructive_button, add_primary_button, add_primary_button_enabled,
     add_primary_button_sized, add_segmented_theme_control, add_settings_tab_button,
-    add_toggle_switch, add_toolbar_button, animate_bool_motion, animate_value_motion, banner_frame,
-    chrome_frame, disconnect_banner_frame, ghost_action_button, hint_text, lerp_color, modal_width,
-    paint_focus_ring, pill_frame, pref_group_frame, rail_frame, secondary_button, status_bar_frame,
-    workspace_header_frame,
+    add_subtle_danger_button, add_toggle_switch, add_toolbar_button, animate_bool_motion,
+    animate_value_motion, banner_frame, chrome_frame, dialog_callout_frame, dialog_notice_frame,
+    disconnect_banner_frame, ghost_action_button, hint_text, is_reduced_motion, lerp_color,
+    modal_width, paint_focus_ring, pill_frame, pref_group_frame, rail_frame, secondary_button,
+    status_bar_frame, status_pill_colors, workspace_header_frame,
 };
 use crate::theme::{ThemePalette, ThemePreference};
 
@@ -170,6 +170,8 @@ pub struct PropertiesModalActions {
 pub struct RemoveModalState {
     pub ids: Vec<String>,
     pub first_filename: String,
+    pub first_status_subtitle: String,
+    pub summary: SelectionSummary,
     pub completed_snapshot: HashSet<String>,
     pub mode: RemoveMode,
 }
@@ -1010,6 +1012,110 @@ fn render_completion_header(ui: &mut egui::Ui, item: &DownloadItem, palette: &Th
     .on_hover_text(full_subtitle);
 }
 
+pub fn progress_window_determinate_fraction(view: &DownloadView) -> Option<f64> {
+    if view.verifying {
+        return None;
+    }
+    if view.item.total_bytes.is_none_or(|t| t == 0) {
+        return None;
+    }
+    view.progress_fraction()
+}
+
+pub fn format_remove_single_subtitle(view: &DownloadView) -> String {
+    let status = if view.verifying {
+        "Verifying"
+    } else {
+        match view.item.status {
+            PersistedStatus::Downloading => "Downloading",
+            PersistedStatus::Queued => "Queued",
+            PersistedStatus::Paused => "Paused",
+            PersistedStatus::Completed => "Completed",
+            PersistedStatus::Failed => "Failed",
+        }
+    };
+    let size = format_row_size_slot(view);
+    if size.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} · {size}")
+    }
+}
+
+pub fn remove_consequence_copy(
+    mode: RemoveMode,
+    total: usize,
+    completed_total: usize,
+    completed_present: usize,
+    has_incomplete: bool,
+) -> (&'static str, bool) {
+    match mode {
+        RemoveMode::RemoveFromList => {
+            if !has_incomplete {
+                let text = if total == 1 {
+                    "Removes the entry from your download list. The downloaded file on disk will be kept."
+                } else {
+                    "Removes these entries from your download list. Downloaded files on disk will be kept."
+                };
+                (text, false)
+            } else if completed_total == 0 {
+                let text = if total == 1 {
+                    "Stops any active transfer, deletes partial (.part) data, and removes the entry from your download list."
+                } else {
+                    "Stops any active transfers, deletes partial (.part) data, and removes these entries from your download list."
+                };
+                (text, true)
+            } else {
+                (
+                    "Active or paused transfers will be stopped and partial (.part) data deleted. Completed files on disk will be kept.",
+                    true,
+                )
+            }
+        }
+        RemoveMode::DeleteFileKeepHistory => {
+            let text = if has_incomplete {
+                "Permanent: deletes completed file(s) from disk while keeping history marked File missing. Active or paused downloads in this selection are not affected."
+            } else if completed_present == 1 {
+                "Permanent: deletes the completed file from disk. The history entry stays in the list marked File missing."
+            } else {
+                "Permanent: deletes the completed files from disk. History entries stay in the list marked File missing."
+            };
+            (text, true)
+        }
+        RemoveMode::RemoveAndDeleteFile => {
+            let text = if has_incomplete {
+                "Permanent: removes selected entries from your list and deletes completed file(s) from disk. Active or paused downloads will also be stopped and partial (.part) data deleted."
+            } else if total == 1 {
+                "Permanent: removes the entry from your list and deletes the completed file from disk."
+            } else {
+                "Permanent: removes these entries from your list and deletes the completed files from disk."
+            };
+            (text, true)
+        }
+    }
+}
+
+fn centered_progress_column(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let content_w = avail.clamp(200.0, PROGRESS_MAX_CONTENT_WIDTH);
+    let side_pad = ((avail - content_w) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
+                add_contents(ui);
+            },
+        );
+    });
+}
+
 pub fn render_progress_contents(
     vp_ctx: &egui::Context,
     view: &DownloadView,
@@ -1042,6 +1148,8 @@ pub fn render_progress_contents(
         }
     }
 
+    let is_dark = vp_ctx.style().visuals.dark_mode;
+
     egui::TopBottomPanel::bottom(egui::Id::new(("progress_footer", id)))
         .frame(
             egui::Frame::NONE
@@ -1054,67 +1162,88 @@ pub fn render_progress_contents(
         .show_separator_line(true)
         .show(vp_ctx, |ui| {
             let is_active = is_pausable_status(view.item.status);
-            let toggle_label = if is_active { "Pause" } else { "Resume" };
-            if confirming_cancel {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new("Cancel download and delete partial data?")
-                            .color(palette.error.to_color32()),
-                    );
-                    ui.add_space(6.0);
-                    right_aligned_buttons(ui, &["Keep Downloading", "Confirm Cancel"], |ui| {
-                        if ui.add(secondary_button("Keep Downloading")).clicked() {
-                            vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
-                        }
-                        if add_destructive_button(ui, "Confirm Cancel", palette).clicked() {
-                            vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
-                            actions.cancel = true;
-                        }
-                    });
-                });
-            } else if cancelling {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Cancelling download...")
-                            .color(palette.text_muted.to_color32()),
-                    );
-                    right_aligned_buttons(ui, &["Cancel Download", "Close", toggle_label], |ui| {
-                        let _ = ui.add_enabled(false, secondary_button("Cancel Download"));
-                        let _ = ui.add_enabled(false, secondary_button("Close"));
-                        let _ = ui.add_enabled(false, secondary_button(toggle_label));
-                    });
-                });
+            let is_completed = view.item.status == PersistedStatus::Completed;
+            let toggle_label = if is_completed {
+                "Completed"
+            } else if is_active {
+                "Pause"
             } else {
-                right_aligned_buttons(ui, &["Cancel Download", "Close", toggle_label], |ui| {
-                    if ui
-                        .add(secondary_button("Cancel Download"))
-                        .on_hover_text("Abort download and remove partial data")
-                        .clicked()
-                    {
-                        vp_ctx.data_mut(|d| d.insert_temp(confirm_cancel_id, true));
-                    }
-                    if ui
-                        .add(secondary_button("Close"))
-                        .on_hover_text("Close this window without stopping the download")
-                        .clicked()
-                    {
-                        actions.close = true;
-                    }
-                    if ui.add(secondary_button(toggle_label)).clicked() {
-                        if is_active {
-                            actions.pause = true;
-                        } else {
-                            actions.resume = true;
-                        }
-                    }
-                });
-            }
+                "Resume"
+            };
+            centered_progress_column(ui, |ui| {
+                if confirming_cancel {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Cancel download and delete partial data?")
+                                .color(palette.error.to_color32()),
+                        );
+                        ui.add_space(8.0);
+                        right_aligned_buttons(ui, &["Keep Downloading", "Confirm Cancel"], |ui| {
+                            if ui.add(secondary_button("Keep Downloading")).clicked() {
+                                vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+                            }
+                            if add_destructive_button(ui, "Confirm Cancel", palette).clicked() {
+                                vp_ctx.data_mut(|d| d.remove::<bool>(confirm_cancel_id));
+                                actions.cancel = true;
+                            }
+                        });
+                    });
+                } else if cancelling {
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Cancelling download...")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let _ = ui.add_enabled(false, secondary_button(toggle_label));
+                            let _ = ui.add_enabled(false, secondary_button("Close"));
+                            let _ = add_subtle_danger_button(ui, false, "Cancel Download", palette);
+                        },
+                    );
+                } else {
+                    egui::Sides::new().show(
+                        ui,
+                        |ui| {
+                            if add_subtle_danger_button(ui, true, "Cancel Download", palette)
+                                .on_hover_text("Abort download and remove partial data")
+                                .clicked()
+                            {
+                                vp_ctx.data_mut(|d| d.insert_temp(confirm_cancel_id, true));
+                            }
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            // Right-to-left inside Sides::right: add rightmost button first.
+                            if add_primary_button_enabled(ui, !is_completed, toggle_label, palette)
+                                .clicked()
+                            {
+                                if is_active {
+                                    actions.pause = true;
+                                } else {
+                                    actions.resume = true;
+                                }
+                            }
+                            if ui
+                                .add(secondary_button("Close"))
+                                .on_hover_text("Close this window without stopping the download")
+                                .clicked()
+                            {
+                                actions.close = true;
+                            }
+                        },
+                    );
+                }
+            });
         });
 
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(palette.surface.to_color32())
+                .fill(palette.canvas.to_color32())
                 .inner_margin(egui::Margin::same(PROGRESS_BODY_MARGIN)),
         )
         .show(vp_ctx, |ui| {
@@ -1132,195 +1261,524 @@ pub fn render_progress_contents(
                 }
                 None => false,
             };
-            let copy_label = if show_copied { "Copied" } else { "Copy" };
-            let fallback_cell_w =
-                (vp_ctx.screen_rect().width() - f32::from(PROGRESS_BODY_MARGIN) * 2.0 - 130.0)
-                    .max(180.0);
 
             egui::ScrollArea::vertical()
                 .id_salt(("progress_body_scroll", id))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    egui::Grid::new(("progress_kv_grid", id))
-                        .num_columns(2)
-                        .spacing([12.0, PROGRESS_GRID_SPACING_Y])
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("Download URL:")
-                                    .color(palette.text_muted.to_color32()),
+                    centered_progress_column(ui, |ui| {
+                        // 1. Download Identity (Top Group)
+                        let (pill_bg, pill_fg, pill_text) =
+                            status_pill_colors(palette, is_dark, view.item.status, view.verifying);
+                        let row_w = ui.available_width();
+                        let pill_w = 96.0_f32;
+                        let title_w = (row_w - pill_w - 10.0).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(title_w, 26.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let display_name = middle_truncate(&view.item.filename, 56);
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(display_name)
+                                                .size(16.0)
+                                                .strong()
+                                                .color(palette.text.to_color32()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    resp.on_hover_text(&view.item.filename);
+                                },
                             );
-                            ui.horizontal(|ui| {
-                                let cell_w = if ui.available_width() > 140.0 {
-                                    ui.available_width()
-                                } else {
-                                    fallback_cell_w
-                                };
-                                let url_w = (cell_w - 78.0).max(100.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(url_w, 28.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(egui::Label::new(&view.item.url).truncate())
-                                            .on_hover_text(&view.item.url);
-                                    },
-                                );
-                                if ui.add(secondary_button(copy_label)).clicked() {
-                                    actions.copied_url = Some(view.item.url.clone());
-                                    vp_ctx.data_mut(|d| d.insert_temp(copy_state_id, now + 2.0));
-                                    vp_ctx.request_repaint();
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Status:")
-                                    .color(palette.text_muted.to_color32()),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .fill(pill_bg)
+                                        .corner_radius(egui::CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::symmetric(9, 3))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(pill_text)
+                                                    .small()
+                                                    .strong()
+                                                    .color(pill_fg),
+                                            );
+                                        });
+                                },
                             );
-                            ui.label(format_progress_status(view));
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("File Size:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_progress_file_size(
-                                    view.item.total_bytes,
-                                ))
-                                .monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Downloaded:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_progress_downloaded(view)).monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Speed:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_speed_precise(view.speed_bps))
-                                    .monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Remaining Time:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(
-                                egui::RichText::new(format_eta_verbose(view.eta_seconds))
-                                    .monospace(),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                egui::RichText::new("Resumable:")
-                                    .color(palette.text_muted.to_color32()),
-                            );
-                            ui.label(if view.item.resumable { "Yes" } else { "No" });
-                            ui.end_row();
                         });
 
-                    ui.add_space(PROGRESS_SECTION_GAP_MAIN);
-                    let bar_w = ui.available_width();
-                    let (bar_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(bar_w, PROGRESS_MAIN_BAR_H),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        egui::CornerRadius::same(4),
-                        palette.progress_track.to_color32(),
-                    );
-                    if let Some(frac) = view.progress_fraction() {
-                        let fill_w = (bar_rect.width() * frac as f32).clamp(0.0, bar_rect.width());
-                        if fill_w > 0.0 {
-                            let fill_rect = egui::Rect::from_min_size(
-                                bar_rect.min,
-                                egui::vec2(fill_w, bar_rect.height()),
-                            );
-                            ui.painter().rect_filled(
-                                fill_rect,
-                                egui::CornerRadius::same(4),
-                                palette.accent_indicator.to_color32(),
-                            );
+                        if view.item.status == PersistedStatus::Failed {
+                            if let Some(err) =
+                                view.item.last_error.as_deref().filter(|s| !s.is_empty())
+                            {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err)
+                                            .small()
+                                            .color(palette.error.to_color32()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         }
-                    } else if is_pausable_status(view.item.status) || view.verifying {
-                        let t = (vp_ctx.input(|i| i.time) * 0.6).fract() as f32;
-                        let seg_w = bar_rect.width() * 0.25;
-                        let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
-                        let pulse_rect = egui::Rect::from_min_size(
-                            egui::pos2(x, bar_rect.top()),
-                            egui::vec2(seg_w, bar_rect.height()),
-                        );
-                        ui.painter().rect_filled(
-                            pulse_rect,
-                            egui::CornerRadius::same(4),
-                            palette.accent_indicator.to_color32(),
-                        );
-                        vp_ctx.request_repaint_after(Duration::from_millis(33));
-                    }
 
-                    ui.add_space(PROGRESS_SECTION_GAP_SEGMENTS);
-                    ui.label(
-                        egui::RichText::new(format!("Segments: {}", view.item.segments.len()))
-                            .small()
-                            .monospace()
-                            .color(palette.text_muted.to_color32()),
-                    );
-                    let (strip_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(bar_w, PROGRESS_SEGMENTS_BAR_H),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        strip_rect,
-                        egui::CornerRadius::same(3),
-                        palette.progress_track.to_color32(),
-                    );
-                    for (i, slice) in segment_bar_slices(&view.item.segments, view.item.total_bytes)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let x0 = strip_rect.left() + slice.start_frac as f32 * strip_rect.width();
-                        let fill_w = slice.fill_frac as f32 * strip_rect.width();
-                        let fill_color = if slice.completed {
-                            palette.success.to_color32()
-                        } else {
-                            palette.accent_indicator.to_color32()
+                        ui.add_space(8.0);
+                        egui::Frame::NONE
+                            .fill(palette.surface.to_color32())
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                palette.border_subtle.to_color32(),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(7))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                let inner_w = ui.available_width();
+                                let url_w = (inner_w - 36.0).max(100.0);
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(url_w, 28.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&view.item.url)
+                                                        .small()
+                                                        .color(palette.text_muted.to_color32()),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&view.item.url);
+                                        },
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let copy_a11y =
+                                                if show_copied { "Copied" } else { "Copy URL" };
+                                            let copy_tip = if show_copied {
+                                                "URL copied"
+                                            } else {
+                                                "Copy download URL"
+                                            };
+                                            let btn = paint_icon_action_button(
+                                                ui,
+                                                egui::Id::new(("progress_copy_url_btn", id)),
+                                                28.0,
+                                                copy_a11y,
+                                                show_copied,
+                                                palette,
+                                                |painter, rect, color| {
+                                                    if show_copied {
+                                                        paint_check_glyph(
+                                                            painter,
+                                                            rect,
+                                                            palette.success.to_color32(),
+                                                        );
+                                                    } else {
+                                                        paint_copy_glyph(painter, rect, color);
+                                                    }
+                                                },
+                                            )
+                                            .on_hover_text(copy_tip);
+                                            if btn.clicked() {
+                                                actions.copied_url = Some(view.item.url.clone());
+                                                vp_ctx.data_mut(|d| {
+                                                    d.insert_temp(copy_state_id, now + 2.0)
+                                                });
+                                                vp_ctx.request_repaint();
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        // 2. Transfer Information (Primary Visual Focus)
+                        ui.add_space(PROGRESS_SECTION_GAP_MAIN);
+                        let det_frac = progress_window_determinate_fraction(view);
+                        let transferred_text = match view.item.total_bytes.filter(|&t| t > 0) {
+                            Some(total) => format!(
+                                "{} of {}",
+                                format_bytes_precise(view.item.downloaded_bytes),
+                                format_bytes_precise(total)
+                            ),
+                            None => format_bytes_precise(view.item.downloaded_bytes),
                         };
-                        if fill_w > 0.0 {
+
+                        egui::Frame::NONE
+                            .fill(palette.surface.to_color32())
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                palette.border_subtle.to_color32(),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::Sides::new().show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&transferred_text)
+                                                .monospace()
+                                                .strong()
+                                                .color(palette.text.to_color32()),
+                                        );
+                                    },
+                                    |ui| {
+                                        if let Some(frac) = det_frac {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.1}%",
+                                                    (frac * 100.0).clamp(0.0, 100.0)
+                                                ))
+                                                .monospace()
+                                                .strong()
+                                                .color(palette.text.to_color32()),
+                                            );
+                                        }
+                                    },
+                                );
+
+                                ui.add_space(8.0);
+                                let bar_w = ui.available_width();
+                                let (bar_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(bar_w, PROGRESS_MAIN_BAR_H),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    egui::CornerRadius::same(3),
+                                    palette.progress_track.to_color32(),
+                                );
+                                let fill_color = match view.item.status {
+                                    PersistedStatus::Paused => palette.progress_paused.to_color32(),
+                                    PersistedStatus::Completed => palette.success.to_color32(),
+                                    _ => palette.accent_indicator.to_color32(),
+                                };
+                                if let Some(frac) = det_frac {
+                                    let fill_w = (bar_rect.width() * frac as f32)
+                                        .clamp(0.0, bar_rect.width());
+                                    if fill_w > 0.0 {
+                                        let fill_rect = egui::Rect::from_min_size(
+                                            bar_rect.min,
+                                            egui::vec2(fill_w, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(
+                                            fill_rect,
+                                            egui::CornerRadius::same(3),
+                                            fill_color,
+                                        );
+                                    }
+                                } else if is_pausable_status(view.item.status) || view.verifying {
+                                    let reduced = is_reduced_motion(vp_ctx);
+                                    let t = if reduced {
+                                        0.375_f32
+                                    } else {
+                                        (vp_ctx.input(|i| i.time) * 0.6).fract() as f32
+                                    };
+                                    let seg_w = bar_rect.width() * 0.25;
+                                    let x = bar_rect.left() + (bar_rect.width() - seg_w) * t;
+                                    let pulse_rect = egui::Rect::from_min_size(
+                                        egui::pos2(x, bar_rect.top()),
+                                        egui::vec2(seg_w, bar_rect.height()),
+                                    );
+                                    ui.painter().rect_filled(
+                                        pulse_rect,
+                                        egui::CornerRadius::same(3),
+                                        fill_color,
+                                    );
+                                    if !reduced {
+                                        vp_ctx.request_repaint_after(Duration::from_millis(33));
+                                    }
+                                }
+
+                                ui.add_space(10.0);
+                                let col_w = ((ui.available_width() - 16.0) * 0.5).max(80.0);
+                                let speed_active = view.item.status == PersistedStatus::Downloading
+                                    && view.speed_bps > 0;
+                                let speed_text = if speed_active {
+                                    format_speed_precise(view.speed_bps)
+                                } else {
+                                    "-".to_string()
+                                };
+                                let speed_color = if speed_active {
+                                    palette.accent_link.to_color32()
+                                } else {
+                                    palette.text.to_color32()
+                                };
+                                let eta_text = if view.item.status == PersistedStatus::Downloading {
+                                    match view.eta_seconds {
+                                        Some(secs) => {
+                                            format!("{} remaining", format_eta_verbose(Some(secs)))
+                                        }
+                                        None => "-".to_string(),
+                                    }
+                                } else {
+                                    "-".to_string()
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 16.0;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(col_w, 34.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Speed")
+                                                    .small()
+                                                    .color(palette.text_muted.to_color32()),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(speed_text)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(speed_color),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(col_w, 34.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Remaining")
+                                                    .small()
+                                                    .color(palette.text_muted.to_color32()),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(eta_text)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(palette.text.to_color32()),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+
+                        // 3. Technical Details (Secondary, Expandable Group)
+                        ui.add_space(PROGRESS_SECTION_GAP_SEGMENTS);
+                        let details_open_id = egui::Id::new(("progress_details_open", id));
+                        let details_anim_id = egui::Id::new(("progress_details_anim", id));
+                        let mut details_open: bool = vp_ctx
+                            .data(|d| d.get_temp(details_open_id))
+                            .unwrap_or(false);
+
+                        let (toggle_rect, toggle_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width().min(110.0), 28.0),
+                            egui::Sense::click(),
+                        );
+                        let toggle_resp =
+                            toggle_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        toggle_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Details")
+                        });
+                        if toggle_resp.clicked() {
+                            details_open = !details_open;
+                            vp_ctx.data_mut(|d| d.insert_temp(details_open_id, details_open));
+                        }
+                        let toggle_radius = egui::CornerRadius::same(6);
+                        if toggle_resp.hovered() {
                             ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    egui::pos2(x0, strip_rect.top()),
-                                    egui::vec2(fill_w, strip_rect.height()),
-                                ),
-                                egui::CornerRadius::same(0),
-                                fill_color,
+                                toggle_rect,
+                                toggle_radius,
+                                palette.surface_hover.to_color32(),
                             );
                         }
-                        if i > 0 {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(x0, strip_rect.top()),
-                                    egui::pos2(x0, strip_rect.bottom()),
-                                ],
-                                egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
-                            );
+                        paint_focus_ring(ui, &toggle_resp, toggle_radius);
+                        let chevron_rect = egui::Rect::from_center_size(
+                            egui::pos2(toggle_rect.left() + 14.0, toggle_rect.center().y),
+                            egui::vec2(10.0, 10.0),
+                        );
+                        let toggle_fg = if toggle_resp.hovered() {
+                            palette.text.to_color32()
+                        } else {
+                            palette.text_muted.to_color32()
+                        };
+                        paint_chevron_glyph(ui.painter(), chevron_rect, details_open, toggle_fg);
+                        let details_font = egui::TextStyle::Small.resolve(ui.style());
+                        let details_galley = ui.fonts(|f| {
+                            f.layout_no_wrap("Details".to_string(), details_font, toggle_fg)
+                        });
+                        ui.painter().galley(
+                            egui::pos2(
+                                toggle_rect.left() + 26.0,
+                                toggle_rect.center().y - details_galley.size().y * 0.5,
+                            ),
+                            details_galley,
+                            toggle_fg,
+                        );
+
+                        let open_t =
+                            animate_bool_motion(vp_ctx, details_anim_id, details_open, 0.16);
+                        if open_t > 0.01 {
+                            ui.add_space(6.0 * open_t);
+                            egui::Frame::NONE
+                                .fill(palette.surface.to_color32())
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let half_w = ((ui.available_width() - 16.0) * 0.5).max(80.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 16.0;
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(half_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                egui::Sides::new().show(
+                                                    ui,
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("Resumable")
+                                                                .small()
+                                                                .color(
+                                                                    palette.text_muted.to_color32(),
+                                                                ),
+                                                        );
+                                                    },
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                if view.item.resumable {
+                                                                    "Yes"
+                                                                } else {
+                                                                    "No"
+                                                                },
+                                                            )
+                                                            .small()
+                                                            .color(palette.text.to_color32()),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(half_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                egui::Sides::new().show(
+                                                    ui,
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("Connections")
+                                                                .small()
+                                                                .color(
+                                                                    palette.text_muted.to_color32(),
+                                                                ),
+                                                        );
+                                                    },
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} active",
+                                                                view.active_connections()
+                                                            ))
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.text.to_color32()),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let slices = segment_bar_slices(
+                                        &view.item.segments,
+                                        view.item.total_bytes,
+                                    );
+                                    if slices.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Single-stream transfer (no range segments)",
+                                            )
+                                            .small()
+                                            .color(palette.text_muted.to_color32()),
+                                        );
+                                    } else {
+                                        egui::Sides::new().show(
+                                            ui,
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Connection Segments")
+                                                        .small()
+                                                        .color(palette.text_muted.to_color32()),
+                                                );
+                                            },
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} segments",
+                                                        view.item.segments.len()
+                                                    ))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(palette.text_muted.to_color32()),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(4.0);
+                                        let strip_w = ui.available_width();
+                                        let (strip_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(strip_w, PROGRESS_SEGMENTS_BAR_H),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            strip_rect,
+                                            egui::CornerRadius::same(3),
+                                            palette.progress_track.to_color32(),
+                                        );
+                                        for (i, slice) in slices.into_iter().enumerate() {
+                                            let x0 = strip_rect.left()
+                                                + slice.start_frac as f32 * strip_rect.width();
+                                            let fill_w =
+                                                slice.fill_frac as f32 * strip_rect.width();
+                                            let seg_color = if slice.completed {
+                                                palette.success.to_color32()
+                                            } else {
+                                                palette.progress_paused.to_color32()
+                                            };
+                                            if fill_w > 0.0 {
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        egui::pos2(x0, strip_rect.top()),
+                                                        egui::vec2(fill_w, strip_rect.height()),
+                                                    ),
+                                                    egui::CornerRadius::same(0),
+                                                    seg_color,
+                                                );
+                                            }
+                                            if i > 0 {
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(x0, strip_rect.top()),
+                                                        egui::pos2(x0, strip_rect.bottom()),
+                                                    ],
+                                                    egui::Stroke::new(
+                                                        1.0_f32,
+                                                        palette.border_subtle.to_color32(),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        ui.painter().rect_stroke(
+                                            strip_rect,
+                                            egui::CornerRadius::same(3),
+                                            egui::Stroke::new(
+                                                1.0_f32,
+                                                palette.border_subtle.to_color32(),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                });
                         }
-                    }
-                    ui.painter().rect_stroke(
-                        strip_rect,
-                        egui::CornerRadius::same(3),
-                        egui::Stroke::new(1.0_f32, palette.border.to_color32()),
-                        egui::StrokeKind::Inside,
-                    );
+                    });
                 });
         });
 
@@ -2482,62 +2940,191 @@ pub fn render_remove_modal(
 ) -> Option<bool> {
     let mut decision = None;
     let count = modal.ids.len();
-    let title = if modal.mode == RemoveMode::DeleteFileKeepHistory {
-        "Delete File"
-    } else if count == 1 {
-        "Remove Download"
-    } else {
-        "Remove Downloads"
-    };
-    let display_name = middle_truncate(&modal.first_filename, 56);
-    let message = if count == 1 {
-        format!("Manage \"{display_name}\"?")
-    } else {
-        format!("Manage {count} selected downloads?")
-    };
     let has_completed = !modal.completed_snapshot.is_empty();
+    let summary_total = modal.summary.total.max(count);
+    let completed_present = modal
+        .summary
+        .completed_present
+        .max(modal.completed_snapshot.len());
+    let completed_total = modal.summary.completed.max(completed_present);
+    let has_incomplete = if modal.summary.total > 0 {
+        modal.summary.pausable > 0 || modal.summary.resumable > 0
+    } else {
+        modal.completed_snapshot.len() < count
+    };
+
+    let title = match (modal.mode, count == 1) {
+        (RemoveMode::RemoveFromList, true) => "Remove Download".to_string(),
+        (RemoveMode::RemoveFromList, false) => format!("Remove {count} Downloads"),
+        (RemoveMode::DeleteFileKeepHistory, true) => "Delete File".to_string(),
+        (RemoveMode::DeleteFileKeepHistory, false) => {
+            if completed_present == 1 {
+                "Delete File".to_string()
+            } else {
+                format!("Delete {completed_present} Files")
+            }
+        }
+        (RemoveMode::RemoveAndDeleteFile, true) => "Remove and Delete File".to_string(),
+        (RemoveMode::RemoveAndDeleteFile, false) => format!("Remove and Delete {count} Downloads"),
+    };
+    let display_name = middle_truncate(&modal.first_filename, 46);
+    let is_dark = ctx.style().visuals.dark_mode;
     let w = modal_width(ctx, 440.0);
 
     let resp = egui::Modal::new(egui::Id::new("remove_download_modal")).show(ctx, |ui| {
         ui.set_width(w);
         ui.set_max_width(w);
-        ui.label(egui::RichText::new(title).heading().strong());
-        ui.add_space(6.0);
-        let msg_resp = ui.add(egui::Label::new(message).wrap());
-        if count == 1 && modal.first_filename.chars().count() > 56 {
-            msg_resp.on_hover_text(&modal.first_filename);
-        }
-        if has_completed {
-            ui.add_space(8.0);
-            for mode in [
-                RemoveMode::RemoveFromList,
-                RemoveMode::DeleteFileKeepHistory,
-                RemoveMode::RemoveAndDeleteFile,
-            ] {
-                ui.radio_value(&mut modal.mode, mode, mode.option_label());
-            }
-            let warn = modal.mode.warning_text();
-            if !warn.is_empty() {
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(warn).color(palette.error.to_color32()))
-                        .wrap(),
-                );
-            }
-        }
-        ui.add_space(12.0);
-        ui.separator();
+        ui.label(
+            egui::RichText::new(&title)
+                .heading()
+                .strong()
+                .color(palette.text.to_color32()),
+        );
         ui.add_space(8.0);
+
+        let body_max_h = (ctx.screen_rect().height() - 126.0).max(100.0);
+        egui::ScrollArea::vertical()
+            .id_salt("remove_modal_body_scroll")
+            .max_height(body_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                // Prominent target callout
+                dialog_callout_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if count == 1 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (icon_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                icon_rect,
+                                egui::CornerRadius::same(6),
+                                palette.elevated.to_color32(),
+                            );
+                            paint_file_type_glyph(
+                                ui.painter(),
+                                icon_rect.shrink(5.5),
+                                &modal.first_filename,
+                                palette.text_muted.to_color32(),
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let name_resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&display_name)
+                                            .strong()
+                                            .color(palette.text.to_color32()),
+                                    )
+                                    .truncate(),
+                                );
+                                if display_name != modal.first_filename {
+                                    name_resp.on_hover_text(&modal.first_filename);
+                                }
+                                if !modal.first_status_subtitle.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&modal.first_status_subtitle)
+                                            .small()
+                                            .color(palette.text_muted.to_color32()),
+                                    );
+                                }
+                            });
+                        });
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                egui::RichText::new(format!("{count} selected downloads"))
+                                    .strong()
+                                    .color(palette.text.to_color32()),
+                            );
+                            let parts: Vec<String> = [
+                                (modal.summary.pausable, "active/queued"),
+                                (modal.summary.resumable, "paused/failed"),
+                                (modal.summary.completed, "completed"),
+                            ]
+                            .into_iter()
+                            .filter(|(n, _)| *n > 0)
+                            .map(|(n, label)| format!("{n} {label}"))
+                            .collect();
+                            if !parts.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(parts.join(" · "))
+                                        .small()
+                                        .color(palette.text_muted.to_color32()),
+                                );
+                            }
+                        });
+                    }
+                });
+
+                if has_completed {
+                    ui.add_space(8.0);
+                    pref_group_frame(palette).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (idx, mode) in [
+                            RemoveMode::RemoveFromList,
+                            RemoveMode::DeleteFileKeepHistory,
+                            RemoveMode::RemoveAndDeleteFile,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if idx > 0 {
+                                let sep_w = ui.available_width();
+                                let (sep_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(sep_w, 1.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sep_rect.left() + 10.0, sep_rect.center().y),
+                                        egui::pos2(sep_rect.right() - 10.0, sep_rect.center().y),
+                                    ],
+                                    egui::Stroke::new(1.0_f32, palette.border_subtle.to_color32()),
+                                );
+                            }
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.radio_value(&mut modal.mode, mode, mode.option_label());
+                                });
+                        }
+                    });
+                }
+
+                let (consequence, is_danger) = remove_consequence_copy(
+                    modal.mode,
+                    summary_total,
+                    completed_total,
+                    completed_present,
+                    has_incomplete,
+                );
+                ui.add_space(8.0);
+                dialog_notice_frame(palette, is_dark, is_danger).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let txt_color = if is_danger {
+                        palette.error.to_color32()
+                    } else {
+                        palette.text_muted.to_color32()
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(consequence).small().color(txt_color))
+                            .wrap(),
+                    );
+                });
+            });
+
+        ui.add_space(10.0);
         let confirm_label = modal.mode.confirm_label();
+        let confirm_destructive = modal.mode != RemoveMode::RemoveFromList || has_incomplete;
         right_aligned_buttons(ui, &["Cancel", confirm_label], |ui| {
             if ui.add(secondary_button("Cancel")).clicked() {
                 decision = Some(false);
             }
-            let confirm_resp = match modal.mode {
-                RemoveMode::DeleteFileKeepHistory | RemoveMode::RemoveAndDeleteFile => {
-                    add_destructive_button(ui, confirm_label, palette)
-                }
-                RemoveMode::RemoveFromList => add_primary_button(ui, confirm_label, palette),
+            let confirm_resp = if confirm_destructive {
+                add_destructive_button(ui, confirm_label, palette)
+            } else {
+                add_primary_button(ui, confirm_label, palette)
             };
             if confirm_resp.clicked() {
                 decision = Some(true);
@@ -3850,6 +4437,84 @@ fn paint_more_glyph(painter: &egui::Painter, rect: egui::Rect, color: egui::Colo
     let cx = rect.center().x;
     for dx in [-4.5_f32, 0.0, 4.5] {
         painter.circle_filled(egui::pos2(cx + dx, cy), 1.4, color);
+    }
+}
+
+fn paint_copy_glyph(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.3_f32, color);
+    let back = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+        egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+    );
+    let front = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+        egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    painter.rect_stroke(
+        back,
+        egui::CornerRadius::same(1),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        front,
+        egui::CornerRadius::same(1),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_check_glyph(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.7_f32, color);
+    let mid = egui::pos2(rect.left() + rect.width() * 0.40, rect.bottom() - 2.0);
+    painter.line_segment(
+        [egui::pos2(rect.left() + 1.5, rect.center().y), mid],
+        stroke,
+    );
+    painter.line_segment(
+        [mid, egui::pos2(rect.right() - 1.5, rect.top() + 2.0)],
+        stroke,
+    );
+}
+
+fn paint_chevron_glyph(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    expanded: bool,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    let c = rect.center();
+    if expanded {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 1.0, c.y - 2.0),
+                egui::pos2(c.x, c.y + 2.5),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(c.x, c.y + 2.5),
+                egui::pos2(rect.right() - 1.0, c.y - 2.0),
+            ],
+            stroke,
+        );
+    } else {
+        painter.line_segment(
+            [
+                egui::pos2(c.x - 2.0, rect.top() + 1.0),
+                egui::pos2(c.x + 2.5, c.y),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(c.x + 2.5, c.y),
+                egui::pos2(c.x - 2.0, rect.bottom() - 1.0),
+            ],
+            stroke,
+        );
     }
 }
 
