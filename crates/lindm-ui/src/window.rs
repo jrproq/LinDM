@@ -370,6 +370,15 @@ window.lindm-light:not(.lindm-hc) popover.menu modelbutton:hover {
     background-color: #ECEFF5;
     color: #111621;
 }
+window.lindm-light:not(.lindm-hc) popover.menu modelbutton:focus-visible {
+    background-color: #ECEFF5;
+    outline: 1.5px solid #334155;
+    outline-offset: -2px;
+}
+window.lindm-light:not(.lindm-hc) popover.menu modelbutton:disabled {
+    color: #4E5B6E;
+    opacity: 0.48;
+}
 window.lindm-light:not(.lindm-hc) popover listview > row:selected,
 window.lindm-light:not(.lindm-hc) popover listview > row:selected:hover {
     background-color: #E6ECF4;
@@ -582,6 +591,15 @@ window.lindm-dark:not(.lindm-hc) popover listview > row:hover,
 window.lindm-dark:not(.lindm-hc) popover.menu modelbutton:hover {
     background-color: #1E2636;
     color: #FFFFFF;
+}
+window.lindm-dark:not(.lindm-hc) popover.menu modelbutton:focus-visible {
+    background-color: #1E2636;
+    outline: 1.5px solid #CBD5E1;
+    outline-offset: -2px;
+}
+window.lindm-dark:not(.lindm-hc) popover.menu modelbutton:disabled {
+    color: #9CA8BC;
+    opacity: 0.48;
 }
 window.lindm-dark:not(.lindm-hc) popover listview > row:selected,
 window.lindm-dark:not(.lindm-hc) popover listview > row:selected:hover {
@@ -1487,7 +1505,7 @@ window.lindm-dark:not(.lindm-hc) .lindm-link {
 /* Segments Drawer & Progress Strip */
 .lindm-seg-progress trough,
 .lindm-seg-progress progress {
-    min-height: 8px;
+    min-height: 6px;
     margin: 0;
     border-radius: 3px;
 }
@@ -3632,10 +3650,14 @@ impl UiController {
         drawer_subtitle.add_css_class("dim-label");
         drawer_box.append(&drawer_subtitle);
 
-        let segment_box = GtkBox::new(Orientation::Vertical, 5);
+        let segment_box = GtkBox::new(Orientation::Vertical, 6);
+        segment_box.set_margin_top(2);
+        segment_box.set_margin_bottom(8);
+        segment_box.set_margin_end(8);
         let seg_scroller = ScrolledWindow::builder()
+            .propagate_natural_height(true)
             .min_content_height(120)
-            .max_content_height(200)
+            .max_content_height(240)
             .hscrollbar_policy(PolicyType::Never)
             .child(&segment_box)
             .build();
@@ -5569,15 +5591,22 @@ impl UiController {
         let root = GtkBox::new(Orientation::Vertical, 12);
         set_margins(&root, 18);
 
+        let header_box = GtkBox::new(Orientation::Vertical, 2);
         let title_lbl = Label::new(Some("Add Download URL"));
         title_lbl.set_halign(Align::Start);
         title_lbl.add_css_class("lindm-prop-title");
-        root.append(&title_lbl);
+        let subtitle_lbl = Label::new(Some("Start a direct HTTP or HTTPS download."));
+        subtitle_lbl.set_halign(Align::Start);
+        subtitle_lbl.add_css_class("dim-label");
+        subtitle_lbl.add_css_class("lindm-pref-desc");
+        header_box.append(&title_lbl);
+        header_box.append(&subtitle_lbl);
+        root.append(&header_box);
 
-        let grid = Grid::new();
-        grid.set_row_spacing(10);
-        grid.set_column_spacing(12);
-
+        let url_section = GtkBox::new(Orientation::Vertical, 6);
+        let url_lbl = Label::new(Some("URL"));
+        url_lbl.set_halign(Align::Start);
+        url_lbl.add_css_class("lindm-kv-key");
         let url_entry = Entry::builder()
             .placeholder_text("https://example.com/file.iso")
             .hexpand(true)
@@ -5585,6 +5614,25 @@ impl UiController {
         if let Some(url) = initial_url {
             url_entry.set_text(&url);
         }
+        url_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            url_lbl.upcast_ref()
+        ])]);
+        url_section.append(&url_lbl);
+        url_section.append(&url_entry);
+        root.append(&url_section);
+
+        let options_section = GtkBox::new(Orientation::Vertical, 6);
+        let options_heading = Label::new(Some("Optional details"));
+        options_heading.set_halign(Align::Start);
+        options_heading.add_css_class("lindm-section-heading");
+        options_section.append(&options_heading);
+
+        let options_card = GtkBox::new(Orientation::Vertical, 0);
+        options_card.add_css_class("lindm-dialog-callout");
+        let grid = Grid::new();
+        grid.set_row_spacing(10);
+        grid.set_column_spacing(12);
+
         let filename_entry = Entry::builder()
             .placeholder_text("Optional filename override")
             .hexpand(true)
@@ -5598,36 +5646,34 @@ impl UiController {
             .hexpand(true)
             .build();
 
-        let url_lbl = Label::new(Some("URL:"));
-        url_lbl.set_halign(Align::End);
-        url_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-            url_lbl.upcast_ref()
-        ])]);
-        let file_lbl = Label::new(Some("Save as:"));
-        file_lbl.set_halign(Align::End);
+        let file_lbl = Label::new(Some("Save as"));
+        file_lbl.set_halign(Align::Start);
+        file_lbl.add_css_class("dim-label");
         filename_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
             file_lbl.upcast_ref()
         ])]);
-        let ref_lbl = Label::new(Some("Referer:"));
-        ref_lbl.set_halign(Align::End);
+        let ref_lbl = Label::new(Some("Referer"));
+        ref_lbl.set_halign(Align::Start);
+        ref_lbl.add_css_class("dim-label");
         referer_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
             ref_lbl.upcast_ref()
         ])]);
-        let checksum_lbl = Label::new(Some("Checksum:"));
-        checksum_lbl.set_halign(Align::End);
+        let checksum_lbl = Label::new(Some("Checksum"));
+        checksum_lbl.set_halign(Align::Start);
+        checksum_lbl.add_css_class("dim-label");
         checksum_entry.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
             checksum_lbl.upcast_ref()
         ])]);
 
-        grid.attach(&url_lbl, 0, 0, 1, 1);
-        grid.attach(&url_entry, 1, 0, 1, 1);
-        grid.attach(&file_lbl, 0, 1, 1, 1);
-        grid.attach(&filename_entry, 1, 1, 1, 1);
-        grid.attach(&ref_lbl, 0, 2, 1, 1);
-        grid.attach(&referer_entry, 1, 2, 1, 1);
-        grid.attach(&checksum_lbl, 0, 3, 1, 1);
-        grid.attach(&checksum_entry, 1, 3, 1, 1);
-        root.append(&grid);
+        grid.attach(&file_lbl, 0, 0, 1, 1);
+        grid.attach(&filename_entry, 1, 0, 1, 1);
+        grid.attach(&ref_lbl, 0, 1, 1, 1);
+        grid.attach(&referer_entry, 1, 1, 1, 1);
+        grid.attach(&checksum_lbl, 0, 2, 1, 1);
+        grid.attach(&checksum_entry, 1, 2, 1, 1);
+        options_card.append(&grid);
+        options_section.append(&options_card);
+        root.append(&options_section);
 
         let err_label = Label::new(None);
         err_label.set_halign(Align::Start);
@@ -5635,6 +5681,7 @@ impl UiController {
         err_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         err_label.set_max_width_chars(52);
         err_label.add_css_class("lindm-status-error");
+        err_label.set_visible(false);
         root.append(&err_label);
 
         root.append(&Separator::new(Orientation::Horizontal));
@@ -5685,12 +5732,14 @@ impl UiController {
                 err_w.remove_css_class("dim-label");
                 err_w.add_css_class("lindm-status-error");
                 err_w.set_text(&err.to_string());
+                err_w.set_visible(true);
                 return;
             }
             let Some(client) = ctrl.client.borrow().clone() else {
                 err_w.remove_css_class("dim-label");
                 err_w.add_css_class("lindm-status-error");
                 err_w.set_text("Not connected to LinDM yet.");
+                err_w.set_visible(true);
                 return;
             };
 
@@ -5709,6 +5758,7 @@ impl UiController {
             err_w.remove_css_class("lindm-status-error");
             err_w.add_css_class("dim-label");
             err_w.set_text("Starting download...");
+            err_w.set_visible(true);
 
             let ctrl_done = ctrl.clone();
             let dlg_done = dlg_submit.clone();
@@ -5742,6 +5792,7 @@ impl UiController {
                             lbl.remove_css_class("dim-label");
                             lbl.add_css_class("lindm-status-error");
                             lbl.set_text(&err.to_string());
+                            lbl.set_visible(true);
                         }
                         if let Some(btn) = btn_done.upgrade() {
                             btn.set_sensitive(true);
@@ -5752,6 +5803,7 @@ impl UiController {
                             lbl.remove_css_class("dim-label");
                             lbl.add_css_class("lindm-status-error");
                             lbl.set_text(&format!("Request failed: {err}"));
+                            lbl.set_visible(true);
                         }
                         if let Some(btn) = btn_done.upgrade() {
                             btn.set_sensitive(true);

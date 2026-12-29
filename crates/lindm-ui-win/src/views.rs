@@ -752,23 +752,26 @@ pub fn render_add_url_modal(
     let mut submit = false;
     let mut cancel = false;
     let w = modal_width(ctx, 500.0);
-    let input_w = (w - 104.0).max(200.0);
+    let opt_input_w = (w - 118.0).max(260.0);
 
     let resp = egui::Modal::new(egui::Id::new("add_url_modal")).show(ctx, |ui| {
         ui.set_width(w);
         ui.set_max_width(w);
         ui.label(egui::RichText::new("Add Download URL").heading().strong());
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        egui::Grid::new("add_url_grid")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
+        let max_body_h = (ctx.screen_rect().height() - 132.0).max(110.0);
+        egui::ScrollArea::vertical()
+            .id_salt("add_url_body_scroll")
+            .max_height(max_body_h)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.label("URL:");
+                ui.label(egui::RichText::new("URL").strong());
+                ui.add_space(2.0);
                 let url_resp = ui.add(
                     egui::TextEdit::singleline(&mut modal.url)
-                        .desired_width(input_w)
+                        .desired_width(w)
                         .hint_text(hint_text("https://example.com/file.iso", palette)),
                 );
                 if modal.focus_url {
@@ -778,50 +781,70 @@ pub fn render_add_url_modal(
                 if url_resp.lost_focus() && enter_pressed {
                     submit = true;
                 }
-                ui.end_row();
 
-                ui.label("Save as:");
-                let fn_resp = ui.add(
-                    egui::TextEdit::singleline(&mut modal.filename)
-                        .desired_width(input_w)
-                        .hint_text(hint_text("Optional filename override", palette)),
-                );
-                if fn_resp.lost_focus() && enter_pressed {
-                    submit = true;
-                }
-                ui.end_row();
+                ui.add_space(8.0);
+                dialog_callout_frame(palette).show(ui, |ui| {
+                    ui.set_width((w - 24.0).max(260.0));
+                    egui::Grid::new("add_url_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Save as")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            let fn_resp = ui.add(
+                                egui::TextEdit::singleline(&mut modal.filename)
+                                    .desired_width(opt_input_w)
+                                    .hint_text(hint_text("Optional filename override", palette)),
+                            );
+                            if fn_resp.lost_focus() && enter_pressed {
+                                submit = true;
+                            }
+                            ui.end_row();
 
-                ui.label("Referer:");
-                let ref_resp = ui.add(
-                    egui::TextEdit::singleline(&mut modal.referer)
-                        .desired_width(input_w)
-                        .hint_text(hint_text("Optional HTTP Referer", palette)),
-                );
-                if ref_resp.lost_focus() && enter_pressed {
-                    submit = true;
-                }
-                ui.end_row();
+                            ui.label(
+                                egui::RichText::new("Referer")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            let ref_resp = ui.add(
+                                egui::TextEdit::singleline(&mut modal.referer)
+                                    .desired_width(opt_input_w)
+                                    .hint_text(hint_text("Optional HTTP Referer", palette)),
+                            );
+                            if ref_resp.lost_focus() && enter_pressed {
+                                submit = true;
+                            }
+                            ui.end_row();
 
-                ui.label("Checksum:");
-                let csum_resp = ui.add(
-                    egui::TextEdit::singleline(&mut modal.checksum)
-                        .desired_width(input_w)
-                        .hint_text(hint_text("Optional sha256:... or sha512:...", palette)),
-                );
-                if csum_resp.lost_focus() && enter_pressed {
-                    submit = true;
+                            ui.label(
+                                egui::RichText::new("Checksum")
+                                    .color(palette.text_muted.to_color32()),
+                            );
+                            let csum_resp = ui.add(
+                                egui::TextEdit::singleline(&mut modal.checksum)
+                                    .desired_width(opt_input_w)
+                                    .hint_text(hint_text(
+                                        "Optional sha256:... or sha512:...",
+                                        palette,
+                                    )),
+                            );
+                            if csum_resp.lost_focus() && enter_pressed {
+                                submit = true;
+                            }
+                            ui.end_row();
+                        });
+                });
+
+                if let Some(err) = &modal.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(palette.error.to_color32(), err);
                 }
-                ui.end_row();
             });
 
-        if let Some(err) = &modal.error {
-            ui.add_space(6.0);
-            ui.colored_label(palette.error.to_color32(), err);
-        }
-
-        ui.add_space(12.0);
-        ui.separator();
         ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
         right_aligned_buttons(ui, &["Cancel", "Download"], |ui| {
             if ui
                 .add_enabled(!modal.submitting, secondary_button("Cancel"))
@@ -952,7 +975,7 @@ pub fn render_completion_window(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(palette.surface.to_color32())
+                .fill(palette.canvas.to_color32())
                 .inner_margin(egui::Margin::same(14)),
         )
         .show(ctx, |ui| {
