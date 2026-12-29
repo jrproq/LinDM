@@ -1,90 +1,193 @@
-Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
-
-# Wrap in a scriptblock so errors throw instead of calling `exit` (which would close an interactive shell under `irm ... | iex`).
+# Wrap everything in a scriptblock so strict mode, preferences, and errors stay scoped and never close the shell under `irm ... | iex`.
 & {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
 
-    if (-not [Environment]::Is64BitOperatingSystem) {
-        throw "LinDM only supports 64-bit Windows."
-    }
-
-    $repo = "jrproq/LinDM"
-    $latestUrl = "https://github.com/$repo/releases/latest"
-    $tagPrefix = "https://github.com/$repo/releases/tag/"
-    $downloadPrefix = "https://github.com/$repo/releases/download/"
-
-    Write-Host "Checking for the latest version of LinDM..."
-    $response = Invoke-WebRequest -Uri $latestUrl -Method Head -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
-    $baseResponse = $response.BaseResponse
-    $finalUri = if ($baseResponse.PSObject.Properties["ResponseUri"]) {
-        $baseResponse.ResponseUri
-    }
-    elseif ($baseResponse.PSObject.Properties["RequestMessage"] -and $baseResponse.RequestMessage) {
-        $baseResponse.RequestMessage.RequestUri
-    }
-    else {
-        $null
-    }
-
-    if (-not $finalUri -or -not $finalUri.AbsoluteUri.StartsWith($tagPrefix, [System.StringComparison]::Ordinal)) {
-        throw "Could not determine the latest LinDM release URL."
-    }
-
-    $Tag = $finalUri.AbsoluteUri.TrimEnd('/') -replace '.*/', ''
-    if ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -eq "latest") {
-        throw "Could not determine the latest LinDM release tag from $($finalUri.AbsoluteUri)."
-    }
-
-    $sumsUrl = "${downloadPrefix}${Tag}/SHA256SUMS.txt"
-
-    $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("lindm-install-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    $step = 'Checking environment'
+    $target = ''
+    $tempDir = $null
 
     try {
-        $sumsPath = Join-Path $tempDir "SHA256SUMS.txt"
-        Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            }
+            catch { }
+        }
+
+        if (-not [Environment]::Is64BitOperatingSystem) {
+            throw 'LinDM only supports 64-bit Windows.'
+        }
+
+        $repo = 'jrproq/LinDM'
+        $latestUrl = "https://github.com/$repo/releases/latest"
+        $tagPrefix = "https://github.com/$repo/releases/tag/"
+        $downloadPrefix = "https://github.com/$repo/releases/download/"
+
+        $webParams = @{
+            Headers = @{ 'User-Agent' = 'LinDM-Installer' }
+        }
+        if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('UseBasicParsing')) {
+            $webParams['UseBasicParsing'] = $true
+        }
+
+        $step = 'Resolving latest release'
+        $target = $latestUrl
+        Write-Host 'Checking for the latest version of LinDM...'
+
+        $finalUri = $null
+        $resolveNote = $null
+        foreach ($method in @('Head', 'Get')) {
+            try {
+                $response = Invoke-WebRequest -Uri $latestUrl -Method $method @webParams
+                $baseResponse = if ($response -and $response.PSObject.Properties['BaseResponse']) { $response.BaseResponse } else { $null }
+                $candidate = if ($baseResponse -and $baseResponse.PSObject.Properties['ResponseUri'] -and $baseResponse.ResponseUri) {
+                    $baseResponse.ResponseUri
+                }
+                elseif ($baseResponse -and $baseResponse.PSObject.Properties['RequestMessage'] -and $baseResponse.RequestMessage -and $baseResponse.RequestMessage.PSObject.Properties['RequestUri']) {
+                    $baseResponse.RequestMessage.RequestUri
+                }
+                else {
+                    $null
+                }
+
+                if ($candidate -and $candidate.AbsoluteUri.StartsWith($tagPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $finalUri = $candidate
+                    break
+                }
+
+                $resolveNote = "unexpected redirect target '$(if ($candidate) { $candidate.AbsoluteUri } else { '<none>' })'"
+            }
+            catch {
+                if ($method -eq 'Get') { throw }
+                $resolveNote = $_.Exception.Message
+            }
+        }
+
+        if (-not $finalUri) {
+            throw "Could not determine the latest LinDM release URL ($resolveNote)."
+        }
+
+        $tagPath = $finalUri.GetLeftPart([System.UriPartial]::Path).TrimEnd('/')
+        $tag = $tagPath -replace '.*/', ''
+        if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -match '[/\\]|\.\.') {
+            throw "Could not determine a valid LinDM release tag from '$($finalUri.AbsoluteUri)'."
+        }
+
+        $step = 'Creating temporary directory'
+        $tempRoot = if ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
+        $tempDir = Join-Path $tempRoot ('lindm-install-' + [Guid]::NewGuid().ToString('N'))
+        $target = $tempDir
+        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+        $step = 'Downloading SHA256SUMS.txt'
+        $sumsUrl = "${downloadPrefix}${tag}/SHA256SUMS.txt"
+        $sumsPath = Join-Path $tempDir 'SHA256SUMS.txt'
+        $target = $sumsUrl
+        Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath @webParams
+
+        $step = 'Parsing SHA256SUMS.txt'
+        $target = $sumsPath
+        $sumsText = Get-Content -LiteralPath $sumsPath -Raw
+        if ([string]::IsNullOrWhiteSpace($sumsText)) {
+            throw "SHA256SUMS.txt for $tag is empty."
+        }
 
         $exeName = $null
         $expectedHash = $null
-        foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
-            if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-                if ($Matches[2] -match '^LinDM-Setup-[A-Za-z0-9._+-]+-x64\.exe$') {
-                    $expectedHash = $Matches[1].ToLowerInvariant()
-                    $exeName = $Matches[2]
+        foreach ($rawLine in ($sumsText -split '\r?\n')) {
+            $line = $rawLine.Trim()
+            if ([string]::IsNullOrEmpty($line)) { continue }
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $candidateHash = $Matches[1].ToLowerInvariant()
+                $candidateFile = $Matches[2].Trim()
+                if ($candidateFile -match '^LinDM-Setup-[A-Za-z0-9._+-]+-x64\.exe$') {
+                    $expectedHash = $candidateHash
+                    $exeName = $candidateFile
                     break
                 }
             }
         }
         if (-not $exeName -or -not $expectedHash) {
-            throw "Could not find Windows installer entry in SHA256SUMS.txt for $Tag."
+            throw "Could not find a LinDM-Setup-*-x64.exe entry in SHA256SUMS.txt for $tag."
         }
 
-        $exeUrl = "${downloadPrefix}${Tag}/$exeName"
+        $step = 'Downloading installer'
+        $exeUrl = "${downloadPrefix}${tag}/$exeName"
         $exePath = Join-Path $tempDir $exeName
-
+        $target = $exeUrl
         Write-Host "Downloading LinDM installer ($exeName)..."
-        Invoke-WebRequest -Uri $exeUrl -OutFile $exePath -Headers @{ "User-Agent" = "LinDM-Installer" } -UseBasicParsing
+        Invoke-WebRequest -Uri $exeUrl -OutFile $exePath @webParams
 
-        Write-Host "Verifying the download..."
-
+        $step = 'Verifying SHA-256'
+        $target = $exePath
+        Write-Host 'Verifying SHA-256 checksum...'
         $actualHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actualHash -ne $expectedHash) {
-            throw "Download verification failed for $exeName. Please try again or download it from GitHub Releases."
+        if ($actualHash -ine $expectedHash) {
+            throw "SHA-256 mismatch for $exeName. Expected: $expectedHash, Actual: $actualHash."
         }
 
-        Write-Host "Opening the LinDM installer..."
+        $step = 'Running installer'
+        $target = $exePath
+        Write-Host 'Launching the LinDM installer...'
         $proc = Start-Process -FilePath $exePath -Wait -PassThru
-        if ($proc.ExitCode -ne 0) {
-            throw "The LinDM installer did not finish (exit code $($proc.ExitCode))."
+        if ($null -eq $proc) {
+            throw 'The LinDM installer process could not be started.'
+        }
+        if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) {
+            throw "The LinDM installer did not complete successfully (code $($proc.ExitCode))."
         }
 
-        Write-Host ""
-        Write-Host "LinDM is installed."
-        Write-Host "Firefox: the extension connects to LinDM automatically."
+        Write-Host ''
+        Write-Host 'LinDM is installed.'
+        Write-Host 'Firefox: the extension connects to LinDM automatically.'
         Write-Host "Chromium-based browsers: open the extension popup, click 'Connect to LinDM', then click Approve in LinDM."
     }
+    catch {
+        $ex = $_.Exception
+        $httpStatus = $null
+        $win32Code = $null
+
+        $cursor = $ex
+        while ($cursor) {
+            if (-not $httpStatus -and $cursor.PSObject.Properties['Response'] -and $cursor.Response -and $cursor.Response.PSObject.Properties['StatusCode']) {
+                $statusObj = $cursor.Response.StatusCode
+                $httpStatus = "$([int]$statusObj) ($statusObj)"
+            }
+            if (-not $win32Code -and $cursor.PSObject.Properties['NativeErrorCode']) {
+                $win32Code = $cursor.NativeErrorCode
+            }
+            $cursor = if ($cursor.PSObject.Properties['InnerException']) { $cursor.InnerException } else { $null }
+        }
+
+        $detail = if ($step -eq 'Running installer' -and $win32Code -eq 1223) {
+            'Installation was canceled at the administrator (UAC) prompt.'
+        }
+        elseif ($ex -and $ex.Message) {
+            $ex.Message
+        }
+        else {
+            "$($_)"
+        }
+
+        $lines = @(
+            "LinDM installation failed at step '$step'."
+        )
+        if ($target) {
+            $lines += "  Target: $target"
+        }
+        if ($httpStatus) {
+            $lines += "  HTTP status: $httpStatus"
+        }
+        $lines += "  Error: $detail"
+
+        Write-Error -Message ($lines -join [Environment]::NewLine) -ErrorAction Continue
+        return
+    }
     finally {
-        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
