@@ -1,20 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/lindm-core",
-    "crates/lindm-daemon",
-    "crates/lindm-client",
-    "crates/lindm-ui",
-    "crates/lindm-ui-win",
-]
-exclude = [
-    "crates/lindm-ui-gpui",
+    "crates/rustdownload-core",
+    "crates/rustdownload-daemon",
+    "crates/rustdownload-client",
+    "crates/rustdownload-ui",
 ]
 
 [workspace.package]
 version = "0.8.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
@@ -32,10 +28,10 @@ tokio = { version = "1", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-# Prefer rustls over OpenSSL for static portability across Kali Linux and Zorin OS.
+# Prefer rustls over OpenSSL for static portability across Linux distros.
 reqwest = { version = "0.12", default-features = false }
-lindm-core = { path = "crates/lindm-core", default-features = false }
-lindm-client = { path = "crates/lindm-client" }
+rustdownload-core = { path = "crates/rustdownload-core", default-features = false }
+rustdownload-client = { path = "crates/rustdownload-client" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,634 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{
+    px, size, AppContext, Bounds, Entity, KeyBinding, TestAppContext, WindowBounds, WindowOptions,
+};
+use rustdownload_client::{DaemonEndpoint, DaemonEvent, DownloadItem, DownloadView, UiTheme};
+use rustdownload_core::{
+    CategoryFolders, DownloadOptions, PersistedStatus, ProgressFrame, SegmentSnapshot, Settings,
+    AUTH_TOKEN_FILENAME, EXTENSION_TOKEN_FILENAME,
+};
+use tokio::sync::mpsc;
+
+use crate::bridge::{BridgeEvent, DaemonBridge};
+use crate::completion_window::CompletionWindowView;
+use crate::progress_window::ProgressWindowView;
+use crate::theme::apply_rustdownload_theme;
+use crate::tray::TrayCommand;
+use crate::{AppCore, AppShell, EscapeAction};
+
+fn isolated_test_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "rustdownload-ui-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn spawn_test_core(
+    endpoint: DaemonEndpoint,
+    cx: &mut TestAppContext,
+) -> (Entity<AppCore>, mpsc::UnboundedSender<TrayCommand>) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let core = cx.update(|cx| {
+        let (bridge, bridge_rx) = DaemonBridge::new_inert();
+        cx.new(|cx| AppCore::new(endpoint, bridge, bridge_rx, cmd_rx, UiTheme::Dark, None, cx))
+    });
+    (core, cmd_tx)
+}
+
+async fn open_test_main_window(
+    core: Entity<AppCore>,
+    cx: &mut TestAppContext,
+) -> (gpui_kit::AnyWindowHandle, Entity<AppShell>) {
+    let core_for_win = core.clone();
+    let (handle, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1120.0), px(680.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| AppShell::new(core_for_win, window, cx)),
+            )
+        })
+        .await
+        .expect("open main window");
+    cx.update(|cx| {
+        core.update(cx, |c, _| {
+            c.register_main_window_for_test(handle, &shell);
+        });
+    });
+    (handle, shell)
+}
+
+fn sample_download(id: &str, filename: &str, status: PersistedStatus) -> DownloadItem {
+    DownloadItem {
+        id: id.to_string(),
+        url: format!("https://cdn.example.org/releases/{filename}"),
+        filename: filename.to_string(),
+        dest_path: PathBuf::from(format!("/tmp/Archives/{filename}")),
+        category: Some("Archives".to_string()),
+        referer: None,
+        resumable: true,
+        temp_path: None,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_010,
+        status,
+        downloaded_bytes: if status == PersistedStatus::Completed {
+            1_000_000
+        } else {
+            500_000
+        },
+        total_bytes: Some(1_000_000),
+        speed_bps: if status == PersistedStatus::Downloading {
+            125_000
+        } else {
+            0
+        },
+        active_workers: if status == PersistedStatus::Downloading {
+            4
+        } else {
+            0
+        },
+        segments: vec![
+            SegmentSnapshot {
+                segment_id: 0,
+                start_byte: 0,
+                written_byte: 250_000,
+                end_byte: 250_000,
+                completed: true,
+            },
+            SegmentSnapshot {
+                segment_id: 1,
+                start_byte: 250_000,
+                written_byte: 400_000,
+                end_byte: 500_000,
+                completed: false,
+            },
+            SegmentSnapshot {
+                segment_id: 2,
+                start_byte: 500_000,
+                written_byte: 550_000,
+                end_byte: 750_000,
+                completed: false,
+            },
+            SegmentSnapshot {
+                segment_id: 3,
+                start_byte: 750_000,
+                written_byte: 800_000,
+                end_byte: 1_000_000,
+                completed: false,
+            },
+        ],
+        last_error: None,
+        file_missing: false,
+        options: DownloadOptions::default(),
+        adaptive_concurrency_cap: None,
+    }
+}
+
+#[gpui_kit::test]
+async fn settings_reset_restores_defaults_and_preserves_extension_auth_token(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("reset-token");
+    let auth_path = config_dir.join(AUTH_TOKEN_FILENAME);
+    let ext_path = config_dir.join(EXTENSION_TOKEN_FILENAME);
+    fs::write(&auth_path, "master-daemon-token-12345").expect("write auth token");
+    fs::write(&ext_path, "paired-extension-token-98765").expect("write extension token");
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let (handle, shell) = open_test_main_window(core.clone(), cx).await;
+
+    // Mutate settings away from defaults before testing Reset to Defaults.
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            let mut custom = Settings::default();
+            custom.general.max_connections = 16;
+            custom.general.create_category_folders = true;
+            custom.general.category_folders.videos.folder = "CustomMovies".to_string();
+            c.state.settings = Some(custom);
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-reset-defaults", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("reset-confirm", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("drive settings reset");
+
+    cx.update(|cx| {
+        let reset = shell.read(cx).effective_settings(cx);
+        assert_eq!(reset, Settings::default());
+        assert_eq!(
+            fs::read_to_string(&auth_path).expect("read auth token"),
+            "master-daemon-token-12345"
+        );
+        assert_eq!(
+            fs::read_to_string(&ext_path).expect("read extension token"),
+            "paired-extension-token-98765"
+        );
+    });
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn category_folders_dialog_edits_and_resets_rules(cx: &mut TestAppContext) {
+    let config_dir = isolated_test_dir("cat-folders");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let (handle, shell) = open_test_main_window(core, cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-settings", cx);
+        window.render_frame(cx);
+        window.click("configure-category-folders", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+
+        // Append custom suffix to Videos folder and save.
+        window.click("cat-folder-0", cx);
+        window.input("HD", cx);
+        window.click("cat-save", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("edit category folders");
+
+    cx.update(|cx| {
+        let cats = &shell
+            .read(cx)
+            .effective_settings(cx)
+            .general
+            .category_folders;
+        assert!(cats.videos.folder.contains("HD"));
+    });
+
+    // Reopen and use Reset categories -> Save.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("configure-category-folders", cx);
+        window.render_frame(cx);
+        window.click("cat-reset", cx);
+        window.click("cat-save", cx);
+        window.render_frame(cx);
+    })
+    .expect("reset category folders");
+
+    cx.update(|cx| {
+        assert_eq!(
+            *shell
+                .read(cx)
+                .effective_settings(cx)
+                .general
+                .category_folders,
+            CategoryFolders::default()
+        );
+    });
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn add_url_dialog_validates_url_before_closing(cx: &mut TestAppContext) {
+    let config_dir = isolated_test_dir("add-url");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let (handle, _shell) = open_test_main_window(core, cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("header-add-url", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+
+        // Invalid URL keeps the dialog open with inline validation error.
+        window.click("add-url-input", cx);
+        window.input("ftp://not-http.example/file.zip", cx);
+        window.click("add-dialog-submit", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+
+        // Replace with valid HTTPS URL -> dialog closes.
+        window.click("add-url-input", cx);
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        window.input("https://example.org/file.zip", cx);
+        window.click("add-dialog-submit", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("drive add url dialog");
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn progress_window_renders_three_tabs_and_fits_footer_at_minimum_size(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("progress-win");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+
+    let item = sample_download(
+        "dl-test-1",
+        "rustdownload-linux-x86_64.tar.gz",
+        PersistedStatus::Downloading,
+    );
+    let mut view = DownloadView::from_item(item.clone());
+    view.eta_seconds = Some(42);
+    cx.update(|cx| {
+        core.update(cx, |c, _| {
+            c.state.apply_event(BridgeEvent::ItemUpserted(item));
+        });
+    });
+
+    let core_weak = core.downgrade();
+    let (pw_handle, _pw_view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(560.0), px(380.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| ProgressWindowView::new(view, 8, core_weak, window, cx))
+                },
+            )
+        })
+        .await
+        .expect("open progress window");
+
+    cx.update_window(pw_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cancel_btn = window.find("pw-cancel-download");
+        let close_btn = window.find("pw-close-window");
+        let pause_btn = window.find("pw-primary-toggle");
+        assert!(cancel_btn.visible());
+        assert!(close_btn.visible());
+        assert!(pause_btn.visible());
+        assert!(cancel_btn.bounds().bottom() <= px(380.0));
+        assert!(pause_btn.bounds().right() <= px(560.0));
+        assert!(window.try_find("win-btn-maximize").is_none());
+        assert!(window.try_find("win-btn-minimize").is_some());
+        assert!(window.try_find("win-btn-close").is_some());
+    })
+    .expect("inspect progress window layout");
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn sidebar_speed_limit_chip_opens_speed_and_queue_dialog(cx: &mut TestAppContext) {
+    let config_dir = isolated_test_dir("sidebar-speed-limit");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let (handle, _shell) = open_test_main_window(core, cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        window.click("sidebar-speed-limit", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("sq-cancel", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("drive sidebar speed limit dialog");
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn download_lifecycle_opens_progress_then_replaces_with_completion_without_main_window(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("lifecycle-windows");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+
+    // Intentionally do NOT open a main window (simulates main window hidden/closed to tray).
+    cx.update(|cx| {
+        assert!(!core.read(cx).has_main_window());
+        core.update(cx, |c, cx| {
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::DownloadsLoaded(vec![])),
+                cx,
+            );
+            c.handle_bridge_event(
+                BridgeEvent::ItemCreated(sample_download(
+                    "dl-auto-1",
+                    "ubuntu-24.04.iso",
+                    PersistedStatus::Downloading,
+                )),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(core.read(cx).progress_window_count(), 1);
+        assert_eq!(core.read(cx).completion_window_count(), 0);
+    });
+
+    // Transition download to Completed -> closes Progress Window and opens standalone Completion Window.
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::Progress(ProgressFrame {
+                    download_id: "dl-auto-1".to_string(),
+                    status: "completed".to_string(),
+                    downloaded_bytes: 1_000_000,
+                    total_bytes: Some(1_000_000),
+                    total_speed_bps: 0,
+                    eta_seconds: None,
+                    segments: Vec::new(),
+                    last_error: None,
+                    file_missing: false,
+                    adaptive_concurrency_cap: None,
+                })),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            core.read(cx).progress_window_count(),
+            0,
+            "completed download must auto-close its Progress Window"
+        );
+        assert_eq!(
+            core.read(cx).completion_window_count(),
+            1,
+            "completed download must open a standalone Completion Window even with no main window"
+        );
+    });
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn completion_window_renders_actions_without_maximize_and_closes_on_escape(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("completion-win");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        cx.bind_keys([KeyBinding::new(
+            "escape",
+            EscapeAction,
+            Some("RustdownloadApp"),
+        )]);
+    });
+
+    let item = sample_download(
+        "dl-done-1",
+        "rustdownload-0.8.1-linux-x64.tar.gz",
+        PersistedStatus::Completed,
+    );
+    let (cw_handle, _cw_view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(460.0), px(240.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| CompletionWindowView::new(item, window, cx)),
+            )
+        })
+        .await
+        .expect("open completion window");
+
+    cx.update_window(cw_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let close_btn = window.find("cw-close");
+        let open_folder = window.find("cw-open-folder");
+        let open_file = window.find("cw-open-file");
+        assert!(close_btn.visible());
+        assert!(open_folder.visible());
+        assert!(open_file.visible());
+        assert!(close_btn.bounds().bottom() <= px(240.0));
+        assert!(open_file.bounds().right() <= px(460.0));
+        assert!(window.try_find("win-btn-maximize").is_none());
+        assert!(window.try_find("win-btn-minimize").is_some());
+        assert!(window.try_find("win-btn-close").is_some());
+
+        // Pressing Escape dismisses the Completion Window.
+        window.press("escape", cx);
+    })
+    .expect("inspect completion window");
+
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(cw_handle, |_, _, _| {}).is_err(),
+        "Completion Window must close when Escape is pressed"
+    );
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn tray_commands_dispatch_show_add_url_pause_all_resume_all_and_quit(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("tray-dispatch");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::DownloadsLoaded(vec![
+                    sample_download("dl-active", "a.bin", PersistedStatus::Downloading),
+                    sample_download("dl-paused", "b.bin", PersistedStatus::Paused),
+                    sample_download("dl-done", "c.bin", PersistedStatus::Completed),
+                ])),
+                cx,
+            );
+        });
+    });
+
+    // Show reopens main window when hidden/absent.
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_tray_command(TrayCommand::Show, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            core.read(cx).last_dispatched_tray_command,
+            Some(TrayCommand::Show)
+        );
+        assert!(core.read(cx).has_main_window());
+    });
+
+    // AddUrl opens the Add URL dialog on the main window.
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_tray_command(TrayCommand::AddUrl, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            core.read(cx).last_dispatched_tray_command,
+            Some(TrayCommand::AddUrl)
+        );
+    });
+
+    // PauseAll targets active/queued downloads only; ResumeAll targets paused/failed downloads only.
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_tray_command(TrayCommand::PauseAll, cx);
+            assert_eq!(c.last_bulk_pause_ids, vec!["dl-active".to_string()]);
+            c.handle_tray_command(TrayCommand::ResumeAll, cx);
+            assert_eq!(c.last_bulk_resume_ids, vec!["dl-paused".to_string()]);
+            c.handle_tray_command(TrayCommand::Quit, cx);
+            assert_eq!(c.last_dispatched_tray_command, Some(TrayCommand::Quit));
+            assert!(!c.has_main_window());
+        });
+    });
+
+    let _ = fs::remove_dir_all(&config_dir);
+}

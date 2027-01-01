@@ -5,16 +5,27 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$installer = @(Get-ChildItem -Path (Join-Path $DistDir "LinDM-Setup-*-x64.exe"))
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class Win32WindowCheck {
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+"@
+
+$installer = @(Get-ChildItem -Path (Join-Path $DistDir "rustdownload-setup-*-x64.exe"))
 if ($installer.Count -ne 1) {
     throw "Expected exactly one installer in $DistDir, found $($installer.Count)"
 }
 
-$smokeDir = Join-Path $env:TEMP "lindm-smoke"
-$smokeConfigDir = Join-Path $env:TEMP "lindm-smoke-config"
-$firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.lindm.host"
+$smokeDir = Join-Path $env:TEMP "rustdownload-smoke"
+$smokeConfigDir = Join-Path $env:TEMP "rustdownload-smoke-config"
+$firefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.rustdownload.host"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $daemonProc = $null
+$uiProc = $null
 
 function Stop-SmokeProcesses {
     param([int[]]$Pids = @())
@@ -23,7 +34,7 @@ function Stop-SmokeProcesses {
             Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
         }
     }
-    foreach ($procName in @("lindm-daemon", "lindm-tray", "lindm-ui-win")) {
+    foreach ($procName in @("rustdownload-daemon", "rustdownload")) {
         Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
             if (-not $_.Path -or $_.Path.StartsWith($smokeDir, [System.StringComparison]::OrdinalIgnoreCase)) {
                 Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
@@ -47,40 +58,40 @@ try {
         throw "Silent install failed with exit code $($installProc.ExitCode)"
     }
 
-    foreach ($name in @("lindm-daemon.exe", "lindm-native-host.exe", "lindm-ui-win.exe", "lindm-tray.exe", "com.lindm.host.firefox.json", "register-native-host.ps1")) {
+    foreach ($name in @("rustdownload-daemon.exe", "rustdownload-native-host.exe", "rustdownload.exe", "com.rustdownload.host.firefox.json", "register-native-host.ps1")) {
         $path = Join-Path $smokeDir $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Missing installed file: $path"
         }
     }
 
-    $startMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "LinDM.lnk"
+    $startMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "rustdownload.lnk"
     if (-not (Test-Path -LiteralPath $startMenuShortcut -PathType Leaf)) {
         throw "Missing Start Menu shortcut: $startMenuShortcut"
     }
 
-    foreach ($procName in @("lindm-daemon", "lindm-tray", "lindm-ui-win")) {
+    foreach ($procName in @("rustdownload-daemon", "rustdownload")) {
         if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
             throw "$procName.exe should not auto-launch during silent install"
         }
     }
 
-    $expectedManifest = Join-Path $smokeDir "com.lindm.host.firefox.json"
+    $expectedManifest = Join-Path $smokeDir "com.rustdownload.host.firefox.json"
     $actualManifest = (Get-ItemProperty -Path $firefoxKey -Name "(Default)")."(Default)"
     if ($actualManifest -ne $expectedManifest) {
         throw "Firefox manifest registry mismatch: expected '$expectedManifest', got '$actualManifest'"
     }
 
-    $expectedRun = "`"$(Join-Path $smokeDir 'lindm-tray.exe')`""
-    $actualRun = (Get-ItemProperty -Path $runKey -Name "LinDM").LinDM
+    $expectedRun = "`"$(Join-Path $smokeDir 'rustdownload.exe')`" --minimized"
+    $actualRun = (Get-ItemProperty -Path $runKey -Name "rustdownload").rustdownload
     if ($actualRun -ne $expectedRun) {
-        throw "Run\LinDM mismatch: expected '$expectedRun', got '$actualRun'"
+        throw "Run\rustdownload mismatch: expected '$expectedRun', got '$actualRun'"
     }
 
     New-Item -ItemType Directory -Path $smokeConfigDir -Force | Out-Null
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = Join-Path $smokeDir "lindm-native-host.exe"
+    $psi.FileName = Join-Path $smokeDir "rustdownload-native-host.exe"
     $psi.Arguments = "--config-dir `"$smokeConfigDir`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
@@ -102,7 +113,7 @@ try {
     $hostProc.WaitForExit()
 
     if ($hostProc.ExitCode -ne 0) {
-        throw "lindm-native-host.exe exited with $($hostProc.ExitCode): $stderr"
+        throw "rustdownload-native-host.exe exited with $($hostProc.ExitCode): $stderr"
     }
     $outBytes = $ms.ToArray()
     if ($outBytes.Length -lt 4) {
@@ -123,7 +134,7 @@ try {
     $smokePort = $tcpProbe.LocalEndpoint.Port
     $tcpProbe.Stop()
 
-    $daemonExe = Join-Path $smokeDir "lindm-daemon.exe"
+    $daemonExe = Join-Path $smokeDir "rustdownload-daemon.exe"
     $daemonProc = Start-Process -FilePath $daemonExe `
         -ArgumentList "--port $smokePort --config-dir `"$smokeConfigDir`"" `
         -WindowStyle Hidden -PassThru
@@ -132,7 +143,7 @@ try {
     $healthUrl = "http://127.0.0.1:$smokePort/health"
     for ($i = 0; $i -lt 40; $i++) {
         if ($daemonProc.HasExited) {
-            throw "lindm-daemon.exe exited prematurely with code $($daemonProc.ExitCode)"
+            throw "rustdownload-daemon.exe exited prematurely with code $($daemonProc.ExitCode)"
         }
         try {
             $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
@@ -145,17 +156,39 @@ try {
         }
     }
     if (-not $healthReady) {
-        throw "lindm-daemon.exe did not become ready on $healthUrl"
+        throw "rustdownload-daemon.exe did not become ready on $healthUrl"
     }
 
-    foreach ($checkBin in @("lindm-ui-win.exe", "lindm-tray.exe")) {
-        $checkProc = Start-Process -FilePath (Join-Path $smokeDir $checkBin) `
-            -ArgumentList "--port $smokePort --config-dir `"$smokeConfigDir`" --check" `
-            -WindowStyle Hidden -Wait -PassThru
-        if ($checkProc.ExitCode -ne 0) {
-            throw "$checkBin --check failed with exit code $($checkProc.ExitCode)"
-        }
+    $uiExe = Join-Path $smokeDir "rustdownload.exe"
+    $checkProc = Start-Process -FilePath $uiExe `
+        -ArgumentList "--port $smokePort --config-dir `"$smokeConfigDir`" --check" `
+        -WindowStyle Hidden -Wait -PassThru
+    if ($checkProc.ExitCode -ne 0) {
+        throw "rustdownload.exe --check failed with exit code $($checkProc.ExitCode)"
     }
+
+    # Verify rustdownload.exe creates a real visible top-level Win32 window.
+    $uiProc = Start-Process -FilePath $uiExe `
+        -ArgumentList "--port $smokePort --config-dir `"$smokeConfigDir`"" `
+        -PassThru
+    $windowVisible = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        if ($uiProc.HasExited) {
+            throw "rustdownload.exe exited prematurely with code $($uiProc.ExitCode)"
+        }
+        $uiProc.Refresh()
+        $hwnd = $uiProc.MainWindowHandle
+        if ($hwnd -ne [IntPtr]::Zero -and [Win32WindowCheck]::IsWindowVisible($hwnd)) {
+            $windowVisible = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $windowVisible) {
+        throw "rustdownload.exe did not present a visible top-level Win32 window within 15s"
+    }
+    Stop-Process -Id $uiProc.Id -Force -ErrorAction SilentlyContinue
+    $null = $uiProc.WaitForExit(5000)
 
     $tokenPath = Join-Path $smokeConfigDir "auth.token"
     if (-not (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {
@@ -166,7 +199,7 @@ try {
         -Headers @{ Authorization = "Bearer $authToken" } -TimeoutSec 5
     $null = $daemonProc.WaitForExit(5000)
     if (-not $daemonProc.HasExited) {
-        throw "lindm-daemon.exe did not exit cleanly after /api/v1/shutdown"
+        throw "rustdownload-daemon.exe did not exit cleanly after /api/v1/shutdown"
     }
 
     $uninstaller = Join-Path $smokeDir "unins000.exe"
@@ -180,7 +213,7 @@ try {
     for ($i = 0; $i -lt 10; $i++) {
         $firefoxExists = Test-Path -Path $firefoxKey
         $runProps = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
-        $runExists = ($null -ne $runProps -and $runProps.PSObject.Properties.Name -contains "LinDM")
+        $runExists = ($null -ne $runProps -and $runProps.PSObject.Properties.Name -contains "rustdownload")
         if (-not $firefoxExists -and -not $runExists) {
             break
         }
@@ -190,11 +223,14 @@ try {
         throw "Firefox native messaging registry key was not removed on uninstall"
     }
     $runProps = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
-    if ($null -ne $runProps -and $runProps.PSObject.Properties.Name -contains "LinDM") {
-        throw "Run\LinDM registry value was not removed on uninstall"
+    if ($null -ne $runProps -and $runProps.PSObject.Properties.Name -contains "rustdownload") {
+        throw "Run\rustdownload registry value was not removed on uninstall"
     }
 } finally {
     $pids = @()
+    if ($null -ne $uiProc -and -not $uiProc.HasExited) {
+        $pids += $uiProc.Id
+    }
     if ($null -ne $daemonProc -and -not $daemonProc.HasExited) {
         $pids += $daemonProc.Id
     }

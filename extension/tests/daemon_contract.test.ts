@@ -20,9 +20,10 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 async function findDaemonBinary(): Promise<string | null> {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
+    process.env["RUSTDOWNLOAD_DAEMON_BIN"],
     process.env["LINDM_DAEMON_BIN"],
-    path.join(repoRoot, "target", "debug", `lindm-daemon${exe}`),
-    path.join(repoRoot, "target", "release", `lindm-daemon${exe}`),
+    path.join(repoRoot, "target", "debug", `rustdownload-daemon${exe}`),
+    path.join(repoRoot, "target", "release", `rustdownload-daemon${exe}`),
   ].filter((p): p is string => typeof p === "string" && p.length > 0);
 
   for (const candidate of candidates) {
@@ -63,7 +64,7 @@ describe("Live lindm-daemon HTTP/CORS/pairing contract", () => {
 
         child.stdout?.on("data", (chunk) => {
           stdoutBuf += chunk.toString("utf8");
-          const match = /lindm-daemon listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
+          const match = /(?:rustdownload|lindm)-daemon listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
           if (match?.[1]) {
             clearTimeout(timeout);
             resolve(Number(match[1]));

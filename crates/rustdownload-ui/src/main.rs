@@ -1,0 +1,1237 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod bridge;
+mod completion_window;
+mod dialogs;
+mod downloads;
+mod instance;
+mod notifications;
+mod progress_window;
+mod settings;
+mod settings_dialogs;
+mod sidebar;
+mod theme;
+mod titlebar;
+mod tray;
+#[cfg(test)]
+mod ui_tests;
+mod window_bounds;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::bail;
+use gpui_kit::assets::icon_assets;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, ThemeMode, WindowExt as _};
+use gpui_kit::{
+    actions, AnyWindowHandle, App, AppContext as _, AssetSource, Context, DisplayId, Entity,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, PathPromptOptions, QuitMode, Render, Result, SharedString, Styled as _,
+    Subscription, Task, WeakEntity, Window, WindowId,
+};
+use rustdownload_client::{
+    clipboard_download_url, filter_view_ids, is_pausable_status, is_resumable_status,
+    load_ui_theme, run_daemon_check, save_ui_theme, CreateDownloadRequest, DaemonEndpoint,
+    DownloadItem, EndpointArgs, QueueFilter, SortColumn, UiTheme, UI_THEME_FILENAME,
+};
+use rustdownload_core::{DownloadOptions, PersistedStatus, Settings};
+use tokio::sync::mpsc;
+
+use crate::bridge::{
+    open_destination_folder, open_downloaded_file, BridgeEvent, BridgeState, DaemonBridge,
+    FileTypeFilter,
+};
+use crate::completion_window::CompletionWindowView;
+use crate::instance::{acquire_or_wake_existing, InstanceCommand};
+use crate::progress_window::ProgressWindowView;
+use crate::settings::SettingsViewState;
+use crate::theme::{apply_rustdownload_theme, resolve_theme_mode};
+use crate::tray::{SystemTray, TrayCommand};
+use crate::window_bounds::{
+    center_x11_window_if_applicable, completion_window_options, main_window_options,
+    progress_window_options, COMPLETION_WINDOW_MIN, COMPLETION_WINDOW_TARGET, MAIN_WINDOW_MIN,
+    MAIN_WINDOW_TARGET, PROGRESS_WINDOW_MIN, PROGRESS_WINDOW_TARGET,
+};
+
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+
+#[cfg(target_os = "macos")]
+const ADD_SHORTCUT_KEY: &str = "cmd-n";
+#[cfg(not(target_os = "macos"))]
+const ADD_SHORTCUT_KEY: &str = "ctrl-n";
+
+#[cfg(target_os = "macos")]
+const SEARCH_SHORTCUT_KEY: &str = "cmd-f";
+#[cfg(not(target_os = "macos"))]
+const SEARCH_SHORTCUT_KEY: &str = "ctrl-f";
+
+#[cfg(target_os = "macos")]
+const PASTE_SHORTCUT_KEY: &str = "cmd-v";
+#[cfg(not(target_os = "macos"))]
+const PASTE_SHORTCUT_KEY: &str = "ctrl-v";
+
+icon_assets!(
+    RustdownloadLucideIcons,
+    [
+        Activity,
+        Archive,
+        ArrowDown,
+        ArrowLeft,
+        ArrowUp,
+        ArrowUpDown,
+        Bell,
+        Check,
+        CircleAlert,
+        CircleCheck,
+        Compass,
+        Copy,
+        Disc,
+        Download,
+        ExternalLink,
+        File,
+        FileText,
+        Film,
+        Folder,
+        FolderOpen,
+        Globe,
+        Image,
+        Inbox,
+        Info,
+        Layers,
+        Moon,
+        Music,
+        Pause,
+        Play,
+        Plus,
+        RotateCcw,
+        Search,
+        Settings,
+        SlidersHorizontal,
+        Sun,
+        Terminal,
+        Trash,
+        X,
+    ]
+);
+
+#[derive(Clone, Copy, Default)]
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Ok(Some(bytes)) = RustdownloadLucideIcons.load(path) {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = RustdownloadLucideIcons.list(path)?;
+        items.extend(gpui_kit::assets::Assets.list(path)?);
+        Ok(items)
+    }
+}
+
+actions!(
+    rustdownload,
+    [OpenAddDialog, FocusSearch, PasteUrl, EscapeAction]
+);
+
+struct CliOptions {
+    endpoint: DaemonEndpoint,
+    check_only: bool,
+    start_minimized: bool,
+}
+
+fn parse_cli_options() -> anyhow::Result<CliOptions> {
+    parse_cli_options_from(std::env::args().skip(1))
+}
+
+fn parse_cli_options_from<I>(args: I) -> anyhow::Result<CliOptions>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut endpoint_args = EndpointArgs::from_env()?;
+    let mut check_only = false;
+    let mut start_minimized = false;
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if endpoint_args.try_consume(&arg, &mut iter)? {
+            continue;
+        }
+        match arg.as_str() {
+            "--check" => {
+                check_only = true;
+            }
+            "--minimized" => {
+                start_minimized = true;
+            }
+            other => bail!("unknown argument `{other}`"),
+        }
+    }
+
+    let (endpoint, _) = endpoint_args.resolve()?;
+    Ok(CliOptions {
+        endpoint,
+        check_only,
+        start_minimized,
+    })
+}
+
+fn load_initial_ui_theme(config_dir: &Path) -> UiTheme {
+    if config_dir.join(UI_THEME_FILENAME).is_file() {
+        load_ui_theme(config_dir)
+    } else {
+        UiTheme::Dark
+    }
+}
+
+fn register_embedded_fonts(cx: &App) {
+    let fonts = vec![
+        Cow::Borrowed(INTER_REGULAR),
+        Cow::Borrowed(INTER_MEDIUM),
+        Cow::Borrowed(INTER_SEMIBOLD),
+        Cow::Borrowed(INTER_BOLD),
+    ];
+    let _ = cx.text_system().add_fonts(fonts);
+}
+
+fn activate_window_foreground(window: &mut Window, cx: &mut App) {
+    window.activate_window();
+    cx.activate(true);
+}
+
+/// Application-wide state owner that outlives the main window when closed to tray.
+pub struct AppCore {
+    pub bridge: DaemonBridge,
+    pub state: BridgeState,
+    pub ui_theme: UiTheme,
+    main_window: Option<(AnyWindowHandle, WeakEntity<AppShell>)>,
+    progress_windows: HashMap<String, (AnyWindowHandle, WeakEntity<ProgressWindowView>)>,
+    completion_windows: HashMap<String, AnyWindowHandle>,
+    tray: Option<SystemTray>,
+    last_tray_active_count: Option<usize>,
+    quitting: bool,
+    #[cfg(test)]
+    pub last_dispatched_tray_command: Option<TrayCommand>,
+    #[cfg(test)]
+    pub last_bulk_pause_ids: Vec<String>,
+    #[cfg(test)]
+    pub last_bulk_resume_ids: Vec<String>,
+    _event_task: Task<()>,
+    _command_task: Task<()>,
+    _window_closed_sub: Subscription,
+}
+
+impl AppCore {
+    pub fn new(
+        endpoint: DaemonEndpoint,
+        bridge: DaemonBridge,
+        mut bridge_rx: mpsc::UnboundedReceiver<BridgeEvent>,
+        mut cmd_rx: mpsc::UnboundedReceiver<TrayCommand>,
+        initial_theme: UiTheme,
+        tray: Option<SystemTray>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let event_task = cx.spawn(async move |this, cx| {
+            while let Some(event) = bridge_rx.recv().await {
+                let keep_going = this.update(cx, |core, cx| {
+                    core.handle_bridge_event(event, cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let command_task = cx.spawn(async move |this, cx| {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let keep_going = this.update(cx, |core, cx| {
+                    core.handle_tray_command(cmd, cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let core_weak = cx.entity().downgrade();
+        let window_closed_sub = cx.on_window_closed(move |cx, window_id| {
+            let core_weak = core_weak.clone();
+            cx.defer(move |cx| {
+                let _ = core_weak.update(cx, |core, cx| {
+                    core.on_window_closed(window_id, cx);
+                });
+            });
+        });
+
+        Self {
+            bridge,
+            state: BridgeState::new(endpoint),
+            ui_theme: initial_theme,
+            main_window: None,
+            progress_windows: HashMap::new(),
+            completion_windows: HashMap::new(),
+            tray,
+            last_tray_active_count: None,
+            quitting: false,
+            #[cfg(test)]
+            last_dispatched_tray_command: None,
+            #[cfg(test)]
+            last_bulk_pause_ids: Vec::new(),
+            #[cfg(test)]
+            last_bulk_resume_ids: Vec::new(),
+            _event_task: event_task,
+            _command_task: command_task,
+            _window_closed_sub: window_closed_sub,
+        }
+    }
+
+    pub fn effective_settings(&self) -> Settings {
+        self.state.settings.clone().unwrap_or_default()
+    }
+
+    pub fn tray_is_online(&self) -> bool {
+        self.tray.as_ref().is_some_and(SystemTray::is_online)
+    }
+
+    fn should_keep_running_in_tray(&self) -> bool {
+        !self.quitting
+            && std::env::var_os("GPUI_KIT_DRIVER").is_none()
+            && self.effective_settings().general.close_to_tray
+            && self.tray_is_online()
+    }
+
+    fn preferred_display_id(&self, cx: &mut Context<Self>) -> Option<DisplayId> {
+        let (handle, _) = self.main_window.as_ref()?;
+        handle
+            .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+            .ok()
+            .flatten()
+    }
+
+    fn update_tray_active_count(&mut self) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let active = self.state.model.active_count();
+        if self.last_tray_active_count != Some(active) {
+            self.last_tray_active_count = Some(active);
+            tray.set_active_downloads(active);
+        }
+    }
+
+    pub fn handle_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
+        let effects = self.state.apply_event(event);
+        self.update_tray_active_count();
+
+        if effects.refresh_downloads {
+            if let Some(client) = self.state.client.clone() {
+                self.bridge.refresh_downloads(client);
+            }
+        }
+
+        let display_id = self.preferred_display_id(cx);
+        for id in effects.started_ids {
+            self.open_or_focus_progress_window_on_display(id, display_id, cx);
+        }
+
+        let show_completion = self.effective_settings().general.show_completion_dialog;
+        for item in effects.completed_items {
+            self.close_progress_window(&item.id, cx);
+            if show_completion {
+                self.open_completion_window(item.clone(), display_id, cx);
+                notifications::notify_download_completed(&item);
+            }
+        }
+
+        for item in effects.failed_items {
+            notifications::notify_download_failed(&item);
+        }
+
+        self.sync_progress_windows(cx);
+        cx.notify();
+    }
+
+    pub fn handle_tray_command(&mut self, cmd: TrayCommand, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.last_dispatched_tray_command = Some(cmd);
+        }
+        match cmd {
+            TrayCommand::Show => {
+                self.show_or_reopen_main_window(false, cx);
+            }
+            TrayCommand::AddUrl => {
+                self.show_or_reopen_main_window(true, cx);
+            }
+            TrayCommand::PauseAll => {
+                let ids = filter_view_ids(self.state.model.iter(), is_pausable_status);
+                #[cfg(test)]
+                {
+                    self.last_bulk_pause_ids = ids.clone();
+                }
+                self.bridge.pause_all(self.state.client.clone(), ids);
+            }
+            TrayCommand::ResumeAll => {
+                let ids = filter_view_ids(self.state.model.iter(), is_resumable_status);
+                #[cfg(test)]
+                {
+                    self.last_bulk_resume_ids = ids.clone();
+                }
+                self.bridge.resume_all(self.state.client.clone(), ids);
+            }
+            TrayCommand::Quit => {
+                self.quit(cx);
+            }
+        }
+    }
+
+    pub fn show_or_reopen_main_window(&mut self, open_add_dialog: bool, cx: &mut Context<Self>) {
+        if let Some((handle, weak_shell)) = self.main_window.clone() {
+            let focused = handle
+                .update(cx, |_, window, cx| {
+                    activate_window_foreground(window, cx);
+                })
+                .is_ok();
+            if focused {
+                if open_add_dialog {
+                    cx.spawn(async move |_, cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = weak_shell.update(cx, |shell, cx| {
+                                shell.close_settings(cx);
+                                shell.open_add_dialog(None, window, cx);
+                            });
+                        });
+                    })
+                    .detach();
+                }
+                return;
+            }
+            self.main_window = None;
+        }
+
+        let core_entity = cx.entity();
+        let ui_theme = self.ui_theme;
+        cx.spawn(async move |this, cx| {
+            let task = cx.update(|cx| {
+                let options = main_window_options(cx);
+                gpui_kit::open_window(options, cx, move |window, cx| {
+                    window.set_window_title("rustdownload");
+                    center_x11_window_if_applicable(
+                        window,
+                        MAIN_WINDOW_TARGET,
+                        MAIN_WINDOW_MIN,
+                        cx,
+                    );
+                    if ui_theme == UiTheme::System {
+                        apply_rustdownload_theme(
+                            resolve_theme_mode(UiTheme::System, window.appearance()),
+                            cx,
+                        );
+                    }
+                    activate_window_foreground(window, cx);
+                    cx.new(|cx| {
+                        let mut shell = AppShell::new(core_entity, window, cx);
+                        if open_add_dialog {
+                            shell.open_add_dialog(None, window, cx);
+                        }
+                        shell
+                    })
+                })
+            });
+            if let Ok((handle, entity)) = task.await {
+                let _ = this.update(cx, |core, _| {
+                    core.main_window = Some((handle, entity.downgrade()));
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        if let Some(tray) = &mut self.tray {
+            tray.shutdown();
+        }
+        if let Some((handle, _)) = self.main_window.take() {
+            let _ = handle.update(cx, |_, win, _| win.remove_window());
+        }
+        for (_, (handle, _)) in self.progress_windows.drain() {
+            let _ = handle.update(cx, |_, win, _| win.remove_window());
+        }
+        for (_, handle) in self.completion_windows.drain() {
+            let _ = handle.update(cx, |_, win, _| win.remove_window());
+        }
+        cx.quit();
+    }
+
+    fn on_window_closed(&mut self, closed_id: WindowId, cx: &mut Context<Self>) {
+        self.progress_windows
+            .retain(|_, (handle, _)| handle.window_id() != closed_id);
+        self.completion_windows
+            .retain(|_, handle| handle.window_id() != closed_id);
+
+        let closed_main = self
+            .main_window
+            .as_ref()
+            .is_some_and(|(handle, _)| handle.window_id() == closed_id);
+        if closed_main {
+            self.main_window = None;
+            if !self.should_keep_running_in_tray() {
+                self.quit(cx);
+            }
+        }
+    }
+
+    pub fn set_sort_column(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        self.state.set_sort(col);
+        cx.notify();
+    }
+
+    pub fn set_ui_theme(&mut self, pref: UiTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_theme = pref;
+        let _ = save_ui_theme(&self.state.endpoint.config_dir, pref);
+        apply_rustdownload_theme(resolve_theme_mode(pref, window.appearance()), cx);
+        cx.notify();
+    }
+
+    pub fn mutate_and_save_settings(
+        &mut self,
+        mutate: impl FnOnce(&mut Settings),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.effective_settings();
+        mutate(&mut next);
+        if let Err(err) = next.validate() {
+            self.state.notice = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.state.settings = Some(next.clone());
+        self.bridge.save_settings(self.state.client.clone(), next);
+        cx.notify();
+    }
+
+    /// Resets user preferences to `Settings::default()` without touching `auth.token`
+    /// or `extension.token` on disk.
+    pub fn reset_settings_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Settings::default();
+        self.state.settings = Some(defaults.clone());
+        self.bridge
+            .save_settings(self.state.client.clone(), defaults);
+        self.set_ui_theme(UiTheme::Dark, window, cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        if self.state.notice.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn pause_download(&mut self, id: String, _cx: &mut Context<Self>) {
+        self.bridge.pause_download(self.state.client.clone(), id);
+    }
+
+    pub fn resume_download(&mut self, id: String, _cx: &mut Context<Self>) {
+        self.bridge.resume_download(self.state.client.clone(), id);
+    }
+
+    pub fn confirm_remove_download(
+        &mut self,
+        id: String,
+        delete_file: bool,
+        _cx: &mut Context<Self>,
+    ) {
+        self.bridge
+            .remove_download_with_options(self.state.client.clone(), id, delete_file);
+    }
+
+    pub fn update_download_options(
+        &mut self,
+        id: String,
+        options: DownloadOptions,
+        _cx: &mut Context<Self>,
+    ) {
+        self.bridge
+            .update_download_options(self.state.client.clone(), id, options);
+    }
+
+    pub fn open_file(&mut self, dest_path: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = open_downloaded_file(dest_path) {
+            self.state.notice = Some(err);
+            cx.notify();
+        }
+    }
+
+    pub fn open_folder(&mut self, dest_path: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = open_destination_folder(dest_path) {
+            self.state.notice = Some(err);
+            cx.notify();
+        }
+    }
+
+    pub fn submit_download_request(
+        &mut self,
+        req: CreateDownloadRequest,
+        max_connections: Option<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge
+            .create_download_request(self.state.client.clone(), req, max_connections);
+        self.state.notice = None;
+        cx.notify();
+    }
+
+    pub fn open_or_focus_progress_window_on_display(
+        &mut self,
+        download_id: String,
+        display_id: Option<DisplayId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((handle, _)) = self.progress_windows.get(&download_id).cloned() {
+            if handle
+                .update(cx, |_, progress_window, cx| {
+                    activate_window_foreground(progress_window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+            self.progress_windows.remove(&download_id);
+        }
+
+        let Some(view) = self.state.model.get(&download_id).cloned() else {
+            return;
+        };
+        let default_conns = self.effective_settings().general.max_connections;
+        let title = rustdownload_client::format_progress_window_title(&view);
+        let core_weak = cx.entity().downgrade();
+        let id_for_store = download_id;
+
+        cx.spawn(async move |this, cx| {
+            let task = cx.update(|cx| {
+                let options = progress_window_options(title, display_id, cx);
+                gpui_kit::open_window(options, cx, move |win, cx| {
+                    center_x11_window_if_applicable(
+                        win,
+                        PROGRESS_WINDOW_TARGET,
+                        PROGRESS_WINDOW_MIN,
+                        cx,
+                    );
+                    activate_window_foreground(win, cx);
+                    cx.new(|cx| ProgressWindowView::new(view, default_conns, core_weak, win, cx))
+                })
+            });
+            if let Ok((handle, entity)) = task.await {
+                let _ = this.update(cx, |core, cx| {
+                    let already_done = core.quitting
+                        || core
+                            .state
+                            .model
+                            .get(&id_for_store)
+                            .is_none_or(|v| v.item.status == PersistedStatus::Completed);
+                    if already_done {
+                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                    } else {
+                        core.progress_windows
+                            .insert(id_for_store, (handle, entity.downgrade()));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_progress_window(&mut self, download_id: &str, cx: &mut Context<Self>) {
+        if let Some((handle, _)) = self.progress_windows.remove(download_id) {
+            let _ = handle.update(cx, |_, win, _| win.remove_window());
+        }
+    }
+
+    pub fn open_completion_window(
+        &mut self,
+        item: DownloadItem,
+        display_id: Option<DisplayId>,
+        cx: &mut Context<Self>,
+    ) {
+        let download_id = item.id.clone();
+        if let Some(handle) = self.completion_windows.get(&download_id).copied() {
+            if handle
+                .update(cx, |_, win, cx| {
+                    activate_window_foreground(win, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+            self.completion_windows.remove(&download_id);
+        }
+
+        let title = format!("Download Complete - {}", item.filename);
+        let id_for_store = download_id;
+
+        cx.spawn(async move |this, cx| {
+            let task = cx.update(|cx| {
+                let options = completion_window_options(title, display_id, cx);
+                gpui_kit::open_window(options, cx, move |win, cx| {
+                    center_x11_window_if_applicable(
+                        win,
+                        COMPLETION_WINDOW_TARGET,
+                        COMPLETION_WINDOW_MIN,
+                        cx,
+                    );
+                    activate_window_foreground(win, cx);
+                    cx.new(|cx| CompletionWindowView::new(item, win, cx))
+                })
+            });
+            if let Ok((handle, _)) = task.await {
+                let _ = this.update(cx, |core, _| {
+                    core.completion_windows.insert(id_for_store, handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn sync_progress_windows(&mut self, cx: &mut Context<Self>) {
+        let default_conns = self.effective_settings().general.max_connections;
+        let mut stale = Vec::new();
+        for (id, (handle, weak_view)) in &self.progress_windows {
+            let Some(snapshot) = self.state.model.get(id).cloned() else {
+                let _ = handle.update(cx, |_, win, _| win.remove_window());
+                stale.push(id.clone());
+                continue;
+            };
+            if snapshot.item.status == PersistedStatus::Completed {
+                let _ = handle.update(cx, |_, win, _| win.remove_window());
+                stale.push(id.clone());
+                continue;
+            }
+            let updated = handle.update(cx, |_, win, cx| {
+                weak_view
+                    .update(cx, |view, cx| {
+                        view.update_snapshot(snapshot, default_conns, win, cx);
+                    })
+                    .is_ok()
+            });
+            if !matches!(updated, Ok(true)) {
+                stale.push(id.clone());
+            }
+        }
+        for id in stale {
+            self.progress_windows.remove(&id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn progress_window_count(&self) -> usize {
+        self.progress_windows.len()
+    }
+
+    #[cfg(test)]
+    pub fn completion_window_count(&self) -> usize {
+        self.completion_windows.len()
+    }
+
+    #[cfg(test)]
+    pub fn has_main_window(&self) -> bool {
+        self.main_window.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn register_main_window_for_test(
+        &mut self,
+        handle: AnyWindowHandle,
+        shell: &Entity<AppShell>,
+    ) {
+        self.main_window = Some((handle, shell.downgrade()));
+    }
+}
+
+pub struct AppShell {
+    focus_handle: FocusHandle,
+    core: Entity<AppCore>,
+    queue_filter: QueueFilter,
+    file_type_filter: Option<FileTypeFilter>,
+    search_input: Entity<InputState>,
+    search_query_lower: String,
+    settings_open: bool,
+    settings_ui: SettingsViewState,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AppShell {
+    fn new(core: Entity<AppCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search downloads"));
+        let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let next = state.read(cx).value().trim().to_lowercase();
+                if this.search_query_lower != next {
+                    this.search_query_lower = next;
+                    cx.notify();
+                }
+            }
+        });
+
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.ui_theme(cx) == UiTheme::System {
+                apply_rustdownload_theme(
+                    resolve_theme_mode(UiTheme::System, window.appearance()),
+                    cx,
+                );
+                cx.notify();
+            }
+        });
+
+        let core_sub = cx.observe(&core, |_, _, cx| {
+            cx.notify();
+        });
+
+        Self {
+            focus_handle,
+            core,
+            queue_filter: QueueFilter::All,
+            file_type_filter: None,
+            search_input,
+            search_query_lower: String::new(),
+            settings_open: false,
+            settings_ui: SettingsViewState::default(),
+            _subscriptions: vec![search_sub, appearance_sub, core_sub],
+        }
+    }
+
+    pub fn bridge_state<'a>(&self, cx: &'a App) -> &'a BridgeState {
+        &self.core.read(cx).state
+    }
+
+    pub fn ui_theme(&self, cx: &App) -> UiTheme {
+        self.core.read(cx).ui_theme
+    }
+
+    pub fn effective_settings(&self, cx: &App) -> Settings {
+        self.core.read(cx).effective_settings()
+    }
+
+    pub fn select_queue_filter(&mut self, filter: QueueFilter, cx: &mut Context<Self>) {
+        if self.queue_filter != filter {
+            self.queue_filter = filter;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_file_type_filter(&mut self, filter: FileTypeFilter, cx: &mut Context<Self>) {
+        self.file_type_filter = if self.file_type_filter == Some(filter) {
+            None
+        } else {
+            Some(filter)
+        };
+        cx.notify();
+    }
+
+    pub fn clear_file_type_filter(&mut self, cx: &mut Context<Self>) {
+        if self.file_type_filter.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_filter = QueueFilter::All;
+        self.file_type_filter = None;
+        self.search_query_lower.clear();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn set_sort_column(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.set_sort_column(col, cx));
+    }
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.settings_open = true;
+            self.settings_ui.reset_position();
+            cx.notify();
+        }
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_ui_theme(&mut self, pref: UiTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.set_ui_theme(pref, window, cx));
+    }
+
+    pub fn mutate_and_save_settings(
+        &mut self,
+        mutate: impl FnOnce(&mut Settings),
+        cx: &mut Context<Self>,
+    ) {
+        self.core
+            .update(cx, |core, cx| core.mutate_and_save_settings(mutate, cx));
+    }
+
+    pub fn reset_settings_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.reset_settings_to_defaults(window, cx));
+    }
+
+    pub fn choose_settings_folder(
+        &mut self,
+        is_download_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if is_download_dir {
+            "Select Download folder"
+        } else {
+            "Select Temporary parts folder"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from(prompt)),
+        });
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(chosen) = paths.into_iter().next() {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.mutate_and_save_settings(
+                            |s| {
+                                if is_download_dir {
+                                    s.general.download_dir = chosen.clone();
+                                } else {
+                                    s.general.temp_dir = chosen.clone();
+                                }
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.dismiss_notice(cx));
+    }
+
+    pub fn pause_download(&mut self, id: String, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.pause_download(id, cx));
+    }
+
+    pub fn resume_download(&mut self, id: String, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.resume_download(id, cx));
+    }
+
+    pub fn prompt_remove_download(
+        &mut self,
+        id: String,
+        filename: String,
+        can_delete_disk_file: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        dialogs::open_remove_dialog(id, filename, can_delete_disk_file, window, cx);
+    }
+
+    pub fn confirm_remove_download(
+        &mut self,
+        id: String,
+        delete_file: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| {
+            core.confirm_remove_download(id, delete_file, cx);
+        });
+    }
+
+    pub fn open_file(&mut self, dest_path: &Path, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.open_file(dest_path, cx));
+    }
+
+    pub fn open_folder(&mut self, dest_path: &Path, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.open_folder(dest_path, cx));
+    }
+
+    pub fn submit_download_request(
+        &mut self,
+        req: CreateDownloadRequest,
+        max_connections: Option<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| {
+            core.submit_download_request(req, max_connections, cx);
+        });
+    }
+
+    pub fn open_add_dialog(
+        &mut self,
+        prefill_url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        dialogs::open_add_url_dialog(self, prefill_url, window, cx);
+    }
+
+    pub fn open_or_focus_progress_window(
+        &mut self,
+        download_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display_id = window.display(cx).map(|d| d.id());
+        self.core.update(cx, |core, cx| {
+            core.open_or_focus_progress_window_on_display(download_id, display_id, cx);
+        });
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (queue_counts, file_counts, visible_ids, aggregate_speed) = {
+            let state = self.bridge_state(cx);
+            (
+                state.queue_counts(),
+                state.file_type_counts(),
+                state.filtered_ids(
+                    self.queue_filter,
+                    self.file_type_filter,
+                    &self.search_query_lower,
+                ),
+                state.aggregate_speed_bps(),
+            )
+        };
+
+        v_flex()
+            .key_context("RustdownloadApp")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenAddDialog, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.open_add_dialog(None, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if !this.settings_open && !window.has_active_dialog(cx) {
+                    this.search_input.focus_handle(cx).focus(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PasteUrl, window, cx| {
+                if window.has_focused_input(cx)
+                    || window.has_active_dialog(cx)
+                    || this.settings_open
+                {
+                    cx.propagate();
+                    return;
+                }
+                if let Some(url) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .and_then(|raw| clipboard_download_url(&raw))
+                {
+                    this.open_add_dialog(Some(url), window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
+                if this.settings_open
+                    && !window.has_active_dialog(cx)
+                    && !window.has_active_sheet(cx)
+                {
+                    this.close_settings(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(titlebar::render_titlebar(
+                &self.search_input,
+                self.search_query_lower.is_empty(),
+                aggregate_speed,
+                self.settings_open,
+                window,
+                cx,
+            ))
+            .child(if self.settings_open {
+                settings::render_settings_view(self, window, cx).into_any_element()
+            } else {
+                h_flex()
+                    .items_stretch()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(sidebar::render_sidebar(self, queue_counts, file_counts, cx))
+                    .child(downloads::render_workspace(self, &visible_ids, cx))
+                    .into_any_element()
+            })
+    }
+}
+
+fn main() -> anyhow::Result<ExitCode> {
+    let opts = parse_cli_options()?;
+    if opts.check_only {
+        run_daemon_check("rustdownload", opts.endpoint, true)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let endpoint = opts.endpoint;
+    let is_driver_mode = std::env::var_os("GPUI_KIT_DRIVER").is_some();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+    let wake_tx = cmd_tx.clone();
+    let _instance_guard = if is_driver_mode {
+        None
+    } else {
+        match acquire_or_wake_existing(&endpoint.config_dir, move |cmd| {
+            if cmd == InstanceCommand::Focus {
+                let _ = wake_tx.send(TrayCommand::Show);
+            }
+        })? {
+            Some(guard) => Some(guard),
+            None => return Ok(ExitCode::SUCCESS),
+        }
+    };
+
+    let initial_theme = load_initial_ui_theme(&endpoint.config_dir);
+    let (bridge, bridge_rx) = DaemonBridge::start(endpoint.clone())?;
+    let boot_cell = std::cell::RefCell::new(Some((bridge, bridge_rx, cmd_tx, cmd_rx)));
+    let start_minimized = opts.start_minimized && !is_driver_mode;
+
+    let quit_mode = if is_driver_mode {
+        QuitMode::LastWindowClosed
+    } else {
+        QuitMode::Explicit
+    };
+
+    gpui_kit::application()
+        .with_assets(AppAssets)
+        .with_quit_mode(quit_mode)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            register_embedded_fonts(cx);
+            let boot_mode = match initial_theme {
+                UiTheme::Light => ThemeMode::Light,
+                UiTheme::Dark | UiTheme::System => ThemeMode::Dark,
+            };
+            apply_rustdownload_theme(boot_mode, cx);
+
+            cx.bind_keys([
+                KeyBinding::new(ADD_SHORTCUT_KEY, OpenAddDialog, Some("RustdownloadApp")),
+                KeyBinding::new(SEARCH_SHORTCUT_KEY, FocusSearch, Some("RustdownloadApp")),
+                KeyBinding::new(PASTE_SHORTCUT_KEY, PasteUrl, Some("RustdownloadApp")),
+                KeyBinding::new("escape", EscapeAction, Some("RustdownloadApp")),
+            ]);
+
+            let Some((bridge, bridge_rx, cmd_tx, cmd_rx)) = boot_cell.borrow_mut().take() else {
+                return;
+            };
+
+            let tray = if is_driver_mode {
+                None
+            } else {
+                Some(SystemTray::start(bridge.runtime(), cmd_tx))
+            };
+
+            let core = cx.new(|cx| {
+                AppCore::new(
+                    endpoint.clone(),
+                    bridge,
+                    bridge_rx,
+                    cmd_rx,
+                    initial_theme,
+                    tray,
+                    cx,
+                )
+            });
+
+            if start_minimized {
+                let core_check = core.downgrade();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(350))
+                        .await;
+                    let _ = core_check.update(cx, |core, cx| {
+                        if !core.tray_is_online() {
+                            core.show_or_reopen_main_window(false, cx);
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                core.update(cx, |core, cx| {
+                    core.show_or_reopen_main_window(false, cx);
+                });
+            }
+        });
+
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_check_minimized_and_rejects_unknown_flag() -> anyhow::Result<()> {
+        let check = parse_cli_options_from(["--check".to_string()])?;
+        assert!(check.check_only);
+        assert!(!check.start_minimized);
+
+        let minimized = parse_cli_options_from(["--minimized".to_string()])?;
+        assert!(minimized.start_minimized);
+        assert!(!minimized.check_only);
+
+        let default = parse_cli_options_from(std::iter::empty())?;
+        assert!(!default.check_only);
+        assert!(!default.start_minimized);
+
+        assert!(parse_cli_options_from(["--bogus".to_string()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_inter_font_bytes_are_valid_ttf_headers() {
+        for bytes in [INTER_REGULAR, INTER_MEDIUM, INTER_SEMIBOLD, INTER_BOLD] {
+            assert!(bytes.len() > 100_000);
+            // TrueType sfnt version header: 0x00 0x01 0x00 0x00
+            assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00]);
+        }
+    }
+
+    #[test]
+    fn registered_keybinding_keystrokes_parse_cleanly() {
+        assert!(gpui_kit::Keystroke::parse(ADD_SHORTCUT_KEY).is_ok());
+        assert!(gpui_kit::Keystroke::parse(SEARCH_SHORTCUT_KEY).is_ok());
+        assert!(gpui_kit::Keystroke::parse(PASTE_SHORTCUT_KEY).is_ok());
+        assert!(gpui_kit::Keystroke::parse("escape").is_ok());
+    }
+}

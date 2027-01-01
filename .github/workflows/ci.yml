@@ -61,10 +61,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install system build and headless GTK test dependencies
+      - name: Install system build and headless GPUI/Vulkan test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config xvfb
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            xvfb
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -92,18 +101,20 @@ jobs:
       - name: Check Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test Rust workspace (with Xvfb for GTK4)
+      - name: Test Rust workspace (with Xvfb and Lavapipe Vulkan ICD)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
         run: |
           xvfb-run -a cargo nextest run --workspace --all-targets --locked
           cargo test --workspace --doc --locked
 
       - name: Ensure daemon binary for extension contract tests
-        run: test -x target/debug/lindm-daemon || cargo build --locked -p lindm-daemon --bin lindm-daemon
+        run: test -x target/debug/rustdownload-daemon || cargo build --locked -p rustdownload-daemon --bin rustdownload-daemon
 
       - name: Test browser extensions against daemon
         working-directory: extension
         env:
-          LINDM_DAEMON_BIN: ${{ github.workspace }}/target/debug/lindm-daemon
+          RUSTDOWNLOAD_DAEMON_BIN: ${{ github.workspace }}/target/debug/rustdownload-daemon
         run: |
           npm ci
           npm test

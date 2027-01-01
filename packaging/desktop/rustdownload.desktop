@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rustdownload
+Comment=Pure-Rust Desktop Download Manager
+Exec=/usr/bin/rustdownload
+Icon=rustdownload
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true
+StartupWMClass=rustdownload

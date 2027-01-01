@@ -1,0 +1,75 @@
+[package]
+name = "rustdownload-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "rustdownload"
+description = "Unified cross-platform GPUI desktop frontend for rustdownload"
+
+[[bin]]
+name = "rustdownload"
+path = "src/main.rs"
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow.workspace = true
+getrandom.workspace = true
+gpui-kit = "1.2.0"
+notify-rust = { version = "4", default-features = false, features = ["zbus"] }
+png.workspace = true
+rustdownload-client.workspace = true
+rustdownload-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+gpui-kit = { version = "1.2.0", features = ["test-support"] }
+
+[lints]
+workspace = true
+
+[package.metadata.deb]
+name = "rustdownload"
+maintainer = "rustdownload contributors <maintainers@rustdownload.local>"
+copyright = "2026, rustdownload contributors"
+extended-description = """\
+Pure-Rust cross-platform download manager consisting of the rustdownload-daemon \
+background service and rustdownload GPUI desktop client."""
+section = "net"
+priority = "optional"
+depends = "$auto, libvulkan1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libfontconfig1"
+recommends = "xdg-utils"
+maintainer-scripts = "../../packaging/debian/"
+assets = [
+    ["target/release/rustdownload-daemon", "usr/bin/rustdownload-daemon", "755"],
+    ["target/release/rustdownload", "usr/bin/rustdownload", "755"],
+    ["../../packaging/desktop/rustdownload.desktop", "usr/share/applications/rustdownload.desktop", "644"],
+    ["../../packaging/icons/hicolor/16x16/apps/rustdownload.png", "usr/share/icons/hicolor/16x16/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/24x24/apps/rustdownload.png", "usr/share/icons/hicolor/24x24/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/32x32/apps/rustdownload.png", "usr/share/icons/hicolor/32x32/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/48x48/apps/rustdownload.png", "usr/share/icons/hicolor/48x48/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/64x64/apps/rustdownload.png", "usr/share/icons/hicolor/64x64/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/128x128/apps/rustdownload.png", "usr/share/icons/hicolor/128x128/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/256x256/apps/rustdownload.png", "usr/share/icons/hicolor/256x256/apps/rustdownload.png", "644"],
+    ["../../packaging/icons/hicolor/512x512/apps/rustdownload.png", "usr/share/icons/hicolor/512x512/apps/rustdownload.png", "644"],
+    ["../../packaging/rustdownload.service", "usr/lib/systemd/user/rustdownload.service", "644"],
+    ["../../packaging/native-messaging/rustdownload-native-host", "usr/lib/rustdownload/rustdownload-native-host", "755"],
+    ["../../packaging/native-messaging/com.rustdownload.host.firefox.json", "usr/lib/mozilla/native-messaging-hosts/com.rustdownload.host.json", "644"],
+    ["../../extension/dist/chrome/*", "usr/share/rustdownload/extensions/chrome/", "644"],
+    ["../../extension/dist/chrome/icons/*.png", "usr/share/rustdownload/extensions/chrome/icons/", "644"],
+    ["../../extension/dist/firefox/*", "usr/share/rustdownload/extensions/firefox/", "644"],
+    ["../../extension/dist/firefox/icons/*.png", "usr/share/rustdownload/extensions/firefox/icons/", "644"],
+]

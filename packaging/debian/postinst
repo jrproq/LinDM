@@ -2,8 +2,8 @@
 set -e
 
 if [ "$1" = "configure" ]; then
-    # Remove legacy pre-APP_ID launcher file on upgrade to prevent duplicate menu entries.
-    rm -f /usr/share/applications/lindm.desktop
+    # Remove legacy LinDM launcher files on upgrade to prevent duplicate menu entries.
+    rm -f /usr/share/applications/lindm.desktop /usr/share/applications/io.github.lindm.ui.desktop
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi
@@ -12,25 +12,23 @@ if [ "$1" = "configure" ]; then
     fi
 
     cat <<'EOF'
-lindm installed.
+rustdownload installed.
 
 Enable or restart the background daemon for your user session:
   systemctl --user daemon-reload
-  systemctl --user enable --now lindm.service
-  systemctl --user try-restart lindm.service
+  systemctl --user enable --now rustdownload.service
+  systemctl --user try-restart rustdownload.service
 
 Browser extension setup:
   Chromium / Chrome / Brave (unpacked):
     Open chrome://extensions, enable Developer mode, click "Load unpacked", and select:
-    /usr/share/lindm/extensions/chrome
-    Click "Connect to LinDM" in the popup and approve in LinDM.
+    /usr/share/rustdownload/extensions/chrome
+    Click "Connect" in the popup and approve in rustdownload.
 
   Firefox:
-    Install from Firefox Add-ons:
-    https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/
-    Zero-click pairing is enabled via /usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json.
+    Zero-click pairing is enabled via /usr/lib/mozilla/native-messaging-hosts/com.rustdownload.host.json.
     For manual temporary loading: open about:debugging#/runtime/this-firefox, click
-    "Load Temporary Add-on...", and select /usr/share/lindm/extensions/firefox/manifest.json.
+    "Load Temporary Add-on...", and select /usr/share/rustdownload/extensions/firefox/manifest.json.
 EOF
 fi
 

@@ -53,13 +53,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Clippy core, daemon, client, and Windows UI
-        run: cargo clippy -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --all-targets --locked -- -D warnings
+      - name: Clippy full workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test core, daemon, client, and Windows UI
+      - name: Test full workspace
         run: |
-          cargo nextest run -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --all-targets --locked
-          cargo test -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --doc --locked
+          cargo nextest run --workspace --all-targets --locked
+          cargo test --workspace --doc --locked
 
       - name: Ensure Inno Setup 6
         shell: pwsh
@@ -72,14 +72,14 @@ jobs:
         shell: pwsh
         run: pwsh -File packaging/windows/build-windows.ps1
 
-      - name: Smoke-test Windows installer
+      - name: Smoke-test Windows installer and visible UI window
         shell: pwsh
         run: pwsh -File packaging/windows/smoke-test.ps1
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: lindm-windows-x64
+          name: rustdownload-windows-x64
           path: dist/windows/*
           retention-days: 14
           if-no-files-found: error

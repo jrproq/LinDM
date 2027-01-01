@@ -10,3 +10,5 @@ extension/dist-test/
 skills-lock.json
 
 .impeccable
+.venv/
+AGENTS.md

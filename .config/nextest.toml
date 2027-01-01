@@ -1,7 +1,7 @@
 [test-groups]
-# Serialize GTK4 UI tests so Xvfb/GTK global display state cannot race.
-gtk-ui = { max-threads = 1 }
+# Serialize GPUI UI tests so Xvfb/Vulkan display state cannot race.
+gpui-ui = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'package(lindm-ui)'
-test-group = 'gtk-ui'
+filter = 'package(rustdownload-ui)'
+test-group = 'gpui-ui'

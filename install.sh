@@ -22,14 +22,14 @@ require_cmd sha256sum
 require_cmd sudo
 require_cmd apt-get
 
-INSTALL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lindm-install.XXXXXX")"
+INSTALL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rustdownload-install.XXXXXX")"
 cleanup() {
     rm -rf "$INSTALL_DIR"
 }
 trap cleanup EXIT
 chmod 0755 "$INSTALL_DIR"
 
-echo "Fetching latest LinDM release from ${REPO}..."
+echo "Fetching latest rustdownload release from ${REPO}..."
 effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
 case "$effective_url" in
     "https://github.com/${REPO}/releases/tag/"*) ;;
@@ -53,7 +53,7 @@ sums_path="${INSTALL_DIR}/SHA256SUMS.txt"
 
 curl -fsSL -o "$sums_path" "$sums_url"
 
-deb_file="$(awk '{ f = $2; sub(/^\*/, "", f); print f }' "$sums_path" | grep -E "^lindm_[A-Za-z0-9._+-]+_${arch}\.deb$" | head -n 1 || true)"
+deb_file="$(awk '{ f = $2; sub(/^\*/, "", f); print f }' "$sums_path" | grep -E "^rustdownload_[A-Za-z0-9._+-]+_${arch}\.deb$" | head -n 1 || true)"
 if [ -z "$deb_file" ]; then
     echo "error: could not find ${arch} .deb entry in SHA256SUMS.txt for ${TAG}." >&2
     exit 1
@@ -78,24 +78,24 @@ chmod 644 "$deb_path"
 echo "Installing ${deb_file}..."
 sudo apt-get install -y "$deb_path"
 
-native_host="/usr/lib/lindm/lindm-native-host"
+native_host="/usr/lib/rustdownload/rustdownload-native-host"
 write_host_manifest() {
     mkdir -p "$1"
-    cat > "$1/com.lindm.host.json" <<EOF
+    cat > "$1/com.rustdownload.host.json" <<EOF
 {
-  "name": "com.lindm.host",
-  "description": "LinDM extension token bootstrap",
+  "name": "com.rustdownload.host",
+  "description": "rustdownload extension token bootstrap",
   "path": "${native_host}",
   "type": "stdio",
   $2
 }
 EOF
-    chmod 0644 "$1/com.lindm.host.json"
+    chmod 0644 "$1/com.rustdownload.host.json"
 }
 
-system_mozilla_manifest="/usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json"
+system_mozilla_manifest="/usr/lib/mozilla/native-messaging-hosts/com.rustdownload.host.json"
 if [ -x "$native_host" ]; then
-    gecko_id="$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]+"' /usr/share/lindm/extensions/firefox/manifest.json \
+    gecko_id="$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]+"' /usr/share/rustdownload/extensions/firefox/manifest.json \
         | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     if [ -n "$gecko_id" ]; then
         if [ -f "$system_mozilla_manifest" ]; then
@@ -106,7 +106,7 @@ if [ -x "$native_host" ]; then
         fi
         if [ -d "${HOME}/.zen" ]; then
             write_host_manifest "${HOME}/.zen/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
-            echo "Registered Zen Browser native messaging host for ${gecko_id} (remove ~/.zen/native-messaging-hosts/com.lindm.host.json when uninstalling)."
+            echo "Registered Zen Browser native messaging host for ${gecko_id} (remove ~/.zen/native-messaging-hosts/com.rustdownload.host.json when uninstalling)."
         fi
     fi
 else
@@ -114,40 +114,38 @@ else
 fi
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-    echo "Enabling user service lindm.service..."
+    echo "Enabling user service rustdownload.service..."
     systemctl --user daemon-reload
-    systemctl --user enable lindm.service
-    systemctl --user restart lindm.service
+    systemctl --user enable rustdownload.service
+    systemctl --user restart rustdownload.service
 else
-    echo "Note: no active user D-Bus session detected; skipped enabling lindm.service."
-    echo "Run inside your desktop session: systemctl --user daemon-reload && systemctl --user enable --now lindm.service"
+    echo "Note: no active user D-Bus session detected; skipped enabling rustdownload.service."
+    echo "Run inside your desktop session: systemctl --user daemon-reload && systemctl --user enable --now rustdownload.service"
 fi
 
-if command -v pkill >/dev/null 2>&1 && pkill -x lindm-ui 2>/dev/null; then
+if command -v pkill >/dev/null 2>&1 && pkill -x rustdownload 2>/dev/null; then
     for _ in 1 2 3 4 5; do
-        pgrep -x lindm-ui >/dev/null 2>&1 || break
+        pgrep -x rustdownload >/dev/null 2>&1 || break
         sleep 0.2
     done
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -x /usr/bin/lindm-ui ]; then
-        echo "Restarting lindm-ui..."
-        nohup /usr/bin/lindm-ui >/dev/null 2>&1 &
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -x /usr/bin/rustdownload ]; then
+        echo "Restarting rustdownload..."
+        nohup /usr/bin/rustdownload >/dev/null 2>&1 &
     fi
 fi
 
 cat <<'EOF'
 
-LinDM installed successfully.
+rustdownload installed successfully.
 
 Next steps:
   1. Chrome / Brave / Chromium / Edge:
      Open chrome://extensions, enable Developer mode, click "Load unpacked", and select:
-       /usr/share/lindm/extensions/chrome/
+       /usr/share/rustdownload/extensions/chrome/
   2. Firefox:
-     Install LinDM Companion from Firefox Add-ons:
-       https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/
-     (Or load temporarily from /usr/share/lindm/extensions/firefox/manifest.json via about:debugging.)
+     Load temporarily from /usr/share/rustdownload/extensions/firefox/manifest.json via about:debugging.
   3. Pair the extension:
-     Firefox pairs automatically through the com.lindm.host native messaging host.
-     For Chromium-family browsers, open LinDM (lindm-ui), click the LinDM extension icon ->
-     "Connect to LinDM", then click "Approve" in LinDM.
+     Firefox pairs automatically through the com.rustdownload.host native messaging host.
+     For Chromium-family browsers, open rustdownload, click the extension icon ->
+     "Connect", then click "Approve" in rustdownload.
 EOF

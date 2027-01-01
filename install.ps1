@@ -17,7 +17,7 @@
         }
 
         if (-not [Environment]::Is64BitOperatingSystem) {
-            throw 'LinDM only supports 64-bit Windows.'
+            throw 'rustdownload only supports 64-bit Windows.'
         }
 
         $repo = 'jrproq/LinDM'
@@ -26,7 +26,7 @@
         $downloadPrefix = "https://github.com/$repo/releases/download/"
 
         $webParams = @{
-            Headers = @{ 'User-Agent' = 'LinDM-Installer' }
+            Headers = @{ 'User-Agent' = 'rustdownload-Installer' }
         }
         if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('UseBasicParsing')) {
             $webParams['UseBasicParsing'] = $true
@@ -34,7 +34,7 @@
 
         $step = 'Resolving latest release'
         $target = $latestUrl
-        Write-Host 'Checking for the latest version of LinDM...'
+        Write-Host 'Checking for the latest version of rustdownload...'
 
         $finalUri = $null
         $resolveNote = $null
@@ -66,18 +66,18 @@
         }
 
         if (-not $finalUri) {
-            throw "Could not determine the latest LinDM release URL ($resolveNote)."
+            throw "Could not determine the latest rustdownload release URL ($resolveNote)."
         }
 
         $tagPath = $finalUri.GetLeftPart([System.UriPartial]::Path).TrimEnd('/')
         $tag = $tagPath -replace '.*/', ''
         if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -match '[/\\]|\.\.') {
-            throw "Could not determine a valid LinDM release tag from '$($finalUri.AbsoluteUri)'."
+            throw "Could not determine a valid rustdownload release tag from '$($finalUri.AbsoluteUri)'."
         }
 
         $step = 'Creating temporary directory'
         $tempRoot = if ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
-        $tempDir = Join-Path $tempRoot ('lindm-install-' + [Guid]::NewGuid().ToString('N'))
+        $tempDir = Join-Path $tempRoot ('rustdownload-install-' + [Guid]::NewGuid().ToString('N'))
         $target = $tempDir
         New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
@@ -102,7 +102,7 @@
             if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
                 $candidateHash = $Matches[1].ToLowerInvariant()
                 $candidateFile = $Matches[2].Trim()
-                if ($candidateFile -match '^LinDM-Setup-[A-Za-z0-9._+-]+-x64\.exe$') {
+                if ($candidateFile -match '^rustdownload-setup-[A-Za-z0-9._+-]+-x64\.exe$') {
                     $expectedHash = $candidateHash
                     $exeName = $candidateFile
                     break
@@ -110,14 +110,14 @@
             }
         }
         if (-not $exeName -or -not $expectedHash) {
-            throw "Could not find a LinDM-Setup-*-x64.exe entry in SHA256SUMS.txt for $tag."
+            throw "Could not find a rustdownload-setup-*-x64.exe entry in SHA256SUMS.txt for $tag."
         }
 
         $step = 'Downloading installer'
         $exeUrl = "${downloadPrefix}${tag}/$exeName"
         $exePath = Join-Path $tempDir $exeName
         $target = $exeUrl
-        Write-Host "Downloading LinDM installer ($exeName)..."
+        Write-Host "Downloading rustdownload installer ($exeName)..."
         Invoke-WebRequest -Uri $exeUrl -OutFile $exePath @webParams
 
         $step = 'Verifying SHA-256'
@@ -130,19 +130,19 @@
 
         $step = 'Running installer'
         $target = $exePath
-        Write-Host 'Launching the LinDM installer...'
+        Write-Host 'Launching the rustdownload installer...'
         $proc = Start-Process -FilePath $exePath -Wait -PassThru
         if ($null -eq $proc) {
-            throw 'The LinDM installer process could not be started.'
+            throw 'The rustdownload installer process could not be started.'
         }
         if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) {
-            throw "The LinDM installer did not complete successfully (code $($proc.ExitCode))."
+            throw "The rustdownload installer did not complete successfully (code $($proc.ExitCode))."
         }
 
         Write-Host ''
-        Write-Host 'LinDM is installed.'
-        Write-Host 'Firefox: the extension connects to LinDM automatically.'
-        Write-Host "Chromium-based browsers: open the extension popup, click 'Connect to LinDM', then click Approve in LinDM."
+        Write-Host 'rustdownload is installed.'
+        Write-Host 'Firefox: the extension connects to rustdownload automatically.'
+        Write-Host "Chromium-based browsers: open the extension popup, click 'Connect', then click Approve in rustdownload."
     }
     catch {
         $ex = $_.Exception
@@ -172,7 +172,7 @@
         }
 
         $lines = @(
-            "LinDM installation failed at step '$step'."
+            "rustdownload installation failed at step '$step'."
         )
         if ($target) {
             $lines += "  Target: $target"

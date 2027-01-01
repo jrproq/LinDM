@@ -44,13 +44,14 @@ function Find-Iscc {
 }
 
 $Version = Get-WorkspaceVersion -Path $CargoTomlPath
-$FirefoxManifest = Join-Path $PSScriptRoot "com.lindm.host.firefox.json"
+$FirefoxManifest = Join-Path $PSScriptRoot "com.rustdownload.host.firefox.json"
 $RegisterScript = Join-Path $PSScriptRoot "register-native-host.ps1"
-$IssScript = Join-Path $PSScriptRoot "lindm.iss"
+$IssScript = Join-Path $PSScriptRoot "rustdownload.iss"
 $LicenseFile = Join-Path $RepoRoot "LICENSE"
 
 $ManifestObj = Get-Content -LiteralPath $FirefoxManifest -Raw | ConvertFrom-Json
-if ($ManifestObj.path -ne "lindm-native-host.exe" -or
+if ($ManifestObj.name -ne "com.rustdownload.host" -or
+    $ManifestObj.path -ne "rustdownload-native-host.exe" -or
     $ManifestObj.type -ne "stdio" -or
     @($ManifestObj.allowed_extensions) -notcontains "lindm@local.dev") {
     throw "Invalid Firefox native messaging manifest: $FirefoxManifest"
@@ -59,25 +60,24 @@ if ($ManifestObj.path -ne "lindm-native-host.exe" -or
 Push-Location $RepoRoot
 try {
     # Build each package separately so Cargo feature unification does not pull
-    # lindm-daemon's reqwest/rustls-tls and lindm-core/engine into lindm-ui-win/lindm-tray.
-    & cargo build --release --locked -p lindm-daemon --bin lindm-daemon --bin lindm-native-host
+    # rustdownload-daemon's reqwest/rustls-tls and rustdownload-core/engine into rustdownload-ui.
+    & cargo build --release --locked -p rustdownload-daemon --bin rustdownload-daemon --bin rustdownload-native-host
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (lindm-daemon) failed with exit code $LASTEXITCODE"
+        throw "cargo build (rustdownload-daemon) failed with exit code $LASTEXITCODE"
     }
-    & cargo build --release --locked -p lindm-ui-win --bin lindm-ui-win --bin lindm-tray
+    & cargo build --release --locked -p rustdownload-ui --bin rustdownload
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (lindm-ui-win) failed with exit code $LASTEXITCODE"
+        throw "cargo build (rustdownload-ui) failed with exit code $LASTEXITCODE"
     }
 } finally {
     Pop-Location
 }
 
 $ReleaseDir = Join-Path $RepoRoot "target\release"
-$DaemonExe = Join-Path $ReleaseDir "lindm-daemon.exe"
-$NativeHostExe = Join-Path $ReleaseDir "lindm-native-host.exe"
-$UiExe = Join-Path $ReleaseDir "lindm-ui-win.exe"
-$TrayExe = Join-Path $ReleaseDir "lindm-tray.exe"
-foreach ($required in @($DaemonExe, $NativeHostExe, $UiExe, $TrayExe, $FirefoxManifest, $RegisterScript, $IssScript, $LicenseFile)) {
+$DaemonExe = Join-Path $ReleaseDir "rustdownload-daemon.exe"
+$NativeHostExe = Join-Path $ReleaseDir "rustdownload-native-host.exe"
+$UiExe = Join-Path $ReleaseDir "rustdownload.exe"
+foreach ($required in @($DaemonExe, $NativeHostExe, $UiExe, $FirefoxManifest, $RegisterScript, $IssScript, $LicenseFile)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Missing required build input: $required"
     }
@@ -86,12 +86,12 @@ foreach ($required in @($DaemonExe, $NativeHostExe, $UiExe, $TrayExe, $FirefoxMa
 $DistDir = Join-Path $RepoRoot "dist\windows"
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
-$ZipPath = Join-Path $DistDir "LinDM-portable-$Version-x64.zip"
+$ZipPath = Join-Path $DistDir "rustdownload-portable-$Version-x64.zip"
 if (Test-Path -LiteralPath $ZipPath) {
     Remove-Item -LiteralPath $ZipPath -Force
 }
 Compress-Archive `
-    -LiteralPath @($DaemonExe, $NativeHostExe, $UiExe, $TrayExe, $FirefoxManifest, $RegisterScript, $LicenseFile) `
+    -LiteralPath @($DaemonExe, $NativeHostExe, $UiExe, $FirefoxManifest, $RegisterScript, $LicenseFile) `
     -DestinationPath $ZipPath `
     -CompressionLevel Optimal
 
@@ -101,7 +101,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed with exit code $LASTEXITCODE"
 }
 
-$InstallerPath = Join-Path $DistDir "LinDM-Setup-$Version-x64.exe"
+$InstallerPath = Join-Path $DistDir "rustdownload-setup-$Version-x64.exe"
 if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
     throw "Expected installer was not produced: $InstallerPath"
 }

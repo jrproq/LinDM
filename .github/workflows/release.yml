@@ -16,16 +16,25 @@ env:
 
 jobs:
   build-linux:
-    # Build on Ubuntu 24.04 for GLIBC/GTK4 compatibility across Zorin OS 18, Ubuntu 24.04+, Debian, and Kali.
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install system build and headless GTK test dependencies
+      - name: Install system build and headless GPUI/Vulkan test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config xvfb zip
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            xvfb \
+            zip
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -59,10 +68,12 @@ jobs:
       - name: Package standalone extension archives
         run: |
           mkdir -p release-assets
-          (cd extension/dist/chrome && zip -r ../../../release-assets/lindm-chrome.zip .)
-          (cd extension/dist/firefox && zip -r ../../../release-assets/lindm-firefox.zip .)
+          (cd extension/dist/chrome && zip -r ../../../release-assets/rustdownload-chrome.zip .)
+          (cd extension/dist/firefox && zip -r ../../../release-assets/rustdownload-firefox.zip .)
 
-      - name: Format, lint, and test Rust workspace (with Xvfb for GTK4)
+      - name: Format, lint, and test Rust workspace (with Xvfb and Lavapipe Vulkan ICD)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -72,41 +83,41 @@ jobs:
       - name: Build release binaries and Debian package
         run: |
           # Build each package separately so Cargo feature unification does not pull
-          # lindm-daemon's reqwest/rustls-tls and lindm-core/engine into lindm-ui.
-          cargo build --release --locked -p lindm-daemon --bin lindm-daemon
-          cargo build --release --locked -p lindm-ui --bin lindm-ui
-          chmod 0755 packaging/debian/postinst packaging/debian/postrm packaging/native-messaging/lindm-native-host
-          cargo deb -p lindm-ui --no-build --output release-assets/
+          # rustdownload-daemon's reqwest/rustls-tls and rustdownload-core/engine into rustdownload-ui.
+          cargo build --release --locked -p rustdownload-daemon --bin rustdownload-daemon
+          cargo build --release --locked -p rustdownload-ui --bin rustdownload
+          chmod 0755 packaging/debian/postinst packaging/debian/postrm packaging/native-messaging/rustdownload-native-host
+          cargo deb -p rustdownload-ui --no-build --output release-assets/
 
       - name: Test browser extensions against release daemon
         working-directory: extension
         env:
-          LINDM_DAEMON_BIN: ${{ github.workspace }}/target/release/lindm-daemon
+          RUSTDOWNLOAD_DAEMON_BIN: ${{ github.workspace }}/target/release/rustdownload-daemon
         run: npm test
 
       - name: Verify Debian package contents
         run: |
-          deb_file="$(ls release-assets/lindm_*.deb | head -n 1)"
+          deb_file="$(ls release-assets/rustdownload_*.deb | head -n 1)"
           contents="$(dpkg-deb --contents "$deb_file")"
           for path in \
-            "./usr/bin/lindm-daemon" \
-            "./usr/bin/lindm-ui" \
-            "./usr/share/applications/io.github.lindm.ui.desktop" \
-            "./usr/share/icons/hicolor/16x16/apps/lindm.png" \
-            "./usr/share/icons/hicolor/24x24/apps/lindm.png" \
-            "./usr/share/icons/hicolor/32x32/apps/lindm.png" \
-            "./usr/share/icons/hicolor/48x48/apps/lindm.png" \
-            "./usr/share/icons/hicolor/64x64/apps/lindm.png" \
-            "./usr/share/icons/hicolor/128x128/apps/lindm.png" \
-            "./usr/share/icons/hicolor/256x256/apps/lindm.png" \
-            "./usr/share/icons/hicolor/scalable/apps/lindm.svg" \
-            "./usr/lib/systemd/user/lindm.service" \
-            "./usr/lib/lindm/lindm-native-host" \
-            "./usr/lib/mozilla/native-messaging-hosts/com.lindm.host.json" \
-            "./usr/share/lindm/extensions/chrome/manifest.json" \
-            "./usr/share/lindm/extensions/chrome/icons/icon-128.png" \
-            "./usr/share/lindm/extensions/firefox/manifest.json" \
-            "./usr/share/lindm/extensions/firefox/icons/icon-128.png"; do
+            "./usr/bin/rustdownload-daemon" \
+            "./usr/bin/rustdownload" \
+            "./usr/share/applications/rustdownload.desktop" \
+            "./usr/share/icons/hicolor/16x16/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/24x24/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/32x32/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/48x48/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/64x64/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/128x128/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/256x256/apps/rustdownload.png" \
+            "./usr/share/icons/hicolor/512x512/apps/rustdownload.png" \
+            "./usr/lib/systemd/user/rustdownload.service" \
+            "./usr/lib/rustdownload/rustdownload-native-host" \
+            "./usr/lib/mozilla/native-messaging-hosts/com.rustdownload.host.json" \
+            "./usr/share/rustdownload/extensions/chrome/manifest.json" \
+            "./usr/share/rustdownload/extensions/chrome/icons/icon-128.png" \
+            "./usr/share/rustdownload/extensions/firefox/manifest.json" \
+            "./usr/share/rustdownload/extensions/firefox/icons/icon-128.png"; do
             printf '%s\n' "$contents" | grep -Fq "$path" || { echo "Missing $path in $deb_file" >&2; exit 1; }
           done
 
@@ -115,9 +126,9 @@ jobs:
         with:
           name: release-linux
           path: |
-            release-assets/lindm_*.deb
-            release-assets/lindm-chrome.zip
-            release-assets/lindm-firefox.zip
+            release-assets/rustdownload_*.deb
+            release-assets/rustdownload-chrome.zip
+            release-assets/rustdownload-firefox.zip
           if-no-files-found: error
 
   build-windows:
@@ -141,13 +152,12 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Format, lint, and test Rust crates
+      - name: Format, lint, and test Rust workspace
         run: |
           cargo fmt --all --check
-          # Match windows-ci.yml: exclude Linux-only GTK4 crate lindm-ui on Windows.
-          cargo clippy -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --all-targets --locked -- -D warnings
-          cargo nextest run -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --all-targets --locked
-          cargo test -p lindm-core -p lindm-daemon -p lindm-client -p lindm-ui-win --doc --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo nextest run --workspace --all-targets --locked
+          cargo test --workspace --doc --locked
 
       - name: Ensure Inno Setup 6
         shell: pwsh
@@ -160,7 +170,7 @@ jobs:
         shell: pwsh
         run: pwsh -File packaging/windows/build-windows.ps1
 
-      - name: Smoke-test Windows installer
+      - name: Smoke-test Windows installer and visible UI window
         shell: pwsh
         run: pwsh -File packaging/windows/smoke-test.ps1
 
@@ -169,8 +179,8 @@ jobs:
         with:
           name: release-windows
           path: |
-            dist/windows/LinDM-Setup-*-x64.exe
-            dist/windows/LinDM-portable-*-x64.zip
+            dist/windows/rustdownload-setup-*-x64.exe
+            dist/windows/rustdownload-portable-*-x64.zip
           if-no-files-found: error
 
   publish:
@@ -197,11 +207,11 @@ jobs:
         run: |
           shopt -s failglob
           sha256sum \
-            lindm_*.deb \
-            lindm-chrome.zip \
-            lindm-firefox.zip \
-            LinDM-Setup-*-x64.exe \
-            LinDM-portable-*-x64.zip \
+            rustdownload_*.deb \
+            rustdownload-chrome.zip \
+            rustdownload-firefox.zip \
+            rustdownload-setup-*-x64.exe \
+            rustdownload-portable-*-x64.zip \
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -212,9 +222,9 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/lindm_*.deb
-            release-assets/lindm-chrome.zip
-            release-assets/lindm-firefox.zip
-            release-assets/LinDM-Setup-*-x64.exe
-            release-assets/LinDM-portable-*-x64.zip
+            release-assets/rustdownload_*.deb
+            release-assets/rustdownload-chrome.zip
+            release-assets/rustdownload-firefox.zip
+            release-assets/rustdownload-setup-*-x64.exe
+            release-assets/rustdownload-portable-*-x64.zip
             release-assets/SHA256SUMS.txt

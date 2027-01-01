@@ -1,0 +1,29 @@
+[package]
+name = "rustdownload-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "rustdownload-daemon"
+description = "Pure-Rust background download daemon for rustdownload"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls", "json", "socks"] }
+rustdownload-core = { workspace = true, features = ["engine"] }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+bytes.workspace = true
+futures-util = "0.3"
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-tungstenite = "0.24"
+
+[lints]
+workspace = true

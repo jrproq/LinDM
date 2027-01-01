@@ -1,6 +1,6 @@
 param(
-    [string]$HostExePath = (Join-Path $PSScriptRoot "lindm-native-host.exe"),
-    [string]$ManifestDir = (Join-Path $env:LOCALAPPDATA "lindm\native-messaging"),
+    [string]$HostExePath = (Join-Path $PSScriptRoot "rustdownload-native-host.exe"),
+    [string]$ManifestDir = (Join-Path $env:LOCALAPPDATA "rustdownload\native-messaging"),
     [Alias("Unregister")]
     [switch]$Uninstall
 )
@@ -8,9 +8,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$FirefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.lindm.host"
-$ChromeKey = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.lindm.host"
-$EdgeKey = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.lindm.host"
+$FirefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.rustdownload.host"
+$ChromeKey = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.rustdownload.host"
+$EdgeKey = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.rustdownload.host"
 
 function Write-Utf8NoBom {
     param([string]$Path, [string]$Content)
@@ -67,7 +67,7 @@ if ($Uninstall) {
             Remove-Item -LiteralPath $key -Recurse -Force
         }
     }
-    foreach ($name in @("com.lindm.host.firefox.json", "com.lindm.host.chrome.json", "com.lindm.host.edge.json")) {
+    foreach ($name in @("com.rustdownload.host.firefox.json", "com.rustdownload.host.chrome.json", "com.rustdownload.host.edge.json")) {
         $file = Join-Path $ResolvedManifestDir $name
         if (Test-Path -LiteralPath $file -PathType Leaf) {
             Remove-Item -LiteralPath $file -Force
@@ -79,10 +79,10 @@ if ($Uninstall) {
 $ResolvedHostExe = Resolve-ExistingHostExe -Path $HostExePath
 New-Item -ItemType Directory -Path $ResolvedManifestDir -Force | Out-Null
 
-$FirefoxManifestPath = Join-Path $ResolvedManifestDir "com.lindm.host.firefox.json"
+$FirefoxManifestPath = Join-Path $ResolvedManifestDir "com.rustdownload.host.firefox.json"
 $FirefoxManifest = [ordered]@{
-    name = "com.lindm.host"
-    description = "LinDM extension token bootstrap"
+    name = "com.rustdownload.host"
+    description = "rustdownload extension token bootstrap"
     path = $ResolvedHostExe
     type = "stdio"
     allowed_extensions = @("lindm@local.dev")

@@ -1,0 +1,12 @@
+[Unit]
+Description=rustdownload pure-Rust download manager daemon
+
+[Service]
+Type=simple
+# Override ExecStart if installed under %h/.local/bin/rustdownload-daemon
+ExecStart=/usr/bin/rustdownload-daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
