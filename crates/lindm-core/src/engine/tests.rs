@@ -1047,3 +1047,53 @@ async fn execute_download_missing_part_file_persists_failed_status() -> Result<(
     assert_eq!(progress_rx.borrow().status, PersistedStatus::Failed);
     Ok(())
 }
+
+#[tokio::test]
+async fn enqueue_record_applies_custom_category_subfolder_and_absolute_path(
+) -> Result<(), CoreError> {
+    let dir = tempfile::tempdir()?;
+    let store = CheckpointStore::open(dir.path().join("state.sqlite"))?;
+    let custom_abs_music = dir.path().join("external-music");
+    let mut settings = Settings::default();
+    settings.general.download_dir = dir.path().join("downloads");
+    settings.general.temp_dir = dir.path().join("tmp");
+    settings.general.create_category_folders = true;
+    settings.general.category_folders.videos.folder = "Clips".to_string();
+    settings.general.category_folders.music.folder = custom_abs_music.display().to_string();
+
+    let engine = DownloadEngine::with_store(settings, store)?;
+
+    let video = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: "https://example.org/demo.mp4".to_string(),
+            filename: Some("demo.mp4".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(
+        video.dest_path,
+        dir.path().join("downloads").join("Clips").join("demo.mp4")
+    );
+
+    let music = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: "https://example.org/track.flac".to_string(),
+            filename: Some("track.flac".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(music.dest_path, custom_abs_music.join("track.flac"));
+
+    let fallback = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: "https://example.org/file.dat".to_string(),
+            filename: Some("file.dat".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(
+        fallback.dest_path,
+        dir.path().join("downloads").join("file.dat")
+    );
+    Ok(())
+}

@@ -7,6 +7,9 @@ members = [
     "crates/lindm-ui",
     "crates/lindm-ui-win",
 ]
+exclude = [
+    "crates/lindm-ui-gpui",
+]
 
 [workspace.package]
 version = "0.8.1"

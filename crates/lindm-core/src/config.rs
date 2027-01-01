@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -43,6 +43,234 @@ pub enum SpawnMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryFolderRule {
+    /// Subfolder relative to `download_dir`, an absolute path, or empty to stay in `download_dir`.
+    pub folder: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+impl CategoryFolderRule {
+    pub fn new(folder: impl Into<String>, extensions: &[&str]) -> Self {
+        Self {
+            folder: folder.into(),
+            extensions: extensions.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    pub fn resolve(&self, download_dir: &Path) -> PathBuf {
+        let trimmed = self.folder.trim();
+        if trimmed.is_empty() {
+            return download_dir.to_path_buf();
+        }
+        let candidate = Path::new(trimmed);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            download_dir.join(candidate)
+        }
+    }
+
+    pub fn matches_extension(&self, ext_lower: &str) -> bool {
+        self.extensions
+            .iter()
+            .any(|e| normalize_extension(e) == ext_lower)
+    }
+
+    pub fn validate(&self, field: &'static str) -> Result<(), CoreError> {
+        let trimmed = self.folder.trim();
+        if trimmed.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig {
+                field,
+                reason: "folder path contains control characters".to_string(),
+            });
+        }
+        if !trimmed.is_empty() {
+            for comp in Path::new(trimmed).components() {
+                if matches!(comp, Component::ParentDir) {
+                    return Err(CoreError::InvalidConfig {
+                        field,
+                        reason: "folder path must not contain `..` components".to_string(),
+                    });
+                }
+            }
+        }
+        for ext in &self.extensions {
+            let norm = normalize_extension(ext);
+            if norm.is_empty() {
+                continue;
+            }
+            if !norm
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))
+            {
+                return Err(CoreError::InvalidConfig {
+                    field,
+                    reason: format!("invalid file extension `{ext}`"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn normalize_extension(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+pub fn parse_extensions_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', ' ', '\t', '\n']) {
+        let norm = normalize_extension(part);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+pub fn format_extensions_csv(extensions: &[String]) -> String {
+    extensions.join(", ")
+}
+
+fn default_videos_category() -> CategoryFolderRule {
+    CategoryFolderRule::new("Videos", &["mp4", "mkv", "webm", "avi", "mov", "flv"])
+}
+
+fn default_music_category() -> CategoryFolderRule {
+    CategoryFolderRule::new(
+        "Music",
+        &["mp3", "flac", "ogg", "wav", "aac", "m4a", "opus"],
+    )
+}
+
+fn default_archives_category() -> CategoryFolderRule {
+    CategoryFolderRule::new(
+        "Archives",
+        &["zip", "tar", "gz", "xz", "zst", "bz2", "7z", "rar"],
+    )
+}
+
+fn default_programs_category() -> CategoryFolderRule {
+    CategoryFolderRule::new(
+        "Programs",
+        &[
+            "deb", "rpm", "appimage", "iso", "img", "dmg", "bin", "exe", "msi", "sh",
+        ],
+    )
+}
+
+fn default_documents_category() -> CategoryFolderRule {
+    CategoryFolderRule::new(
+        "Documents",
+        &[
+            "pdf", "doc", "docx", "txt", "md", "odt", "csv", "xlsx", "pptx", "epub",
+        ],
+    )
+}
+
+fn default_other_category() -> CategoryFolderRule {
+    CategoryFolderRule::new("", &[])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryFolders {
+    #[serde(default = "default_videos_category")]
+    pub videos: CategoryFolderRule,
+    #[serde(default = "default_music_category")]
+    pub music: CategoryFolderRule,
+    #[serde(default = "default_archives_category")]
+    pub archives: CategoryFolderRule,
+    #[serde(default = "default_programs_category")]
+    pub programs: CategoryFolderRule,
+    #[serde(default = "default_documents_category")]
+    pub documents: CategoryFolderRule,
+    #[serde(default = "default_other_category")]
+    pub other: CategoryFolderRule,
+}
+
+impl Default for CategoryFolders {
+    fn default() -> Self {
+        Self {
+            videos: default_videos_category(),
+            music: default_music_category(),
+            archives: default_archives_category(),
+            programs: default_programs_category(),
+            documents: default_documents_category(),
+            other: default_other_category(),
+        }
+    }
+}
+
+impl CategoryFolders {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.videos.validate("general.category_folders.videos")?;
+        self.music.validate("general.category_folders.music")?;
+        self.archives
+            .validate("general.category_folders.archives")?;
+        self.programs
+            .validate("general.category_folders.programs")?;
+        self.documents
+            .validate("general.category_folders.documents")?;
+        self.other.validate("general.category_folders.other")?;
+        Ok(())
+    }
+
+    pub fn resolve_for_filename(&self, download_dir: &Path, filename: &str) -> PathBuf {
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+
+        if let Some(ext_lower) = ext.as_deref() {
+            for rule in [
+                &self.videos,
+                &self.music,
+                &self.archives,
+                &self.programs,
+                &self.documents,
+            ] {
+                if rule.matches_extension(ext_lower) {
+                    return rule.resolve(download_dir);
+                }
+            }
+        }
+        self.other.resolve(download_dir)
+    }
+
+    pub fn summary(&self) -> String {
+        let format_entry = |folder: &str| -> String {
+            let trimmed = folder.trim();
+            if trimmed.is_empty() {
+                "Download folder".to_string()
+            } else if Path::new(trimmed).is_absolute() {
+                trimmed.to_string()
+            } else {
+                format!("{}/", trimmed.trim_end_matches(['/', '\\']))
+            }
+        };
+
+        let named = [
+            format_entry(&self.videos.folder),
+            format_entry(&self.music.folder),
+            format_entry(&self.archives.folder),
+            format_entry(&self.programs.folder),
+            format_entry(&self.documents.folder),
+        ]
+        .join(", ");
+
+        let other_trimmed = self.other.folder.trim();
+        let other_summary = if other_trimmed.is_empty() {
+            "Other stays in Download folder".to_string()
+        } else {
+            format!("Other -> {}", format_entry(other_trimmed))
+        };
+
+        format!("{named} · {other_summary}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralSettings {
     pub max_connections: u8,
     #[serde(default = "default_max_concurrent_downloads")]
@@ -54,6 +282,8 @@ pub struct GeneralSettings {
     pub force_default_ua: bool,
     pub download_dir: PathBuf,
     pub create_category_folders: bool,
+    #[serde(default)]
+    pub category_folders: Box<CategoryFolders>,
     pub temp_dir: PathBuf,
     #[serde(default)]
     pub preserve_server_mtime: bool,
@@ -88,6 +318,7 @@ impl Default for GeneralSettings {
             force_default_ua: false,
             download_dir: default_download_dir(),
             create_category_folders: false,
+            category_folders: Box::new(CategoryFolders::default()),
             temp_dir: default_temp_dir(),
             preserve_server_mtime: false,
             show_completion_dialog: true,
@@ -152,6 +383,8 @@ impl GeneralSettings {
             });
         }
 
+        self.category_folders.validate()?;
+
         Ok(())
     }
 
@@ -169,7 +402,8 @@ impl GeneralSettings {
         if !self.create_category_folders {
             return self.download_dir.clone();
         }
-        self.download_dir.join(category_folder_for(filename))
+        self.category_folders
+            .resolve_for_filename(&self.download_dir, filename)
     }
 }
 
@@ -559,25 +793,6 @@ fn normalize_domain(domain: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn category_folder_for(filename: &str) -> &'static str {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-
-    match ext.as_deref() {
-        Some("zip" | "tar" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar") => "Compressed",
-        Some("pdf" | "doc" | "docx" | "txt" | "md" | "odt" | "csv" | "xlsx" | "pptx") => {
-            "Documents"
-        }
-        Some("mp3" | "flac" | "ogg" | "wav" | "aac" | "m4a" | "opus") => "Music",
-        Some("mp4" | "mkv" | "webm" | "avi" | "mov" | "flv") => "Video",
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp") => "Images",
-        Some("deb" | "rpm" | "appimage" | "iso" | "bin" | "exe" | "msi" | "sh") => "Programs",
-        _ => "Other",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +994,91 @@ mod tests {
                 "expected invalid password domain `{bad_domain}` to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn category_folders_resolve_subfolders_absolute_paths_and_fallbacks() {
+        let mut settings = Settings::default();
+        settings.general.download_dir = PathBuf::from("/downloads");
+        settings.general.create_category_folders = false;
+
+        // When disabled, everything stays directly in download_dir.
+        assert_eq!(
+            settings.general.target_directory_for("movie.mp4"),
+            PathBuf::from("/downloads")
+        );
+
+        settings.general.create_category_folders = true;
+        assert_eq!(
+            settings.general.target_directory_for("movie.MP4"),
+            PathBuf::from("/downloads/Videos")
+        );
+        assert_eq!(
+            settings.general.target_directory_for("track.flac"),
+            PathBuf::from("/downloads/Music")
+        );
+        assert_eq!(
+            settings.general.target_directory_for("bundle.tar.gz"),
+            PathBuf::from("/downloads/Archives")
+        );
+        assert_eq!(
+            settings.general.target_directory_for("installer.exe"),
+            PathBuf::from("/downloads/Programs")
+        );
+        assert_eq!(
+            settings.general.target_directory_for("report.pdf"),
+            PathBuf::from("/downloads/Documents")
+        );
+        // Unmatched extensions default to staying in Download folder.
+        assert_eq!(
+            settings.general.target_directory_for("photo.raw"),
+            PathBuf::from("/downloads")
+        );
+        assert_eq!(
+            settings.general.category_folders.summary(),
+            "Videos/, Music/, Archives/, Programs/, Documents/ · Other stays in Download folder"
+        );
+
+        // Custom subfolder, custom absolute path, custom extension, and custom Other folder.
+        settings.general.category_folders.videos.folder = "Clips/HD".to_string();
+        settings
+            .general
+            .category_folders
+            .videos
+            .extensions
+            .push("m4v".to_string());
+        settings.general.category_folders.music.folder = "/media/audio".to_string();
+        settings.general.category_folders.other.folder = "Misc".to_string();
+        assert!(settings.validate().is_ok());
+
+        assert_eq!(
+            settings.general.target_directory_for("clip.m4v"),
+            PathBuf::from("/downloads/Clips/HD")
+        );
+        assert_eq!(
+            settings.general.target_directory_for("song.mp3"),
+            PathBuf::from("/media/audio")
+        );
+        assert_eq!(
+            settings.general.target_directory_for("readme.unknown"),
+            PathBuf::from("/downloads/Misc")
+        );
+
+        // Reject path traversal in relative subfolder names and invalid extensions.
+        let mut traversal = settings.clone();
+        traversal.general.category_folders.videos.folder = "../escape".to_string();
+        assert!(traversal.validate().is_err());
+
+        let mut bad_ext = settings.clone();
+        bad_ext.general.category_folders.archives.extensions = vec!["zip/bad".to_string()];
+        assert!(bad_ext.validate().is_err());
+    }
+
+    #[test]
+    fn parse_extensions_csv_normalizes_and_deduplicates() {
+        assert_eq!(
+            parse_extensions_csv(" .MP4, mkv ; webm  mp4 "),
+            vec!["mp4", "mkv", "webm"]
+        );
     }
 }

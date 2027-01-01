@@ -2281,4 +2281,41 @@ mod tests {
         assert_eq!(model.active_count(), 0);
         assert_eq!(model.active_or_queued_count(), 0);
     }
+
+    #[test]
+    fn v081_settings_json_deserializes_with_default_category_folders() {
+        let v081_json = r#"{
+            "general": {
+                "max_connections": 8,
+                "max_concurrent_downloads": 3,
+                "spawn_mode": "all_at_once",
+                "bandwidth_limit_kbps": 0,
+                "default_ua": "lindm/0.8.1",
+                "force_default_ua": false,
+                "download_dir": "/tmp/dl",
+                "create_category_folders": true,
+                "temp_dir": "/tmp/parts",
+                "preserve_server_mtime": false,
+                "show_completion_dialog": true,
+                "show_progress_window": true,
+                "autostart": false,
+                "close_to_tray": true,
+                "check_updates_on_startup": true
+            }
+        }"#;
+        let parsed: Settings =
+            serde_json::from_str(v081_json).expect("v0.8.1 settings json must deserialize");
+        assert_eq!(
+            *parsed.general.category_folders,
+            lindm_core::CategoryFolders::default()
+        );
+        assert_eq!(
+            parsed.general.target_directory_for("demo.mp4"),
+            PathBuf::from("/tmp/dl/Videos")
+        );
+        assert_eq!(
+            parsed.general.target_directory_for("notes.unknown"),
+            PathBuf::from("/tmp/dl")
+        );
+    }
 }

@@ -1,0 +1,31 @@
+[package]
+name = "lindm-ui-gpui"
+version = "0.8.1"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+description = "Unified cross-platform GPUI frontend for LinDM"
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow = "1"
+gpui-kit = "1.2.0"
+lindm-client = { path = "../lindm-client" }
+lindm-core = { path = "../lindm-core", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
+
+[dev-dependencies]
+gpui-kit = { version = "1.2.0", features = ["test-support"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

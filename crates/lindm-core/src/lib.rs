@@ -26,8 +26,9 @@ pub use api::{
     UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 pub use config::{
-    default_config_dir, try_default_config_dir, GeneralSettings, PasswordStore, ProxyAuth,
-    ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
+    default_config_dir, format_extensions_csv, parse_extensions_csv, try_default_config_dir,
+    CategoryFolderRule, CategoryFolders, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode,
+    ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 #[cfg(feature = "engine")]
 pub use engine::{
