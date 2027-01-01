@@ -1,14 +1,36 @@
-target/
+/target/
+crates/*/target/
+**/*.rs.bk
 
-extension/node_modules/
+=extension/node_modules/
 extension/dist/
 extension/dist-test/
+*.tsbuildinfo
+npm-debug.log*
+
+scripts/
+.venv/
+__pycache__/
+*.py[cod]
+
+dist/
+packaging/windows/Output/
+*.deb
+*.exe
+*.msi
+*.xpi
+SHA256SUMS.txt
 
 .antigravity/
 .agents/
 .agent/
-skills-lock.json
-
+.agent-screenshots/
 .impeccable
-.venv/
+skills-lock.json
 AGENTS.md
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*~
