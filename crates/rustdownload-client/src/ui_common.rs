@@ -1,9 +1,7 @@
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use rustdownload_core::{PersistedStatus, SegmentSnapshot};
 
-use crate::{
-    DownloadItem, DownloadTableModel, DownloadView, RemoveMode, SortColumn, SortDirection,
-};
+use crate::{DownloadItem, DownloadTableModel, DownloadView, SortColumn, SortDirection};
 
 /// Shared semantic palette hex constants consumed identically by GTK4 Cairo and egui themes.
 pub mod palette {
@@ -822,59 +820,6 @@ pub fn format_remove_single_subtitle(view: &DownloadView) -> String {
     }
 }
 
-pub fn remove_consequence_copy(
-    mode: RemoveMode,
-    total: usize,
-    completed_total: usize,
-    completed_present: usize,
-    has_incomplete: bool,
-) -> (&'static str, bool) {
-    match mode {
-        RemoveMode::RemoveFromList => {
-            if !has_incomplete {
-                let text = if total == 1 {
-                    "Removes the entry from your download list. The downloaded file on disk will be kept."
-                } else {
-                    "Removes these entries from your download list. Downloaded files on disk will be kept."
-                };
-                (text, false)
-            } else if completed_total == 0 {
-                let text = if total == 1 {
-                    "Stops any active transfer, deletes partial (.part) data, and removes the entry from your download list."
-                } else {
-                    "Stops any active transfers, deletes partial (.part) data, and removes these entries from your download list."
-                };
-                (text, true)
-            } else {
-                (
-                    "Active or paused transfers will be stopped and partial (.part) data deleted. Completed files on disk will be kept.",
-                    true,
-                )
-            }
-        }
-        RemoveMode::DeleteFileKeepHistory => {
-            let text = if has_incomplete {
-                "Permanent: deletes completed file(s) from disk while keeping history marked File missing. Active or paused downloads in this selection are not affected."
-            } else if completed_present == 1 {
-                "Permanent: deletes the completed file from disk. The history entry stays in the list marked File missing."
-            } else {
-                "Permanent: deletes the completed files from disk. History entries stay in the list marked File missing."
-            };
-            (text, true)
-        }
-        RemoveMode::RemoveAndDeleteFile => {
-            let text = if has_incomplete {
-                "Permanent: removes selected entries from your list and deletes completed file(s) from disk. Active or paused downloads will also be stopped and partial (.part) data deleted."
-            } else if total == 1 {
-                "Permanent: removes the entry from your list and deletes the completed file from disk."
-            } else {
-                "Permanent: removes these entries from your list and deletes the completed files from disk."
-            };
-            (text, true)
-        }
-    }
-}
-
 pub fn completion_dialog_subtitle(item: &DownloadItem) -> String {
     let size = format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes));
     format!("{size} | Saved to {}", item.dest_path.display())
@@ -980,18 +925,10 @@ pub fn format_properties_status(item: &DownloadItem) -> &'static str {
     }
 }
 
-pub const RESET_DEFAULTS_STAGED_NOTICE: &str =
-    "Defaults staged (extension token and saved logins kept). Save to apply.";
-pub const RESET_DEFAULTS_TOOLTIP: &str =
-    "Reset preferences to defaults (keeps extension token and saved site logins)";
-pub const RESET_DEFAULTS_DISABLED_TOOLTIP: &str = "All preferences are already set to defaults";
-
 pub const PROGRESS_WINDOW_MIN_WIDTH: u32 = 560;
 pub const PROGRESS_WINDOW_MIN_HEIGHT: u32 = 410;
 pub const PROGRESS_WINDOW_DEFAULT_WIDTH: u32 = 660;
 pub const PROGRESS_WINDOW_DEFAULT_HEIGHT: u32 = 444;
-pub const PROGRESS_WINDOW_MAX_WIDTH: u32 = 960;
-pub const PROGRESS_WINDOW_MAX_HEIGHT: u32 = 720;
 
 /// Computes a screen-aware initial progress window size from monitor workarea dimensions.
 /// Falls back cleanly to a balanced desktop default when monitor geometry is unavailable.

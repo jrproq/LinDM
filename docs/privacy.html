@@ -4,13 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Privacy Policy | LinDM</title>
-  <meta name="description" content="Privacy Policy for LinDM and the LinDM Companion browser extension. All download data stays on your local machine.">
-  <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
-  <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
+  <title>Privacy Policy | rustdownload</title>
+  <meta name="description" content="Privacy Policy for rustdownload and the rustdownload Companion browser extension. All download data stays on your local machine.">
+  <link rel="icon" type="image/png" href="./assets/rustdownload-icon.png">
   <script>
     try {
-      var t = localStorage.getItem("lindm-theme");
+      var t = localStorage.getItem("rustdownload-theme");
       if (t === "light" || t === "dark") {
         document.documentElement.dataset.theme = t;
         var m = document.querySelector('meta[name="color-scheme"]');
@@ -27,9 +26,8 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./index.html">
-        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
-        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
-        <span>LinDM</span>
+        <img class="brand-mark" src="./assets/rustdownload-icon.png" alt="" width="26" height="26">
+        <span>rustdownload</span>
       </a>
 
       <div class="header-controls">
@@ -38,7 +36,7 @@
           <a href="./index.html#features">Features</a>
           <a href="./guide.html">Guides</a>
           <a href="./privacy.html" aria-current="page">Privacy</a>
-          <a href="https://github.com/jrproq/LinDM">GitHub</a>
+          <a href="https://github.com/jrproq/rustdownload">GitHub</a>
         </nav>
 
         <button type="button" class="icon-btn theme-toggle" id="theme-toggle" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
@@ -78,19 +76,19 @@
 
       <article class="docs-content">
         <h1>Privacy Policy</h1>
-        <p class="policy-meta">Effective and last updated: December 9, 2026</p>
+        <p class="policy-meta">Effective and last updated: January 2, 2027</p>
         <p>
-          LinDM Companion is the browser extension for the LinDM desktop download manager.
+          rustdownload Companion is the browser extension for the rustdownload desktop download manager.
           It forwards browser downloads, right-click links, and detected media streams to the
-          LinDM daemon running on your computer.
+          rustdownload daemon running on your computer.
         </p>
 
         <section class="docs-block" aria-labelledby="data-accessed">
           <h2 id="data-accessed">Data the extension accesses</h2>
-          <p>When you use LinDM Companion, it accesses only the data needed to send a download to LinDM:</p>
+          <p>When you use rustdownload Companion, it accesses only the data needed to send a download to rustdownload:</p>
           <ul>
             <li>Download URLs and filenames for downloads caught by your rules or sent from the popup or right-click menu.</li>
-            <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local LinDM app can download authenticated files.</li>
+            <li>Session cookies for the downloaded URL, respecting private or container cookie stores and excluding <code>SameSite=Strict</code> cookies on cross-site requests, so your local rustdownload app can download authenticated files.</li>
             <li>The page <code>Referer</code> URL and your browser <code>User-Agent</code> string for that download.</li>
             <li>Video, audio, and <code>.m3u8</code> media URLs detected from HTTP response headers on active tabs.</li>
             <li>Your local extension settings and scoped connection token (<code>extension.token</code>).</li>
@@ -100,15 +98,15 @@
         <section class="docs-block" aria-labelledby="local-transmission">
           <h2 id="local-transmission">Local-only transmission</h2>
           <p>
-            LinDM Companion sends download data only to the local LinDM daemon
+            rustdownload Companion sends download data only to the local rustdownload daemon
             at <code>http://127.0.0.1:&lt;port&gt;</code> (default port <code>47291</code>).
-            On Firefox, if you installed the optional local native messaging host (<code>com.lindm.host</code>),
+            On Firefox, if you installed the optional local native messaging host (<code>com.rustdownload.host</code>),
             the extension also talks to that local process to read <code>extension.token</code>.
           </p>
           <p>
             The extension never sends data to the developer or any third-party server.
             It contains no analytics, telemetry, crash reporting, or advertising code.
-            The optional desktop update check in LinDM fetches only public release metadata from GitHub with no user identifiers and can be disabled in Settings.
+            The optional desktop update check in rustdownload fetches only public release metadata from GitHub with no user identifiers and can be disabled in Settings.
           </p>
         </section>
 
@@ -122,7 +120,7 @@
             </li>
             <li>
               <code>storage.session</code> holds per-tab detected media links, recent download summaries,
-              temporary connection state, and whether LinDM is reachable. Your browser clears this data when you
+              temporary connection state, and whether rustdownload is reachable. Your browser clears this data when you
               navigate away, close the tab, or close the browser.
             </li>
             <li>
@@ -135,8 +133,8 @@
         <section class="docs-block" aria-labelledby="limited-use">
           <h2 id="limited-use">Chrome Web Store Limited Use</h2>
           <p>
-            LinDM Companion follows the Chrome Web Store User Data Policy, including the Limited Use
-            requirements. The extension uses data only to send downloads to your local LinDM desktop
+            rustdownload Companion follows the Chrome Web Store User Data Policy, including the Limited Use
+            requirements. The extension uses data only to send downloads to your local rustdownload desktop
             app. We do not sell user data, transfer it to third parties, or use it for advertising,
             profiling, or any unrelated purpose.
           </p>
@@ -145,8 +143,8 @@
         <section class="docs-block" aria-labelledby="contact">
           <h2 id="contact">Contact</h2>
           <p>
-            You can submit privacy questions or reports on the LinDM issue tracker at
-            <a href="https://github.com/jrproq/LinDM/issues">github.com/jrproq/LinDM/issues</a>.
+            You can submit privacy questions or reports on the rustdownload issue tracker at
+            <a href="https://github.com/jrproq/rustdownload/issues">github.com/jrproq/rustdownload/issues</a>.
           </p>
         </section>
       </article>
@@ -155,13 +153,13 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-note">LinDM is open-source software under the MIT License.</p>
+      <p class="footer-note">rustdownload is open-source software under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="./index.html">Home</a></li>
         <li><a href="./guide.html">Guides</a></li>
-        <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
-        <li><a href="https://github.com/jrproq/LinDM/issues">Issues</a></li>
-        <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
+        <li><a href="https://github.com/jrproq/rustdownload/releases/latest">Releases</a></li>
+        <li><a href="https://github.com/jrproq/rustdownload/issues">Issues</a></li>
+        <li><a href="https://github.com/jrproq/rustdownload">GitHub</a></li>
       </ul>
     </div>
   </footer>

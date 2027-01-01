@@ -571,17 +571,27 @@ fn is_redirect_status(status: StatusCode) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct RedirectRequest<'a> {
+    pub(crate) method: Method,
+    pub(crate) origin_url: &'a str,
+    pub(crate) initial_url: &'a str,
+    pub(crate) range_header: Option<&'a str>,
+    pub(crate) if_range: Option<&'a str>,
+}
+
 pub(crate) async fn send_request_with_redirects(
     client: &Client,
-    method: Method,
-    origin_url: &str,
-    initial_url: &str,
-    range_header: Option<&str>,
-    if_range: Option<&str>,
+    request: RedirectRequest<'_>,
     settings: &Settings,
     options: &ProbeOptions,
 ) -> Result<reqwest::Response, RequestHopError> {
+    let RedirectRequest {
+        method,
+        origin_url,
+        initial_url,
+        range_header,
+        if_range,
+    } = request;
     let mut current_url = Url::parse(initial_url)
         .map_err(|_| RequestHopError::Hard(CoreError::InvalidUrl(initial_url.to_string())))?;
     let proxied = is_proxied(settings);
@@ -697,11 +707,13 @@ pub(crate) async fn probe_url_with_client_until<F: std::future::Future<Output = 
             _ = &mut cancel => return Ok(None),
             res = send_request_with_redirects(
                 probe_client,
-                Method::HEAD,
-                origin_url,
-                origin_url,
-                None,
-                None,
+                RedirectRequest {
+                    method: Method::HEAD,
+                    origin_url,
+                    initial_url: origin_url,
+                    range_header: None,
+                    if_range: None,
+                },
                 settings,
                 options,
             ) => res,
@@ -736,11 +748,13 @@ pub(crate) async fn probe_url_with_client_until<F: std::future::Future<Output = 
             _ = &mut cancel => return Ok(None),
             res = send_request_with_redirects(
                 probe_client,
-                Method::GET,
-                origin_url,
-                origin_url,
-                Some("bytes=0-0"),
-                None,
+                RedirectRequest {
+                    method: Method::GET,
+                    origin_url,
+                    initial_url: origin_url,
+                    range_header: Some("bytes=0-0"),
+                    if_range: None,
+                },
                 settings,
                 options,
             ) => res,

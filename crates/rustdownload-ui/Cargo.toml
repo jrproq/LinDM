@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 default-run = "rustdownload"
 description = "Unified cross-platform GPUI desktop frontend for rustdownload"
 
@@ -43,6 +44,7 @@ workspace = true
 
 [package.metadata.deb]
 name = "rustdownload"
+revision = ""
 maintainer = "rustdownload contributors <maintainers@rustdownload.local>"
 copyright = "2026, rustdownload contributors"
 extended-description = """\

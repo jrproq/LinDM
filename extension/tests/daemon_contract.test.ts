@@ -21,7 +21,6 @@ async function findDaemonBinary(): Promise<string | null> {
   const exe = process.platform === "win32" ? ".exe" : "";
   const candidates = [
     process.env["RUSTDOWNLOAD_DAEMON_BIN"],
-    process.env["LINDM_DAEMON_BIN"],
     path.join(repoRoot, "target", "debug", `rustdownload-daemon${exe}`),
     path.join(repoRoot, "target", "release", `rustdownload-daemon${exe}`),
   ].filter((p): p is string => typeof p === "string" && p.length > 0);
@@ -35,20 +34,20 @@ async function findDaemonBinary(): Promise<string | null> {
   return null;
 }
 
-describe("Live lindm-daemon HTTP/CORS/pairing contract", () => {
-  test("verifies health, CORS preflight, pairing approval, one-time consumption, and authenticated downloads against real lindm-daemon", async (t) => {
+describe("Live rustdownload-daemon HTTP/CORS/pairing contract", () => {
+  test("verifies health, CORS preflight, pairing approval, one-time consumption, and authenticated downloads against real rustdownload-daemon", async (t) => {
     const daemonBin = await findDaemonBinary();
     if (!daemonBin) {
       if (process.env["CI"] === "true") {
         throw new Error(
-          "lindm-daemon binary not built in CI; build lindm-daemon before running extension tests"
+          "rustdownload-daemon binary not built in CI; build rustdownload-daemon before running extension tests"
         );
       }
-      t.skip("lindm-daemon binary not built; run cargo build -p lindm-daemon to enable");
+      t.skip("rustdownload-daemon binary not built; run cargo build -p rustdownload-daemon to enable");
       return;
     }
 
-    const configDir = await mkdtemp(path.join(tmpdir(), "lindm-ext-contract-"));
+    const configDir = await mkdtemp(path.join(tmpdir(), "rustdownload-ext-contract-"));
     const child = spawn(daemonBin, ["--port", "0", "--config-dir", configDir], {
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -59,12 +58,12 @@ describe("Live lindm-daemon HTTP/CORS/pairing contract", () => {
         let stdoutBuf = "";
         let stderrBuf = "";
         const timeout = setTimeout(() => {
-          reject(new Error(`Timed out waiting for lindm-daemon startup. stderr: ${stderrBuf}`));
+          reject(new Error(`Timed out waiting for rustdownload-daemon startup. stderr: ${stderrBuf}`));
         }, 10_000);
 
         child.stdout?.on("data", (chunk) => {
           stdoutBuf += chunk.toString("utf8");
-          const match = /(?:rustdownload|lindm)-daemon listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
+          const match = /rustdownload-daemon listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
           if (match?.[1]) {
             clearTimeout(timeout);
             resolve(Number(match[1]));
@@ -81,7 +80,7 @@ describe("Live lindm-daemon HTTP/CORS/pairing contract", () => {
           clearTimeout(timeout);
           reject(
             new Error(
-              `lindm-daemon exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuf}`
+              `rustdownload-daemon exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuf}`
             )
           );
         });

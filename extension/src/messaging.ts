@@ -2,7 +2,7 @@ import type { DetectedMediaItem, MediaKind, PersistedSettings } from "./storage.
 
 export const HEALTH_TIMEOUT_MS = 150;
 export const ENQUEUE_TIMEOUT_MS = 5000;
-export const NATIVE_HOST_NAME = "com.lindm.host";
+export const NATIVE_HOST_NAME = "com.rustdownload.host";
 export const NATIVE_TOKEN_TIMEOUT_MS = 2000;
 
 export function getExtensionApi(): typeof chrome | undefined {

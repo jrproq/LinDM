@@ -1,5 +1,4 @@
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -283,11 +282,21 @@ mod platform {
         pub fn shutdown(&self) {
             let slot = Arc::clone(&self.handle);
             self.online.store(false, Ordering::Release);
-            self.runtime.spawn(async move {
+            let fut = async move {
                 if let Some(handle) = slot.lock().await.take() {
                     handle.shutdown().await;
                 }
-            });
+            };
+            // Synchronously unregister the StatusNotifierItem on exit when called from the UI
+            // thread so panels do not keep a stale icon after the process terminates.
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = self.runtime.block_on(tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    fut,
+                ));
+            } else {
+                self.runtime.spawn(fut);
+            }
         }
     }
 
@@ -496,7 +505,6 @@ mod platform {
 
 pub struct SystemTray {
     inner: platform::TrayController,
-    force_online_for_test: Arc<AtomicBool>,
 }
 
 impl SystemTray {
@@ -506,12 +514,11 @@ impl SystemTray {
     ) -> Self {
         Self {
             inner: platform::TrayController::start(runtime, tx),
-            force_online_for_test: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn is_online(&self) -> bool {
-        self.force_online_for_test.load(Ordering::Acquire) || self.inner.is_online()
+        self.inner.is_online()
     }
 
     pub fn set_active_downloads(&self, count: usize) {
@@ -519,11 +526,13 @@ impl SystemTray {
     }
 
     pub fn shutdown(&mut self) {
-        self.force_online_for_test.store(false, Ordering::Release);
-        #[cfg(target_os = "linux")]
         self.inner.shutdown();
-        #[cfg(not(target_os = "linux"))]
-        self.inner.shutdown();
+    }
+}
+
+impl Drop for SystemTray {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

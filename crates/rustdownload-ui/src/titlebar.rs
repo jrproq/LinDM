@@ -299,7 +299,11 @@ pub fn render_titlebar(
                                         .ghost()
                                         .small()
                                         .icon(Icon::new(LucideIcon::Settings).small())
-                                        .tooltip("Settings")
+                                        .tooltip(if cfg!(target_os = "macos") {
+                                            "Settings (Cmd+P)"
+                                        } else {
+                                            "Settings (Ctrl+P)"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_settings(cx);
                                         })),

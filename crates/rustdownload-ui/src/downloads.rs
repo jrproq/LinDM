@@ -34,27 +34,17 @@ fn file_kind_icon(kind: FileKind) -> LucideIcon {
     }
 }
 
-pub fn render_workspace(
-    shell: &AppShell,
-    visible_ids: &[String],
-    cx: &mut Context<AppShell>,
-) -> impl IntoElement {
-    let (sort_col, notice, model_empty, visible_views) = {
-        let bridge = shell.bridge_state(cx);
-        let views: Vec<DownloadView> = visible_ids
-            .iter()
-            .filter_map(|id| bridge.model.get(id).cloned())
-            .collect();
-        (
-            bridge.model.sort_column(),
-            bridge.notice.clone(),
-            bridge.model.is_empty(),
-            views,
-        )
-    };
+pub fn render_workspace(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
+    let bridge = shell.bridge_state(cx);
     let queue_filter = shell.queue_filter;
     let file_type_filter = shell.file_type_filter;
     let search_active = !shell.search_query_lower.is_empty();
+    let visible_views: Vec<&DownloadView> = bridge
+        .filtered_views(queue_filter, file_type_filter, &shell.search_query_lower)
+        .collect();
+    let sort_col = bridge.model.sort_column();
+    let notice = bridge.notice.as_deref();
+    let model_empty = bridge.model.is_empty();
     let heading = match queue_filter {
         QueueFilter::All => "Downloads",
         _ => queue_filter.label(),
@@ -75,7 +65,9 @@ pub fn render_workspace(
             cx,
         ))
         // Optional inline notice (RPC error or offline banner)
-        .when_some(notice, |col, msg| col.child(render_notice_banner(msg, cx)))
+        .when_some(notice, |col, msg| {
+            col.child(render_notice_banner(msg.to_string(), cx))
+        })
         // Main list or centered empty state
         .child(if visible_views.is_empty() {
             render_empty_state(
@@ -94,7 +86,7 @@ fn render_content_bar(
     visible_count: usize,
     file_type_filter: Option<FileTypeFilter>,
     current_sort: SortColumn,
-    cx: &mut Context<AppShell>,
+    cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let shell_entity = cx.entity().downgrade();
     let add_hint = if cfg!(target_os = "macos") {
@@ -183,7 +175,7 @@ fn render_content_bar(
         )
 }
 
-fn render_notice_banner(message: String, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_notice_banner(message: String, cx: &Context<AppShell>) -> impl IntoElement {
     h_flex()
         .px_5()
         .py_2()
@@ -226,7 +218,7 @@ fn render_notice_banner(message: String, cx: &mut Context<AppShell>) -> impl Int
 fn render_empty_state(
     total_empty: bool,
     has_active_filters: bool,
-    cx: &mut Context<AppShell>,
+    cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let title = if total_empty {
         "Nothing is downloading"
@@ -308,8 +300,8 @@ fn render_empty_state(
 }
 
 fn render_download_list(
-    visible_views: &[DownloadView],
-    cx: &mut Context<AppShell>,
+    visible_views: &[&DownloadView],
+    cx: &Context<AppShell>,
 ) -> impl IntoElement {
     v_flex()
         .flex_1()
@@ -326,7 +318,7 @@ fn render_download_list(
         )
 }
 
-fn render_download_row(view: &DownloadView, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_download_row(view: &DownloadView, cx: &Context<AppShell>) -> impl IntoElement {
     let id_str = view.item.id.as_str();
     let kind = classify_filename(&view.item.filename);
     let (subtitle, subtitle_tone) = format_row_metadata(view);
@@ -602,6 +594,18 @@ fn render_download_row(view: &DownloadView, cx: &mut Context<AppShell>) -> impl 
                 menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                 }));
+            }
+
+            {
+                let shell = shell_weak.clone();
+                let id = menu_id.clone();
+                menu = menu.item(PopupMenuItem::new("Properties").on_click(
+                    move |_, window, cx| {
+                        let _ = shell.update(cx, |this, cx| {
+                            this.open_properties_dialog(id.clone(), window, cx);
+                        });
+                    },
+                ));
             }
 
             menu = menu.separator();

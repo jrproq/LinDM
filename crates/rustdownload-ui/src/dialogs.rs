@@ -7,12 +7,19 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, rems, AppContext as _, Context, Entity, Focusable as _,
-    FontWeight, ParentElement as _, PathPromptOptions, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rems, AppContext as _, ClipboardItem, Context, Entity,
+    Focusable as _, FontWeight, ParentElement as _, PathPromptOptions, SharedString, Styled as _,
+    Window,
 };
-use rustdownload_client::{non_empty_trimmed, CreateDownloadRequest};
-use rustdownload_core::{validate_download_url, MAX_CONNECTIONS, MIN_CONNECTIONS};
+use rustdownload_client::{
+    format_bytes, format_exact_bytes, format_table_status, format_timestamp_local,
+    non_empty_trimmed, CreateDownloadRequest, DownloadView,
+};
+use rustdownload_core::{
+    validate_download_url, validate_save_dir, PersistedStatus, MAX_CONNECTIONS, MIN_CONNECTIONS,
+};
 
+use crate::theme::tabular_nums;
 use crate::AppShell;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +39,7 @@ pub fn validate_add_url_inputs(
     let url = raw_url.trim();
     validate_download_url(url).map_err(|err| err.to_string())?;
 
-    let category = resolve_save_folder_override(raw_folder, default_download_dir)?;
+    let (category, save_dir) = resolve_save_folder_override(raw_folder, default_download_dir)?;
 
     let filename = non_empty_trimmed(raw_filename);
     if let Some(name) = filename.as_deref() {
@@ -63,6 +70,7 @@ pub fn validate_add_url_inputs(
             url: url.to_string(),
             filename,
             category,
+            save_dir,
             ..Default::default()
         },
         max_connections,
@@ -72,34 +80,34 @@ pub fn validate_add_url_inputs(
 fn resolve_save_folder_override(
     raw_folder: &str,
     default_download_dir: &Path,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, Option<String>), String> {
     let trimmed = raw_folder.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let path = Path::new(trimmed);
     if path == default_download_dir {
-        return Ok(None);
+        return Ok((None, None));
     }
     if path.is_absolute() {
-        if let Ok(rel) = path.strip_prefix(default_download_dir) {
+        let validated = validate_save_dir(trimmed).map_err(|err| err.to_string())?;
+        if let Ok(rel) = validated.strip_prefix(default_download_dir) {
             let mut comps = rel.components();
             if let (Some(Component::Normal(first)), None) = (comps.next(), comps.next()) {
-                return Ok(Some(first.to_string_lossy().to_string()));
+                return Ok((Some(first.to_string_lossy().to_string()), None));
             }
             if rel.as_os_str().is_empty() {
-                return Ok(None);
+                return Ok((None, None));
             }
         }
-        return Err(format!(
-            "Choose a direct subfolder inside {} or change the default Download folder in Settings.",
-            default_download_dir.display()
-        ));
+        return Ok((None, Some(validated.display().to_string())));
     }
     let mut comps = path.components();
     match (comps.next(), comps.next()) {
-        (Some(Component::Normal(name)), None) => Ok(Some(name.to_string_lossy().to_string())),
-        _ => Err("Enter a single subfolder name without path traversal.".to_string()),
+        (Some(Component::Normal(name)), None) => {
+            Ok((Some(name.to_string_lossy().to_string()), None))
+        }
+        _ => Err("Enter a single subfolder name or an absolute directory path.".to_string()),
     }
 }
 
@@ -122,8 +130,7 @@ pub fn open_add_url_dialog(
         s
     });
     let folder_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder(format!("Default ({default_dir_label}) or subfolder name"))
+        InputState::new(window, cx).placeholder(format!("Default ({default_dir_label})"))
     });
     let filename_input =
         cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detect from URL or server"));
@@ -232,7 +239,7 @@ pub fn open_add_url_dialog(
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(cx.theme().foreground)
-                                    .child("Save folder (optional subfolder)"),
+                                    .child("Save folder (optional)"),
                             )
                             .child(
                                 h_flex()
@@ -429,6 +436,218 @@ pub fn open_remove_dialog(
     });
 }
 
+pub fn open_properties_dialog(
+    view: DownloadView,
+    default_max_connections: u8,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let item = view.item.clone();
+    let filename = item.filename.clone();
+    let url = item.url.clone();
+    let dest_display = item.dest_path.display().to_string();
+    let dest_path = item.dest_path.clone();
+
+    let size_text = match item.total_bytes {
+        Some(total) if item.status == PersistedStatus::Completed => format_exact_bytes(total),
+        Some(total) => format!(
+            "{} / {}",
+            format_bytes(item.downloaded_bytes),
+            format_exact_bytes(total)
+        ),
+        None => format_exact_bytes(item.downloaded_bytes),
+    };
+
+    let status_text = format!(
+        "{} · {}",
+        format_table_status(&view),
+        if item.resumable {
+            "Resumable"
+        } else {
+            "Not resumable"
+        }
+    );
+
+    let configured_conns = item
+        .options
+        .max_connections
+        .unwrap_or(default_max_connections);
+    let conns_text = format!(
+        "{} active / {} configured",
+        view.active_connections(),
+        configured_conns
+    );
+
+    let created_text = format_timestamp_local(item.created_at);
+    let updated_label = if item.status == PersistedStatus::Completed {
+        "Completed"
+    } else {
+        "Last updated"
+    };
+    let updated_text = format_timestamp_local(item.updated_at);
+    let last_error = item.last_error.clone();
+    let shell_weak = cx.entity().downgrade();
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let url_for_copy = url.clone();
+        let path_for_folder = dest_path.clone();
+        let shell_for_folder = shell_weak.clone();
+
+        let prop_row = |label: &'static str, value: String, tabular: bool| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .w(rems(7.25))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .when(tabular, |el| el.font_features(tabular_nums()))
+                        .text_color(cx.theme().foreground)
+                        .child(value),
+                )
+        };
+
+        dialog
+            .centered()
+            .width(px(540.0))
+            .title("Properties")
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(filename.clone()),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(cx.theme().border))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(rems(7.25))
+                                    .flex_shrink_0()
+                                    .pt_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("URL"),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(cx.theme().radius)
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(SharedString::from(url.clone())),
+                                    )
+                                    .child(
+                                        Button::new("props-copy-url")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::Copy).xsmall())
+                                            .label("Copy")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url_for_copy.clone(),
+                                                ));
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(prop_row("Saved to", dest_display.clone(), false))
+                    .child(prop_row("Size", size_text.clone(), true))
+                    .child(prop_row("Status", status_text.clone(), false))
+                    .child(prop_row("Connections", conns_text.clone(), true))
+                    .child(prop_row("Created", created_text.clone(), true))
+                    .child(prop_row(updated_label, updated_text.clone(), true))
+                    .when_some(last_error.clone(), |col, err| {
+                        col.child(div().w_full().h(px(1.0)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().danger)
+                                            .child("Error"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(cx.theme().radius)
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(cx.theme().danger)
+                                            .text_xs()
+                                            .text_color(cx.theme().danger)
+                                            .child(err),
+                                    ),
+                            )
+                    }),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("props-open-folder")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(LucideIcon::FolderOpen).xsmall())
+                            .label("Open Folder")
+                            .on_click(move |_, _, cx| {
+                                let _ = shell_for_folder.update(cx, |shell, cx| {
+                                    shell.open_folder(&path_for_folder, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("props-close")
+                            .primary()
+                            .small()
+                            .label("Close")
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +667,7 @@ mod tests {
         .expect("valid inputs must succeed");
         assert_eq!(ok.request.url, "https://example.org/file.iso");
         assert_eq!(ok.request.category.as_deref(), Some("Linux"));
+        assert_eq!(ok.request.save_dir, None);
         assert_eq!(ok.request.filename.as_deref(), Some("ubuntu.iso"));
         assert_eq!(ok.max_connections, Some(12));
 
@@ -461,7 +681,23 @@ mod tests {
         )
         .expect("direct subfolder must resolve");
         assert_eq!(sub.request.category.as_deref(), Some("Videos"));
+        assert_eq!(sub.request.save_dir, None);
         assert_eq!(sub.max_connections, None);
+
+        // Arbitrary absolute directory outside the default download dir resolves to save_dir.
+        let arbitrary = validate_add_url_inputs(
+            "https://example.org/archive.tar.gz",
+            "/mnt/storage/backups",
+            "",
+            "",
+            &dl_dir,
+        )
+        .expect("arbitrary absolute directory must resolve to save_dir");
+        assert_eq!(arbitrary.request.category, None);
+        assert_eq!(
+            arbitrary.request.save_dir.as_deref(),
+            Some("/mnt/storage/backups")
+        );
 
         // Reject invalid URL, bad connection bounds, path traversal, and slash in filename.
         assert!(validate_add_url_inputs("ftp://example.org/a", "", "", "", &dl_dir).is_err());
@@ -470,6 +706,14 @@ mod tests {
         assert!(
             validate_add_url_inputs("https://example.org/a", "../escape", "", "", &dl_dir).is_err()
         );
+        assert!(validate_add_url_inputs(
+            "https://example.org/a",
+            "/mnt/data/../escape",
+            "",
+            "",
+            &dl_dir
+        )
+        .is_err());
         assert!(
             validate_add_url_inputs("https://example.org/a", "", "dir/file.bin", "", &dl_dir)
                 .is_err()

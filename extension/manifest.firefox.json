@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "name": "LinDM Companion",
-  "version": "0.8.1",
-  "description": "Send browser downloads and page media to the LinDM download manager.",
+  "name": "rustdownload Companion",
+  "version": "1.0.0",
+  "description": "Send browser downloads and page media to the rustdownload download manager.",
   "permissions": [
     "downloads",
     "cookies",
@@ -28,7 +28,7 @@
     "persistent": true
   },
   "browser_action": {
-    "default_title": "LinDM Companion",
+    "default_title": "rustdownload Companion",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",
@@ -43,7 +43,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "lindm@local.dev",
+      "id": "rustdownload@jrproq.dev",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": [

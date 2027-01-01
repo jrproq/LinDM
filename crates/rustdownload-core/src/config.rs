@@ -86,7 +86,14 @@ impl CategoryFolderRule {
             });
         }
         if !trimmed.is_empty() {
-            for comp in Path::new(trimmed).components() {
+            let path = Path::new(trimmed);
+            if path.has_root() && !path.is_absolute() {
+                return Err(CoreError::InvalidConfig {
+                    field,
+                    reason: "drive-relative root path is not allowed; use a subfolder name or full absolute path".to_string(),
+                });
+            }
+            for comp in path.components() {
                 if matches!(comp, Component::ParentDir) {
                     return Err(CoreError::InvalidConfig {
                         field,
@@ -131,6 +138,40 @@ pub fn parse_extensions_csv(raw: &str) -> Vec<String> {
 
 pub fn format_extensions_csv(extensions: &[String]) -> String {
     extensions.join(", ")
+}
+
+/// Validates an explicit per-download destination directory override.
+/// Requires a non-empty absolute path free of control characters and `..` traversal.
+pub fn validate_save_dir(raw: &str) -> Result<PathBuf, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig {
+            field: "save_dir",
+            reason: "must not be empty".to_string(),
+        });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidConfig {
+            field: "save_dir",
+            reason: "contains control characters".to_string(),
+        });
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(CoreError::InvalidConfig {
+            field: "save_dir",
+            reason: "must be an absolute directory path".to_string(),
+        });
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CoreError::InvalidConfig {
+                field: "save_dir",
+                reason: "must not contain `..` components".to_string(),
+            });
+        }
+    }
+    Ok(path.to_path_buf())
 }
 
 fn default_videos_category() -> CategoryFolderRule {
@@ -1072,6 +1113,13 @@ mod tests {
         let mut bad_ext = settings.clone();
         bad_ext.general.category_folders.archives.extensions = vec!["zip/bad".to_string()];
         assert!(bad_ext.validate().is_err());
+
+        #[cfg(windows)]
+        {
+            let mut drive_rel = settings.clone();
+            drive_rel.general.category_folders.videos.folder = r"\Windows\Temp".to_string();
+            assert!(drive_rel.validate().is_err());
+        }
     }
 
     #[test]
@@ -1080,5 +1128,20 @@ mod tests {
             parse_extensions_csv(" .MP4, mkv ; webm  mp4 "),
             vec!["mp4", "mkv", "webm"]
         );
+    }
+
+    #[test]
+    fn validate_save_dir_accepts_absolute_and_rejects_relative_or_traversal() {
+        let abs = if cfg!(windows) {
+            r"C:\Users\alice\Custom"
+        } else {
+            "/mnt/data/downloads"
+        };
+        assert_eq!(validate_save_dir(abs).unwrap(), PathBuf::from(abs));
+        assert!(validate_save_dir("").is_err());
+        assert!(validate_save_dir("   ").is_err());
+        assert!(validate_save_dir("relative/dir").is_err());
+        assert!(validate_save_dir("/mnt/data/../escape").is_err());
+        assert!(validate_save_dir("/mnt/data/\nfoo").is_err());
     }
 }

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -8,7 +10,7 @@ use rustdownload_client::{
     classify_filename, detect_newly_started_ids, is_safe_open_path, matches_queue_and_search,
     parent_folder, sanitize_disconnect_message, CreateDownloadRequest, DaemonClient,
     DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, FileKind,
-    QueueCounts, QueueFilter, SortColumn,
+    QueueCounts, QueueFilter, SortColumn, UpdateCheckResponse,
 };
 use rustdownload_core::{DownloadOptions, PersistedStatus, Settings};
 use tokio::sync::mpsc;
@@ -130,6 +132,21 @@ impl ConnectionState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current_version: String,
+    },
+    Available {
+        latest_version: String,
+        release_url: String,
+    },
+    Error(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
     Daemon(DaemonEvent),
@@ -137,6 +154,10 @@ pub enum BridgeEvent {
     ItemUpserted(DownloadItem),
     ItemRemoved(String),
     SettingsSaved(Settings),
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<UpdateCheckResponse, String>,
+    },
     ActionError(String),
 }
 
@@ -146,6 +167,7 @@ pub struct BridgeEffects {
     pub started_ids: Vec<String>,
     pub completed_items: Vec<DownloadItem>,
     pub failed_items: Vec<DownloadItem>,
+    pub trigger_startup_update_check: bool,
 }
 
 #[derive(Debug)]
@@ -155,6 +177,8 @@ pub struct BridgeState {
     pub client: Option<DaemonClient>,
     pub model: DownloadTableModel,
     pub settings: Option<Settings>,
+    pub update_status: UpdateCheckState,
+    startup_update_checked: bool,
     pub notice: Option<String>,
 }
 
@@ -166,7 +190,23 @@ impl BridgeState {
             client: None,
             model: DownloadTableModel::default(),
             settings: None,
+            update_status: UpdateCheckState::Idle,
+            startup_update_checked: false,
             notice: None,
+        }
+    }
+
+    fn maybe_trigger_startup_update_check(&mut self, effects: &mut BridgeEffects) {
+        if self.startup_update_checked || self.client.is_none() {
+            return;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.general.check_updates_on_startup)
+        {
+            self.startup_update_checked = true;
+            effects.trigger_startup_update_check = true;
         }
     }
 
@@ -185,6 +225,7 @@ impl BridgeState {
             }
             BridgeEvent::Daemon(DaemonEvent::ClientUpdated(client)) => {
                 self.client = Some(client);
+                self.maybe_trigger_startup_update_check(&mut effects);
             }
             BridgeEvent::Daemon(DaemonEvent::Disconnected(reason)) => {
                 self.connection = ConnectionState::Offline(sanitize_disconnect_message(&reason));
@@ -231,6 +272,7 @@ impl BridgeState {
             }
             BridgeEvent::Daemon(DaemonEvent::SettingsLoaded(settings)) => {
                 self.settings = Some(settings);
+                self.maybe_trigger_startup_update_check(&mut effects);
             }
             BridgeEvent::Daemon(DaemonEvent::PairingRequested(_)) => {}
             BridgeEvent::Daemon(DaemonEvent::Shutdown) => {
@@ -259,6 +301,33 @@ impl BridgeState {
                 self.settings = Some(settings);
                 self.notice = None;
             }
+            BridgeEvent::UpdateCheckFinished { manual, result } => match result {
+                Ok(resp) => {
+                    if resp.update_available {
+                        if let Some(latest_version) = resp.latest_version {
+                            self.update_status = UpdateCheckState::Available {
+                                latest_version,
+                                release_url: resp.release_url,
+                            };
+                        } else {
+                            self.update_status = UpdateCheckState::UpToDate {
+                                current_version: resp.current_version,
+                            };
+                        }
+                    } else {
+                        self.update_status = UpdateCheckState::UpToDate {
+                            current_version: resp.current_version,
+                        };
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        self.update_status = UpdateCheckState::Error(err);
+                    } else if matches!(self.update_status, UpdateCheckState::Checking) {
+                        self.update_status = UpdateCheckState::Idle;
+                    }
+                }
+            },
             BridgeEvent::ActionError(msg) => {
                 self.notice = Some(msg);
             }
@@ -295,15 +364,25 @@ impl BridgeState {
         self.model.set_sort(column, column.default_direction());
     }
 
+    pub fn filtered_views<'a>(
+        &'a self,
+        queue_filter: QueueFilter,
+        file_type: Option<FileTypeFilter>,
+        query_lower: &'a str,
+    ) -> impl Iterator<Item = &'a DownloadView> + 'a {
+        self.model
+            .iter()
+            .filter(move |view| matches_all_filters(view, queue_filter, file_type, query_lower))
+    }
+
+    #[cfg(test)]
     pub fn filtered_ids(
         &self,
         queue_filter: QueueFilter,
         file_type: Option<FileTypeFilter>,
         query_lower: &str,
     ) -> Vec<String> {
-        self.model
-            .iter()
-            .filter(|view| matches_all_filters(view, queue_filter, file_type, query_lower))
+        self.filtered_views(queue_filter, file_type, query_lower)
             .map(|view| view.item.id.clone())
             .collect()
     }
@@ -540,6 +619,29 @@ impl DaemonBridge {
         });
     }
 
+    pub fn check_updates(&self, client: Option<DaemonClient>, force: bool) {
+        let tx = self.tx.clone();
+        let Some(client) = client else {
+            if force {
+                let _ = tx.send(BridgeEvent::UpdateCheckFinished {
+                    manual: true,
+                    result: Err("Daemon is offline.".to_string()),
+                });
+            }
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .check_updates(force)
+                .await
+                .map_err(|err| format!("Update check failed: {err}"));
+            let _ = tx.send(BridgeEvent::UpdateCheckFinished {
+                manual: force,
+                result,
+            });
+        });
+    }
+
     pub fn remove_download_with_options(
         &self,
         client: Option<DaemonClient>,
@@ -619,7 +721,6 @@ fn spawn_system_open(target: &Path, kind: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = PathBuf::new();
         Command::new("xdg-open")
             .arg(target)
             .stdin(Stdio::null())

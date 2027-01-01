@@ -1,6 +1,8 @@
 use gpui_kit::component::TitleBar;
+#[cfg(any(target_os = "linux", test))]
+use gpui_kit::point;
 use gpui_kit::{
-    point, px, size, App, Bounds, DisplayId, Pixels, Size, TitlebarOptions, Window, WindowBounds,
+    px, size, App, Bounds, DisplayId, Pixels, Size, TitlebarOptions, Window, WindowBounds,
     WindowDecorations, WindowKind, WindowOptions,
 };
 
@@ -51,6 +53,7 @@ pub fn compute_centered_bounds(
 
 /// Returns the non-empty intersection of two rectangles, used on X11 to clamp a
 /// RandR monitor rectangle against `_NET_WORKAREA`.
+#[cfg(any(target_os = "linux", test))]
 pub fn intersect_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
     let left = a.origin.x.max(b.origin.x);
     let top = a.origin.y.max(b.origin.y);

@@ -4,13 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>LinDM | Native download manager for Linux and Windows</title>
-  <meta name="description" content="LinDM is a free, open-source download manager for Linux and Windows that splits large files across multiple connections, resumes cleanly after restarts, and catches downloads from Firefox and Chrome.">
-  <link rel="icon" type="image/svg+xml" href="./assets/lindm_light.svg" media="(prefers-color-scheme: light)">
-  <link rel="icon" type="image/svg+xml" href="./assets/lindm_dark.svg" media="(prefers-color-scheme: dark)">
+  <title>rustdownload | Native download manager for Linux and Windows</title>
+  <meta name="description" content="rustdownload is a free, open-source download manager for Linux and Windows written in Rust with GPUI. Splits large files across parallel connections, resumes after restarts, and catches downloads from Firefox and Chrome.">
+  <link rel="icon" type="image/png" href="./assets/rustdownload-icon.png">
   <script>
     try {
-      var t = localStorage.getItem("lindm-theme");
+      var t = localStorage.getItem("rustdownload-theme");
       if (t === "light" || t === "dark") {
         document.documentElement.dataset.theme = t;
         var m = document.querySelector('meta[name="color-scheme"]');
@@ -27,9 +26,8 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./index.html" aria-current="page">
-        <img class="brand-mark theme-light-only" src="./assets/lindm_light.svg" alt="" width="26" height="26">
-        <img class="brand-mark theme-dark-only" src="./assets/lindm_dark.svg" alt="" width="26" height="26">
-        <span>LinDM</span>
+        <img class="brand-mark" src="./assets/rustdownload-icon.png" alt="" width="26" height="26">
+        <span>rustdownload</span>
       </a>
 
       <div class="header-controls">
@@ -38,7 +36,7 @@
           <a href="#features">Features</a>
           <a href="./guide.html">Guides</a>
           <a href="./privacy.html">Privacy</a>
-          <a href="https://github.com/jrproq/LinDM">GitHub</a>
+          <a href="https://github.com/jrproq/rustdownload">GitHub</a>
         </nav>
 
         <button type="button" class="icon-btn theme-toggle" id="theme-toggle" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
@@ -67,24 +65,17 @@
     <section class="hero-stage" aria-labelledby="hero-title">
       <div class="container">
         <div class="hero-header">
-          <h1 id="hero-title">A native download manager for Linux and Windows.</h1>
+          <h1 id="hero-title">A native Rust download manager for Linux and Windows.</h1>
           <div class="hero-aside">
             <p class="hero-lead">
-              LinDM splits large files across multiple connections, resumes cleanly after pauses or reboots, and catches downloads from Firefox and Chrome. Free, open source, and stored locally on your machine.
+              rustdownload v1.0.0 splits large files across parallel connections, checkpoints progress in SQLite, and catches downloads from Firefox and Chrome. Built with GPUI on Vulkan and DirectX.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#install">Install LinDM</a>
-              <a class="btn btn-secondary" href="https://github.com/jrproq/LinDM/releases/latest">Latest Releases</a>
+              <a class="btn btn-primary" href="#install">Install rustdownload</a>
+              <a class="btn btn-secondary" href="https://github.com/jrproq/rustdownload/releases/latest">Releases (v1.0.0)</a>
             </div>
           </div>
         </div>
-
-        <figure class="showcase-frame">
-          <div class="showcase-media">
-            <img class="showcase-shot theme-light-only" src="./assets/lindm-linux-light.png" alt="LinDM desktop window on Linux in Light mode showing the split navigation rail with download counts, an active file downloading with a slim orange progress bar and live speed, a paused transfer with a muted bar, and completed files" width="980" height="580" fetchpriority="high">
-            <img class="showcase-shot theme-dark-only" src="./assets/lindm-linux-dark.png" alt="LinDM desktop window on Linux in Dark mode showing the obsidian slate navigation rail, orange Add URL button, an active transfer with live speed and slim progress bar, a paused transfer, and completed files" width="980" height="580" fetchpriority="high">
-          </div>
-        </figure>
 
         <div id="install" class="install-dock os-switcher" data-os="linux">
           <div class="install-bar">
@@ -104,7 +95,7 @@
             <div class="os-panel is-active" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux">
               <div class="cmd-row">
                 <span class="cmd-os-mark" aria-hidden="true"><i class="fab fa-linux"></i></span>
-                <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">$</span><code id="linux-install-cmd">curl -fsSL https://raw.githubusercontent.com/jrproq/LinDM/main/install.sh | bash</code></pre>
+                <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">$</span><code id="linux-install-cmd">curl -fsSL https://raw.githubusercontent.com/jrproq/rustdownload/main/install.sh | bash</code></pre>
                 <button type="button" class="dock-copy-btn" id="copy-cmd-btn" aria-label="Copy Linux install command">
                   <svg class="icon-copy" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="8" y="8" width="11" height="13" rx="2"/>
@@ -119,9 +110,9 @@
               <div class="install-links">
                 <span>For 64-bit Debian-based Linux (Ubuntu, Debian, Zorin OS, Kali).</span>
                 <div class="install-link-group">
-                  <a href="https://github.com/jrproq/LinDM/releases/latest">
+                  <a href="https://github.com/jrproq/rustdownload/releases/latest">
                     <i class="fab fa-linux os-icon" aria-hidden="true"></i>
-                    <span>Download .deb manually</span>
+                    <span>Download rustdownload_1.0.0_amd64.deb</span>
                   </a>
                   <a href="./guide.html#install">Install guide</a>
                 </div>
@@ -131,7 +122,7 @@
             <div class="os-panel" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows" hidden>
               <div class="cmd-row">
                 <span class="cmd-os-mark" aria-hidden="true"><i class="fab fa-windows"></i></span>
-                <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">PS&gt;</span><code id="win-install-cmd">irm https://raw.githubusercontent.com/jrproq/LinDM/main/install.ps1 | iex</code></pre>
+                <pre class="install-cmd"><span class="cmd-prompt" aria-hidden="true">PS&gt;</span><code id="win-install-cmd">irm https://raw.githubusercontent.com/jrproq/rustdownload/main/install.ps1 | iex</code></pre>
                 <button type="button" class="dock-copy-btn" id="win-copy-cmd-btn" aria-label="Copy Windows install command">
                   <svg class="icon-copy" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="8" y="8" width="11" height="13" rx="2"/>
@@ -146,11 +137,11 @@
               <div class="install-links">
                 <span>For Windows 10 and 11 (64-bit). Installs per user with no admin prompt.</span>
                 <div class="install-link-group">
-                  <a id="windows-download-cta" href="https://github.com/jrproq/LinDM/releases/latest">
+                  <a id="windows-download-cta" href="https://github.com/jrproq/rustdownload/releases/latest">
                     <i class="fab fa-windows os-icon" aria-hidden="true"></i>
                     <span>Download Windows installer (.exe)</span>
                   </a>
-                  <a href="https://github.com/jrproq/LinDM/releases/latest">Portable ZIP</a>
+                  <a href="https://github.com/jrproq/rustdownload/releases/latest">Portable ZIP</a>
                   <a href="./guide.html#install">Install guide</a>
                 </div>
               </div>
@@ -165,29 +156,29 @@
         <div class="features-intro">
           <h2 id="features-title" class="section-heading">Built to stay out of your way.</h2>
           <p>
-            Close the window and active downloads keep running in your system tray.
+            Close the main window and active downloads keep running in your system tray. Standalone progress and completion windows appear only when transfers need attention.
           </p>
           <p>
-            Built in Rust with GTK4 on Linux and egui on Windows. No bundled browser engine, no accounts, and no ads.
+            Unified GPUI desktop frontend on Linux (Vulkan) and Windows (DirectX), paired with a pure-Rust background daemon. No bundled browser engine, no accounts, and no telemetry.
           </p>
         </div>
 
         <dl class="feature-specs">
           <div class="feature-spec">
-            <dt>Parallel connections</dt>
-            <dd>Splits supported files across multiple connections. Pause, resume, cap speed, use HTTP or SOCKS5 proxies, and sort into category folders.</dd>
+            <dt>Multi-segment engine</dt>
+            <dd>Splits range-capable downloads across parallel connections. Pause, resume, cap bandwidth globally or per file, route through HTTP or SOCKS5 proxies, and verify checksums.</dd>
           </div>
           <div class="feature-spec">
-            <dt>Queue filters and details</dt>
-            <dd>Filter by All, Active, Paused, Completed, or Failed, search history, and expand per-segment progress.</dd>
+            <dt>Category folders &amp; custom destinations</dt>
+            <dd>Sort completed files into configurable category folders by extension, or pick any folder on disk when adding a download.</dd>
           </div>
           <div class="feature-spec">
-            <dt>Resumes after restarts</dt>
-            <dd>Queue state and partial progress save to SQLite, so reboots or dropped connections pick up where they stopped.</dd>
+            <dt>Progress, completion &amp; properties</dt>
+            <dd>Track per-segment activity in the 3-tab progress window, open finished files from the standalone completion window or OS notification, and inspect full transfer properties.</dd>
           </div>
           <div class="feature-spec">
-            <dt>Private and local</dt>
-            <dd>History, settings, and tokens stay on your machine. Zero telemetry, and the optional update check can be switched off.</dd>
+            <dt>Resilient and local-only</dt>
+            <dd>Queue state and partial offsets persist in SQLite so transfers resume after restarts. History, settings, and tokens stay on your machine.</dd>
           </div>
         </dl>
       </div>
@@ -201,20 +192,21 @@
           <div class="extension-track">
             <div>
               <h3>Firefox and Zen Browser</h3>
-              <p>Install LinDM Companion from Mozilla Add-ons. It connects automatically through the local native messaging host registered when you install LinDM.</p>
+              <p>Load the Firefox companion package from Releases. It connects automatically through the local <code>com.rustdownload.host</code> native messaging host registered on install.</p>
             </div>
             <div class="handoff-actions">
-              <a class="btn btn-primary" href="https://addons.mozilla.org/en-US/firefox/addon/lindm-companion/">Install Firefox Add-on</a>
+              <a class="btn btn-primary" data-firefox-zip href="https://github.com/jrproq/rustdownload/releases/latest">Download Firefox ZIP</a>
+              <a class="inline-guide-link" href="./guide.html#browser-extension">Setup guide</a>
             </div>
           </div>
 
           <div class="extension-track">
             <div>
               <h3>Chrome, Brave, Edge, and Chromium</h3>
-              <p>Download the Chromium extension ZIP from Releases, load it unpacked in your browser, and approve a quick 6-digit pairing code inside LinDM.</p>
+              <p>Download the Chromium extension ZIP from Releases, load it unpacked in your browser, and approve the 6-digit pairing code in rustdownload.</p>
             </div>
             <div class="handoff-actions">
-              <a class="btn btn-secondary" data-chrome-zip href="https://github.com/jrproq/LinDM/releases/latest">Download Chromium ZIP</a>
+              <a class="btn btn-secondary" data-chrome-zip href="https://github.com/jrproq/rustdownload/releases/latest">Download Chromium ZIP</a>
               <a class="inline-guide-link" href="./guide.html#browser-extension">Setup guide</a>
             </div>
           </div>
@@ -225,13 +217,13 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p class="footer-note">LinDM is open-source software under the MIT License.</p>
+      <p class="footer-note">rustdownload is open-source software under the MIT License.</p>
       <ul class="footer-links">
         <li><a href="./guide.html">Guides</a></li>
         <li><a href="./privacy.html">Privacy</a></li>
-        <li><a href="https://github.com/jrproq/LinDM/releases/latest">Releases</a></li>
-        <li><a href="https://github.com/jrproq/LinDM/issues">Issues</a></li>
-        <li><a href="https://github.com/jrproq/LinDM">GitHub</a></li>
+        <li><a href="https://github.com/jrproq/rustdownload/releases/latest">Releases</a></li>
+        <li><a href="https://github.com/jrproq/rustdownload/issues">Issues</a></li>
+        <li><a href="https://github.com/jrproq/rustdownload">GitHub</a></li>
       </ul>
     </div>
   </footer>

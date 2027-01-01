@@ -167,9 +167,9 @@ export type ExtensionMessageResponse =
   | { ok: true; item: DownloadItemResponse }
   | { ok: false; error: string };
 
-export const CONTEXT_MENU_ID = "lindm-download-target";
-export const PAIRING_POLL_ALARM = "lindm-pairing-poll";
-const BADGE_BG_COLOR = "#B54D04";
+export const CONTEXT_MENU_ID = "rustdownload-download-target";
+export const PAIRING_POLL_ALARM = "rustdownload-pairing-poll";
+const BADGE_BG_COLOR = "#B45309";
 const PAIRING_TTL_MS = 120_000;
 const PAIRING_DENIED_NOTICE_TTL_MS = 15_000;
 const PAIRING_POLL_INTERVAL_MS = 1_000;
@@ -510,7 +510,7 @@ async function submitToDaemon(
   } else {
     const errorMessage =
       result.status === 401
-        ? "LinDM rejected the connection token. Click Connect to LinDM in the popup."
+        ? "rustdownload rejected the connection token. Click Connect to rustdownload in the popup."
         : `Could not send download: ${result.error}`;
     await updateSessionState(deps.storage, (session) => ({ ...session, lastError: errorMessage }));
   }
@@ -550,9 +550,9 @@ export async function handleContextMenuClick(
   if (settings.authToken.trim().length === 0) {
     await updateSessionState(deps.storage, (session) => ({
       ...session,
-      lastError: "Not connected to LinDM. Click Connect to LinDM in the popup.",
+      lastError: "Not connected to rustdownload. Click Connect to rustdownload in the popup.",
     }));
-    return { ok: false, status: 401, error: "Not connected to LinDM." };
+    return { ok: false, status: 401, error: "Not connected to rustdownload." };
   }
 
   const outcome = await pingAndSubmit(deps, settings, {
@@ -565,15 +565,15 @@ export async function handleContextMenuClick(
   if (!outcome.reachable) {
     await updateSessionState(deps.storage, (session) => ({
       ...session,
-      lastError: `LinDM is not running on port ${settings.daemonPort}.`,
+      lastError: `rustdownload is not running on port ${settings.daemonPort}.`,
     }));
-    return { ok: false, status: 0, error: "LinDM is not running." };
+    return { ok: false, status: 0, error: "rustdownload is not running." };
   }
   return outcome.result;
 }
 
 function defaultClientName(): string {
-  return typeof __LINDM_TARGET__ !== "undefined" && __LINDM_TARGET__ === "firefox"
+  return typeof __RUSTDOWNLOAD_TARGET__ !== "undefined" && __RUSTDOWNLOAD_TARGET__ === "firefox"
     ? "Firefox Extension"
     : "Chrome Extension";
 }
@@ -585,7 +585,7 @@ export async function handleStartPairing(deps: BackgroundDependencies): Promise<
   const settings = await loadSettings(deps.storage);
   const session = await handlePingDaemon(deps);
   if (!session.daemonReachable) {
-    return { ok: false, error: `LinDM is not running on port ${settings.daemonPort}.` };
+    return { ok: false, error: `rustdownload is not running on port ${settings.daemonPort}.` };
   }
 
   const res = await requestDaemonPairing(deps.fetchFn, settings.daemonPort, defaultClientName());
@@ -1015,7 +1015,7 @@ export async function handleExtensionMessage(
       }
       const settings = await loadSettings(deps.storage);
       if (settings.authToken.trim().length === 0) {
-        return { ok: false, error: "Not connected: click Connect to LinDM in the popup." };
+        return { ok: false, error: "Not connected: click Connect to rustdownload in the popup." };
       }
       const resolvedTabId =
         message.tabId !== undefined
@@ -1032,14 +1032,14 @@ export async function handleExtensionMessage(
         incognito: message.incognito,
       });
       if (!outcome.reachable) {
-        return { ok: false, error: `LinDM is not running on port ${settings.daemonPort}.` };
+        return { ok: false, error: `rustdownload is not running on port ${settings.daemonPort}.` };
       }
       if (!outcome.result.ok) {
         return {
           ok: false,
           error:
             outcome.result.status === 401
-              ? "Not connected: click Connect to LinDM in the popup."
+              ? "Not connected: click Connect to rustdownload in the popup."
               : outcome.result.error,
         };
       }
@@ -1198,7 +1198,7 @@ function registerContextMenu(api: typeof chrome): void {
       api.contextMenus.create(
         {
           id: CONTEXT_MENU_ID,
-          title: "Download with LinDM",
+          title: "Download with rustdownload",
           contexts: ["link", "video", "audio", "image"],
         },
         () => {
@@ -1408,7 +1408,8 @@ if (runtimeApi?.runtime && runtimeApi.storage) {
     ["responseHeaders"]
   );
 
-  const targetName = typeof __LINDM_TARGET__ !== "undefined" ? __LINDM_TARGET__ : undefined;
+  const targetName =
+    typeof __RUSTDOWNLOAD_TARGET__ !== "undefined" ? __RUSTDOWNLOAD_TARGET__ : undefined;
   const isFirefoxBlockingCapable =
     targetName === "firefox" && Boolean(runtimeApi.webRequest?.onHeadersReceived);
 

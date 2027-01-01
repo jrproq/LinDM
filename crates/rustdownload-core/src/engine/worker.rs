@@ -15,7 +15,7 @@ use crate::config::Settings;
 use crate::error::CoreError;
 use crate::probe::{
     is_rate_limit_status, retry_after_from_headers, send_request_with_redirects, ProbeOptions,
-    RequestHopError,
+    RedirectRequest, RequestHopError,
 };
 
 use super::segments::{parse_content_range, ChunkPlan, Coordinator, HostGate};
@@ -332,11 +332,13 @@ pub(super) async fn download_segment_loop(
                 ctx.shared.stall_timeout,
                 send_request_with_redirects(
                     &ctx.shared.client,
-                    Method::GET,
-                    &ctx.shared.origin_url,
-                    &ctx.shared.url,
-                    Some(&range_header),
-                    ctx.shared.if_range.as_deref(),
+                    RedirectRequest {
+                        method: Method::GET,
+                        origin_url: &ctx.shared.origin_url,
+                        initial_url: &ctx.shared.url,
+                        range_header: Some(&range_header),
+                        if_range: ctx.shared.if_range.as_deref(),
+                    },
                     &ctx.shared.settings,
                     &ctx.shared.options,
                 ),

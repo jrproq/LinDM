@@ -510,7 +510,7 @@ async fn completion_window_renders_actions_without_maximize_and_closes_on_escape
 
     let item = sample_download(
         "dl-done-1",
-        "rustdownload-0.8.1-linux-x64.tar.gz",
+        "rustdownload-1.0.0-linux-x64.tar.gz",
         PersistedStatus::Completed,
     );
     let (cw_handle, _cw_view) = cx

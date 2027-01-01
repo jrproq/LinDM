@@ -3,5 +3,5 @@
   "description": "rustdownload extension token bootstrap",
   "path": "/usr/lib/rustdownload/rustdownload-native-host",
   "type": "stdio",
-  "allowed_extensions": ["lindm@local.dev"]
+  "allowed_extensions": ["rustdownload@jrproq.dev"]
 }

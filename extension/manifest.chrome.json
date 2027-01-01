@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "123",
-  "name": "LinDM Companion",
-  "version": "0.8.1",
-  "description": "Send browser downloads and page media to the LinDM download manager.",
+  "name": "rustdownload Companion",
+  "version": "1.0.0",
+  "description": "Send browser downloads and page media to the rustdownload download manager.",
   "permissions": [
     "downloads",
     "cookies",
@@ -26,7 +26,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "LinDM Companion",
+    "default_title": "rustdownload Companion",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

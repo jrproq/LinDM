@@ -144,7 +144,7 @@ export async function createTestContext(options: TestContextOptions = {}): Promi
     options.fetchHandler ??
     (options.routes
       ? createRouteFetch(options.routes)
-      : async () => jsonResponse({ status: "ok", version: "0.8.1" }));
+      : async () => jsonResponse({ status: "ok", version: "1.0.0" }));
 
   const pausedIds: number[] = [];
   const resumedIds: number[] = [];
@@ -232,7 +232,7 @@ export async function createTestContext(options: TestContextOptions = {}): Promi
         clearedAlarms.push(name);
       },
     },
-    userAgent: "LinDM-Test-Browser/1.0",
+    userAgent: "rustdownload-Test-Browser/1.0",
     now: options.nowMs ? () => new Date(options.nowMs!()) : () => new Date("2026-12-08T00:00:00.000Z"),
     sendNativeMessage: options.sendNativeMessage,
   };

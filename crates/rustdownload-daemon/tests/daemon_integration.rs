@@ -294,7 +294,7 @@ fn test_server_config(temp: &TempDir, bandwidth_limit_kbps: u64) -> ServerConfig
     #[cfg(not(unix))]
     let (autostart_path, exec_path) = (
         None,
-        Some(r"C:\Program Files\LinDM\rustdownload-daemon.exe".to_string()),
+        Some(r"C:\Program Files\rustdownload\rustdownload-daemon.exe".to_string()),
     );
 
     ServerConfig {
@@ -447,6 +447,7 @@ async fn daemon_queues_authorized_download_and_streams_ws_progress_frames() -> a
             user_agent: Some("CustomTestAgent/1.0".to_string()),
             headers,
             category: Some("ISOs".to_string()),
+            save_dir: None,
             checksum: None,
         })
         .send()
@@ -747,7 +748,7 @@ fn standalone_native_host_binary_returns_extension_token_only() -> anyhow::Resul
         bin,
         &[
             "com.rustdownload.host.firefox.json",
-            "lindm@local.dev",
+            "rustdownload@jrproq.dev",
             "--parent-window=0",
         ],
         &config_dir,
@@ -2060,6 +2061,7 @@ async fn daemon_hardening_body_limits_headers_ws_origin_and_autostart_order() ->
             cookies: None,
             headers: too_many_headers,
             category: None,
+            save_dir: None,
             checksum: None,
         })
         .send()
@@ -2079,6 +2081,7 @@ async fn daemon_hardening_body_limits_headers_ws_origin_and_autostart_order() ->
             cookies: None,
             headers: oversized_val_headers,
             category: None,
+            save_dir: None,
             checksum: None,
         })
         .send()
@@ -2554,7 +2557,7 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
     let head_state = Arc::clone(&mock_state);
     let mock_router = axum::Router::new()
         .route(
-            "/repos/jrproq/LinDM/releases/latest",
+            "/repos/jrproq/rustdownload/releases/latest",
             axum::routing::get(move |headers: axum::http::HeaderMap| {
                 let state = Arc::clone(&api_state);
                 async move {
@@ -2575,7 +2578,7 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
                             }
                             let mut resp = axum::Json(serde_json::json!({
                                 "tag_name": "v9.1.0",
-                                "html_url": "https://github.com/jrproq/LinDM/releases/tag/v9.1.0",
+                                "html_url": "https://github.com/jrproq/rustdownload/releases/tag/v9.1.0",
                                 "prerelease": false,
                                 "draft": false
                             }))
@@ -2596,7 +2599,7 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
             }),
         )
         .route(
-            "/jrproq/LinDM/releases/latest",
+            "/jrproq/rustdownload/releases/latest",
             axum::routing::head(move || {
                 let state = Arc::clone(&head_state);
                 async move {
@@ -2605,7 +2608,7 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
                     resp.headers_mut().insert(
                         axum::http::header::LOCATION,
                         axum::http::HeaderValue::from_static(
-                            "https://github.com/jrproq/LinDM/releases/tag/v9.2.0",
+                            "https://github.com/jrproq/rustdownload/releases/tag/v9.2.0",
                         ),
                     );
                     resp
@@ -2627,9 +2630,11 @@ async fn updates_check_handles_200_cooldown_304_etag_fallback_and_auth() -> anyh
     let temp = TempDir::new()?;
     let mut cfg = test_server_config(&temp, 0);
     cfg.update_api_url = Some(format!(
-        "http://{mock_addr}/repos/jrproq/LinDM/releases/latest"
+        "http://{mock_addr}/repos/jrproq/rustdownload/releases/latest"
     ));
-    cfg.update_fallback_url = Some(format!("http://{mock_addr}/jrproq/LinDM/releases/latest"));
+    cfg.update_fallback_url = Some(format!(
+        "http://{mock_addr}/jrproq/rustdownload/releases/latest"
+    ));
     let daemon = start_server(cfg).await?;
     let api = TestApi::new(&daemon);
 
@@ -2733,7 +2738,7 @@ async fn update_check_routes_through_configured_http_proxy() -> anyhow::Result<(
                 let req_text = String::from_utf8_lossy(&buf[..n]);
                 if req_text.contains("http://proxy-update.invalid/releases/latest") {
                     proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
-                    let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/jrproq/LinDM/releases/tag/v9.9.9","prerelease":false,"draft":false}"#;
+                    let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/jrproq/rustdownload/releases/tag/v9.9.9","prerelease":false,"draft":false}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -3617,7 +3622,7 @@ async fn update_metadata_clears_stale_version_on_prerelease_and_survives_put_set
                     0 => {
                         let body = serde_json::json!({
                             "tag_name": "v9.1.0",
-                            "html_url": "https://github.com/jrproq/LinDM/releases/tag/v9.1.0",
+                            "html_url": "https://github.com/jrproq/rustdownload/releases/tag/v9.1.0",
                             "prerelease": false,
                             "draft": false
                         });
@@ -3631,7 +3636,7 @@ async fn update_metadata_clears_stale_version_on_prerelease_and_survives_put_set
                     _ => {
                         let body = serde_json::json!({
                             "tag_name": "v9.2.0-rc1",
-                            "html_url": "https://github.com/jrproq/LinDM/releases/tag/v9.2.0-rc1",
+                            "html_url": "https://github.com/jrproq/rustdownload/releases/tag/v9.2.0-rc1",
                             "prerelease": true,
                             "draft": false
                         });

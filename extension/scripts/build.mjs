@@ -40,7 +40,7 @@ async function buildTarget(target) {
     sourcemap: false,
     logLevel: "info",
     define: {
-      __LINDM_TARGET__: JSON.stringify(target),
+      __RUSTDOWNLOAD_TARGET__: JSON.stringify(target),
     },
   });
 

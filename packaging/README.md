@@ -1,19 +1,18 @@
-# `lindm` Linux Packaging
+# `rustdownload` Packaging
 
-This directory contains distribution assets for **Kali Linux** (Debian testing/rolling) and **Zorin OS** (Ubuntu LTS).
+Distribution assets for Debian-based Linux (`.deb`) and 64-bit Windows (Inno Setup `.exe` installer and portable `.zip`).
 
 ## Portability Notes
 
-- All Rust binaries (`lindm-daemon`, `lindm-ui`) are built with pure-Rust `rustls` rather than system OpenSSL (`libssl`), avoiding ABI drift between Kali Linux and Zorin OS.
-- Neither `lindm-daemon` nor `lindm-ui` depends on Electron or Node.js.
+- `rustdownload-daemon` uses pure-Rust TLS (`rustls`), avoiding system OpenSSL (`libssl`) ABI drift across Linux distributions.
+- `rustdownload` (`rustdownload-ui`) renders natively with GPUI (Vulkan on Linux, DirectX on Windows) with no Electron, GTK, or Node.js runtime dependency.
 
 ## Contents
 
-- `lindm.service`: Canonical user `systemd` service unit installed to `/usr/lib/systemd/user/lindm.service`.
-- `desktop/lindm.desktop`: Freedesktop application entry installed to `/usr/share/applications/io.github.lindm.ui.desktop` (`StartupWMClass=io.github.lindm.ui`).
-- `icons/hicolor/`: Canonical `scalable/apps/lindm.svg` and pre-rendered `{16x16,24x24,32x32,48x48,64x64,128x128,256x256}/apps/lindm.png` icons installed to `/usr/share/icons/hicolor/`.
-- `debian/postinst`: Post-install hook removing legacy `/usr/share/applications/lindm.desktop`, refreshing desktop/icon caches, and printing extension setup paths.
-- `debian/postrm`: Post-remove hook refreshing desktop/icon caches and cleaning up on uninstall/purge.
-- `native-messaging/`: Native messaging wrapper (`lindm-native-host`) and Firefox host manifest (`com.lindm.host.firefox.json`, installed as `com.lindm.host.json`).
-- `windows/`: Multi-resolution Windows icon (`lindm.ico`), Inno Setup installer script (`lindm.iss`), Windows build script (`build-windows.ps1`), and smoke test (`smoke-test.ps1`).
-- `build-deb.sh`: Local `.deb` builder wrapping `cargo-deb` (with a `dpkg-deb` fallback).
+- `rustdownload.service`: User `systemd` service unit installed to `/usr/lib/systemd/user/rustdownload.service`.
+- `desktop/rustdownload.desktop`: Freedesktop application entry installed to `/usr/share/applications/rustdownload.desktop`.
+- `icons/hicolor/`: Lanczos-resampled `{16,24,32,48,64,128,256,512}` PNG icons generated from root `rustdownload.png` via `scripts/generate-icons.py`.
+- `debian/postinst` & `debian/postrm`: Debian maintainer hooks refreshing desktop/icon caches and cleaning up legacy launchers.
+- `native-messaging/`: Native messaging wrapper (`rustdownload-native-host`) and Firefox host manifest (`com.rustdownload.host.firefox.json`, installed as `com.rustdownload.host.json`).
+- `windows/`: Multi-resolution Windows icon (`rustdownload.ico`), Inno Setup installer script (`rustdownload.iss`), native host registration script (`register-native-host.ps1`), build script (`build-windows.ps1`), and smoke test (`smoke-test.ps1`).
+- `build-deb.sh`: Local `.deb` builder wrapping `cargo-deb` (`--deb-revision=""`, producing `rustdownload_<version>_<arch>.deb`) with a `dpkg-deb` fallback.

@@ -1097,3 +1097,58 @@ async fn enqueue_record_applies_custom_category_subfolder_and_absolute_path(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn enqueue_record_resolves_custom_save_dir_and_rejects_unsafe_paths() -> Result<(), CoreError>
+{
+    let dir = tempfile::tempdir()?;
+    let store = CheckpointStore::open(dir.path().join("state.sqlite"))?;
+    let custom_dir = dir.path().join("arbitrary-target").join("nested");
+    let mut settings = Settings::default();
+    settings.general.download_dir = dir.path().join("downloads");
+    settings.general.temp_dir = dir.path().join("tmp");
+    settings.general.create_category_folders = true;
+
+    let engine = DownloadEngine::with_store(settings, store)?;
+
+    // Explicit save_dir overrides both default download_dir and category folder rules.
+    let saved = engine
+        .enqueue_record(DownloadTaskSpec {
+            url: "https://example.org/ubuntu.iso".to_string(),
+            filename: Some("ubuntu.iso".to_string()),
+            save_dir: Some(custom_dir.clone()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(saved.dest_path, custom_dir.join("ubuntu.iso"));
+
+    // Reject relative paths and `..` traversal in save_dir.
+    assert!(matches!(
+        engine
+            .enqueue_record(DownloadTaskSpec {
+                url: "https://example.org/a.bin".to_string(),
+                save_dir: Some(PathBuf::from("relative/folder")),
+                ..Default::default()
+            })
+            .await,
+        Err(CoreError::InvalidConfig {
+            field: "save_dir",
+            ..
+        })
+    ));
+    assert!(matches!(
+        engine
+            .enqueue_record(DownloadTaskSpec {
+                url: "https://example.org/a.bin".to_string(),
+                save_dir: Some(custom_dir.join("..").join("escape")),
+                ..Default::default()
+            })
+            .await,
+        Err(CoreError::InvalidConfig {
+            field: "save_dir",
+            ..
+        })
+    ));
+
+    Ok(())
+}

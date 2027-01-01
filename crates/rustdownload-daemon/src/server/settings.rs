@@ -22,9 +22,9 @@ use super::{ApiError, AppState, ControlWsEvent, WsEvent};
 const UPDATE_CHECK_COOLDOWN_SECS: i64 = 86_400;
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/jrproq/LinDM/releases/latest";
+    "https://api.github.com/repos/jrproq/rustdownload/releases/latest";
 pub(super) const GITHUB_RELEASES_LATEST_URL: &str =
-    "https://github.com/jrproq/LinDM/releases/latest";
+    "https://github.com/jrproq/rustdownload/releases/latest";
 
 pub(super) async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
     Json(state.lock_inner().settings.clone())

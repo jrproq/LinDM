@@ -10,6 +10,8 @@ from pathlib import Path
 EMBEDDED_SIZES = (256, 64)
 HICOLOR_SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 WINDOWS_ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+EXTENSION_ICON_SIZES = (16, 32, 48, 128)
+DOCS_ICON_SIZE = 256
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,6 +42,18 @@ def parse_args() -> argparse.Namespace:
         default=repo_root / "packaging" / "windows" / "rustdownload.ico",
         help="Output path for multi-frame Windows .ico",
     )
+    parser.add_argument(
+        "--extension-icons-dir",
+        type=Path,
+        default=repo_root / "extension" / "icons",
+        help="Output directory for browser extension icon PNGs",
+    )
+    parser.add_argument(
+        "--docs-icon",
+        type=Path,
+        default=repo_root / "docs" / "assets" / "rustdownload-icon.png",
+        help="Output path for docs site brand PNG",
+    )
     return parser.parse_args()
 
 
@@ -50,6 +64,8 @@ def main() -> int:
     out_dir = args.out_dir.expanduser().resolve()
     hicolor_dir = args.hicolor_dir.expanduser().resolve()
     windows_ico = args.windows_ico.expanduser().resolve()
+    extension_icons_dir = args.extension_icons_dir.expanduser().resolve()
+    docs_icon = args.docs_icon.expanduser().resolve()
 
     if not source.is_file():
         print(f"error: master icon not found: {source}", file=sys.stderr)
@@ -80,7 +96,13 @@ def main() -> int:
                 return 1
 
             resized_cache = {}
-            all_sizes = sorted(set(EMBEDDED_SIZES) | set(HICOLOR_SIZES) | set(WINDOWS_ICO_SIZES))
+            all_sizes = sorted(
+                set(EMBEDDED_SIZES)
+                | set(HICOLOR_SIZES)
+                | set(WINDOWS_ICO_SIZES)
+                | set(EXTENSION_ICON_SIZES)
+                | {DOCS_ICON_SIZE}
+            )
             for size in all_sizes:
                 resized_cache[size] = rgba.resize((size, size), resampling)
 
@@ -106,6 +128,16 @@ def main() -> int:
                 append_images=ico_frames[:-1],
             )
             print(f"Generated: {windows_ico} (frames: {list(WINDOWS_ICO_SIZES)})")
+
+            extension_icons_dir.mkdir(parents=True, exist_ok=True)
+            for size in EXTENSION_ICON_SIZES:
+                output = extension_icons_dir / f"icon-{size}.png"
+                resized_cache[size].save(output, format="PNG", optimize=True)
+                print(f"Generated: {output} ({size}x{size})")
+
+            docs_icon.parent.mkdir(parents=True, exist_ok=True)
+            resized_cache[DOCS_ICON_SIZE].save(docs_icon, format="PNG", optimize=True)
+            print(f"Generated: {docs_icon} ({DOCS_ICON_SIZE}x{DOCS_ICON_SIZE})")
 
     except (OSError, ValueError) as exc:
         print(f"error: image processing failed: {exc}", file=sys.stderr)

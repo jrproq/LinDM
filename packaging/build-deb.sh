@@ -49,7 +49,7 @@ deb_path=""
 
 if cargo deb --version >/dev/null 2>&1; then
     # --no-build reuses the binaries built above so both rustdownload-daemon and rustdownload are compiled.
-    deb_path="$(cargo deb -p rustdownload-ui --no-build --output "$out_dir" | tail -n 1)"
+    deb_path="$(cargo deb -p rustdownload-ui --no-build --deb-revision="" --output "$out_dir" | tail -n 1)"
 else
     # Fallback when cargo-deb is not installed; mirrors [package.metadata.deb] in crates/rustdownload-ui/Cargo.toml.
     require_cmd strip
@@ -123,6 +123,11 @@ EOF
     dpkg-deb --root-owner-group --build "$pkg_dir" "$deb_path" >/dev/null
 fi
 
+expected_deb="$out_dir/rustdownload_${version}_${arch}.deb"
+if [ "$deb_path" != "$expected_deb" ]; then
+    echo "error: expected .deb filename $expected_deb, got $deb_path" >&2
+    exit 1
+fi
 if [ ! -f "$deb_path" ]; then
     echo "error: expected .deb at $deb_path" >&2
     exit 1

@@ -53,7 +53,7 @@ $ManifestObj = Get-Content -LiteralPath $FirefoxManifest -Raw | ConvertFrom-Json
 if ($ManifestObj.name -ne "com.rustdownload.host" -or
     $ManifestObj.path -ne "rustdownload-native-host.exe" -or
     $ManifestObj.type -ne "stdio" -or
-    @($ManifestObj.allowed_extensions) -notcontains "lindm@local.dev") {
+    @($ManifestObj.allowed_extensions) -notcontains "rustdownload@jrproq.dev") {
     throw "Invalid Firefox native messaging manifest: $FirefoxManifest"
 }
 

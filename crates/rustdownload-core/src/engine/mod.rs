@@ -15,12 +15,14 @@ use uuid::Uuid;
 
 use crate::api::DownloadOptions;
 pub use crate::api::{sum_segment_bytes, PersistedStatus, SegmentSnapshot};
-use crate::config::{ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS};
+use crate::config::{
+    validate_save_dir, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
+};
 use crate::error::CoreError;
 use crate::probe::{
     build_http_client, is_rate_limit_status, is_strong_etag, probe_url_with_client_until,
     retry_after_from_headers, sanitize_filename, send_request_with_redirects,
-    suggested_filename_from_url, ProbeOptions, ProbeResult, RequestHopError,
+    suggested_filename_from_url, ProbeOptions, ProbeResult, RedirectRequest, RequestHopError,
 };
 use crate::throttle::BandwidthThrottle;
 use crate::{ensure_private_dir, retry_transient_fs, validate_download_url};
@@ -81,6 +83,8 @@ pub struct DownloadTaskSpec {
 
     pub category: Option<String>,
 
+    pub save_dir: Option<PathBuf>,
+
     pub bandwidth_limit_kbps: Option<u64>,
 
     pub max_connections: Option<u8>,
@@ -108,6 +112,7 @@ impl fmt::Debug for DownloadTaskSpec {
             .field("cookies", &self.cookies.as_ref().map(|_| "[REDACTED]"))
             .field("headers", &redacted_headers)
             .field("category", &self.category)
+            .field("save_dir", &self.save_dir)
             .field("bandwidth_limit_kbps", &self.bandwidth_limit_kbps)
             .field("max_connections", &self.max_connections)
             .field("proxy", &self.proxy)
@@ -469,9 +474,13 @@ impl DownloadEngine {
                 )
             });
         let sanitized_category = spec.category.as_deref().and_then(sanitize_filename);
-        let target_dir = match sanitized_category.as_deref() {
-            Some(category) => self.settings.general.download_dir.join(category),
-            None => self.settings.general.target_directory_for(&filename),
+        let target_dir = if let Some(save_dir) = spec.save_dir.as_ref() {
+            save_dir.clone()
+        } else {
+            match sanitized_category.as_deref() {
+                Some(category) => self.settings.general.download_dir.join(category),
+                None => self.settings.general.target_directory_for(&filename),
+            }
         };
         let record_options = DownloadOptions {
             bandwidth_limit_kbps: spec.bandwidth_limit_kbps,
@@ -591,6 +600,13 @@ impl DownloadEngine {
         CoreError,
     > {
         validate_download_url(&spec.url)?;
+        if let Some(dir) = spec.save_dir.as_deref() {
+            let raw = dir.to_str().ok_or_else(|| CoreError::InvalidConfig {
+                field: "save_dir",
+                reason: "must be valid UTF-8".to_string(),
+            })?;
+            validate_save_dir(raw)?;
+        }
         let expected_checksum = spec
             .checksum
             .as_deref()
@@ -655,6 +671,13 @@ impl DownloadEngine {
         spec: DownloadTaskSpec,
     ) -> Result<PersistedDownload, CoreError> {
         validate_download_url(&spec.url)?;
+        if let Some(dir) = spec.save_dir.as_deref() {
+            let raw = dir.to_str().ok_or_else(|| CoreError::InvalidConfig {
+                field: "save_dir",
+                reason: "must be valid UTF-8".to_string(),
+            })?;
+            validate_save_dir(raw)?;
+        }
         let expected_checksum = spec
             .checksum
             .as_deref()
@@ -1612,11 +1635,13 @@ impl DownloadEngine {
             let resp_res = tokio::select! {
                 res = send_request_with_redirects(
                     &client,
-                    Method::GET,
-                    &record.url,
-                    &record.final_url,
-                    None,
-                    None,
+                    RedirectRequest {
+                        method: Method::GET,
+                        origin_url: &record.url,
+                        initial_url: &record.final_url,
+                        range_header: None,
+                        if_range: None,
+                    },
                     &effective_settings,
                     options,
                 ) => res,

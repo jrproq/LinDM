@@ -88,7 +88,7 @@ describe("MV3 download interception", () => {
     assert.equal(parsedBody["filename"], "zorin-os.iso");
     assert.equal(parsedBody["cookies"], "sid=abc123; region=eu");
     assert.equal(parsedBody["referer"], "https://releases.example.org/");
-    assert.equal(parsedBody["user_agent"], "LinDM-Test-Browser/1.0");
+    assert.equal(parsedBody["user_agent"], "rustdownload-Test-Browser/1.0");
     assert.equal(parsedBody["headers"], undefined);
 
     const swRestart = await createTestContext({
@@ -543,7 +543,7 @@ describe("Pairing, context menu, and active downloads", () => {
       storage,
       install: true,
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.8.1" }),
+        "GET /health": jsonResponse({ status: "ok", version: "1.0.0" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-fail", code: "111222" }),
         "GET /api/v1/pair/status/req-fail": jsonResponse({
           status: "approved",
@@ -666,7 +666,7 @@ describe("Pairing, context menu, and active downloads", () => {
     assert.equal(parsed["url"], pdfUrl);
     assert.equal(parsed["cookies"], "auth=tok1");
     assert.equal(parsed["referer"], "https://docs.example.org/index.html");
-    assert.equal(parsed["user_agent"], "LinDM-Test-Browser/1.0");
+    assert.equal(parsed["user_agent"], "rustdownload-Test-Browser/1.0");
   });
 
   test("popup state caps active downloads to 5 and supports inline pause/resume", async () => {
@@ -1125,7 +1125,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       settings: { authToken: "paired-token" },
       fetchHandler: async () => {
         await healthGate;
-        return jsonResponse({ status: "ok", version: "0.8.1" });
+        return jsonResponse({ status: "ok", version: "1.0.0" });
       },
     });
 
@@ -1168,7 +1168,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       install: true,
       nowMs: () => now,
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.8.1" }),
+        "GET /health": jsonResponse({ status: "ok", version: "1.0.0" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-deny", code: "112233" }),
         "GET /api/v1/pair/status/req-deny": jsonResponse({ status: "denied" }),
       },
@@ -1213,7 +1213,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       install: true,
       settings: { authToken: "stale-token", extensions: ["iso"], minSizeBytes: 0 },
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.8.1" }),
+        "GET /health": jsonResponse({ status: "ok", version: "1.0.0" }),
         "POST /api/v1/downloads": jsonResponse({ error: "unauthorized" }, 401),
       },
       sendNativeMessage: async () => ({ ok: true, token: "rotated-token" }),
@@ -1275,7 +1275,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       settings: { authToken: "" },
       cookies: { [targetUrl]: [{ name: "sid", value: "must-not-leak" }] },
       routes: {
-        "GET /health": jsonResponse({ status: "ok", version: "0.8.1" }),
+        "GET /health": jsonResponse({ status: "ok", version: "1.0.0" }),
       },
     });
 

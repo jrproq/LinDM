@@ -1,9 +1,9 @@
 {
-  "name": "lindm-extension",
-  "version": "0.8.1",
+  "name": "rustdownload-extension",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "TypeScript browser extension for LinDM (Chrome MV3 and Firefox MV2)",
+  "description": "TypeScript browser extension for rustdownload (Chrome MV3 and Firefox MV2)",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "build:chrome": "node scripts/build.mjs chrome",

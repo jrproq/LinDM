@@ -34,10 +34,27 @@ const MAX_DOWNLOAD_HEADER_VALUE_BYTES: usize = 4096;
 
 pub(super) async fn create_download(
     State(state): State<AppState>,
+    Extension(scope): Extension<AuthScope>,
     Json(req): Json<CreateDownloadRequest>,
 ) -> Result<Response, ApiError> {
     let url = req.url.trim().to_string();
     validate_download_url(&url)?;
+    let save_dir = match req
+        .save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if scope != AuthScope::Master {
+                return Err(ApiError::forbidden(
+                    "custom save_dir requires desktop authorization",
+                ));
+            }
+            Some(rustdownload_core::validate_save_dir(raw)?)
+        }
+        None => None,
+    };
     if req.headers.len() > MAX_DOWNLOAD_HEADERS {
         return Err(ApiError::bad_request(format!(
             "too many custom headers (max {MAX_DOWNLOAD_HEADERS})"
@@ -90,6 +107,7 @@ pub(super) async fn create_download(
         cookies: req.cookies,
         headers: extra_headers.clone(),
         category: req.category,
+        save_dir,
         bandwidth_limit_kbps: None,
         max_connections: None,
         proxy: None,

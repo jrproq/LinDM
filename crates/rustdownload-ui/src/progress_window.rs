@@ -204,12 +204,15 @@ impl ProgressWindowView {
 
     pub fn update_snapshot(
         &mut self,
-        view: DownloadView,
+        view: &DownloadView,
         default_max_connections: u8,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.view = view;
+        if self.view == *view && self.default_max_connections == default_max_connections {
+            return;
+        }
+        self.view.clone_from(view);
         self.default_max_connections = default_max_connections;
         let next_title = format_progress_window_title(&self.view);
         if self.last_title != next_title {

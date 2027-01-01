@@ -255,7 +255,7 @@ export async function initOptions(): Promise<void> {
       const health = await pingDaemonHealth(fetchFn, portNum, 500);
       if (!health.ok) {
         testStatus.dataset["tone"] = "error";
-        testStatus.textContent = `Could not reach LinDM on 127.0.0.1:${portNum}.`;
+        testStatus.textContent = `Could not reach rustdownload on 127.0.0.1:${portNum}.`;
         return;
       }
 
@@ -263,20 +263,20 @@ export async function initOptions(): Promise<void> {
       const token = tokenInput.value.trim();
       if (token.length === 0) {
         testStatus.dataset["tone"] = "warn";
-        testStatus.textContent = `Reached LinDM${versionSuffix}, but no connection token is set.`;
+        testStatus.textContent = `Reached rustdownload${versionSuffix}, but no connection token is set.`;
         return;
       }
 
       const authCheck = await fetchDaemonDownloads(fetchFn, portNum, token, 1000, true);
       if (authCheck.ok) {
         testStatus.dataset["tone"] = "ok";
-        testStatus.textContent = `Connected to LinDM${versionSuffix}.`;
+        testStatus.textContent = `Connected to rustdownload${versionSuffix}.`;
       } else if (authCheck.status === 401) {
         testStatus.dataset["tone"] = "error";
-        testStatus.textContent = "Reached LinDM, but the connection token was rejected.";
+        testStatus.textContent = "Reached rustdownload, but the connection token was rejected.";
       } else {
         testStatus.dataset["tone"] = "error";
-        testStatus.textContent = `Reached LinDM, but authentication check failed (${authCheck.error}).`;
+        testStatus.textContent = `Reached rustdownload, but authentication check failed (${authCheck.error}).`;
       }
     } finally {
       testInFlight = false;

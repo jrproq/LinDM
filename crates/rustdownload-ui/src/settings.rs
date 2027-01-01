@@ -1,7 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rems, AnyElement, Context, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle, SharedString,
@@ -10,6 +10,7 @@ use gpui_kit::{
 use rustdownload_client::{format_bytes, UiTheme, ABOUT_LINKS};
 use rustdownload_core::{ProxyMode, Settings, SpawnMode};
 
+use crate::bridge::UpdateCheckState;
 use crate::settings_dialogs;
 use crate::theme::{active_nav_bg, muted_icon_color, tabular_nums};
 use crate::titlebar::render_brand_mark;
@@ -125,9 +126,9 @@ impl SettingsViewState {
 pub fn render_settings_view(
     shell: &AppShell,
     _window: &mut Window,
-    cx: &mut Context<AppShell>,
+    cx: &Context<AppShell>,
 ) -> impl IntoElement {
-    let settings = shell.effective_settings(cx);
+    let settings = shell.settings_cow(cx);
     let active_section = shell.settings_ui.active_section();
 
     h_flex()
@@ -161,11 +162,11 @@ pub fn render_settings_view(
                         .px_8()
                         .py_6()
                         .gap_6()
-                        .child(render_general_section(shell, &settings, cx))
-                        .child(render_connections_section(&settings, cx))
-                        .child(render_proxy_section(&settings, cx))
+                        .child(render_general_section(shell, settings.as_ref(), cx))
+                        .child(render_connections_section(settings.as_ref(), cx))
+                        .child(render_proxy_section(settings.as_ref(), cx))
                         .child(render_browser_section(shell, cx))
-                        .child(render_notifications_section(&settings, cx))
+                        .child(render_notifications_section(settings.as_ref(), cx))
                         .child(render_about_section(shell, cx)),
                 )
                 .vertical_scrollbar(&shell.settings_ui.scroll_handle),
@@ -174,7 +175,7 @@ pub fn render_settings_view(
 
 fn render_section_rail(
     active_section: SettingsSection,
-    cx: &mut Context<AppShell>,
+    cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let selected_bg = active_nav_bg(cx);
     let hover_bg = cx.theme().sidebar_accent;
@@ -365,7 +366,7 @@ fn on_off_toggle(
     id: &'static str,
     enabled: bool,
     on_toggle: impl Fn(&mut AppShell, bool, &mut Context<AppShell>) + 'static,
-    cx: &mut Context<AppShell>,
+    cx: &Context<AppShell>,
 ) -> AnyElement {
     let label = if enabled { "On" } else { "Off" };
     let border_color = if enabled {
@@ -392,7 +393,7 @@ fn on_off_toggle(
         .into_any_element()
 }
 
-fn render_appearance_segmented(current: UiTheme, cx: &mut Context<AppShell>) -> AnyElement {
+fn render_appearance_segmented(current: UiTheme, cx: &Context<AppShell>) -> AnyElement {
     let options = [
         (UiTheme::Dark, "Dark", "appearance-dark"),
         (UiTheme::Light, "Light", "appearance-light"),
@@ -434,7 +435,7 @@ fn render_appearance_segmented(current: UiTheme, cx: &mut Context<AppShell>) -> 
 fn render_general_section(
     shell: &AppShell,
     settings: &Settings,
-    cx: &mut Context<AppShell>,
+    cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let download_dir_str = settings.general.download_dir.display().to_string();
     let temp_dir_str = settings.general.temp_dir.display().to_string();
@@ -557,7 +558,7 @@ fn render_general_section(
     section_block("settings-section-general", "General", rows, cx)
 }
 
-fn render_connections_section(settings: &Settings, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_connections_section(settings: &Settings, cx: &Context<AppShell>) -> impl IntoElement {
     let spawn_label = match settings.general.spawn_mode {
         SpawnMode::AllAtOnce => "All at once",
         SpawnMode::OneByOne => "One by one",
@@ -634,7 +635,7 @@ fn render_connections_section(settings: &Settings, cx: &mut Context<AppShell>) -
     section_block("settings-section-connections", "Connections", rows, cx)
 }
 
-fn render_proxy_section(settings: &Settings, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_proxy_section(settings: &Settings, cx: &Context<AppShell>) -> impl IntoElement {
     let proxy = &settings.proxy;
     let summary = match proxy.mode {
         ProxyMode::None => "Direct connection (no proxy)".to_string(),
@@ -678,7 +679,7 @@ fn render_proxy_section(settings: &Settings, cx: &mut Context<AppShell>) -> impl
     section_block("settings-section-proxy", "Proxy", rows, cx)
 }
 
-fn render_browser_section(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_browser_section(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
     let endpoint = shell.bridge_state(cx).endpoint.clone();
     let paired = endpoint.extension_token_path().is_file();
     let status_label = if paired {
@@ -728,10 +729,7 @@ fn render_browser_section(shell: &AppShell, cx: &mut Context<AppShell>) -> impl 
     section_block("settings-section-browser", "Browser", rows, cx)
 }
 
-fn render_notifications_section(
-    settings: &Settings,
-    cx: &mut Context<AppShell>,
-) -> impl IntoElement {
+fn render_notifications_section(settings: &Settings, cx: &Context<AppShell>) -> impl IntoElement {
     let show_progress = settings.general.show_progress_window;
     let show_complete = settings.general.show_completion_dialog;
     let check_updates = settings.general.check_updates_on_startup;
@@ -787,9 +785,12 @@ fn render_notifications_section(
     section_block("settings-section-notifications", "Notifications", rows, cx)
 }
 
-fn render_about_section(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_about_section(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
     let version = env!("CARGO_PKG_VERSION");
-    let daemon_addr = shell.bridge_state(cx).endpoint.base_url();
+    let (daemon_addr, update_status) = {
+        let state = shell.bridge_state(cx);
+        (state.endpoint.base_url(), state.update_status.clone())
+    };
 
     let header_row = h_flex()
         .w_full()
@@ -828,6 +829,97 @@ fn render_about_section(shell: &AppShell, cx: &mut Context<AppShell>) -> impl In
         )
         .into_any_element();
 
+    let is_checking = matches!(update_status, UpdateCheckState::Checking);
+    let (update_text, update_tone_color, release_link) = match &update_status {
+        UpdateCheckState::Idle => (
+            "Check GitHub Releases via the local daemon.".to_string(),
+            cx.theme().muted_foreground,
+            None,
+        ),
+        UpdateCheckState::Checking => (
+            "Checking for updates...".to_string(),
+            cx.theme().muted_foreground,
+            None,
+        ),
+        UpdateCheckState::UpToDate { current_version } => (
+            format!("Up to date (v{current_version})"),
+            cx.theme().success,
+            None,
+        ),
+        UpdateCheckState::Available {
+            latest_version,
+            release_url,
+        } => (
+            format!("Update available: v{latest_version}"),
+            cx.theme().primary,
+            Some(release_url.clone()),
+        ),
+        UpdateCheckState::Error(msg) => (msg.clone(), cx.theme().danger, None),
+    };
+
+    let updates_row = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_4()
+        .py_3()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child("Updates"),
+                )
+                .child(
+                    div()
+                        .id("about-update-status")
+                        .text_xs()
+                        .font_features(tabular_nums())
+                        .text_color(update_tone_color)
+                        .truncate()
+                        .child(update_text),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .when_some(release_link, |row, href| {
+                    row.child(
+                        Button::new("about-download-update")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(LucideIcon::ExternalLink).xsmall())
+                            .label("Download")
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&href);
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("about-check-updates")
+                        .outline()
+                        .small()
+                        .disabled(is_checking)
+                        .label(if is_checking {
+                            "Checking..."
+                        } else {
+                            "Check Now"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.check_for_updates(cx);
+                        })),
+                ),
+        )
+        .into_any_element();
+
     let links_row = h_flex()
         .w_full()
         .flex_wrap()
@@ -851,7 +943,7 @@ fn render_about_section(shell: &AppShell, cx: &mut Context<AppShell>) -> impl In
     section_block(
         "settings-section-about",
         "About",
-        vec![header_row, links_row],
+        vec![header_row, updates_row, links_row],
         cx,
     )
 }

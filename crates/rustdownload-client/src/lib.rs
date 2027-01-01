@@ -39,12 +39,21 @@ pub const PAIRING_APPROVE_DELAY: Duration = Duration::from_millis(500);
 pub const PAIRING_BANNER_TTL: Duration = Duration::from_secs(120);
 
 pub const ABOUT_LINKS: &[(&str, &str)] = &[
-    ("GitHub Repository", "https://github.com/jrproq/LinDM"),
-    ("Releases", "https://github.com/jrproq/LinDM/releases"),
-    ("Report an Issue", "https://github.com/jrproq/LinDM/issues"),
+    (
+        "GitHub Repository",
+        "https://github.com/jrproq/rustdownload",
+    ),
+    (
+        "Releases",
+        "https://github.com/jrproq/rustdownload/releases",
+    ),
+    (
+        "Report an Issue",
+        "https://github.com/jrproq/rustdownload/issues",
+    ),
     (
         "Privacy Policy",
-        "https://jrproq.github.io/LinDM/privacy.html",
+        "https://jrproq.github.io/rustdownload/privacy.html",
     ),
 ];
 
@@ -314,22 +323,6 @@ pub fn drag_divider_from_anchor(
         Some(std::array::from_fn(|idx| widths[idx + 1]))
     } else {
         Some(clamped_anchor)
-    }
-}
-
-pub fn reset_divider_metrics(
-    metric_widths: &mut [f32; METRIC_COLUMN_COUNT],
-    divider_idx: usize,
-) -> bool {
-    if divider_idx == 0 {
-        metric_widths[0] = DEFAULT_METRIC_COLUMN_WIDTHS[0];
-        true
-    } else if divider_idx < METRIC_COLUMN_COUNT {
-        metric_widths[divider_idx - 1] = DEFAULT_METRIC_COLUMN_WIDTHS[divider_idx - 1];
-        metric_widths[divider_idx] = DEFAULT_METRIC_COLUMN_WIDTHS[divider_idx];
-        true
-    } else {
-        false
     }
 }
 

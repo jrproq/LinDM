@@ -811,9 +811,9 @@ mod windows_impl {
 
         #[test]
         fn reg_exe_sets_queries_and_removes_quoted_run_value() -> anyhow::Result<()> {
-            let key = format!(r"HKCU\Software\LinDMTest_{}", std::process::id());
+            let key = format!(r"HKCU\Software\RustdownloadTest_{}", std::process::id());
             let key_path = PathBuf::from(&key);
-            let exec = r"C:\Program Files\LinDM\rustdownload.exe";
+            let exec = r"C:\Program Files\rustdownload\rustdownload.exe";
 
             set_autostart_at(&key_path, true, exec)?;
             assert!(is_autostart_enabled_at(&key_path));
@@ -887,20 +887,21 @@ mod common_tests {
     #[test]
     fn windows_run_command_quotes_paths_and_rejects_injection() {
         assert_eq!(
-            format_windows_run_command(r"C:\Program Files\LinDM\rustdownload-daemon.exe").ok(),
-            Some(r#""C:\Program Files\LinDM\rustdownload-daemon.exe""#.to_string())
+            format_windows_run_command(r"C:\Program Files\rustdownload\rustdownload-daemon.exe")
+                .ok(),
+            Some(r#""C:\Program Files\rustdownload\rustdownload-daemon.exe""#.to_string())
         );
         assert_eq!(
-            format_windows_run_command(r#""C:\LinDM\rustdownload-daemon.exe""#).ok(),
-            Some(r#""C:\LinDM\rustdownload-daemon.exe""#.to_string())
+            format_windows_run_command(r#""C:\rustdownload\rustdownload-daemon.exe""#).ok(),
+            Some(r#""C:\rustdownload\rustdownload-daemon.exe""#.to_string())
         );
         assert_eq!(
-            format_windows_run_command(r"\\?\C:\Program Files\LinDM\rustdownload.exe").ok(),
-            Some(r#""C:\Program Files\LinDM\rustdownload.exe""#.to_string())
+            format_windows_run_command(r"\\?\C:\Program Files\rustdownload\rustdownload.exe").ok(),
+            Some(r#""C:\Program Files\rustdownload\rustdownload.exe""#.to_string())
         );
         assert_eq!(
-            format_windows_run_command(r"\\?\UNC\server\share\LinDM\rustdownload.exe").ok(),
-            Some(r#""\\server\share\LinDM\rustdownload.exe""#.to_string())
+            format_windows_run_command(r"\\?\UNC\server\share\rustdownload\rustdownload.exe").ok(),
+            Some(r#""\\server\share\rustdownload\rustdownload.exe""#.to_string())
         );
         assert!(format_windows_run_command("").is_err());
         assert!(format_windows_run_command("   ").is_err());
@@ -921,10 +922,10 @@ mod common_tests {
             Some("\"/opt/My Apps/rustdownload-daemon\"".to_string())
         );
         assert_eq!(
-            format_unix_desktop_exec(r#"/opt/a\b/c"d/$e/`f/lindm"#).ok(),
-            Some(r#""/opt/a\\\\b/c\\"d/\\$e/\\`f/lindm""#.to_string())
+            format_unix_desktop_exec(r#"/opt/a\b/c"d/$e/`f/rustdownload"#).ok(),
+            Some(r#""/opt/a\\\\b/c\\"d/\\$e/\\`f/rustdownload""#.to_string())
         );
-        assert!(format_unix_desktop_exec("/usr/bin/lindm\nExec=evil").is_err());
+        assert!(format_unix_desktop_exec("/usr/bin/rustdownload\nExec=evil").is_err());
         assert!(format_unix_desktop_exec_command("/usr/bin/rustdownload", &["--bad arg"]).is_err());
 
         let daemon = std::path::PathBuf::from("rustdownload").join("rustdownload-daemon.exe");

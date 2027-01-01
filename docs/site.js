@@ -1,10 +1,11 @@
 (function () {
-  var RELEASE_API_URL = "https://api.github.com/repos/jrproq/LinDM/releases/latest";
-  var DOWNLOAD_PREFIX = "https://github.com/jrproq/LinDM/releases/download/";
-  var WIN_ASSET_RE = /^LinDM-Setup-.*-x64\.exe$/i;
-  var CHROME_ASSET_RE = /^lindm-chrome\.zip$/i;
-  var CACHE_KEY = "lindm-latest-release";
-  var THEME_KEY = "lindm-theme";
+  var RELEASE_API_URL = "https://api.github.com/repos/jrproq/rustdownload/releases/latest";
+  var DOWNLOAD_PREFIX = "https://github.com/jrproq/rustdownload/releases/download/";
+  var WIN_ASSET_RE = /^rustdownload-setup-.*-x64\.exe$/i;
+  var CHROME_ASSET_RE = /^rustdownload-chrome\.zip$/i;
+  var FIREFOX_ASSET_RE = /^rustdownload-firefox\.zip$/i;
+  var CACHE_KEY = "rustdownload-latest-release";
+  var THEME_KEY = "rustdownload-theme";
 
   function initThemeAndMenu() {
     var root = document.documentElement;
@@ -125,8 +126,17 @@
       var raw = sessionStorage.getItem(CACHE_KEY);
       if (raw) {
         var parsed = JSON.parse(raw);
-        if (parsed && (!parsed.winUrl || isValidDownloadUrl(parsed.winUrl)) && (!parsed.chromeUrl || isValidDownloadUrl(parsed.chromeUrl))) {
-          onResolved({ winUrl: parsed.winUrl || "", chromeUrl: parsed.chromeUrl || "" });
+        if (
+          parsed &&
+          (!parsed.winUrl || isValidDownloadUrl(parsed.winUrl)) &&
+          (!parsed.chromeUrl || isValidDownloadUrl(parsed.chromeUrl)) &&
+          (!parsed.firefoxUrl || isValidDownloadUrl(parsed.firefoxUrl))
+        ) {
+          onResolved({
+            winUrl: parsed.winUrl || "",
+            chromeUrl: parsed.chromeUrl || "",
+            firefoxUrl: parsed.firefoxUrl || ""
+          });
           return;
         }
       }
@@ -155,16 +165,19 @@
         if (!data || !Array.isArray(data.assets)) return;
         var winAsset = null;
         var chromeAsset = null;
+        var firefoxAsset = null;
         for (var i = 0; i < data.assets.length; i++) {
           var item = data.assets[i];
           if (!item || typeof item.name !== "string") continue;
           if (!winAsset && WIN_ASSET_RE.test(item.name)) winAsset = item;
           if (!chromeAsset && CHROME_ASSET_RE.test(item.name)) chromeAsset = item;
+          if (!firefoxAsset && FIREFOX_ASSET_RE.test(item.name)) firefoxAsset = item;
         }
         var winUrl = winAsset && isValidDownloadUrl(winAsset.browser_download_url) ? winAsset.browser_download_url : "";
         var chromeUrl = chromeAsset && isValidDownloadUrl(chromeAsset.browser_download_url) ? chromeAsset.browser_download_url : "";
-        if (!winUrl && !chromeUrl) return;
-        var info = { winUrl: winUrl, chromeUrl: chromeUrl };
+        var firefoxUrl = firefoxAsset && isValidDownloadUrl(firefoxAsset.browser_download_url) ? firefoxAsset.browser_download_url : "";
+        if (!winUrl && !chromeUrl && !firefoxUrl) return;
+        var info = { winUrl: winUrl, chromeUrl: chromeUrl, firefoxUrl: firefoxUrl };
         try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(info)); } catch (e) {}
         onResolved(info);
       })
@@ -182,6 +195,7 @@
     };
     var winCta = document.getElementById("windows-download-cta");
     var chromeCtas = Array.prototype.slice.call(document.querySelectorAll("[data-chrome-zip]"));
+    var firefoxCtas = Array.prototype.slice.call(document.querySelectorAll("[data-firefox-zip]"));
     var activeOs = "linux";
     var manualOverride = false;
 
@@ -292,6 +306,9 @@
       if (winCta && info.winUrl) winCta.setAttribute("href", info.winUrl);
       if (info.chromeUrl) {
         chromeCtas.forEach(function (link) { link.setAttribute("href", info.chromeUrl); });
+      }
+      if (info.firefoxUrl) {
+        firefoxCtas.forEach(function (link) { link.setAttribute("href", info.firefoxUrl); });
       }
     });
 

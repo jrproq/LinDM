@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="jrproq/LinDM"
+REPO="jrproq/rustdownload"
 LATEST_URL="https://github.com/${REPO}/releases/latest"
 DOWNLOAD_PREFIX="https://github.com/${REPO}/releases/download/"
 
@@ -35,7 +35,7 @@ case "$effective_url" in
     "https://github.com/${REPO}/releases/tag/"*) ;;
     *)
         echo "error: no published GitHub release found for ${REPO} (resolved to ${effective_url})." >&2
-        echo "Maintainer: push a v* tag first (e.g. git tag v0.1.0 && git push origin v0.1.0) to trigger a release." >&2
+        echo "Maintainer: push a v* tag first (e.g. git tag v1.0.0 && git push origin v1.0.0) to trigger a release." >&2
         exit 1
         ;;
 esac

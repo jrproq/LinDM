@@ -87,9 +87,9 @@ export interface DetectedMediaItem {
   detectedAtIso: string;
 }
 
-export const SETTINGS_KEY = "lindm.settings" as const;
-export const SESSION_KEY = "lindm.session" as const;
-export const TAB_MEDIA_PREFIX = "lindm.media." as const;
+export const SETTINGS_KEY = "rustdownload.settings" as const;
+export const SESSION_KEY = "rustdownload.session" as const;
+export const TAB_MEDIA_PREFIX = "rustdownload.media." as const;
 
 const MAX_HANDOFFS = 20;
 const MAX_MEDIA_PER_TAB = 50;

@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 
 use crate::bridge::{
     open_destination_folder, open_downloaded_file, BridgeEvent, BridgeState, DaemonBridge,
-    FileTypeFilter,
+    FileTypeFilter, UpdateCheckState,
 };
 use crate::completion_window::CompletionWindowView;
 use crate::instance::{acquire_or_wake_existing, InstanceCommand};
@@ -76,6 +76,16 @@ const SEARCH_SHORTCUT_KEY: &str = "ctrl-f";
 const PASTE_SHORTCUT_KEY: &str = "cmd-v";
 #[cfg(not(target_os = "macos"))]
 const PASTE_SHORTCUT_KEY: &str = "ctrl-v";
+
+#[cfg(target_os = "macos")]
+const SETTINGS_SHORTCUT_KEY: &str = "cmd-p";
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_SHORTCUT_KEY: &str = "ctrl-p";
+
+#[cfg(target_os = "macos")]
+const QUIT_SHORTCUT_KEY: &str = "cmd-q";
+#[cfg(not(target_os = "macos"))]
+const QUIT_SHORTCUT_KEY: &str = "ctrl-q";
 
 icon_assets!(
     RustdownloadLucideIcons,
@@ -141,7 +151,14 @@ impl AssetSource for AppAssets {
 
 actions!(
     rustdownload,
-    [OpenAddDialog, FocusSearch, PasteUrl, EscapeAction]
+    [
+        OpenAddDialog,
+        FocusSearch,
+        PasteUrl,
+        EscapeAction,
+        ToggleSettings,
+        QuitApp
+    ]
 );
 
 struct CliOptions {
@@ -242,9 +259,19 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) -> Self {
         let event_task = cx.spawn(async move |this, cx| {
-            while let Some(event) = bridge_rx.recv().await {
+            const MAX_BATCH: usize = 64;
+            let mut batch = Vec::with_capacity(8);
+            while let Some(first) = bridge_rx.recv().await {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < MAX_BATCH {
+                    match bridge_rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
                 let keep_going = this.update(cx, |core, cx| {
-                    core.handle_bridge_event(event, cx);
+                    core.handle_bridge_events(batch.drain(..), cx);
                 });
                 if keep_going.is_err() {
                     break;
@@ -299,6 +326,29 @@ impl AppCore {
         self.state.settings.clone().unwrap_or_default()
     }
 
+    pub fn settings_cow(&self) -> Cow<'_, Settings> {
+        match &self.state.settings {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(Settings::default()),
+        }
+    }
+
+    fn default_max_connections(&self) -> u8 {
+        self.state
+            .settings
+            .as_ref()
+            .map_or(rustdownload_core::config::DEFAULT_MAX_CONNECTIONS, |s| {
+                s.general.max_connections
+            })
+    }
+
+    fn show_completion_dialog(&self) -> bool {
+        self.state
+            .settings
+            .as_ref()
+            .is_none_or(|s| s.general.show_completion_dialog)
+    }
+
     pub fn tray_is_online(&self) -> bool {
         self.tray.as_ref().is_some_and(SystemTray::is_online)
     }
@@ -306,7 +356,11 @@ impl AppCore {
     fn should_keep_running_in_tray(&self) -> bool {
         !self.quitting
             && std::env::var_os("GPUI_KIT_DRIVER").is_none()
-            && self.effective_settings().general.close_to_tray
+            && self
+                .state
+                .settings
+                .as_ref()
+                .is_none_or(|s| s.general.close_to_tray)
             && self.tray_is_online()
     }
 
@@ -329,23 +383,55 @@ impl AppCore {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_bridge_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
-        let effects = self.state.apply_event(event);
+        self.handle_bridge_events(std::iter::once(event), cx);
+    }
+
+    pub fn handle_bridge_events(
+        &mut self,
+        events: impl IntoIterator<Item = BridgeEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut refresh_downloads = false;
+        let mut trigger_startup_update_check = false;
+        let mut started_ids = Vec::new();
+        let mut completed_items = Vec::new();
+        let mut failed_items = Vec::new();
+
+        for event in events {
+            let effects = self.state.apply_event(event);
+            refresh_downloads |= effects.refresh_downloads;
+            trigger_startup_update_check |= effects.trigger_startup_update_check;
+            started_ids.extend(effects.started_ids);
+            completed_items.extend(effects.completed_items);
+            failed_items.extend(effects.failed_items);
+        }
+
         self.update_tray_active_count();
 
-        if effects.refresh_downloads {
+        if refresh_downloads {
             if let Some(client) = self.state.client.clone() {
                 self.bridge.refresh_downloads(client);
             }
         }
 
-        let display_id = self.preferred_display_id(cx);
-        for id in effects.started_ids {
+        if trigger_startup_update_check {
+            self.check_for_updates(false, cx);
+        }
+
+        let show_completion = !completed_items.is_empty() && self.show_completion_dialog();
+        let display_id = if !started_ids.is_empty() || show_completion {
+            self.preferred_display_id(cx)
+        } else {
+            None
+        };
+
+        for id in started_ids {
             self.open_or_focus_progress_window_on_display(id, display_id, cx);
         }
 
-        let show_completion = self.effective_settings().general.show_completion_dialog;
-        for item in effects.completed_items {
+        for item in completed_items {
             self.close_progress_window(&item.id, cx);
             if show_completion {
                 self.open_completion_window(item.clone(), display_id, cx);
@@ -353,7 +439,7 @@ impl AppCore {
             }
         }
 
-        for item in effects.failed_items {
+        for item in failed_items {
             notifications::notify_download_failed(&item);
         }
 
@@ -541,6 +627,14 @@ impl AppCore {
         }
     }
 
+    pub fn check_for_updates(&mut self, force: bool, cx: &mut Context<Self>) {
+        if force {
+            self.state.update_status = UpdateCheckState::Checking;
+            cx.notify();
+        }
+        self.bridge.check_updates(self.state.client.clone(), force);
+    }
+
     pub fn pause_download(&mut self, id: String, _cx: &mut Context<Self>) {
         self.bridge.pause_download(self.state.client.clone(), id);
     }
@@ -616,7 +710,7 @@ impl AppCore {
         let Some(view) = self.state.model.get(&download_id).cloned() else {
             return;
         };
-        let default_conns = self.effective_settings().general.max_connections;
+        let default_conns = self.default_max_connections();
         let title = rustdownload_client::format_progress_window_title(&view);
         let core_weak = cx.entity().downgrade();
         let id_for_store = download_id;
@@ -707,10 +801,13 @@ impl AppCore {
     }
 
     fn sync_progress_windows(&mut self, cx: &mut Context<Self>) {
-        let default_conns = self.effective_settings().general.max_connections;
+        if self.progress_windows.is_empty() {
+            return;
+        }
+        let default_conns = self.default_max_connections();
         let mut stale = Vec::new();
         for (id, (handle, weak_view)) in &self.progress_windows {
-            let Some(snapshot) = self.state.model.get(id).cloned() else {
+            let Some(snapshot) = self.state.model.get(id) else {
                 let _ = handle.update(cx, |_, win, _| win.remove_window());
                 stale.push(id.clone());
                 continue;
@@ -826,6 +923,10 @@ impl AppShell {
         self.core.read(cx).effective_settings()
     }
 
+    pub fn settings_cow<'a>(&self, cx: &'a App) -> Cow<'a, Settings> {
+        self.core.read(cx).settings_cow()
+    }
+
     pub fn select_queue_filter(&mut self, filter: QueueFilter, cx: &mut Context<Self>) {
         if self.queue_filter != filter {
             self.queue_filter = filter;
@@ -875,6 +976,44 @@ impl AppShell {
             self.settings_open = false;
             cx.notify();
         }
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(cx);
+        }
+    }
+
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_query_lower.clear();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.quit(cx));
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.check_for_updates(true, cx));
+    }
+
+    pub fn open_properties_dialog(
+        &mut self,
+        download_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.bridge_state(cx).model.get(&download_id).cloned() else {
+            return;
+        };
+        let default_conns = self.core.read(cx).default_max_connections();
+        dialogs::open_properties_dialog(view, default_conns, window, cx);
     }
 
     pub fn set_ui_theme(&mut self, pref: UiTheme, window: &mut Window, cx: &mut Context<Self>) {
@@ -1015,30 +1154,30 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (queue_counts, file_counts, visible_ids, aggregate_speed) = {
-            let state = self.bridge_state(cx);
-            (
-                state.queue_counts(),
-                state.file_type_counts(),
-                state.filtered_ids(
-                    self.queue_filter,
-                    self.file_type_filter,
-                    &self.search_query_lower,
-                ),
-                state.aggregate_speed_bps(),
-            )
+        let aggregate_speed = if self.settings_open {
+            0
+        } else {
+            self.bridge_state(cx).aggregate_speed_bps()
         };
 
         v_flex()
             .key_context("RustdownloadApp")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.toggle_settings(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenAddDialog, window, cx| {
                 if !window.has_active_dialog(cx) {
                     this.open_add_dialog(None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if !this.settings_open && !window.has_active_dialog(cx) {
+                if !window.has_active_dialog(cx) {
+                    if this.settings_open {
+                        this.close_settings(cx);
+                    }
                     this.search_input.focus_handle(cx).focus(window, cx);
                 }
             }))
@@ -1061,14 +1200,22 @@ impl Render for AppShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
-                if this.settings_open
-                    && !window.has_active_dialog(cx)
-                    && !window.has_active_sheet(cx)
-                {
+                if window.has_active_dialog(cx) {
+                    window.close_dialog(cx);
+                } else if window.has_active_sheet(cx) {
+                    window.close_sheet(cx);
+                } else if this.settings_open {
                     this.close_settings(cx);
+                } else if !this.search_query_lower.is_empty()
+                    || !this.search_input.read(cx).value().is_empty()
+                {
+                    this.clear_search(window, cx);
                 } else {
                     cx.propagate();
                 }
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.quit_app(cx);
             }))
             .size_full()
             .bg(cx.theme().background)
@@ -1084,13 +1231,17 @@ impl Render for AppShell {
             .child(if self.settings_open {
                 settings::render_settings_view(self, window, cx).into_any_element()
             } else {
+                let (queue_counts, file_counts) = {
+                    let state = self.bridge_state(cx);
+                    (state.queue_counts(), state.file_type_counts())
+                };
                 h_flex()
                     .items_stretch()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .child(sidebar::render_sidebar(self, queue_counts, file_counts, cx))
-                    .child(downloads::render_workspace(self, &visible_ids, cx))
+                    .child(downloads::render_workspace(self, cx))
                     .into_any_element()
             })
     }
@@ -1145,10 +1296,16 @@ fn main() -> anyhow::Result<ExitCode> {
             apply_rustdownload_theme(boot_mode, cx);
 
             cx.bind_keys([
+                KeyBinding::new(
+                    SETTINGS_SHORTCUT_KEY,
+                    ToggleSettings,
+                    Some("RustdownloadApp"),
+                ),
                 KeyBinding::new(ADD_SHORTCUT_KEY, OpenAddDialog, Some("RustdownloadApp")),
                 KeyBinding::new(SEARCH_SHORTCUT_KEY, FocusSearch, Some("RustdownloadApp")),
                 KeyBinding::new(PASTE_SHORTCUT_KEY, PasteUrl, Some("RustdownloadApp")),
                 KeyBinding::new("escape", EscapeAction, Some("RustdownloadApp")),
+                KeyBinding::new(QUIT_SHORTCUT_KEY, QuitApp, Some("RustdownloadApp")),
             ]);
 
             let Some((bridge, bridge_rx, cmd_tx, cmd_rx)) = boot_cell.borrow_mut().take() else {
@@ -1229,9 +1386,18 @@ mod tests {
 
     #[test]
     fn registered_keybinding_keystrokes_parse_cleanly() {
-        assert!(gpui_kit::Keystroke::parse(ADD_SHORTCUT_KEY).is_ok());
-        assert!(gpui_kit::Keystroke::parse(SEARCH_SHORTCUT_KEY).is_ok());
-        assert!(gpui_kit::Keystroke::parse(PASTE_SHORTCUT_KEY).is_ok());
-        assert!(gpui_kit::Keystroke::parse("escape").is_ok());
+        for key in [
+            SETTINGS_SHORTCUT_KEY,
+            ADD_SHORTCUT_KEY,
+            SEARCH_SHORTCUT_KEY,
+            PASTE_SHORTCUT_KEY,
+            QUIT_SHORTCUT_KEY,
+            "escape",
+        ] {
+            assert!(
+                gpui_kit::Keystroke::parse(key).is_ok(),
+                "keystroke `{key}` must parse cleanly"
+            );
+        }
     }
 }

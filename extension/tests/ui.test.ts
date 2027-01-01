@@ -511,7 +511,7 @@ describe("Options page stability and accessibility", () => {
         throw new Error("ECONNREFUSED");
       }
       if (s.endsWith("/health")) {
-        return jsonResponse({ status: "ok", version: "0.8.1" });
+        return jsonResponse({ status: "ok", version: "1.0.0" });
       }
       if (fetchMode === "auth_401") {
         return jsonResponse({ error: "unauthorized" }, 401);
@@ -533,7 +533,7 @@ describe("Options page stability and accessibility", () => {
         // Authenticated success
         await testBtn.dispatch("click");
         assert.equal(testStatus.dataset["tone"], "ok");
-        assert.ok(/Connected to LinDM v0\.8\.1/.test(testStatus.textContent));
+        assert.ok(/Connected to rustdownload v1\.0\.0/.test(testStatus.textContent));
 
         // Auth failure (401)
         fetchMode = "auth_401";
@@ -545,7 +545,7 @@ describe("Options page stability and accessibility", () => {
         fetchMode = "offline";
         await testBtn.dispatch("click");
         assert.equal(testStatus.dataset["tone"], "error");
-        assert.ok(/Could not reach LinDM/.test(testStatus.textContent));
+        assert.ok(/Could not reach rustdownload/.test(testStatus.textContent));
 
         // Missing token warning when daemon is reachable
         fetchMode = "ok";
@@ -637,7 +637,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
         query: async () => [{ id: 7, url: "https://video.example/watch" }],
       },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             if (failState) {
@@ -653,7 +653,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.8.1",
+                daemonVersion: "1.0.0",
                 lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -722,7 +722,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       const indeterminateProgress = dlList.children[1]!.findAll((el) => el.tagName === "PROGRESS")[0]!;
       assert.equal(indeterminateProgress.hasAttribute("value"), false);
 
-      // Click media download button -> "Sent to LinDM"
+      // Click media download button -> "Sent to rustdownload"
       const mediaConnectNote = doc.getElementById("media-connect-note")!;
       assert.equal(mediaConnectNote.classList.contains("hidden"), true);
       const mediaList = doc.getElementById("media-list")!;
@@ -730,10 +730,10 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(mediaBtn.getAttribute("aria-label"), "Download clip.mp4");
       assert.equal(mediaBtn.title, "");
       await mediaBtn.dispatch("click");
-      assert.equal(mediaBtn.textContent, "Sent to LinDM");
+      assert.equal(mediaBtn.textContent, "Sent to rustdownload");
       assert.equal(mediaBtn.classList.contains("btn-sent"), true);
-      assert.equal(mediaBtn.getAttribute("aria-label"), "Sent clip.mp4 to LinDM");
-      assert.equal(doc.getElementById("action-status")!.textContent, "Sent clip.mp4 to LinDM");
+      assert.equal(mediaBtn.getAttribute("aria-label"), "Sent clip.mp4 to rustdownload");
+      assert.equal(doc.getElementById("action-status")!.textContent, "Sent clip.mp4 to rustdownload");
 
       // Focus the pause button and trigger a transient control error
       pauseBtn.focus();
@@ -756,10 +756,10 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       assert.equal(progress.classList.contains("dl-progress-paused"), true);
       assert.equal(progress.dataset["status"], "paused");
 
-      // "Sent to LinDM" state and transient error banner must survive background refresh!
-      assert.equal(mediaBtn.textContent, "Sent to LinDM");
+      // "Sent to rustdownload" state and transient error banner must survive background refresh!
+      assert.equal(mediaBtn.textContent, "Sent to rustdownload");
       assert.equal(mediaBtn.classList.contains("btn-sent"), true);
-      assert.equal(mediaBtn.getAttribute("aria-label"), "Sent clip.mp4 to LinDM");
+      assert.equal(mediaBtn.getAttribute("aria-label"), "Sent clip.mp4 to rustdownload");
       assert.equal(mediaBtn.disabled, true);
       assert.equal(errorBanner.textContent, "Temporary pause error");
       assert.equal(errorBanner.classList.contains("hidden"), false);
@@ -780,7 +780,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 9, url: "https://video.example/watch" }] },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         sendMessage: async () => ({
           settings: {
             enabled: true,
@@ -791,7 +791,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
           },
           session: {
             daemonReachable: true,
-            daemonVersion: "0.8.1",
+            daemonVersion: "1.0.0",
             lastCheckedAtIso: "2026-12-16T00:00:00.000Z",
             lastError: null,
             activeHandoffs: [],
@@ -854,7 +854,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 15, url: "https://video.example/watch" }] },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             stateLoads += 1;
@@ -868,7 +868,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.8.1",
+                daemonVersion: "1.0.0",
                 lastCheckedAtIso: "2026-12-23T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: Array.from({ length: handoffCount }, (_, i) => ({
@@ -926,7 +926,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       const pausedSpans = dlList.children[1]!.findAll((el) => el.tagName === "SPAN").map((s) => s.textContent);
       assert.deepEqual(pausedSpans, ["4.0 KB", "Paused"]);
 
-      // F-01: clicking "Download with LinDM" triggers immediate popup refresh updating Sent & Active count.
+      // F-01: clicking "Download with rustdownload" triggers immediate popup refresh updating Sent & Active count.
       const mediaBtn = doc.getElementById("media-list")!.children[0]!.findAll((el) => el.tagName === "BUTTON")[0]!;
       await mediaBtn.dispatch("click");
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -954,7 +954,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       },
       session: {
         daemonReachable: true,
-        daemonVersion: "0.8.1",
+        daemonVersion: "1.0.0",
         lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
         lastError: null,
         activeHandoffs: [],
@@ -981,7 +981,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 11, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             stateLoads += 1;
@@ -1066,7 +1066,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 12, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             loadCount += 1;
@@ -1085,7 +1085,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.8.1",
+                daemonVersion: "1.0.0",
                 lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -1123,7 +1123,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.8.1",
+                daemonVersion: "1.0.0",
                 lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],
@@ -1233,7 +1233,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
       },
     };
     const prevFetch = globalThis.fetch;
-    globalThis.fetch = (async () => jsonResponse({ status: "ok", version: "0.8.1" })) as typeof fetch;
+    globalThis.fetch = (async () => jsonResponse({ status: "ok", version: "1.0.0" })) as typeof fetch;
     try {
       await withDomEnv(optDoc, optWin, optBrowserApi, async () => {
         await initOptions();
@@ -1266,7 +1266,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 13, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         sendMessage: async (msg: ExtensionMessage) => {
           if (msg.kind === "get_popup_state") {
             return {
@@ -1279,7 +1279,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: true,
-                daemonVersion: "0.8.1",
+                daemonVersion: "1.0.0",
                 lastCheckedAtIso: "2026-12-24T00:00:00.000Z",
                 lastError,
                 activeHandoffs: [],
@@ -1358,7 +1358,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
     const browserApi = {
       tabs: { query: async () => [{ id: 16, url: "https://example.com" }] },
       runtime: {
-        getManifest: () => ({ version: "0.8.1" }),
+        getManifest: () => ({ version: "1.0.0" }),
         openOptionsPage: async () => {
           openedOptions += 1;
         },
@@ -1375,7 +1375,7 @@ describe("Popup stability, in-place DOM updates, and accessibility", () => {
               },
               session: {
                 daemonReachable: reachable,
-                daemonVersion: reachable ? "0.8.1" : null,
+                daemonVersion: reachable ? "1.0.0" : null,
                 lastCheckedAtIso: "2026-12-29T00:00:00.000Z",
                 lastError: null,
                 activeHandoffs: [],

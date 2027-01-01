@@ -1,1 +1,1 @@
-declare const __LINDM_TARGET__: "chrome" | "firefox" | undefined;
+declare const __RUSTDOWNLOAD_TARGET__: "chrome" | "firefox" | undefined;

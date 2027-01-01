@@ -87,7 +87,7 @@ jobs:
           cargo build --release --locked -p rustdownload-daemon --bin rustdownload-daemon
           cargo build --release --locked -p rustdownload-ui --bin rustdownload
           chmod 0755 packaging/debian/postinst packaging/debian/postrm packaging/native-messaging/rustdownload-native-host
-          cargo deb -p rustdownload-ui --no-build --output release-assets/
+          cargo deb -p rustdownload-ui --no-build --deb-revision="" --output release-assets/
 
       - name: Test browser extensions against release daemon
         working-directory: extension
@@ -97,7 +97,9 @@ jobs:
 
       - name: Verify Debian package contents
         run: |
-          deb_file="$(ls release-assets/rustdownload_*.deb | head -n 1)"
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          deb_file="release-assets/rustdownload_${version}_amd64.deb"
+          test -f "$deb_file" || { echo "Expected $deb_file (without -1 revision suffix)" >&2; ls -la release-assets/ >&2; exit 1; }
           contents="$(dpkg-deb --contents "$deb_file")"
           for path in \
             "./usr/bin/rustdownload-daemon" \

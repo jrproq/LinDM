@@ -20,7 +20,7 @@
             throw 'rustdownload only supports 64-bit Windows.'
         }
 
-        $repo = 'jrproq/LinDM'
+        $repo = 'jrproq/rustdownload'
         $latestUrl = "https://github.com/$repo/releases/latest"
         $tagPrefix = "https://github.com/$repo/releases/tag/"
         $downloadPrefix = "https://github.com/$repo/releases/download/"

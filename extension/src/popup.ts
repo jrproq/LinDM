@@ -340,7 +340,7 @@ function renderMediaList(
       const actionBtn = el("button", {
         type: "button",
         className: "btn btn-compact btn-block",
-        text: "Download with LinDM",
+        text: "Download with rustdownload",
       });
       const li = el(
         "li",
@@ -367,8 +367,8 @@ function renderMediaList(
         onTransientError(null);
         createdRow.sending = true;
         actionBtn.setAttribute("aria-disabled", "true");
-        actionBtn.textContent = "Sending to LinDM...";
-        actionBtn.setAttribute("aria-label", `Sending ${createdRow.item.filename} to LinDM`);
+        actionBtn.textContent = "Sending to rustdownload...";
+        actionBtn.setAttribute("aria-label", `Sending ${createdRow.item.filename} to rustdownload`);
 
         const activeTab = getActiveTab();
         try {
@@ -384,17 +384,17 @@ function renderMediaList(
           if ("ok" in res && res.ok) {
             createdRow.sent = true;
             actionBtn.classList.add("btn-sent");
-            actionBtn.textContent = "Sent to LinDM";
-            actionBtn.setAttribute("aria-label", `Sent ${createdRow.item.filename} to LinDM`);
+            actionBtn.textContent = "Sent to rustdownload";
+            actionBtn.setAttribute("aria-label", `Sent ${createdRow.item.filename} to rustdownload`);
             actionBtn.removeAttribute("aria-disabled");
             actionBtn.disabled = true;
-            onStatusMessage(`Sent ${createdRow.item.filename} to LinDM`);
+            onStatusMessage(`Sent ${createdRow.item.filename} to rustdownload`);
             onRefresh();
           } else {
             onTransientError(
-              "error" in res ? res.error : "Could not send download to LinDM."
+              "error" in res ? res.error : "Could not send download to rustdownload."
             );
-            actionBtn.textContent = "Download with LinDM";
+            actionBtn.textContent = "Download with rustdownload";
             actionBtn.setAttribute("aria-label", `Download ${createdRow.item.filename}`);
             actionBtn.removeAttribute("aria-disabled");
           }
@@ -402,7 +402,7 @@ function renderMediaList(
           onTransientError(
             err instanceof Error ? err.message : "Extension stopped responding. Try again."
           );
-          actionBtn.textContent = "Download with LinDM";
+          actionBtn.textContent = "Download with rustdownload";
           actionBtn.setAttribute("aria-label", `Download ${createdRow.item.filename}`);
           actionBtn.removeAttribute("aria-disabled");
         } finally {
@@ -429,16 +429,16 @@ function renderMediaList(
     }
     if (row.sent) {
       row.actionBtn.classList.add("btn-sent");
-      row.actionBtn.textContent = "Sent to LinDM";
-      row.actionBtn.setAttribute("aria-label", `Sent ${item.filename} to LinDM`);
+      row.actionBtn.textContent = "Sent to rustdownload";
+      row.actionBtn.setAttribute("aria-label", `Sent ${item.filename} to rustdownload`);
       row.actionBtn.removeAttribute("aria-disabled");
       row.actionBtn.disabled = true;
     } else if (row.sending) {
-      row.actionBtn.setAttribute("aria-label", `Sending ${item.filename} to LinDM`);
+      row.actionBtn.setAttribute("aria-label", `Sending ${item.filename} to rustdownload`);
       row.actionBtn.setAttribute("aria-disabled", "true");
     } else {
       row.actionBtn.classList.remove("btn-sent");
-      row.actionBtn.textContent = "Download with LinDM";
+      row.actionBtn.textContent = "Download with rustdownload";
       row.actionBtn.setAttribute("aria-label", `Download ${item.filename}`);
       row.actionBtn.removeAttribute("aria-disabled");
       row.actionBtn.disabled = !canSend;
@@ -607,7 +607,7 @@ export async function initPopup(): Promise<void> {
     pairBtn.classList.remove("hidden");
     pairBtn.removeAttribute("aria-disabled");
     pairBtn.disabled = false;
-    pairBtn.textContent = "Connect to LinDM";
+    pairBtn.textContent = "Connect to rustdownload";
     pairPendingEl.classList.add("hidden");
     if (restoreFocusToPairBtn && typeof pairBtn.focus === "function") {
       pairBtn.focus();
@@ -636,9 +636,9 @@ export async function initPopup(): Promise<void> {
         stopPairingPoll();
         await loadState(false);
       } else if (res.status === "denied") {
-        resetPairPanel("Connection was denied in LinDM.");
+        resetPairPanel("Connection was denied in rustdownload.");
       } else if (res.status === "expired") {
-        resetPairPanel("Code expired. Click Connect to LinDM to try again.");
+        resetPairPanel("Code expired. Click Connect to rustdownload to try again.");
       } else {
         setTextIfChanged(pairStatusNoteEl, "Waiting for approval...");
         scheduleNextPairPoll(code);
@@ -858,17 +858,17 @@ export async function initPopup(): Promise<void> {
     try {
       const res = await sendExtensionMessage<PairingPollOutcome>({ kind: "start_pairing" });
       if (res.ok && res.status === "pending") {
-        pairBtn.textContent = "Connect to LinDM";
+        pairBtn.textContent = "Connect to rustdownload";
         startPairingPoll(res.code, true);
       } else if (res.ok && res.status === "approved") {
-        pairBtn.textContent = "Connect to LinDM";
+        pairBtn.textContent = "Connect to rustdownload";
         pairBtn.removeAttribute("aria-disabled");
         await loadState(true);
       } else {
-        resetPairPanel("error" in res ? res.error : "Could not connect to LinDM.");
+        resetPairPanel("error" in res ? res.error : "Could not connect to rustdownload.");
       }
     } catch (err) {
-      resetPairPanel(err instanceof Error ? err.message : "Could not connect to LinDM.");
+      resetPairPanel(err instanceof Error ? err.message : "Could not connect to rustdownload.");
     } finally {
       pairStarting = false;
     }
