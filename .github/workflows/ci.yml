@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Rustfmt
         uses: dtolnay/rust-toolchain@stable
@@ -90,6 +92,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install system build and headless GPUI/Vulkan test dependencies
         run: |

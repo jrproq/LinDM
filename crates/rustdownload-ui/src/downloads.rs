@@ -1,13 +1,17 @@
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{
+    h_flex, v_flex, v_virtual_list, ActiveTheme as _, Icon, Sizable as _, VirtualListScrollHandle,
+};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, rems, Anchor, ClipboardItem, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    div, prelude::FluentBuilder as _, px, rems, Anchor, ClipboardItem, Context, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use rustdownload_client::{
     classify_filename, format_bandwidth, format_remaining_time, format_row_metadata,
@@ -34,20 +38,54 @@ fn file_kind_icon(kind: FileKind) -> LucideIcon {
     }
 }
 
-pub fn render_workspace(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
-    let bridge = shell.bridge_state(cx);
+/// Fixed per-row height synchronized with `window.rem_size()` (`90%`-`140%` UI scale).
+/// Covers `py_2p5` (1.25rem), filename `text_sm` (1.25rem), subtitle `text_xs` (1.0rem),
+/// two `gap_1` (0.5rem), `pt_0p5` (0.125rem), `Progress::xsmall` (4px), and `border_1` (2px)
+/// with slight vertical breathing room so rows never clip or overlap at any scale.
+pub(crate) fn download_row_height(rem_size: Pixels) -> Pixels {
+    (rem_size * 4.25 + px(8.0)).ceil()
+}
+
+pub fn render_workspace(
+    shell: &mut AppShell,
+    window: &Window,
+    cx: &Context<AppShell>,
+) -> impl IntoElement {
     let queue_filter = shell.queue_filter;
     let file_type_filter = shell.file_type_filter;
     let search_active = !shell.search_query_lower.is_empty();
-    let visible_views: Vec<&DownloadView> = bridge
-        .filtered_views(queue_filter, file_type_filter, &shell.search_query_lower)
-        .collect();
-    let sort_col = bridge.model.sort_column();
-    let notice = bridge.notice.as_deref();
-    let model_empty = bridge.model.is_empty();
+    let (visible_ids, sort_col, notice, model_empty) = {
+        let bridge = shell.bridge_state(cx);
+        let ids: Vec<String> = bridge
+            .filtered_views(queue_filter, file_type_filter, &shell.search_query_lower)
+            .map(|view| view.item.id.clone())
+            .collect();
+        (
+            Rc::new(ids),
+            bridge.model.sort_column(),
+            bridge.notice.clone(),
+            bridge.model.is_empty(),
+        )
+    };
+    let visible_count = visible_ids.len();
     let heading = match queue_filter {
         QueueFilter::All => "Downloads",
         _ => queue_filter.label(),
+    };
+
+    let body = if visible_count == 0 {
+        render_empty_state(
+            model_empty,
+            search_active || file_type_filter.is_some() || queue_filter != QueueFilter::All,
+            cx,
+        )
+        .into_any_element()
+    } else {
+        let row_height = download_row_height(window.rem_size());
+        let item_sizes = shell.virtual_row_sizes(visible_count, row_height);
+        let scroll_handle = shell.downloads_scroll_handle();
+        render_download_list(visible_ids, item_sizes, row_height, scroll_handle, cx)
+            .into_any_element()
     };
 
     v_flex()
@@ -59,26 +97,15 @@ pub fn render_workspace(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoEl
         // Top content bar over 1px divider
         .child(render_content_bar(
             heading,
-            visible_views.len(),
+            visible_count,
             file_type_filter,
             sort_col,
             cx,
         ))
         // Optional inline notice (RPC error or offline banner)
-        .when_some(notice, |col, msg| {
-            col.child(render_notice_banner(msg.to_string(), cx))
-        })
-        // Main list or centered empty state
-        .child(if visible_views.is_empty() {
-            render_empty_state(
-                model_empty,
-                search_active || file_type_filter.is_some() || queue_filter != QueueFilter::All,
-                cx,
-            )
-            .into_any_element()
-        } else {
-            render_download_list(&visible_views, cx).into_any_element()
-        })
+        .when_some(notice, |col, msg| col.child(render_notice_banner(msg, cx)))
+        // Main virtualized list or centered empty state
+        .child(body)
 }
 
 fn render_content_bar(
@@ -300,25 +327,50 @@ fn render_empty_state(
 }
 
 fn render_download_list(
-    visible_views: &[&DownloadView],
+    visible_ids: Rc<Vec<String>>,
+    item_sizes: Rc<Vec<Size<Pixels>>>,
+    row_height: Pixels,
+    scroll_handle: VirtualListScrollHandle,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
-    v_flex()
+    div()
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scrollbar()
-        .px_4()
-        .py_3()
-        .gap_2()
-        .children(
-            visible_views
-                .iter()
-                .map(|view| render_download_row(view, cx)),
+        .overflow_hidden()
+        .child(
+            v_virtual_list(
+                cx.entity(),
+                "downloads-virtual-list",
+                item_sizes,
+                move |shell, visible_range, _window, cx| {
+                    #[cfg(test)]
+                    shell.record_virtual_range(visible_range.start, visible_range.end);
+
+                    let bridge = shell.bridge_state(cx);
+                    visible_range
+                        .filter_map(|ix| {
+                            let id = visible_ids.get(ix)?;
+                            let view = bridge.model.get(id)?;
+                            Some(render_download_row(view, row_height, cx))
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .px_4()
+            .py_3()
+            .gap_2()
+            .track_scroll(&scroll_handle),
         )
+        .vertical_scrollbar(&scroll_handle)
 }
 
-fn render_download_row(view: &DownloadView, cx: &Context<AppShell>) -> impl IntoElement {
+fn render_download_row(
+    view: &DownloadView,
+    row_height: Pixels,
+    cx: &Context<AppShell>,
+) -> impl IntoElement {
     let id_str = view.item.id.as_str();
     let kind = classify_filename(&view.item.filename);
     let (subtitle, subtitle_tone) = format_row_metadata(view);
@@ -386,6 +438,7 @@ fn render_download_row(view: &DownloadView, cx: &Context<AppShell>) -> impl Into
         .id(SharedString::from(format!("download-row:{id_str}")))
         .test_support()
         .w_full()
+        .h(row_height)
         .items_center()
         .gap_3()
         .px_3p5()

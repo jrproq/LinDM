@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Verify tag, workspace, and extension manifest parity
         run: |
@@ -61,6 +63,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install system build and headless GPUI/Vulkan test dependencies
         run: |
@@ -183,12 +187,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Exclude workspace and Cargo directories from Windows Defender
         shell: pwsh
         run: |
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
-          foreach ($dir in @("${{ github.workspace }}", $cargoHome)) {
+          foreach ($dir in @($env:GITHUB_WORKSPACE, $cargoHome)) {
             if ($dir) {
               try {
                 Add-MpPreference -ExclusionPath $dir -ErrorAction Stop
@@ -311,6 +317,6 @@ jobs:
             [ -n "$asset" ] || continue
             if [ -z "${keep[$asset]+x}" ]; then
               echo "Deleting stale release asset: $asset"
-              gh release delete-asset "${{ github.ref_name }}" "$asset" --yes
+              gh release delete-asset "$GITHUB_REF_NAME" "$asset" --yes
             fi
-          done < <(gh release view "${{ github.ref_name }}" --json assets --jq '.assets[].name')
+          done < <(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')

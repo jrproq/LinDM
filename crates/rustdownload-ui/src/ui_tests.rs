@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    px, size, AppContext, Bounds, Entity, KeyBinding, TestAppContext, WindowBounds, WindowOptions,
+    px, size, AppContext, Bounds, Entity, KeyBinding, ScrollStrategy, TestAppContext, WindowBounds,
+    WindowOptions,
 };
 use rustdownload_client::{
     load_ui_theme, save_ui_theme, DaemonEndpoint, DaemonEvent, DownloadItem, DownloadView,
@@ -22,8 +23,9 @@ use tokio::sync::mpsc;
 
 use crate::bridge::{BridgeEvent, DaemonBridge};
 use crate::completion_window::CompletionWindowView;
+use crate::downloads::download_row_height;
 use crate::progress_window::ProgressWindowView;
-use crate::theme::apply_rustdownload_theme;
+use crate::theme::{apply_rustdownload_theme, scaled_rem_size};
 use crate::tray::{SystemTray, TrayCommand};
 use crate::{AppCore, AppShell, EscapeAction, StartupUiPrefs};
 
@@ -1225,6 +1227,331 @@ async fn close_to_tray_persists_core_and_tray_until_disabled_or_explicit_quit(
             "closing main window with close_to_tray disabled must release AppCoreOwner"
         );
     });
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn settings_skips_rerenders_on_progress_ticks_and_updates_on_settings_events(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("settings-progress-guard");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let (handle, shell) = open_test_main_window(core.clone(), cx).await;
+
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::DownloadsLoaded(vec![sample_download(
+                    "dl-live-1",
+                    "ubuntu-24.04.iso",
+                    PersistedStatus::Downloading,
+                )])),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-settings", cx);
+        window.render_frame(cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    let renders_after_open = cx.update(|cx| {
+        assert!(shell.read(cx).settings_open);
+        shell.read(cx).render_count()
+    });
+
+    // Simulate 2 seconds of 4 Hz ProgressFrame ticks while Settings is open.
+    for tick in 1..=8u64 {
+        cx.update(|cx| {
+            core.update(cx, |c, cx| {
+                c.handle_bridge_event(
+                    BridgeEvent::Daemon(DaemonEvent::Progress(ProgressFrame {
+                        download_id: "dl-live-1".to_string(),
+                        status: "downloading".to_string(),
+                        downloaded_bytes: 500_000 + tick * 10_000,
+                        total_bytes: Some(1_000_000),
+                        total_speed_bps: 40_000,
+                        eta_seconds: Some(10),
+                        segments: Vec::new(),
+                        last_error: None,
+                        file_missing: false,
+                        adaptive_concurrency_cap: None,
+                    })),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    let renders_after_ticks = cx.update(|cx| shell.read(cx).render_count());
+    assert_eq!(
+        renders_after_ticks, renders_after_open,
+        "4 Hz ProgressFrame ticks must not re-render Settings while settings_open == true"
+    );
+
+    // A non-progress event (SettingsLoaded) interleaved with a ProgressFrame must still re-render Settings.
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            let mut updated = Settings::default();
+            updated.general.max_connections = 12;
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::SettingsLoaded(updated)),
+                cx,
+            );
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::Progress(ProgressFrame {
+                    download_id: "dl-live-1".to_string(),
+                    status: "downloading".to_string(),
+                    downloaded_bytes: 600_000,
+                    total_bytes: Some(1_000_000),
+                    total_speed_bps: 40_000,
+                    eta_seconds: Some(9),
+                    segments: Vec::new(),
+                    last_error: None,
+                    file_missing: false,
+                    adaptive_concurrency_cap: None,
+                })),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let renders_after_settings_event = cx.update(|cx| shell.read(cx).render_count());
+    assert!(
+        renders_after_settings_event > renders_after_open,
+        "non-progress Settings updates must still re-render Settings even when followed by a ProgressFrame"
+    );
+
+    // Closing Settings resumes live ProgressFrame re-renders on the downloads workspace.
+    cx.update(|cx| {
+        shell.update(cx, |s, cx| s.close_settings(cx));
+    });
+    cx.run_until_parked();
+    let renders_after_close = cx.update(|cx| {
+        assert!(!shell.read(cx).settings_open);
+        shell.read(cx).render_count()
+    });
+
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_bridge_event(
+                BridgeEvent::Daemon(DaemonEvent::Progress(ProgressFrame {
+                    download_id: "dl-live-1".to_string(),
+                    status: "downloading".to_string(),
+                    downloaded_bytes: 650_000,
+                    total_bytes: Some(1_000_000),
+                    total_speed_bps: 50_000,
+                    eta_seconds: Some(7),
+                    segments: Vec::new(),
+                    last_error: None,
+                    file_missing: false,
+                    adaptive_concurrency_cap: None,
+                })),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    let renders_after_resume = cx.update(|cx| shell.read(cx).render_count());
+    assert!(
+        renders_after_resume > renders_after_close,
+        "ProgressFrame ticks must resume re-rendering once Settings is closed"
+    );
+
+    let _ = fs::remove_dir_all(&config_dir);
+}
+
+#[gpui_kit::test]
+async fn virtualized_download_list_renders_visible_slice_scrolls_and_syncs_row_heights_with_scale(
+    cx: &mut TestAppContext,
+) {
+    let config_dir = isolated_test_dir("virtual-list-scale");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
+    });
+
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let (handle, shell) = open_test_main_window(core.clone(), cx).await;
+
+    let total_rows = 240usize;
+    let items: Vec<DownloadItem> = (0..total_rows)
+        .map(|ix| {
+            let status = match ix % 3 {
+                0 => PersistedStatus::Downloading,
+                1 => PersistedStatus::Paused,
+                _ => PersistedStatus::Completed,
+            };
+            let filename = if ix == 0 {
+                "very-long-release-archive-name-to-verify-truncation-without-horizontal-overflow-000.tar.zst".to_string()
+            } else {
+                format!("archive-{ix:03}.tar.zst")
+            };
+            let mut item = sample_download(&format!("dl-{ix:03}"), &filename, status);
+            // Newest-first default sort puts dl-000 at index 0 through dl-239 at index 239.
+            item.created_at = 1_700_000_000 + (total_rows - ix) as i64;
+            item.updated_at = item.created_at;
+            item
+        })
+        .collect();
+
+    cx.update(|cx| {
+        core.update(cx, |c, cx| {
+            c.handle_bridge_event(BridgeEvent::Daemon(DaemonEvent::DownloadsLoaded(items)), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 1. Initial 100% render only builds visible slice (not all 240 rows), preserves stable IDs,
+    //    exact row heights, non-overlapping spacing, row buttons, context menu, and double-click.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let expected_h = download_row_height(window.rem_size());
+        let (start, end) = shell
+            .read(cx)
+            .last_rendered_virtual_range()
+            .expect("virtual list should record visible range");
+        assert_eq!(start, 0);
+        assert!(
+            end <= 16,
+            "virtualized list should render only visible rows at 100%, got {start}..{end}"
+        );
+
+        let row0 = window.find("download-row:dl-000");
+        let row1 = window.find("download-row:dl-001");
+        assert!(row0.visible());
+        assert!(row1.visible());
+        assert_eq!(row0.bounds().size.height, expected_h);
+        assert_eq!(row1.bounds().size.height, expected_h);
+        assert!(
+            row0.bounds().bottom() < row1.bounds().top(),
+            "adjacent rows must be separated by gap without overlapping"
+        );
+        assert!(
+            row0.bounds().right() <= px(1120.0),
+            "long filename row must not overflow window width"
+        );
+        assert!(
+            window.try_find("download-row:dl-200").is_none(),
+            "offscreen row 200 must not be mounted before scrolling"
+        );
+
+        // Verify row button click opens Remove dialog with stable domain ID.
+        window.click("row-remove:dl-000", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+        window.render_frame(cx);
+
+        // Verify right-click opens context menu without panicking or clipping.
+        window.right_click("download-row:dl-000", cx);
+        window.render_frame(cx);
+
+        // Verify double-click on downloading row opens its progress window.
+        window.double_click("download-row:dl-000", cx);
+        window.render_frame(cx);
+    })
+    .expect("verify initial virtualized render and interactions");
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            core.read(cx).progress_window_count(),
+            1,
+            "double-clicking a virtualized downloading row must open its Progress Window"
+        );
+    });
+
+    // 2. Scroll to row 200 and verify the virtual window shifts cleanly.
+    cx.update_window(handle, |_, window, cx| {
+        shell
+            .read(cx)
+            .downloads_scroll_handle()
+            .scroll_to_item(200, ScrollStrategy::Top);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let (start, end) = shell
+            .read(cx)
+            .last_rendered_virtual_range()
+            .expect("virtual list range after scroll");
+        assert!(
+            start <= 200 && end > 200,
+            "scrolled range must include row 200, got {start}..{end}"
+        );
+        assert!(
+            end - start <= 16,
+            "scrolled virtual list must still render only visible rows, got {start}..{end}"
+        );
+        assert!(window.find("download-row:dl-200").visible());
+        assert!(window.try_find("download-row:dl-000").is_none());
+    })
+    .expect("verify scrolling to row 200");
+
+    // 3. Verify row heights stay strictly synchronized across 90% and 140% UI scales.
+    let mut heights_by_scale = Vec::new();
+    for scale_pct in [90u16, 100, 140] {
+        cx.update(|cx| {
+            shell.update(cx, |s, cx| s.set_ui_scale_percent(scale_pct, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            shell
+                .read(cx)
+                .downloads_scroll_handle()
+                .scroll_to_item(200, ScrollStrategy::Top);
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let expected_rem = scaled_rem_size(f32::from(scale_pct) / 100.0);
+            assert_eq!(window.rem_size(), expected_rem);
+            let expected_h = download_row_height(expected_rem);
+
+            let r200 = window.find("download-row:dl-200");
+            let r201 = window.find("download-row:dl-201");
+            assert!(r200.visible());
+            assert_eq!(r200.bounds().size.height, expected_h);
+            assert_eq!(r201.bounds().size.height, expected_h);
+            assert!(
+                r200.bounds().bottom() < r201.bounds().top(),
+                "rows must not overlap at {scale_pct}% scale"
+            );
+            heights_by_scale.push(expected_h);
+        })
+        .expect("verify row height sync at scale");
+    }
+
+    assert!(
+        heights_by_scale[0] < heights_by_scale[1] && heights_by_scale[1] < heights_by_scale[2],
+        "row heights must grow strictly with UI scale 90% < 100% < 140%, got {heights_by_scale:?}"
+    );
 
     let _ = fs::remove_dir_all(&config_dir);
 }

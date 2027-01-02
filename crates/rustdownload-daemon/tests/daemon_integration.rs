@@ -32,7 +32,7 @@ use rustdownload_daemon::{
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -44,12 +44,22 @@ struct RecordedHeaders {
     custom_x_token: Option<String>,
 }
 
+struct NotifyExitOnDrop(watch::Sender<usize>);
+
+impl Drop for NotifyExitOnDrop {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n += 1);
+    }
+}
+
 #[derive(Clone)]
 struct MockFileState {
     payload: Bytes,
     recorded: Arc<Mutex<RecordedHeaders>>,
     head_delay: Arc<AtomicBool>,
     head_entered: Arc<Notify>,
+    head_release: watch::Receiver<bool>,
+    head_exits: watch::Sender<usize>,
 }
 
 struct MockFileServer {
@@ -57,7 +67,16 @@ struct MockFileServer {
     recorded: Arc<Mutex<RecordedHeaders>>,
     head_delay: Arc<AtomicBool>,
     head_entered: Arc<Notify>,
+    head_release: watch::Sender<bool>,
+    head_exits: watch::Receiver<usize>,
     stop: oneshot::Sender<()>,
+}
+
+impl MockFileServer {
+    fn release_head(&self) {
+        self.head_delay.store(false, Ordering::SeqCst);
+        let _ = self.head_release.send(true);
+    }
 }
 
 fn make_payload(size: usize) -> Bytes {
@@ -114,8 +133,10 @@ fn record_headers(state: &MockFileState, req_headers: &HeaderMap) {
 async fn mock_head(State(state): State<MockFileState>, req_headers: HeaderMap) -> Response {
     record_headers(&state, &req_headers);
     if state.head_delay.load(Ordering::SeqCst) {
+        let _exit_guard = NotifyExitOnDrop(state.head_exits.clone());
         state.head_entered.notify_one();
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut release = state.head_release.clone();
+        let _ = release.wait_for(|released| *released).await;
     }
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::OK;
@@ -168,11 +189,15 @@ async fn start_mock_file_server(payload: Bytes) -> anyhow::Result<MockFileServer
     let recorded = Arc::new(Mutex::new(RecordedHeaders::default()));
     let head_delay = Arc::new(AtomicBool::new(false));
     let head_entered = Arc::new(Notify::new());
+    let (head_release, head_release_rx) = watch::channel(false);
+    let (head_exits_tx, head_exits) = watch::channel(0usize);
     let state = MockFileState {
         payload,
         recorded: recorded.clone(),
         head_delay: head_delay.clone(),
         head_entered: head_entered.clone(),
+        head_release: head_release_rx,
+        head_exits: head_exits_tx,
     };
     let app = Router::new()
         .route("/file.bin", get(mock_get).head(mock_head))
@@ -193,6 +218,8 @@ async fn start_mock_file_server(payload: Bytes) -> anyhow::Result<MockFileServer
         recorded,
         head_delay,
         head_entered,
+        head_release,
+        head_exits,
         stop,
     })
 }
@@ -596,6 +623,7 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
     #[cfg(unix)]
     assert!(!is_autostart_enabled_at(&autostart_path));
 
+    let mut ws_stream = api.connect_ws().await?;
     let created: DownloadItem = api
         .post("/api/v1/downloads")
         .json(&CreateDownloadRequest {
@@ -608,7 +636,26 @@ async fn daemon_pause_resume_cancel_and_settings_endpoints() -> anyhow::Result<(
         .json()
         .await?;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let progress_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_progress = false;
+    while Instant::now() < progress_deadline {
+        let next_msg = tokio::time::timeout(Duration::from_secs(3), ws_stream.next()).await?;
+        let Some(Ok(WsMessage::Text(text))) = next_msg else {
+            continue;
+        };
+        let frame: ProgressFrame = serde_json::from_str(&text)?;
+        if frame.download_id == created.id
+            && frame.status == "downloading"
+            && frame.downloaded_bytes > 0
+        {
+            saw_progress = true;
+            break;
+        }
+    }
+    assert!(
+        saw_progress,
+        "download did not report active progress before pause"
+    );
 
     let paused: DownloadItem = api
         .post(&format!("/api/v1/downloads/{}/pause", created.id))
@@ -1322,7 +1369,16 @@ async fn daemon_double_resume_returns_409_conflict() -> anyhow::Result<()> {
     mock.head_delay.store(true, Ordering::SeqCst);
 
     let resume_path = format!("/api/v1/downloads/{}/resume", created.id);
-    let (res_a, res_b) = tokio::join!(api.post(&resume_path).send(), api.post(&resume_path).send());
+    let resume_a = api.post(&resume_path).send();
+    let resume_b = async {
+        tokio::time::timeout(Duration::from_secs(3), mock.head_entered.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("first resume did not enter mock_head"))?;
+        let resp = api.post(&resume_path).send().await?;
+        mock.release_head();
+        Ok::<reqwest::Response, anyhow::Error>(resp)
+    };
+    let (res_a, res_b) = tokio::join!(resume_a, resume_b);
     let mut statuses = [res_a?.status(), res_b?.status()];
     statuses.sort_by_key(|s| s.as_u16());
     assert_eq!(
@@ -1976,7 +2032,11 @@ async fn mid_probe_cancel_does_not_resurrect_download_or_part_file() -> anyhow::
     assert_eq!(cancel_res?.status(), StatusCode::OK);
     assert_eq!(resume_res?.status(), StatusCode::NOT_FOUND);
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    mock.release_head();
+    let mut head_exits = mock.head_exits.clone();
+    tokio::time::timeout(Duration::from_secs(3), head_exits.wait_for(|&n| n >= 1))
+        .await
+        .map_err(|_| anyhow::anyhow!("mock_head did not exit after cancel"))??;
     assert!(
         api.list_downloads().await?.is_empty(),
         "cancelled download resurrected"
@@ -2439,7 +2499,11 @@ async fn mid_probe_pause_keeps_download_paused_instead_of_downloading() -> anyho
     assert_eq!(pause_res?.status(), StatusCode::OK);
     assert_eq!(resume_res?.status(), StatusCode::OK);
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    mock.release_head();
+    let mut head_exits = mock.head_exits.clone();
+    tokio::time::timeout(Duration::from_secs(3), head_exits.wait_for(|&n| n >= 1))
+        .await
+        .map_err(|_| anyhow::anyhow!("mock_head did not exit after pause"))??;
     let items = api.list_downloads().await?;
     let item = items
         .iter()
@@ -2513,8 +2577,11 @@ async fn start_download_with_cancel_aborts_before_persisting_during_probe() -> a
         ..Default::default()
     };
     let trigger = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(3), mock.head_entered.notified())
+            .await
+            .expect("start_download_with_cancel did not enter mock_head");
         cancelled.store(true, Ordering::SeqCst);
+        mock.release_head();
     };
     let (res, ()) = tokio::join!(
         engine.start_download_with_cancel(spec, move || cancelled_check.load(Ordering::SeqCst)),
@@ -2944,6 +3011,7 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
         .post("/api/v1/downloads/dl-race-pause/pause")
         .send()
         .await?;
+    file_server.release_head();
     let resume2 = tokio::spawn(async move {
         api_r2
             .post("/api/v1/downloads/dl-race-pause/resume")
@@ -3429,6 +3497,7 @@ async fn live_bandwidth_update_applies_to_starting_download() -> anyhow::Result<
         settings.general.bandwidth_limit_kbps = 0;
         let put_resp = api.put("/api/v1/settings").json(&settings).send().await?;
         assert_eq!(put_resp.status(), StatusCode::OK);
+        mock.release_head();
         Ok::<(), anyhow::Error>(())
     };
 

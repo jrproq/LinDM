@@ -38,12 +38,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Exclude workspace and Cargo directories from Windows Defender
         shell: pwsh
         run: |
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
-          foreach ($dir in @("${{ github.workspace }}", $cargoHome)) {
+          foreach ($dir in @($env:GITHUB_WORKSPACE, $cargoHome)) {
             if ($dir) {
               try {
                 Add-MpPreference -ExclusionPath $dir -ErrorAction Stop

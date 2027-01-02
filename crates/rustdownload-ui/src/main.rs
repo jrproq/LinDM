@@ -19,26 +19,31 @@ mod ui_tests;
 mod window_bounds;
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::bail;
 use gpui_kit::assets::icon_assets;
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, ThemeMode, WindowExt as _};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, ThemeMode, VirtualListScrollHandle, WindowExt as _,
+};
 use gpui_kit::{
-    actions, AnyWindowHandle, App, AppContext as _, AssetSource, ClipboardItem, Context, DisplayId,
-    Entity, FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, PathPromptOptions, QuitMode, Render, Result, SharedString, Styled as _,
-    Subscription, Task, WeakEntity, Window, WindowId,
+    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, ClipboardItem, Context,
+    DisplayId, Entity, FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, PathPromptOptions, Pixels, QuitMode, Render, Result,
+    SharedString, Size, Styled as _, Subscription, Task, WeakEntity, Window, WindowId,
 };
 use rustdownload_client::{
     clipboard_download_url, filter_view_ids, is_pausable_status, is_resumable_status,
     load_ui_scale_percent, load_ui_theme, run_daemon_check, save_ui_theme, CreateDownloadRequest,
-    DaemonEndpoint, DownloadItem, EndpointArgs, QueueFilter, SortColumn, UiTheme,
+    DaemonEndpoint, DaemonEvent, DownloadItem, EndpointArgs, QueueFilter, SortColumn, UiTheme,
 };
 use rustdownload_core::{
     clamp_ui_scale_percent, step_ui_scale_percent, DownloadOptions, PersistedStatus, Settings,
@@ -571,6 +576,8 @@ impl AppCore {
         events: impl IntoIterator<Item = BridgeEvent>,
         cx: &mut Context<Self>,
     ) {
+        let mut saw_any = false;
+        let mut saw_non_progress = false;
         let mut refresh_downloads = false;
         let mut trigger_startup_update_check = false;
         let mut started_ids = Vec::new();
@@ -581,6 +588,10 @@ impl AppCore {
         let mut new_active_pairing = false;
 
         for event in events {
+            saw_any = true;
+            if !matches!(event, BridgeEvent::Daemon(DaemonEvent::Progress(_))) {
+                saw_non_progress = true;
+            }
             let effects = self.state.apply_event(event);
             refresh_downloads |= effects.refresh_downloads;
             trigger_startup_update_check |= effects.trigger_startup_update_check;
@@ -670,7 +681,16 @@ impl AppCore {
         }
 
         self.sync_progress_windows(cx);
-        cx.notify();
+        let settings_open = self
+            .main_window
+            .as_ref()
+            .and_then(|(_, weak_shell)| weak_shell.upgrade())
+            .is_some_and(|shell| shell.read(cx).settings_open);
+        // Skip AppCore notification on progress-only ticks while Settings is open so GPUI's
+        // tracked-entity invalidation does not rebuild Settings at 4 Hz.
+        if saw_non_progress || (saw_any && !settings_open) {
+            cx.notify();
+        }
     }
 
     pub fn handle_tray_command(&mut self, cmd: TrayCommand, cx: &mut Context<Self>) {
@@ -1241,8 +1261,14 @@ pub struct AppShell {
     file_type_filter: Option<FileTypeFilter>,
     search_input: Entity<InputState>,
     search_query_lower: String,
+    downloads_scroll_handle: VirtualListScrollHandle,
+    cached_virtual_row_sizes: (usize, Pixels, Rc<Vec<Size<Pixels>>>),
     settings_open: bool,
     settings_ui: SettingsViewState,
+    #[cfg(test)]
+    render_count: usize,
+    #[cfg(test)]
+    last_rendered_virtual_range: Cell<Option<(usize, usize)>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1276,10 +1302,51 @@ impl AppShell {
             file_type_filter: None,
             search_input,
             search_query_lower: String::new(),
+            downloads_scroll_handle: VirtualListScrollHandle::new(),
+            cached_virtual_row_sizes: (0, px(0.0), Rc::new(Vec::new())),
             settings_open: false,
             settings_ui: SettingsViewState::default(),
+            #[cfg(test)]
+            render_count: 0,
+            #[cfg(test)]
+            last_rendered_virtual_range: Cell::new(None),
             _subscriptions: vec![search_sub, appearance_sub, core_sub],
         }
+    }
+
+    pub(crate) fn downloads_scroll_handle(&self) -> VirtualListScrollHandle {
+        self.downloads_scroll_handle.clone()
+    }
+
+    pub(crate) fn virtual_row_sizes(
+        &mut self,
+        count: usize,
+        row_height: Pixels,
+    ) -> Rc<Vec<Size<Pixels>>> {
+        if self.cached_virtual_row_sizes.0 != count || self.cached_virtual_row_sizes.1 != row_height
+        {
+            self.cached_virtual_row_sizes = (
+                count,
+                row_height,
+                Rc::new(vec![size(px(0.0), row_height); count]),
+            );
+        }
+        Rc::clone(&self.cached_virtual_row_sizes.2)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_virtual_range(&self, start: usize, end: usize) {
+        self.last_rendered_virtual_range.set(Some((start, end)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_count(&self) -> usize {
+        self.render_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_rendered_virtual_range(&self) -> Option<(usize, usize)> {
+        self.last_rendered_virtual_range.get()
     }
 
     pub fn bridge_state<'a>(&self, cx: &'a App) -> &'a BridgeState {
@@ -1570,6 +1637,10 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
         let aggregate_speed = if self.settings_open {
             0
         } else {
@@ -1666,7 +1737,7 @@ impl Render for AppShell {
                     .min_h_0()
                     .min_w_0()
                     .child(sidebar::render_sidebar(self, queue_counts, file_counts, cx))
-                    .child(downloads::render_workspace(self, cx))
+                    .child(downloads::render_workspace(self, window, cx))
                     .into_any_element()
             })
     }

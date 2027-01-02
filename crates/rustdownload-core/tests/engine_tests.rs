@@ -25,7 +25,7 @@ use rustdownload_core::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 const PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 const TEST_ETAG: &str = "\"rustdownload-test-10mb-v1\"";
@@ -1559,17 +1559,64 @@ async fn single_stream_buffered_and_zero_copy_pwrite_matches_sha256() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_lowering_bandwidth_limit_slows_active_download() {
+    #[derive(Clone)]
+    struct GatedThrottleState {
+        payload: Bytes,
+        first_get_entered: Arc<Notify>,
+        allow_body: watch::Receiver<bool>,
+    }
+
+    async fn head_gated(State(st): State<GatedThrottleState>) -> Response {
+        head_response(st.payload.len(), Some("bytes"), None)
+    }
+
+    async fn get_gated(State(st): State<GatedThrottleState>, req_headers: HeaderMap) -> Response {
+        st.first_get_entered.notify_one();
+        let mut allow = st.allow_body.clone();
+        let _ = allow.wait_for(|released| *released).await;
+
+        let total = st.payload.len();
+        if let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some((start, end)) = parse_single_range(range_val, total) {
+                let slice = st.payload.slice(start..=end);
+                let mut resp = Response::new(Body::from(slice.clone()));
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                let headers = resp.headers_mut();
+                insert_header(headers, CONTENT_LENGTH, &slice.len().to_string());
+                insert_header(
+                    headers,
+                    CONTENT_RANGE,
+                    &format!("bytes {start}-{end}/{total}"),
+                );
+                headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                return resp;
+            }
+        }
+        let mut resp = Response::new(Body::from(st.payload.clone()));
+        *resp.status_mut() = StatusCode::OK;
+        insert_header(resp.headers_mut(), CONTENT_LENGTH, &total.to_string());
+        resp
+    }
+
     let payload_size = 512 * 1024;
     let payload = generate_deterministic_payload(payload_size);
     let expected_sha = sha256_bytes(&payload);
-    let (addr, _metrics, shutdown) = spawn_test_server(payload).await.unwrap();
+    let first_get_entered = Arc::new(Notify::new());
+    let (allow_body_tx, allow_body_rx) = watch::channel(false);
+    let app = Router::new()
+        .route("/payload.bin", get(get_gated).head(head_gated))
+        .with_state(GatedThrottleState {
+            payload,
+            first_get_entered: Arc::clone(&first_get_entered),
+            allow_body: allow_body_rx,
+        });
+    let (addr, shutdown) = spawn_router(app).await.unwrap();
 
     let temp = TempDir::new().unwrap();
     let settings = make_settings(&temp, 2, 2000);
     let db_path = temp.path().join("live_throttle.sqlite");
     let engine = DownloadEngine::new(settings, &db_path).unwrap();
 
-    let started = Instant::now();
     let (handle, join) = engine
         .start_download(DownloadTaskSpec {
             url: format!("http://{addr}/payload.bin"),
@@ -1578,11 +1625,15 @@ async fn live_lowering_bandwidth_limit_slows_active_download() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(3), first_get_entered.notified())
+        .await
+        .expect("expected active download worker to send GET before lowering cap");
     handle.set_bandwidth_limit_kbps(256);
+    let throttled_started = Instant::now();
+    let _ = allow_body_tx.send(true);
 
     let outcome = join.await.unwrap().unwrap();
-    let elapsed = started.elapsed();
+    let elapsed = throttled_started.elapsed();
 
     let completed = expect_completed(outcome);
     assert_eq!(completed.total_bytes, payload_size as u64);
@@ -1808,15 +1859,18 @@ async fn aimd_pauses_promptly_mid_cooldown() {
         .await
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !state.got_429.load(Ordering::SeqCst) && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let mut progress_rx = handle.subscribe_progress();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        progress_rx.wait_for(|p| p.adaptive_concurrency_cap.is_some() && p.active_workers == 0),
+    )
+    .await
+    .expect("expected worker to hit 429 and enter cooldown before pause")
+    .unwrap();
     assert!(
         state.got_429.load(Ordering::SeqCst),
         "expected worker to hit 429 before pause"
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let pause_started = Instant::now();
     handle.pause();
@@ -2919,7 +2973,7 @@ async fn resume_unknown_size_206_truncates_stale_trailing_bytes(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{Read, Write};
 
-    let first_payload = generate_deterministic_payload(100 * 1024);
+    let first_payload = generate_deterministic_payload(256 * 1024);
     let second_payload = generate_deterministic_payload(50 * 1024);
     let expected_sha = sha256_bytes(&second_payload);
     let first_p = first_payload.clone();
@@ -2997,17 +3051,22 @@ async fn resume_unknown_size_206_truncates_stale_trailing_bytes(
         })
         .await?;
     let id = handle.download_id().to_string();
+    let mut progress_rx = handle.subscribe_progress();
 
     sent_rx.recv_timeout(Duration::from_secs(3))?;
-    // Allow reqwest to read the 100 KiB chunk into single-stream's write_buf before pausing.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait deterministically until single-stream flushes and publishes all 256 KiB before pausing.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        progress_rx.wait_for(|p| p.downloaded_bytes == first_payload.len() as u64),
+    )
+    .await??;
 
     handle.pause();
     let _ = release_tx.send(());
     let paused_outcome = join.await??;
     match paused_outcome {
-        DownloadOutcome::Paused(p) => assert_eq!(p.downloaded_bytes, 100 * 1024),
-        other => panic!("expected Paused(100 KiB), got {other:?}"),
+        DownloadOutcome::Paused(p) => assert_eq!(p.downloaded_bytes, first_payload.len() as u64),
+        other => panic!("expected Paused(256 KiB), got {other:?}"),
     }
 
     let resumed = expect_completed(engine.resume(&id).await?);
