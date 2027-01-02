@@ -1,3 +1,9 @@
+[profile.default]
+# Keep retries disabled so timing and concurrency bugs surface immediately.
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "500ms"
+
 [test-groups]
 # Serialize GPUI UI tests so Xvfb/Vulkan display state cannot race.
 gpui-ui = { max-threads = 1 }

@@ -6,15 +6,17 @@ on:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "LICENSE"
   pull_request:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -22,9 +24,12 @@ permissions:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  # Use thin LTO + parallel codegen on PR/main CI; release tags keep full fat LTO from Cargo.toml.
-  CARGO_PROFILE_RELEASE_LTO: thin
+  # Disable MSVC PDB debuginfo on CI dev/test builds to cut link I/O and cache size.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # Fast non-LTO release profile for CI packaging/smoke tests; release.yml keeps full fat LTO from Cargo.toml.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
@@ -33,6 +38,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Exclude workspace and Cargo directories from Windows Defender
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          foreach ($dir in @("${{ github.workspace }}", $cargoHome)) {
+            if ($dir) {
+              try {
+                Add-MpPreference -ExclusionPath $dir -ErrorAction Stop
+              } catch {
+                Write-Warning "Could not add Windows Defender exclusion for ${dir}: $($_.Exception.Message)"
+              }
+            }
+          }
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable

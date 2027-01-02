@@ -6,15 +6,17 @@ on:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "LICENSE"
   pull_request:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -49,11 +51,39 @@ jobs:
           cache-dependency-path: extension/package-lock.json
 
       - name: Build and lint browser extensions
-        working-directory: extension
         run: |
-          npm ci
-          npm run build:all
-          npm run lint
+          npm --prefix extension ci
+          npm --prefix extension run build:all
+          npm --prefix extension run lint
+
+      - name: Verify version and native messaging ID parity
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const ws = cargo.split("[workspace.package]")[1] || "";
+            const ver = (/^\s*version\s*=\s*"([^"]+)"/m.exec(ws) || [])[1];
+            assert.ok(ver, "missing workspace version in Cargo.toml");
+            const pkg = JSON.parse(fs.readFileSync("extension/package.json", "utf8"));
+            const chrome = JSON.parse(fs.readFileSync("extension/manifest.chrome.json", "utf8"));
+            const firefox = JSON.parse(fs.readFileSync("extension/manifest.firefox.json", "utf8"));
+            assert.equal(pkg.version, ver, "extension/package.json version drift");
+            assert.equal(chrome.version, ver, "extension/manifest.chrome.json version drift");
+            assert.equal(firefox.version, ver, "extension/manifest.firefox.json version drift");
+            assert.equal(firefox.browser_specific_settings?.gecko?.id, "lindm@local.dev", "Firefox gecko.id drift");
+            const messagingTs = fs.readFileSync("extension/src/messaging.ts", "utf8");
+            assert.match(messagingTs, /NATIVE_HOST_NAME\s*=\s*"com\.rustdownload\.host"/, "extension/src/messaging.ts NATIVE_HOST_NAME drift");
+            for (const p of [
+              "packaging/native-messaging/com.rustdownload.host.firefox.json",
+              "packaging/windows/com.rustdownload.host.firefox.json",
+            ]) {
+              const host = JSON.parse(fs.readFileSync(p, "utf8"));
+              assert.equal(host.name, "com.rustdownload.host", `${p} name drift`);
+              assert.deepEqual(host.allowed_extensions, ["lindm@local.dev"], `${p} allowed_extensions drift`);
+            }
+            console.log(`Version (${ver}) and ID parity verified`);
+          '
 
   linux-and-extension-check:
     runs-on: ubuntu-24.04
@@ -112,9 +142,10 @@ jobs:
         run: test -x target/debug/rustdownload-daemon || cargo build --locked -p rustdownload-daemon --bin rustdownload-daemon
 
       - name: Test browser extensions against daemon
-        working-directory: extension
         env:
           RUSTDOWNLOAD_DAEMON_BIN: ${{ github.workspace }}/target/debug/rustdownload-daemon
         run: |
-          npm ci
-          npm test
+          npm --prefix extension ci
+          npm --prefix extension run build:all
+          npm --prefix extension run lint
+          npm --prefix extension test

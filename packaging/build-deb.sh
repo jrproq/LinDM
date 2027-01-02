@@ -4,6 +4,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+# cargo-deb asset paths and the dpkg-deb fallback read $repo_root/target/release.
+unset CARGO_TARGET_DIR
+
 if ! command -v cargo >/dev/null 2>&1 && [ -x "${HOME}/.cargo/bin/cargo" ]; then
     export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
@@ -160,4 +163,4 @@ for expected in \
     fi
 done
 
-echo "$deb_path"
+echo "Built Debian package: $deb_path"

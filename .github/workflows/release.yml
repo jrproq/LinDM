@@ -15,8 +15,49 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  verify-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify tag, workspace, and extension manifest parity
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const ws = cargo.split("[workspace.package]")[1] || "";
+            const ver = (/^\s*version\s*=\s*"([^"]+)"/m.exec(ws) || [])[1];
+            assert.ok(ver, "missing [workspace.package].version in Cargo.toml");
+            const pkg = JSON.parse(fs.readFileSync("extension/package.json", "utf8"));
+            const chrome = JSON.parse(fs.readFileSync("extension/manifest.chrome.json", "utf8"));
+            const firefox = JSON.parse(fs.readFileSync("extension/manifest.firefox.json", "utf8"));
+            assert.equal(pkg.version, ver, `extension/package.json (${pkg.version}) != Cargo.toml (${ver})`);
+            assert.equal(chrome.version, ver, `extension/manifest.chrome.json (${chrome.version}) != Cargo.toml (${ver})`);
+            assert.equal(firefox.version, ver, `extension/manifest.firefox.json (${firefox.version}) != Cargo.toml (${ver})`);
+            assert.equal(firefox.browser_specific_settings?.gecko?.id, "lindm@local.dev", "Firefox gecko.id drift");
+            const messagingTs = fs.readFileSync("extension/src/messaging.ts", "utf8");
+            assert.match(messagingTs, /NATIVE_HOST_NAME\s*=\s*"com\.rustdownload\.host"/, "extension/src/messaging.ts NATIVE_HOST_NAME drift");
+            for (const p of [
+              "packaging/native-messaging/com.rustdownload.host.firefox.json",
+              "packaging/windows/com.rustdownload.host.firefox.json",
+            ]) {
+              const host = JSON.parse(fs.readFileSync(p, "utf8"));
+              assert.equal(host.name, "com.rustdownload.host", `${p} name drift`);
+              assert.deepEqual(host.allowed_extensions, ["lindm@local.dev"], `${p} allowed_extensions drift`);
+            }
+            const ref = process.env.GITHUB_REF || "";
+            const refName = process.env.GITHUB_REF_NAME || "";
+            if (ref.startsWith("refs/tags/v")) {
+              assert.equal(refName, `v${ver}`, `git tag ${refName} does not match Cargo.toml version v${ver}`);
+            }
+            console.log(`Release metadata verified for v${ver} (ref=${refName || "workflow_dispatch"})`);
+          '
+
   build-linux:
     runs-on: ubuntu-24.04
+    needs: [verify-release]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -135,9 +176,27 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    needs: [verify-release]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Exclude workspace and Cargo directories from Windows Defender
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          foreach ($dir in @("${{ github.workspace }}", $cargoHome)) {
+            if ($dir) {
+              try {
+                Add-MpPreference -ExclusionPath $dir -ErrorAction Stop
+              } catch {
+                Write-Warning "Could not add Windows Defender exclusion for ${dir}: $($_.Exception.Message)"
+              }
+            }
+          }
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -207,14 +266,18 @@ jobs:
       - name: Generate unified SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          shopt -s failglob
-          sha256sum \
-            rustdownload_*.deb \
-            rustdownload-chrome.zip \
-            rustdownload-firefox.zip \
-            rustdownload-setup-*-x64.exe \
-            rustdownload-portable-*-x64.zip \
-            > SHA256SUMS.txt
+          version="${GITHUB_REF_NAME#v}"
+          expected=(
+            "rustdownload_${version}_amd64.deb"
+            "rustdownload-chrome.zip"
+            "rustdownload-firefox.zip"
+            "rustdownload-setup-${version}-x64.exe"
+            "rustdownload-portable-${version}-x64.zip"
+          )
+          for asset in "${expected[@]}"; do
+            test -f "$asset" || { echo "Missing expected release asset: $asset" >&2; ls -la >&2; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -230,3 +293,24 @@ jobs:
             release-assets/rustdownload-setup-*-x64.exe
             release-assets/rustdownload-portable-*-x64.zip
             release-assets/SHA256SUMS.txt
+
+      - name: Prune stale release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          declare -A keep=(
+            ["rustdownload_${version}_amd64.deb"]=1
+            ["rustdownload-chrome.zip"]=1
+            ["rustdownload-firefox.zip"]=1
+            ["rustdownload-setup-${version}-x64.exe"]=1
+            ["rustdownload-portable-${version}-x64.zip"]=1
+            ["SHA256SUMS.txt"]=1
+          )
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if [ -z "${keep[$asset]+x}" ]; then
+              echo "Deleting stale release asset: $asset"
+              gh release delete-asset "${{ github.ref_name }}" "$asset" --yes
+            fi
+          done < <(gh release view "${{ github.ref_name }}" --json assets --jq '.assets[].name')

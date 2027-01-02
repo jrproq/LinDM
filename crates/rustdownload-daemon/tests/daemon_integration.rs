@@ -32,7 +32,7 @@ use rustdownload_daemon::{
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -49,12 +49,14 @@ struct MockFileState {
     payload: Bytes,
     recorded: Arc<Mutex<RecordedHeaders>>,
     head_delay: Arc<AtomicBool>,
+    head_entered: Arc<Notify>,
 }
 
 struct MockFileServer {
     addr: SocketAddr,
     recorded: Arc<Mutex<RecordedHeaders>>,
     head_delay: Arc<AtomicBool>,
+    head_entered: Arc<Notify>,
     stop: oneshot::Sender<()>,
 }
 
@@ -112,6 +114,7 @@ fn record_headers(state: &MockFileState, req_headers: &HeaderMap) {
 async fn mock_head(State(state): State<MockFileState>, req_headers: HeaderMap) -> Response {
     record_headers(&state, &req_headers);
     if state.head_delay.load(Ordering::SeqCst) {
+        state.head_entered.notify_one();
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let mut resp = Response::new(Body::empty());
@@ -164,10 +167,12 @@ async fn mock_get(State(state): State<MockFileState>, req_headers: HeaderMap) ->
 async fn start_mock_file_server(payload: Bytes) -> anyhow::Result<MockFileServer> {
     let recorded = Arc::new(Mutex::new(RecordedHeaders::default()));
     let head_delay = Arc::new(AtomicBool::new(false));
+    let head_entered = Arc::new(Notify::new());
     let state = MockFileState {
         payload,
         recorded: recorded.clone(),
         head_delay: head_delay.clone(),
+        head_entered: head_entered.clone(),
     };
     let app = Router::new()
         .route("/file.bin", get(mock_get).head(mock_head))
@@ -187,6 +192,7 @@ async fn start_mock_file_server(payload: Bytes) -> anyhow::Result<MockFileServer
         addr,
         recorded,
         head_delay,
+        head_entered,
         stop,
     })
 }
@@ -1957,10 +1963,14 @@ async fn mid_probe_cancel_does_not_resurrect_download_or_part_file() -> anyhow::
 
     let resume_req = api.post("/api/v1/downloads/dl-midprobe/resume").send();
     let cancel_task = async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        api.post("/api/v1/downloads/dl-midprobe/cancel")
-            .send()
+        tokio::time::timeout(Duration::from_secs(3), mock.head_entered.notified())
             .await
+            .map_err(|_| anyhow::anyhow!("resume did not enter mock_head"))?;
+        Ok::<reqwest::Response, anyhow::Error>(
+            api.post("/api/v1/downloads/dl-midprobe/cancel")
+                .send()
+                .await?,
+        )
     };
     let (resume_res, cancel_res) = tokio::join!(resume_req, cancel_task);
     assert_eq!(cancel_res?.status(), StatusCode::OK);
@@ -2416,8 +2426,14 @@ async fn mid_probe_pause_keeps_download_paused_instead_of_downloading() -> anyho
 
     let resume_req = api.post("/api/v1/downloads/dl-midpause/resume").send();
     let pause_task = async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        api.post("/api/v1/downloads/dl-midpause/pause").send().await
+        tokio::time::timeout(Duration::from_secs(3), mock.head_entered.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("resume did not enter mock_head"))?;
+        Ok::<reqwest::Response, anyhow::Error>(
+            api.post("/api/v1/downloads/dl-midpause/pause")
+                .send()
+                .await?,
+        )
     };
     let (resume_res, pause_res) = tokio::join!(resume_req, pause_task);
     assert_eq!(pause_res?.status(), StatusCode::OK);
@@ -2921,14 +2937,13 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
             .send()
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let pause_fut = tokio::spawn(async move {
-        api_p
-            .post("/api/v1/downloads/dl-race-pause/pause")
-            .send()
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(3), file_server.head_entered.notified())
+        .await
+        .map_err(|_| anyhow::anyhow!("resume1 did not enter mock_head"))?;
+    let p_res = api_p
+        .post("/api/v1/downloads/dl-race-pause/pause")
+        .send()
+        .await?;
     let resume2 = tokio::spawn(async move {
         api_r2
             .post("/api/v1/downloads/dl-race-pause/resume")
@@ -2937,7 +2952,6 @@ async fn concurrent_pause_and_resume_while_starting_emits_single_pause_and_keeps
     });
 
     let r1_res = resume1.await??;
-    let p_res = pause_fut.await??;
     let r2_res = resume2.await??;
     assert_eq!(r1_res.status(), StatusCode::OK);
     assert_eq!(p_res.status(), StatusCode::OK);
@@ -3408,7 +3422,9 @@ async fn live_bandwidth_update_applies_to_starting_download() -> anyhow::Result<
         .send();
 
     let update_task = async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::timeout(Duration::from_secs(3), mock.head_entered.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("create did not enter mock_head"))?;
         let mut settings: Settings = api.get("/api/v1/settings").send().await?.json().await?;
         settings.general.bandwidth_limit_kbps = 0;
         let put_resp = api.put("/api/v1/settings").json(&settings).send().await?;

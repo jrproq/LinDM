@@ -1,8 +1,7 @@
-/target/
-crates/*/target/
+target/
 **/*.rs.bk
 
-=extension/node_modules/
+extension/node_modules/
 extension/dist/
 extension/dist-test/
 *.tsbuildinfo
@@ -33,5 +32,3 @@ AGENTS.md
 Thumbs.db
 *.swp
 *~
-
-extension/node_modules/
