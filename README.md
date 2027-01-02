@@ -49,9 +49,11 @@ Manual `.deb` packages (`rustdownload_1.0.0_amd64.deb`), Windows installers, por
 
 ## Browser Extension
 
-### Firefox and Zen Browser
+### Firefox, Zen Browser, and LibreWolf
 
-Install the Firefox extension package (`rustdownload-firefox.zip` from [GitHub Releases](https://github.com/jrproq/rustdownload/releases/latest), or load `/usr/share/rustdownload/extensions/firefox/manifest.json` via `about:debugging#/runtime/this-firefox` for local testing). It pairs automatically through the `com.rustdownload.host` native messaging host registered during installation.
+Install the signed extension in one click from [Firefox Add-ons (AMO)](https://addons.mozilla.org/en-US/firefox/addon/rustdownloader-companion/). It pairs automatically through the `com.rustdownload.host` native messaging host registered during installation. On sandboxed Flatpak browsers (such as Flatpak Zen), click **Connect** in the extension popup to complete one-time 6-digit pairing in `rustdownload`.
+
+Note: `rustdownload-firefox.zip` in [GitHub Releases](https://github.com/jrproq/rustdownload/releases/latest) is the unsigned build archive; use Firefox Add-ons for normal Firefox and Zen installs.
 
 ### Chrome, Brave, Edge, and Chromium
 

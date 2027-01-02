@@ -108,16 +108,17 @@
         <article id="browser-extension" class="docs-block">
           <h2>Browser Extension &amp; Pairing</h2>
 
-          <h3>Firefox and Zen Browser</h3>
+          <h3>Firefox, Zen Browser, and LibreWolf</h3>
           <ol>
-            <li>Download <code>rustdownload-firefox.zip</code> from <a href="https://github.com/jrproq/rustdownload/releases/latest">GitHub Releases</a> (on Linux, the <code>.deb</code> also unpacks it to <code>/usr/share/rustdownload/extensions/firefox/</code>).</li>
-            <li>For temporary local loading, open <code>about:debugging#/runtime/this-firefox</code>, click <strong>Load Temporary Add-on...</strong>, and select <code>manifest.json</code> or <code>rustdownload-firefox.zip</code>.</li>
-            <li>Firefox connects automatically through the <code>com.rustdownload.host</code> native messaging host registered during installation.</li>
+            <li>Install the signed extension in one click from <a href="https://addons.mozilla.org/en-US/firefox/addon/rustdownloader-companion/" target="_blank" rel="noopener noreferrer">Firefox Add-ons (AMO)</a>.</li>
+            <li>Native Firefox and Zen installs connect automatically through the <code>com.rustdownload.host</code> native messaging host registered during installation.</li>
+            <li>On sandboxed Flatpak browsers (for example, Flatpak Zen), open rustdownload, click the extension toolbar icon, and click <strong>Connect</strong> to complete one-time 6-digit pairing.</li>
           </ol>
+          <p><code>rustdownload-firefox.zip</code> in <a href="https://github.com/jrproq/rustdownload/releases/latest">GitHub Releases</a> is the unsigned build archive; use Firefox Add-ons for normal Firefox and Zen installs.</p>
 
-          <h3>Chromium-based browsers</h3>
+          <h3>Chrome, Edge, Brave, and Chromium</h3>
           <ol>
-            <li>Download and unzip <code>rustdownload-chrome.zip</code> from <a href="https://github.com/jrproq/rustdownload/releases/latest">GitHub Releases</a> (already unpacked at <code>/usr/share/rustdownload/extensions/chrome/</code> on Linux).</li>
+            <li>Download and extract <code>rustdownload-chrome.zip</code> from <a href="https://github.com/jrproq/rustdownload/releases/latest">GitHub Releases</a> (already unpacked at <code>/usr/share/rustdownload/extensions/chrome/</code> on Linux).</li>
             <li>Open <code>chrome://extensions</code>, enable <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>.</li>
             <li>Open the rustdownload desktop window, click the rustdownload toolbar icon, select <strong>Connect to rustdownload</strong>, verify the 6-digit code, and approve pairing.</li>
           </ol>
