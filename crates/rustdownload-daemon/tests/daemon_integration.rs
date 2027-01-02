@@ -748,7 +748,7 @@ fn standalone_native_host_binary_returns_extension_token_only() -> anyhow::Resul
         bin,
         &[
             "com.rustdownload.host.firefox.json",
-            "rustdownload@jrproq.dev",
+            "lindm@local.dev",
             "--parent-window=0",
         ],
         &config_dir,

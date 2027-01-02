@@ -8,7 +8,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use rustdownload_client::{format_bytes, UiTheme, ABOUT_LINKS};
-use rustdownload_core::{ProxyMode, Settings, SpawnMode};
+use rustdownload_core::{ProxyMode, Settings, SpawnMode, UI_SCALE_AUTO};
 
 use crate::bridge::UpdateCheckState;
 use crate::settings_dialogs;
@@ -432,11 +432,68 @@ fn render_appearance_segmented(current: UiTheme, cx: &Context<AppShell>) -> AnyE
         .into_any_element()
 }
 
+fn render_ui_scale_segmented(current_percent: u16, cx: &Context<AppShell>) -> AnyElement {
+    let options = [
+        (UI_SCALE_AUTO, "Auto", "ui-scale-auto"),
+        (90, "90%", "ui-scale-90"),
+        (100, "100%", "ui-scale-100"),
+        (110, "110%", "ui-scale-110"),
+        (125, "125%", "ui-scale-125"),
+        (140, "140%", "ui-scale-140"),
+    ];
+
+    h_flex()
+        .items_center()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .p_0p5()
+        .gap_0p5()
+        .children(options.into_iter().map(|(percent, label, id)| {
+            let selected = percent == current_percent;
+            let btn = if selected {
+                Button::new(id)
+                    .outline()
+                    .xsmall()
+                    .px_2()
+                    .border_color(cx.theme().primary)
+                    .text_color(cx.theme().foreground)
+            } else {
+                Button::new(id)
+                    .ghost()
+                    .xsmall()
+                    .px_2()
+                    .text_color(cx.theme().muted_foreground)
+            };
+            btn.label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ui_scale_percent(percent, cx);
+                }))
+        }))
+        .into_any_element()
+}
+
 fn render_general_section(
     shell: &AppShell,
     settings: &Settings,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
+    #[cfg(target_os = "macos")]
+    const SCALE_DESC: &str = "Adjust interface text and control size (Cmd +/-, Cmd+0).";
+    #[cfg(not(target_os = "macos"))]
+    const SCALE_DESC: &str = "Adjust interface text and control size (Ctrl +/-, Ctrl+0).";
+
+    let scale_percent = shell.ui_scale_percent(cx);
+    let auto_percent = shell.auto_ui_scale_percent(cx);
+    let scale_detail = if scale_percent == UI_SCALE_AUTO {
+        Some(SharedString::from(format!("Auto ({auto_percent}%)")))
+    } else if ![90, 100, 110, 125, 140].contains(&scale_percent) {
+        Some(SharedString::from(format!("{scale_percent}%")))
+    } else {
+        None
+    };
+
     let download_dir_str = settings.general.download_dir.display().to_string();
     let temp_dir_str = settings.general.temp_dir.display().to_string();
     let category_summary = settings.general.category_folders.summary();
@@ -451,6 +508,13 @@ fn render_general_section(
             "Choose a light, dark, or system-matched theme.",
             None,
             render_appearance_segmented(shell.ui_theme(cx), cx),
+            cx,
+        ),
+        setting_row(
+            "Interface scale",
+            SCALE_DESC,
+            scale_detail,
+            render_ui_scale_segmented(scale_percent, cx),
             cx,
         ),
         setting_row(

@@ -7,7 +7,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const REQUIRED_PERMISSIONS = ["downloads", "cookies", "storage", "webRequest", "contextMenus", "alarms"];
 const REQUIRED_HOST_PERMISSIONS = ["http://*/*", "https://*/*"];
 const REQUIRED_ICON_SIZES = ["16", "32", "48", "128"];
-const EXPECTED_GECKO_ID = "rustdownload@jrproq.dev";
+const EXPECTED_GECKO_ID = "lindm@local.dev";
 
 async function assertNonEmptyFile(filePath, label) {
   await access(filePath);

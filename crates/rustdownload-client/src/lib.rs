@@ -99,6 +99,15 @@ pub fn save_ui_theme(config_dir: &Path, theme: UiTheme) -> std::io::Result<()> {
     fs::write(config_dir.join(UI_THEME_FILENAME), theme.as_str())
 }
 
+pub fn load_ui_scale_percent(config_dir: &Path) -> u16 {
+    let Ok(raw) = fs::read_to_string(config_dir.join("settings.json")) else {
+        return rustdownload_core::UI_SCALE_AUTO;
+    };
+    serde_json::from_str::<Settings>(&raw).map_or(rustdownload_core::UI_SCALE_AUTO, |s| {
+        rustdownload_core::clamp_ui_scale_percent(s.general.ui_scale_percent)
+    })
+}
+
 pub const UI_LAYOUT_FILENAME: &str = "ui-layout.json";
 pub const UI_LAYOUT_VERSION: u32 = 2;
 pub const TABLE_COLUMN_COUNT: usize = 6;
@@ -2315,5 +2324,57 @@ mod tests {
             parsed.general.target_directory_for("notes.unknown"),
             PathBuf::from("/tmp/dl")
         );
+        assert_eq!(
+            parsed.general.ui_scale_percent,
+            rustdownload_core::UI_SCALE_AUTO
+        );
+    }
+
+    #[test]
+    fn v100_settings_json_deserializes_with_auto_ui_scale() -> anyhow::Result<()> {
+        let v100_json = r#"{
+            "general": {
+                "max_connections": 8,
+                "max_concurrent_downloads": 3,
+                "spawn_mode": "all_at_once",
+                "bandwidth_limit_kbps": 0,
+                "default_ua": "rustdownload/1.0.0",
+                "force_default_ua": false,
+                "download_dir": "/tmp/dl",
+                "create_category_folders": false,
+                "temp_dir": "/tmp/parts",
+                "preserve_server_mtime": false,
+                "show_completion_dialog": true,
+                "show_progress_window": true,
+                "autostart": false,
+                "close_to_tray": true,
+                "check_updates_on_startup": true
+            }
+        }"#;
+        let parsed: Settings = serde_json::from_str(v100_json)?;
+        assert_eq!(
+            parsed.general.ui_scale_percent,
+            rustdownload_core::UI_SCALE_AUTO
+        );
+
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            load_ui_scale_percent(dir.path()),
+            rustdownload_core::UI_SCALE_AUTO
+        );
+        fs::write(dir.path().join("settings.json"), v100_json)?;
+        assert_eq!(
+            load_ui_scale_percent(dir.path()),
+            rustdownload_core::UI_SCALE_AUTO
+        );
+
+        let mut custom = Settings::default();
+        custom.general.ui_scale_percent = 125;
+        fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_string(&custom)?,
+        )?;
+        assert_eq!(load_ui_scale_percent(dir.path()), 125);
+        Ok(())
     }
 }

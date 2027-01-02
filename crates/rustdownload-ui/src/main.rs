@@ -35,10 +35,14 @@ use gpui_kit::{
 };
 use rustdownload_client::{
     clipboard_download_url, filter_view_ids, is_pausable_status, is_resumable_status,
-    load_ui_theme, run_daemon_check, save_ui_theme, CreateDownloadRequest, DaemonEndpoint,
-    DownloadItem, EndpointArgs, QueueFilter, SortColumn, UiTheme, UI_THEME_FILENAME,
+    load_ui_scale_percent, load_ui_theme, run_daemon_check, save_ui_theme, CreateDownloadRequest,
+    DaemonEndpoint, DownloadItem, EndpointArgs, QueueFilter, SortColumn, UiTheme,
+    UI_THEME_FILENAME,
 };
-use rustdownload_core::{DownloadOptions, PersistedStatus, Settings};
+use rustdownload_core::{
+    clamp_ui_scale_percent, step_ui_scale_percent, DownloadOptions, PersistedStatus, Settings,
+    UI_SCALE_AUTO,
+};
 use tokio::sync::mpsc;
 
 use crate::bridge::{
@@ -49,12 +53,16 @@ use crate::completion_window::CompletionWindowView;
 use crate::instance::{acquire_or_wake_existing, InstanceCommand};
 use crate::progress_window::ProgressWindowView;
 use crate::settings::SettingsViewState;
-use crate::theme::{apply_rustdownload_theme, resolve_theme_mode};
+use crate::theme::{
+    apply_rustdownload_theme, apply_ui_scale_to_theme, detect_startup_auto_ui_scale,
+    effective_ui_scale, effective_ui_scale_percent, resolve_theme_mode, scaled_rem_size,
+};
 use crate::tray::{SystemTray, TrayCommand};
 use crate::window_bounds::{
     center_x11_window_if_applicable, completion_window_options, main_window_options,
-    progress_window_options, COMPLETION_WINDOW_MIN, COMPLETION_WINDOW_TARGET, MAIN_WINDOW_MIN,
-    MAIN_WINDOW_TARGET, PROGRESS_WINDOW_MIN, PROGRESS_WINDOW_TARGET,
+    progress_window_options, scaled_window_dimensions, COMPLETION_WINDOW_MIN,
+    COMPLETION_WINDOW_TARGET, MAIN_WINDOW_MIN, MAIN_WINDOW_TARGET, PROGRESS_WINDOW_MIN,
+    PROGRESS_WINDOW_TARGET,
 };
 
 const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -86,6 +94,31 @@ const SETTINGS_SHORTCUT_KEY: &str = "ctrl-p";
 const QUIT_SHORTCUT_KEY: &str = "cmd-q";
 #[cfg(not(target_os = "macos"))]
 const QUIT_SHORTCUT_KEY: &str = "ctrl-q";
+
+#[cfg(target_os = "macos")]
+const ZOOM_IN_EQ_SHORTCUT_KEY: &str = "cmd-=";
+#[cfg(not(target_os = "macos"))]
+const ZOOM_IN_EQ_SHORTCUT_KEY: &str = "ctrl-=";
+
+#[cfg(target_os = "macos")]
+const ZOOM_IN_PLUS_SHORTCUT_KEY: &str = "cmd-+";
+#[cfg(not(target_os = "macos"))]
+const ZOOM_IN_PLUS_SHORTCUT_KEY: &str = "ctrl-+";
+
+#[cfg(target_os = "macos")]
+const ZOOM_IN_SHIFT_EQ_SHORTCUT_KEY: &str = "cmd-shift-=";
+#[cfg(not(target_os = "macos"))]
+const ZOOM_IN_SHIFT_EQ_SHORTCUT_KEY: &str = "ctrl-shift-=";
+
+#[cfg(target_os = "macos")]
+const ZOOM_OUT_SHORTCUT_KEY: &str = "cmd--";
+#[cfg(not(target_os = "macos"))]
+const ZOOM_OUT_SHORTCUT_KEY: &str = "ctrl--";
+
+#[cfg(target_os = "macos")]
+const ZOOM_RESET_SHORTCUT_KEY: &str = "cmd-0";
+#[cfg(not(target_os = "macos"))]
+const ZOOM_RESET_SHORTCUT_KEY: &str = "ctrl-0";
 
 icon_assets!(
     RustdownloadLucideIcons,
@@ -157,7 +190,10 @@ actions!(
         PasteUrl,
         EscapeAction,
         ToggleSettings,
-        QuitApp
+        QuitApp,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -226,11 +262,20 @@ fn activate_window_foreground(window: &mut Window, cx: &mut App) {
     cx.activate(true);
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StartupUiPrefs {
+    pub theme: UiTheme,
+    pub scale_percent: u16,
+    pub auto_scale: f32,
+}
+
 /// Application-wide state owner that outlives the main window when closed to tray.
 pub struct AppCore {
     pub bridge: DaemonBridge,
     pub state: BridgeState,
     pub ui_theme: UiTheme,
+    pub ui_scale_percent: u16,
+    auto_ui_scale: f32,
     main_window: Option<(AnyWindowHandle, WeakEntity<AppShell>)>,
     progress_windows: HashMap<String, (AnyWindowHandle, WeakEntity<ProgressWindowView>)>,
     completion_windows: HashMap<String, AnyWindowHandle>,
@@ -254,7 +299,7 @@ impl AppCore {
         bridge: DaemonBridge,
         mut bridge_rx: mpsc::UnboundedReceiver<BridgeEvent>,
         mut cmd_rx: mpsc::UnboundedReceiver<TrayCommand>,
-        initial_theme: UiTheme,
+        ui_prefs: StartupUiPrefs,
         tray: Option<SystemTray>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -303,7 +348,9 @@ impl AppCore {
         Self {
             bridge,
             state: BridgeState::new(endpoint),
-            ui_theme: initial_theme,
+            ui_theme: ui_prefs.theme,
+            ui_scale_percent: clamp_ui_scale_percent(ui_prefs.scale_percent),
+            auto_ui_scale: ui_prefs.auto_scale,
             main_window: None,
             progress_windows: HashMap::new(),
             completion_windows: HashMap::new(),
@@ -320,6 +367,61 @@ impl AppCore {
             _command_task: command_task,
             _window_closed_sub: window_closed_sub,
         }
+    }
+
+    pub fn effective_ui_scale(&self) -> f32 {
+        effective_ui_scale(self.ui_scale_percent, self.auto_ui_scale)
+    }
+
+    pub fn auto_ui_scale_percent(&self) -> u16 {
+        effective_ui_scale_percent(UI_SCALE_AUTO, self.auto_ui_scale)
+    }
+
+    pub fn apply_ui_scale(&self, cx: &mut Context<Self>) {
+        let scale = self.effective_ui_scale();
+        let rem_size = scaled_rem_size(scale);
+        apply_ui_scale_to_theme(scale, cx);
+        if let Some((handle, _)) = &self.main_window {
+            let _ = handle.update(cx, |_, window, _| {
+                window.set_rem_size(rem_size);
+            });
+        }
+        for (handle, _) in self.progress_windows.values() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.set_rem_size(rem_size);
+            });
+        }
+        for handle in self.completion_windows.values() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.set_rem_size(rem_size);
+            });
+        }
+    }
+
+    pub fn set_ui_scale_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        let clamped = clamp_ui_scale_percent(percent);
+        if self.ui_scale_percent == clamped
+            && self
+                .state
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.general.ui_scale_percent == clamped)
+        {
+            return;
+        }
+        self.ui_scale_percent = clamped;
+        self.apply_ui_scale(cx);
+        self.mutate_and_save_settings(|s| s.general.ui_scale_percent = clamped, cx);
+    }
+
+    pub fn zoom_step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        let current_pct = effective_ui_scale_percent(self.ui_scale_percent, self.auto_ui_scale);
+        let next = step_ui_scale_percent(current_pct, zoom_in);
+        self.set_ui_scale_percent(next, cx);
+    }
+
+    pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        self.set_ui_scale_percent(UI_SCALE_AUTO, cx);
     }
 
     pub fn effective_settings(&self) -> Settings {
@@ -409,6 +511,18 @@ impl AppCore {
         }
 
         self.update_tray_active_count();
+
+        if let Some(loaded_scale) = self
+            .state
+            .settings
+            .as_ref()
+            .map(|s| clamp_ui_scale_percent(s.general.ui_scale_percent))
+        {
+            if self.ui_scale_percent != loaded_scale {
+                self.ui_scale_percent = loaded_scale;
+                self.apply_ui_scale(cx);
+            }
+        }
 
         if refresh_downloads {
             if let Some(client) = self.state.client.clone() {
@@ -507,20 +621,21 @@ impl AppCore {
 
         let core_entity = cx.entity();
         let ui_theme = self.ui_theme;
+        let ui_scale = self.effective_ui_scale();
+        let rem_size = scaled_rem_size(ui_scale);
+        let (scaled_target, scaled_min) =
+            scaled_window_dimensions(MAIN_WINDOW_TARGET, MAIN_WINDOW_MIN, ui_scale);
         cx.spawn(async move |this, cx| {
             let task = cx.update(|cx| {
-                let options = main_window_options(cx);
+                let options = main_window_options(ui_scale, cx);
                 gpui_kit::open_window(options, cx, move |window, cx| {
                     window.set_window_title("rustdownload");
-                    center_x11_window_if_applicable(
-                        window,
-                        MAIN_WINDOW_TARGET,
-                        MAIN_WINDOW_MIN,
-                        cx,
-                    );
+                    window.set_rem_size(rem_size);
+                    center_x11_window_if_applicable(window, scaled_target, scaled_min, cx);
                     if ui_theme == UiTheme::System {
                         apply_rustdownload_theme(
                             resolve_theme_mode(UiTheme::System, window.appearance()),
+                            ui_scale,
                             cx,
                         );
                     }
@@ -589,7 +704,9 @@ impl AppCore {
     pub fn set_ui_theme(&mut self, pref: UiTheme, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_theme = pref;
         let _ = save_ui_theme(&self.state.endpoint.config_dir, pref);
-        apply_rustdownload_theme(resolve_theme_mode(pref, window.appearance()), cx);
+        let scale = self.effective_ui_scale();
+        apply_rustdownload_theme(resolve_theme_mode(pref, window.appearance()), scale, cx);
+        window.set_rem_size(scaled_rem_size(scale));
         cx.notify();
     }
 
@@ -614,9 +731,11 @@ impl AppCore {
     /// or `extension.token` on disk.
     pub fn reset_settings_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let defaults = Settings::default();
+        self.ui_scale_percent = UI_SCALE_AUTO;
         self.state.settings = Some(defaults.clone());
         self.bridge
             .save_settings(self.state.client.clone(), defaults);
+        self.apply_ui_scale(cx);
         self.set_ui_theme(UiTheme::Dark, window, cx);
         cx.notify();
     }
@@ -714,17 +833,17 @@ impl AppCore {
         let title = rustdownload_client::format_progress_window_title(&view);
         let core_weak = cx.entity().downgrade();
         let id_for_store = download_id;
+        let ui_scale = self.effective_ui_scale();
+        let rem_size = scaled_rem_size(ui_scale);
+        let (scaled_target, scaled_min) =
+            scaled_window_dimensions(PROGRESS_WINDOW_TARGET, PROGRESS_WINDOW_MIN, ui_scale);
 
         cx.spawn(async move |this, cx| {
             let task = cx.update(|cx| {
-                let options = progress_window_options(title, display_id, cx);
+                let options = progress_window_options(title, display_id, ui_scale, cx);
                 gpui_kit::open_window(options, cx, move |win, cx| {
-                    center_x11_window_if_applicable(
-                        win,
-                        PROGRESS_WINDOW_TARGET,
-                        PROGRESS_WINDOW_MIN,
-                        cx,
-                    );
+                    win.set_rem_size(rem_size);
+                    center_x11_window_if_applicable(win, scaled_target, scaled_min, cx);
                     activate_window_foreground(win, cx);
                     cx.new(|cx| ProgressWindowView::new(view, default_conns, core_weak, win, cx))
                 })
@@ -775,20 +894,21 @@ impl AppCore {
         }
 
         let title = format!("Download Complete - {}", item.filename);
+        let core_weak = cx.entity().downgrade();
         let id_for_store = download_id;
+        let ui_scale = self.effective_ui_scale();
+        let rem_size = scaled_rem_size(ui_scale);
+        let (scaled_target, scaled_min) =
+            scaled_window_dimensions(COMPLETION_WINDOW_TARGET, COMPLETION_WINDOW_MIN, ui_scale);
 
         cx.spawn(async move |this, cx| {
             let task = cx.update(|cx| {
-                let options = completion_window_options(title, display_id, cx);
+                let options = completion_window_options(title, display_id, ui_scale, cx);
                 gpui_kit::open_window(options, cx, move |win, cx| {
-                    center_x11_window_if_applicable(
-                        win,
-                        COMPLETION_WINDOW_TARGET,
-                        COMPLETION_WINDOW_MIN,
-                        cx,
-                    );
+                    win.set_rem_size(rem_size);
+                    center_x11_window_if_applicable(win, scaled_target, scaled_min, cx);
                     activate_window_foreground(win, cx);
-                    cx.new(|cx| CompletionWindowView::new(item, win, cx))
+                    cx.new(|cx| CompletionWindowView::new(item, core_weak, win, cx))
                 })
             });
             if let Ok((handle, _)) = task.await {
@@ -886,10 +1006,13 @@ impl AppShell {
 
         let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
             if this.ui_theme(cx) == UiTheme::System {
+                let scale = this.effective_ui_scale(cx);
                 apply_rustdownload_theme(
                     resolve_theme_mode(UiTheme::System, window.appearance()),
+                    scale,
                     cx,
                 );
+                window.set_rem_size(scaled_rem_size(scale));
                 cx.notify();
             }
         });
@@ -917,6 +1040,32 @@ impl AppShell {
 
     pub fn ui_theme(&self, cx: &App) -> UiTheme {
         self.core.read(cx).ui_theme
+    }
+
+    pub fn ui_scale_percent(&self, cx: &App) -> u16 {
+        self.core.read(cx).ui_scale_percent
+    }
+
+    pub fn auto_ui_scale_percent(&self, cx: &App) -> u16 {
+        self.core.read(cx).auto_ui_scale_percent()
+    }
+
+    pub fn effective_ui_scale(&self, cx: &App) -> f32 {
+        self.core.read(cx).effective_ui_scale()
+    }
+
+    pub fn set_ui_scale_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.set_ui_scale_percent(percent, cx));
+    }
+
+    pub fn zoom_step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.zoom_step(zoom_in, cx));
+    }
+
+    pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.zoom_reset(cx));
     }
 
     pub fn effective_settings(&self, cx: &App) -> Settings {
@@ -1217,6 +1366,15 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
                 this.quit_app(cx);
             }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.zoom_step(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.zoom_step(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.zoom_reset(cx);
+            }))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -1273,6 +1431,9 @@ fn main() -> anyhow::Result<ExitCode> {
     };
 
     let initial_theme = load_initial_ui_theme(&endpoint.config_dir);
+    let initial_ui_scale_percent = load_ui_scale_percent(&endpoint.config_dir);
+    let auto_ui_scale = detect_startup_auto_ui_scale();
+    let initial_scale = effective_ui_scale(initial_ui_scale_percent, auto_ui_scale);
     let (bridge, bridge_rx) = DaemonBridge::start(endpoint.clone())?;
     let boot_cell = std::cell::RefCell::new(Some((bridge, bridge_rx, cmd_tx, cmd_rx)));
     let start_minimized = opts.start_minimized && !is_driver_mode;
@@ -1293,7 +1454,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 UiTheme::Light => ThemeMode::Light,
                 UiTheme::Dark | UiTheme::System => ThemeMode::Dark,
             };
-            apply_rustdownload_theme(boot_mode, cx);
+            apply_rustdownload_theme(boot_mode, initial_scale, cx);
 
             cx.bind_keys([
                 KeyBinding::new(
@@ -1306,6 +1467,15 @@ fn main() -> anyhow::Result<ExitCode> {
                 KeyBinding::new(PASTE_SHORTCUT_KEY, PasteUrl, Some("RustdownloadApp")),
                 KeyBinding::new("escape", EscapeAction, Some("RustdownloadApp")),
                 KeyBinding::new(QUIT_SHORTCUT_KEY, QuitApp, Some("RustdownloadApp")),
+                KeyBinding::new(ZOOM_IN_EQ_SHORTCUT_KEY, ZoomIn, Some("RustdownloadApp")),
+                KeyBinding::new(ZOOM_IN_PLUS_SHORTCUT_KEY, ZoomIn, Some("RustdownloadApp")),
+                KeyBinding::new(
+                    ZOOM_IN_SHIFT_EQ_SHORTCUT_KEY,
+                    ZoomIn,
+                    Some("RustdownloadApp"),
+                ),
+                KeyBinding::new(ZOOM_OUT_SHORTCUT_KEY, ZoomOut, Some("RustdownloadApp")),
+                KeyBinding::new(ZOOM_RESET_SHORTCUT_KEY, ZoomReset, Some("RustdownloadApp")),
             ]);
 
             let Some((bridge, bridge_rx, cmd_tx, cmd_rx)) = boot_cell.borrow_mut().take() else {
@@ -1318,13 +1488,19 @@ fn main() -> anyhow::Result<ExitCode> {
                 Some(SystemTray::start(bridge.runtime(), cmd_tx))
             };
 
+            let ui_prefs = StartupUiPrefs {
+                theme: initial_theme,
+                scale_percent: initial_ui_scale_percent,
+                auto_scale: auto_ui_scale,
+            };
+
             let core = cx.new(|cx| {
                 AppCore::new(
                     endpoint.clone(),
                     bridge,
                     bridge_rx,
                     cmd_rx,
-                    initial_theme,
+                    ui_prefs,
                     tray,
                     cx,
                 )
@@ -1392,6 +1568,21 @@ mod tests {
             SEARCH_SHORTCUT_KEY,
             PASTE_SHORTCUT_KEY,
             QUIT_SHORTCUT_KEY,
+            ZOOM_IN_EQ_SHORTCUT_KEY,
+            ZOOM_IN_PLUS_SHORTCUT_KEY,
+            ZOOM_IN_SHIFT_EQ_SHORTCUT_KEY,
+            ZOOM_OUT_SHORTCUT_KEY,
+            ZOOM_RESET_SHORTCUT_KEY,
+            "ctrl-=",
+            "ctrl-+",
+            "ctrl-shift-=",
+            "ctrl--",
+            "ctrl-0",
+            "cmd-=",
+            "cmd-+",
+            "cmd-shift-=",
+            "cmd--",
+            "cmd-0",
             "escape",
         ] {
             assert!(

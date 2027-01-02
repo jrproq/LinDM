@@ -26,9 +26,11 @@ pub use api::{
     UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 pub use config::{
-    default_config_dir, format_extensions_csv, parse_extensions_csv, try_default_config_dir,
-    validate_save_dir, CategoryFolderRule, CategoryFolders, GeneralSettings, PasswordStore,
-    ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode, MAX_CONNECTIONS, MIN_CONNECTIONS,
+    clamp_ui_scale_percent, default_config_dir, format_extensions_csv, parse_extensions_csv,
+    step_ui_scale_percent, try_default_config_dir, validate_save_dir, CategoryFolderRule,
+    CategoryFolders, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings,
+    SpawnMode, MAX_CONNECTIONS, MAX_UI_SCALE_PERCENT, MIN_CONNECTIONS, MIN_UI_SCALE_PERCENT,
+    UI_SCALE_AUTO, UI_SCALE_STEPS,
 };
 #[cfg(feature = "engine")]
 pub use engine::{

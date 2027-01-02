@@ -85,7 +85,7 @@ $FirefoxManifest = [ordered]@{
     description = "rustdownload extension token bootstrap"
     path = $ResolvedHostExe
     type = "stdio"
-    allowed_extensions = @("rustdownload@jrproq.dev")
+    allowed_extensions = @("lindm@local.dev")
 } | ConvertTo-Json -Depth 3
 Write-Utf8NoBom -Path $FirefoxManifestPath -Content "$FirefoxManifest`n"
 Register-HostKey -RegPath $FirefoxKey -ManifestPath $FirefoxManifestPath

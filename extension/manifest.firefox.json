@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "rustdownload Companion",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Send browser downloads and page media to the rustdownload download manager.",
   "permissions": [
     "downloads",
@@ -43,7 +43,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "rustdownload@jrproq.dev",
+      "id": "lindm@local.dev",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": [

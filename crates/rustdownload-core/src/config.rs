@@ -23,8 +23,43 @@ pub const MIN_CONCURRENT_DOWNLOADS: u8 = 1;
 
 pub const MAX_CONCURRENT_DOWNLOADS: u8 = 16;
 
+pub const UI_SCALE_AUTO: u16 = 0;
+
+pub const MIN_UI_SCALE_PERCENT: u16 = 85;
+
+pub const MAX_UI_SCALE_PERCENT: u16 = 150;
+
+pub const UI_SCALE_STEPS: [u16; 7] = [85, 90, 100, 110, 125, 140, 150];
+
 const fn default_max_concurrent_downloads() -> u8 {
     DEFAULT_MAX_CONCURRENT_DOWNLOADS
+}
+
+const fn default_ui_scale_percent() -> u16 {
+    UI_SCALE_AUTO
+}
+
+pub fn clamp_ui_scale_percent(percent: u16) -> u16 {
+    if percent == UI_SCALE_AUTO {
+        UI_SCALE_AUTO
+    } else {
+        percent.clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT)
+    }
+}
+
+pub fn step_ui_scale_percent(current_effective_percent: u16, zoom_in: bool) -> u16 {
+    if zoom_in {
+        UI_SCALE_STEPS
+            .into_iter()
+            .find(|&step| step > current_effective_percent)
+            .unwrap_or(MAX_UI_SCALE_PERCENT)
+    } else {
+        UI_SCALE_STEPS
+            .into_iter()
+            .rev()
+            .find(|&step| step < current_effective_percent)
+            .unwrap_or(MIN_UI_SCALE_PERCENT)
+    }
 }
 
 const fn default_true() -> bool {
@@ -334,6 +369,8 @@ pub struct GeneralSettings {
     pub autostart: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +403,7 @@ impl Default for GeneralSettings {
             show_progress_window: true,
             autostart: false,
             close_to_tray: true,
+            ui_scale_percent: UI_SCALE_AUTO,
             check_updates_on_startup: true,
             last_update_check_ts: None,
             last_update_etag: None,
@@ -421,6 +459,17 @@ impl GeneralSettings {
             return Err(CoreError::InvalidConfig {
                 field: "general.temp_dir",
                 reason: "must not be empty".to_string(),
+            });
+        }
+
+        if self.ui_scale_percent != UI_SCALE_AUTO
+            && !(MIN_UI_SCALE_PERCENT..=MAX_UI_SCALE_PERCENT).contains(&self.ui_scale_percent)
+        {
+            return Err(CoreError::InvalidConfig {
+                field: "general.ui_scale_percent",
+                reason: format!(
+                    "must be 0 (Auto) or between {MIN_UI_SCALE_PERCENT} and {MAX_UI_SCALE_PERCENT}"
+                ),
             });
         }
 
@@ -893,6 +942,7 @@ mod tests {
         let defaults = Settings::default();
         assert!(!defaults.general.preserve_server_mtime);
         assert!(defaults.general.close_to_tray);
+        assert_eq!(defaults.general.ui_scale_percent, UI_SCALE_AUTO);
         assert!(defaults.general.show_progress_window);
         assert!(defaults.general.check_updates_on_startup);
         assert_eq!(defaults.general.last_update_check_ts, None);
@@ -1143,5 +1193,38 @@ mod tests {
         assert!(validate_save_dir("relative/dir").is_err());
         assert!(validate_save_dir("/mnt/data/../escape").is_err());
         assert!(validate_save_dir("/mnt/data/\nfoo").is_err());
+    }
+
+    #[test]
+    fn ui_scale_percent_validation_clamping_and_stepping() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.general.ui_scale_percent, UI_SCALE_AUTO);
+        assert!(settings.validate().is_ok());
+
+        for step in UI_SCALE_STEPS {
+            settings.general.ui_scale_percent = step;
+            assert!(settings.validate().is_ok(), "step {step} must be valid");
+        }
+
+        for invalid in [1, 84, 151, 200] {
+            settings.general.ui_scale_percent = invalid;
+            assert!(
+                settings.validate().is_err(),
+                "scale {invalid} must fail validation"
+            );
+        }
+
+        assert_eq!(clamp_ui_scale_percent(0), 0);
+        assert_eq!(clamp_ui_scale_percent(50), MIN_UI_SCALE_PERCENT);
+        assert_eq!(clamp_ui_scale_percent(125), 125);
+        assert_eq!(clamp_ui_scale_percent(250), MAX_UI_SCALE_PERCENT);
+
+        assert_eq!(step_ui_scale_percent(100, true), 110);
+        assert_eq!(step_ui_scale_percent(100, false), 90);
+        assert_eq!(step_ui_scale_percent(125, true), 140);
+        assert_eq!(step_ui_scale_percent(150, true), 150);
+        assert_eq!(step_ui_scale_percent(85, false), 85);
+        assert_eq!(step_ui_scale_percent(115, true), 125);
+        assert_eq!(step_ui_scale_percent(115, false), 110);
     }
 }

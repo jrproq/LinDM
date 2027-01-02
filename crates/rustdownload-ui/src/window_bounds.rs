@@ -6,6 +6,8 @@ use gpui_kit::{
     WindowDecorations, WindowKind, WindowOptions,
 };
 
+pub const WINDOW_APP_ID: &str = "rustdownload";
+
 pub const MAIN_WINDOW_TARGET: (f32, f32) = (1120.0, 680.0);
 pub const MAIN_WINDOW_MIN: (f32, f32) = (860.0, 560.0);
 
@@ -16,6 +18,27 @@ pub const COMPLETION_WINDOW_TARGET: (f32, f32) = (520.0, 270.0);
 pub const COMPLETION_WINDOW_MIN: (f32, f32) = (460.0, 240.0);
 
 pub const MAX_WORKAREA_FRACTION: f32 = 0.85;
+
+pub fn scaled_window_dimensions(
+    target: (f32, f32),
+    min_size: (f32, f32),
+    ui_scale: f32,
+) -> ((f32, f32), (f32, f32)) {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(0.85, 1.50)
+    } else {
+        1.0
+    };
+    let scaled_target = ((target.0 * scale).round(), (target.1 * scale).round());
+    // Allow zooming below 100% to shrink the floor while keeping zoomed-in floors
+    // bounded so smaller displays still clamp cleanly within 85% of the workarea.
+    let min_scale = scale.min(1.0);
+    let scaled_min = (
+        (min_size.0 * min_scale).round(),
+        (min_size.1 * min_scale).round(),
+    );
+    (scaled_target, scaled_min)
+}
 
 /// Computes centered window bounds within `workarea`, clamped to `<= max_fraction`
 /// of the usable workarea while respecting the window's minimum size (bounded by
@@ -91,9 +114,11 @@ pub fn centered_window_bounds(
     WindowBounds::Windowed(bounds)
 }
 
-pub fn main_window_options(cx: &App) -> WindowOptions {
-    let target = size(px(MAIN_WINDOW_TARGET.0), px(MAIN_WINDOW_TARGET.1));
-    let min_size = size(px(MAIN_WINDOW_MIN.0), px(MAIN_WINDOW_MIN.1));
+pub fn main_window_options(ui_scale: f32, cx: &App) -> WindowOptions {
+    let (target_dims, min_dims) =
+        scaled_window_dimensions(MAIN_WINDOW_TARGET, MAIN_WINDOW_MIN, ui_scale);
+    let target = size(px(target_dims.0), px(target_dims.1));
+    let min_size = size(px(min_dims.0), px(min_dims.1));
     let mut titlebar: TitlebarOptions = TitleBar::title_bar_options();
     titlebar.title = Some("rustdownload".into());
     titlebar.appears_transparent = true;
@@ -103,6 +128,7 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
         window_min_size: Some(min_size),
         window_decorations: Some(WindowDecorations::Client),
         titlebar: Some(titlebar),
+        app_id: Some(WINDOW_APP_ID.to_string()),
         app_owns_titlebar_drag: true,
         is_resizable: true,
         is_minimizable: true,
@@ -114,10 +140,13 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
 pub fn progress_window_options(
     title: String,
     display_id: Option<DisplayId>,
+    ui_scale: f32,
     cx: &App,
 ) -> WindowOptions {
-    let target = size(px(PROGRESS_WINDOW_TARGET.0), px(PROGRESS_WINDOW_TARGET.1));
-    let min_size = size(px(PROGRESS_WINDOW_MIN.0), px(PROGRESS_WINDOW_MIN.1));
+    let (target_dims, min_dims) =
+        scaled_window_dimensions(PROGRESS_WINDOW_TARGET, PROGRESS_WINDOW_MIN, ui_scale);
+    let target = size(px(target_dims.0), px(target_dims.1));
+    let min_size = size(px(min_dims.0), px(min_dims.1));
     let mut titlebar: TitlebarOptions = TitleBar::title_bar_options();
     titlebar.title = Some(title.into());
     titlebar.appears_transparent = true;
@@ -127,6 +156,7 @@ pub fn progress_window_options(
         window_min_size: Some(min_size),
         window_decorations: Some(WindowDecorations::Client),
         titlebar: Some(titlebar),
+        app_id: Some(WINDOW_APP_ID.to_string()),
         app_owns_titlebar_drag: true,
         is_resizable: true,
         is_minimizable: true,
@@ -139,13 +169,13 @@ pub fn progress_window_options(
 pub fn completion_window_options(
     title: String,
     display_id: Option<DisplayId>,
+    ui_scale: f32,
     cx: &App,
 ) -> WindowOptions {
-    let target = size(
-        px(COMPLETION_WINDOW_TARGET.0),
-        px(COMPLETION_WINDOW_TARGET.1),
-    );
-    let min_size = size(px(COMPLETION_WINDOW_MIN.0), px(COMPLETION_WINDOW_MIN.1));
+    let (target_dims, min_dims) =
+        scaled_window_dimensions(COMPLETION_WINDOW_TARGET, COMPLETION_WINDOW_MIN, ui_scale);
+    let target = size(px(target_dims.0), px(target_dims.1));
+    let min_size = size(px(min_dims.0), px(min_dims.1));
     let mut titlebar: TitlebarOptions = TitleBar::title_bar_options();
     titlebar.title = Some(title.into());
     titlebar.appears_transparent = true;
@@ -155,6 +185,7 @@ pub fn completion_window_options(
         window_min_size: Some(min_size),
         window_decorations: Some(WindowDecorations::Client),
         titlebar: Some(titlebar),
+        app_id: Some(WINDOW_APP_ID.to_string()),
         app_owns_titlebar_drag: true,
         is_resizable: true,
         is_minimizable: true,
@@ -445,5 +476,35 @@ mod tests {
 
         let disjoint = Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
         assert!(intersect_bounds(mon, disjoint).is_none());
+    }
+
+    #[test]
+    fn scaled_bounds_grow_proportionally_and_clamp_to_85_percent_workarea() {
+        assert_eq!(WINDOW_APP_ID, "rustdownload");
+
+        let (t125, m125) = scaled_window_dimensions(MAIN_WINDOW_TARGET, MAIN_WINDOW_MIN, 1.25);
+        assert_eq!(t125, (1400.0, 850.0));
+        assert_eq!(m125, MAIN_WINDOW_MIN);
+
+        let wa_1080 = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1040.0)));
+        let b125 = compute_centered_bounds(
+            wa_1080,
+            size(px(t125.0), px(t125.1)),
+            size(px(m125.0), px(m125.1)),
+            MAX_WORKAREA_FRACTION,
+        );
+        assert_eq!(b125.size.width, px(1400.0));
+        assert_eq!(b125.size.height, px(850.0));
+
+        // At 150% on 1080p, 1120*1.5=1680 and 680*1.5=1020 must clamp to <= 85% workarea.
+        let (t150, m150) = scaled_window_dimensions(MAIN_WINDOW_TARGET, MAIN_WINDOW_MIN, 1.50);
+        let b150 = compute_centered_bounds(
+            wa_1080,
+            size(px(t150.0), px(t150.1)),
+            size(px(m150.0), px(m150.1)),
+            MAX_WORKAREA_FRACTION,
+        );
+        assert!(f32::from(b150.size.width) <= 1920.0 * MAX_WORKAREA_FRACTION + 1.0);
+        assert!(f32::from(b150.size.height) <= 1040.0 * MAX_WORKAREA_FRACTION + 1.0);
     }
 }

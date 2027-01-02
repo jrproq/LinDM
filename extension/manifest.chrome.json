@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "123",
   "name": "rustdownload Companion",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Send browser downloads and page media to the rustdownload download manager.",
   "permissions": [
     "downloads",

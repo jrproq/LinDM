@@ -6,8 +6,9 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, relative, rems, AnyElement, AppContext as _,
-    ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, Styled as _, WeakEntity, Window, WindowControlArea,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, Styled as _, WeakEntity, Window,
+    WindowControlArea,
 };
 use rustdownload_client::{
     format_bytes, format_eta_verbose, format_progress_window_title, format_remaining_time,
@@ -21,7 +22,7 @@ use rustdownload_core::{
 
 use crate::theme::tabular_nums;
 use crate::titlebar::render_window_controls;
-use crate::AppCore;
+use crate::{AppCore, ZoomIn, ZoomOut, ZoomReset};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressTab {
@@ -119,6 +120,7 @@ pub fn format_concise_remaining(view: &DownloadView) -> String {
 }
 
 pub struct ProgressWindowView {
+    focus_handle: FocusHandle,
     download_id: String,
     view: DownloadView,
     default_max_connections: u8,
@@ -147,6 +149,7 @@ impl ProgressWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         let initial_title = format_progress_window_title(&view);
         window.set_window_title(&initial_title);
 
@@ -185,6 +188,7 @@ impl ProgressWindowView {
         });
 
         Self {
+            focus_handle,
             download_id: view.item.id.clone(),
             view,
             default_max_connections,
@@ -1066,11 +1070,28 @@ impl ProgressWindowView {
     }
 }
 
+impl Focusable for ProgressWindowView {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for ProgressWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_ix = self.active_tab.index();
 
         v_flex()
+            .key_context("RustdownloadApp")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                let _ = this.core.update(cx, |core, cx| core.zoom_step(true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                let _ = this.core.update(cx, |core, cx| core.zoom_step(false, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                let _ = this.core.update(cx, |core, cx| core.zoom_reset(cx));
+            }))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)

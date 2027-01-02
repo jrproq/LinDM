@@ -6,7 +6,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rems, Context, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Styled as _,
-    Window, WindowControlArea,
+    WeakEntity, Window, WindowControlArea,
 };
 use rustdownload_client::format_bytes;
 use rustdownload_core::DownloadItem;
@@ -15,10 +15,11 @@ use crate::bridge::{open_destination_folder, open_downloaded_file};
 use crate::notifications::resolved_folder_display;
 use crate::theme::tabular_nums;
 use crate::titlebar::render_window_controls;
-use crate::EscapeAction;
+use crate::{AppCore, EscapeAction, ZoomIn, ZoomOut, ZoomReset};
 
 pub struct CompletionWindowView {
     focus_handle: FocusHandle,
+    core: WeakEntity<AppCore>,
     filename: String,
     size_label: String,
     folder_display: String,
@@ -28,7 +29,12 @@ pub struct CompletionWindowView {
 }
 
 impl CompletionWindowView {
-    pub fn new(item: DownloadItem, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        item: DownloadItem,
+        core: WeakEntity<AppCore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -40,6 +46,7 @@ impl CompletionWindowView {
 
         Self {
             focus_handle,
+            core,
             filename: item.filename,
             size_label,
             folder_display,
@@ -124,6 +131,15 @@ impl Render for CompletionWindowView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &EscapeAction, window, _| {
                 window.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                let _ = this.core.update(cx, |core, cx| core.zoom_step(true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                let _ = this.core.update(cx, |core, cx| core.zoom_step(false, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                let _ = this.core.update(cx, |core, cx| core.zoom_reset(cx));
             }))
             .size_full()
             .bg(cx.theme().background)

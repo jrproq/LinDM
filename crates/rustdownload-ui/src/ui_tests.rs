@@ -10,7 +10,7 @@ use gpui_kit::{
 use rustdownload_client::{DaemonEndpoint, DaemonEvent, DownloadItem, DownloadView, UiTheme};
 use rustdownload_core::{
     CategoryFolders, DownloadOptions, PersistedStatus, ProgressFrame, SegmentSnapshot, Settings,
-    AUTH_TOKEN_FILENAME, EXTENSION_TOKEN_FILENAME,
+    AUTH_TOKEN_FILENAME, EXTENSION_TOKEN_FILENAME, UI_SCALE_AUTO,
 };
 use tokio::sync::mpsc;
 
@@ -19,7 +19,7 @@ use crate::completion_window::CompletionWindowView;
 use crate::progress_window::ProgressWindowView;
 use crate::theme::apply_rustdownload_theme;
 use crate::tray::TrayCommand;
-use crate::{AppCore, AppShell, EscapeAction};
+use crate::{AppCore, AppShell, EscapeAction, StartupUiPrefs};
 
 fn isolated_test_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -40,7 +40,21 @@ fn spawn_test_core(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let core = cx.update(|cx| {
         let (bridge, bridge_rx) = DaemonBridge::new_inert();
-        cx.new(|cx| AppCore::new(endpoint, bridge, bridge_rx, cmd_rx, UiTheme::Dark, None, cx))
+        cx.new(|cx| {
+            AppCore::new(
+                endpoint,
+                bridge,
+                bridge_rx,
+                cmd_rx,
+                StartupUiPrefs {
+                    theme: UiTheme::Dark,
+                    scale_percent: UI_SCALE_AUTO,
+                    auto_scale: 1.0,
+                },
+                None,
+                cx,
+            )
+        })
     });
     (core, cmd_tx)
 }
@@ -152,7 +166,7 @@ async fn settings_reset_restores_defaults_and_preserves_extension_auth_token(
 
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {
@@ -209,7 +223,7 @@ async fn category_folders_dialog_edits_and_resets_rules(cx: &mut TestAppContext)
     let config_dir = isolated_test_dir("cat-folders");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {
@@ -275,7 +289,7 @@ async fn add_url_dialog_validates_url_before_closing(cx: &mut TestAppContext) {
     let config_dir = isolated_test_dir("add-url");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {
@@ -320,7 +334,7 @@ async fn progress_window_renders_three_tabs_and_fits_footer_at_minimum_size(
     let config_dir = isolated_test_dir("progress-win");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {
@@ -387,7 +401,7 @@ async fn sidebar_speed_limit_chip_opens_speed_and_queue_dialog(cx: &mut TestAppC
     let config_dir = isolated_test_dir("sidebar-speed-limit");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {
@@ -420,7 +434,7 @@ async fn download_lifecycle_opens_progress_then_replaces_with_completion_without
     let config_dir = isolated_test_dir("lifecycle-windows");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {
@@ -500,7 +514,7 @@ async fn completion_window_renders_actions_without_maximize_and_closes_on_escape
     let config_dir = isolated_test_dir("completion-win");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
         cx.bind_keys([KeyBinding::new(
             "escape",
             EscapeAction,
@@ -508,9 +522,17 @@ async fn completion_window_renders_actions_without_maximize_and_closes_on_escape
         )]);
     });
 
+    let endpoint = DaemonEndpoint {
+        port: 47291,
+        config_dir: config_dir.clone(),
+        daemon_bin: None,
+    };
+    let (core, _cmd_tx) = spawn_test_core(endpoint, cx);
+    let core_weak = core.downgrade();
+
     let item = sample_download(
         "dl-done-1",
-        "rustdownload-1.0.0-linux-x64.tar.gz",
+        "rustdownload-1.0.1-linux-x64.tar.gz",
         PersistedStatus::Completed,
     );
     let (cw_handle, _cw_view) = cx
@@ -524,7 +546,9 @@ async fn completion_window_renders_actions_without_maximize_and_closes_on_escape
                     ..Default::default()
                 },
                 cx,
-                move |window, cx| cx.new(|cx| CompletionWindowView::new(item, window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| CompletionWindowView::new(item, core_weak, window, cx))
+                },
             )
         })
         .await
@@ -565,7 +589,7 @@ async fn tray_commands_dispatch_show_add_url_pause_all_resume_all_and_quit(
     let config_dir = isolated_test_dir("tray-dispatch");
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, cx);
+        apply_rustdownload_theme(gpui_kit::component::ThemeMode::Dark, 1.0, cx);
     });
 
     let endpoint = DaemonEndpoint {

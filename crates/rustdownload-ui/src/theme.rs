@@ -1,11 +1,14 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, ThemeTokens};
-use gpui_kit::{px, rgb, App, FontFeatures, Hsla, SharedString, WindowAppearance};
+use gpui_kit::{px, rgb, App, FontFeatures, Hsla, Pixels, SharedString, WindowAppearance};
 use rustdownload_client::UiTheme;
+use rustdownload_core::{clamp_ui_scale_percent, UI_SCALE_AUTO};
 
 pub const APP_FONT_FAMILY: &str = "Inter";
 pub const BASE_FONT_SIZE_PX: f32 = 14.0;
+pub const MIN_UI_SCALE_FACTOR: f32 = 0.85;
+pub const MAX_UI_SCALE_FACTOR: f32 = 1.50;
 
 // Midnight-slate + amber dark palette derived from rustdownload.png.
 pub const DARK_BG: u32 = 0x0B101B;
@@ -271,8 +274,132 @@ pub fn resolve_theme_mode(pref: UiTheme, appearance: WindowAppearance) -> ThemeM
     }
 }
 
+pub fn scaled_rem_size(scale_factor: f32) -> Pixels {
+    let clamped = if scale_factor.is_finite() {
+        scale_factor.clamp(MIN_UI_SCALE_FACTOR, MAX_UI_SCALE_FACTOR)
+    } else {
+        1.0
+    };
+    px(BASE_FONT_SIZE_PX * clamped)
+}
+
+pub fn effective_ui_scale(ui_scale_percent: u16, auto_scale: f32) -> f32 {
+    let raw = if ui_scale_percent == UI_SCALE_AUTO {
+        auto_scale
+    } else {
+        f32::from(clamp_ui_scale_percent(ui_scale_percent)) / 100.0
+    };
+    if raw.is_finite() {
+        raw.clamp(MIN_UI_SCALE_FACTOR, MAX_UI_SCALE_FACTOR)
+    } else {
+        1.0
+    }
+}
+
+pub fn effective_ui_scale_percent(ui_scale_percent: u16, auto_scale: f32) -> u16 {
+    (effective_ui_scale(ui_scale_percent, auto_scale) * 100.0).round() as u16
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_wayland_session(wayland_display: Option<&str>, xdg_session_type: Option<&str>) -> bool {
+    if wayland_display.is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    xdg_session_type
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_scale_factor(raw: &str) -> Option<f32> {
+    let parsed = raw.trim().parse::<f32>().ok()?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return None;
+    }
+    Some(parsed.clamp(MIN_UI_SCALE_FACTOR, MAX_UI_SCALE_FACTOR))
+}
+
+#[cfg(target_os = "linux")]
+fn read_gnome_text_scaling_factor() -> Option<f32> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "text-scaling-factor"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut output = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut output);
+                }
+                return parse_scale_factor(&output);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Detects the startup auto UI scale factor on Linux Wayland/GNOME without
+/// double-scaling X11 `Xft.dpi`. Falls back safely to `1.0`.
+pub fn detect_startup_auto_ui_scale() -> f32 {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("GPUI_KIT_DRIVER").is_some() {
+            return 1.0;
+        }
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+        let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+        if !is_wayland_session(wayland_display.as_deref(), xdg_session_type.as_deref()) {
+            return 1.0;
+        }
+        if let Ok(raw) = std::env::var("GDK_DPI_SCALE") {
+            if let Some(scale) = parse_scale_factor(&raw) {
+                return scale;
+            }
+        }
+        read_gnome_text_scaling_factor().unwrap_or(1.0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1.0
+    }
+}
+
+/// Updates the GPUI Kit `Theme` base font size so `Component Root`'s `prepare`
+/// hook keeps `window.set_rem_size(cx.theme().font_size)` synchronized across windows.
+pub fn apply_ui_scale_to_theme(scale_factor: f32, cx: &mut App) {
+    let rem_size = scaled_rem_size(scale_factor);
+    Theme::update(cx, |theme| {
+        theme.font_size = rem_size;
+    });
+}
+
 /// Apply rustdownload's semantic palette and bundled Inter typography through `Theme::update`.
-pub fn apply_rustdownload_theme(mode: ThemeMode, cx: &mut App) {
+pub fn apply_rustdownload_theme(mode: ThemeMode, scale_factor: f32, cx: &mut App) {
     Theme::change(mode, None, cx);
     let colors = if mode.is_dark() {
         build_dark_colors()
@@ -280,11 +407,12 @@ pub fn apply_rustdownload_theme(mode: ThemeMode, cx: &mut App) {
         build_light_colors()
     };
     let tokens = ThemeTokens::from(&colors);
+    let rem_size = scaled_rem_size(scale_factor);
     Theme::update(cx, |theme| {
         theme.colors = colors;
         theme.tokens = tokens;
         theme.font_family = SharedString::new_static(APP_FONT_FAMILY);
-        theme.font_size = px(BASE_FONT_SIZE_PX);
+        theme.font_size = rem_size;
         theme.radius = px(6.0);
         theme.radius_lg = px(10.0);
         theme.shadow = false;
@@ -340,5 +468,31 @@ mod tests {
         assert!(contrast_ratio(DARK_DANGER, DARK_SURFACE) >= 4.5);
         assert!(contrast_ratio(LIGHT_SUCCESS, LIGHT_SURFACE) >= 4.5);
         assert!(contrast_ratio(LIGHT_DANGER, LIGHT_SURFACE) >= 4.5);
+    }
+
+    #[test]
+    fn wayland_detection_and_scale_parsing_clamp_safely() {
+        assert!(is_wayland_session(Some("wayland-0"), None));
+        assert!(is_wayland_session(None, Some("wayland")));
+        assert!(is_wayland_session(Some(" "), Some("Wayland")));
+        assert!(!is_wayland_session(None, Some("x11")));
+        assert!(!is_wayland_session(Some(""), Some("x11")));
+        assert!(!is_wayland_session(None, None));
+
+        assert_eq!(parse_scale_factor("1.25\n"), Some(1.25));
+        assert_eq!(parse_scale_factor("0.5"), Some(MIN_UI_SCALE_FACTOR));
+        assert_eq!(parse_scale_factor("2.5"), Some(MAX_UI_SCALE_FACTOR));
+        assert_eq!(parse_scale_factor("0"), None);
+        assert_eq!(parse_scale_factor("-1.0"), None);
+        assert_eq!(parse_scale_factor("NaN"), None);
+        assert_eq!(parse_scale_factor("bogus"), None);
+
+        assert!((effective_ui_scale(0, 1.25) - 1.25).abs() < 1e-6);
+        assert!((effective_ui_scale(110, 1.25) - 1.10).abs() < 1e-6);
+        assert_eq!(effective_ui_scale_percent(0, 1.25), 125);
+        assert_eq!(effective_ui_scale_percent(90, 1.25), 90);
+        assert_eq!(scaled_rem_size(1.0), px(BASE_FONT_SIZE_PX));
+        assert_eq!(scaled_rem_size(1.25), px(BASE_FONT_SIZE_PX * 1.25));
+        assert_eq!(scaled_rem_size(f32::NAN), px(BASE_FONT_SIZE_PX));
     }
 }
