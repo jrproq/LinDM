@@ -3145,78 +3145,103 @@ async fn range_capped_cdn_completes_without_retry_backoff_sleep(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn segment_worker_retries_after_idle_keep_alive_connection_reset(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::{Read, Write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                }
+            }
+        }
+    }
 
     let payload = generate_deterministic_payload(16 * 1024);
     let expected_sha = sha256_bytes(&payload);
     let payload_srv = payload.clone();
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let dropped_reused_conn = Arc::new(AtomicBool::new(false));
     let dropped_flag = Arc::clone(&dropped_reused_conn);
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
-    let server_thread = std::thread::spawn(move || {
-        fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 1024];
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) => return None,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            return Some(String::from_utf8_lossy(&buf).into_owned());
+    let server_task = tokio::spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                },
+            };
+            let payload_conn = payload_srv.clone();
+            let dropped_conn = Arc::clone(&dropped_flag);
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let mut conn_reqs = 0usize;
+                while let Some(req) = read_http_request(&mut stream).await {
+                    conn_reqs += 1;
+                    if req.starts_with("HEAD ") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
+                            payload_conn.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if req.starts_with("GET ") {
+                        if conn_reqs > 1 && !dropped_conn.swap(true, Ordering::SeqCst) {
+                            // Drop the reused keep-alive socket after reading the request to force a worker retry.
+                            break;
+                        }
+                        let (start, end) = req
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("range")
+                                    .then(|| parse_single_range(val.trim(), payload_conn.len()))
+                                    .flatten()
+                            })
+                            .unwrap_or((0, payload_conn.len() - 1));
+                        let already_dropped = dropped_conn.load(Ordering::SeqCst);
+                        let capped_end = if already_dropped {
+                            end
+                        } else {
+                            end.min(start.saturating_add(4095))
+                        };
+                        let part = &payload_conn[start..=capped_end];
+                        let connection = if already_dropped {
+                            "close"
+                        } else {
+                            "keep-alive"
+                        };
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{capped_end}/{}\r\nConnection: {connection}\r\n\r\n",
+                            part.len(),
+                            payload_conn.len()
+                        );
+                        if stream.write_all(header.as_bytes()).await.is_err()
+                            || stream.write_all(part).await.is_err()
+                            || stream.flush().await.is_err()
+                            || already_dropped
+                        {
+                            break;
                         }
                     }
-                    Err(_) => return None,
                 }
-            }
-        }
-
-        let mut served_first_half = false;
-        while let Ok((mut stream, _)) = listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            while let Some(req) = read_http_request(&mut stream) {
-                if req.starts_with("HEAD ") {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-                        payload_srv.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    break;
-                }
-                if req.starts_with("GET ") {
-                    if !served_first_half {
-                        served_first_half = true;
-                        let part = &payload_srv[..8192];
-                        let header = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-8191/{}\r\nConnection: keep-alive\r\n\r\n",
-                            part.len(),
-                            payload_srv.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(part);
-                        let _ = stream.flush();
-                        // Read the second request sent on this reused keep-alive socket, then close abruptly.
-                        if read_http_request(&mut stream).is_some() {
-                            dropped_flag.store(true, Ordering::SeqCst);
-                        }
-                        break;
-                    } else {
-                        let part = &payload_srv[8192..];
-                        let header = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 8192-16383/{}\r\nConnection: close\r\n\r\n",
-                            part.len(),
-                            payload_srv.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(part);
-                        let _ = stream.flush();
-                        return;
-                    }
-                }
-            }
+            });
         }
     });
 
@@ -3233,7 +3258,8 @@ async fn segment_worker_retries_after_idle_keep_alive_connection_reset(
             })
             .await?,
     );
-    let _ = server_thread.join();
+    let _ = stop_tx.send(());
+    let _ = server_task.await;
 
     assert!(
         dropped_reused_conn.load(Ordering::SeqCst),
