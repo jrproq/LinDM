@@ -29,7 +29,6 @@ SHA256SUMS.txt
 skills-lock.json
 AGENTS.md
 
-# OS & editor junk
 .DS_Store
 Thumbs.db
 *.swp

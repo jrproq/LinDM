@@ -1060,8 +1060,7 @@ impl AppShell {
     }
 
     pub fn zoom_step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
-        self.core
-            .update(cx, |core, cx| core.zoom_step(zoom_in, cx));
+        self.core.update(cx, |core, cx| core.zoom_step(zoom_in, cx));
     }
 
     pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
