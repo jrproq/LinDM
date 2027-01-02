@@ -33,3 +33,5 @@ AGENTS.md
 Thumbs.db
 *.swp
 *~
+
+extension/node_modules/
