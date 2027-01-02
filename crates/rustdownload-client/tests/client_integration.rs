@@ -745,13 +745,15 @@ fn ndm_table_formatters_sorting_and_ui_theme_persistence_work() -> anyhow::Resul
     let reordered: Vec<&str> = model.iter().map(|v| v.item.id.as_str()).collect();
     assert_eq!(reordered, vec!["failed", "active", "paused", "done"]);
 
-    // UI theme defaults to Light and persists cleanly.
+    // UI theme defaults to System and persists explicit choices cleanly.
     let dir = TempDir::new()?;
-    assert_eq!(load_ui_theme(dir.path()), UiTheme::Light);
+    assert_eq!(load_ui_theme(dir.path()), UiTheme::System);
     save_ui_theme(dir.path(), UiTheme::Dark)?;
     assert_eq!(load_ui_theme(dir.path()), UiTheme::Dark);
     save_ui_theme(dir.path(), UiTheme::Light)?;
     assert_eq!(load_ui_theme(dir.path()), UiTheme::Light);
+    save_ui_theme(dir.path(), UiTheme::System)?;
+    assert_eq!(load_ui_theme(dir.path()), UiTheme::System);
     Ok(())
 }
 

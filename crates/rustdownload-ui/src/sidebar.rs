@@ -5,7 +5,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rems, Context, ElementId, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use rustdownload_client::{format_bytes, QueueCounts, QueueFilter};
 
@@ -149,21 +149,31 @@ pub fn render_sidebar(
                 .border_t_1()
                 .border_color(cx.theme().sidebar_border)
                 .child(
-                    h_flex()
+                    v_flex()
                         .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_1()
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_center()
                                 .gap_1p5()
-                                .child(div().size(px(6.5)).rounded_full().bg(dot_color))
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .size(px(6.5))
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-daemon-status")
+                                        .test_support()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(cx.theme().foreground)
+                                        .truncate()
                                         .child(connection_label),
                                 ),
                         )

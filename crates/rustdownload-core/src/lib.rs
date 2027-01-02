@@ -22,15 +22,16 @@ pub const EXTENSION_TOKEN_FILENAME: &str = "extension.token";
 pub use api::{
     sum_segment_bytes, CancelResponse, CreateDownloadRequest, DownloadItem, DownloadOptions,
     ErrorBody, HealthResponse, PairDecisionResponse, PairRequestBody, PairRequestResponse,
-    PairStatusResponse, PairingRequestedEvent, PersistedStatus, ProgressFrame, SegmentSnapshot,
-    UpdateCheckResponse, UpdateDownloadUrlRequest,
+    PairStatusResponse, PairingOverviewResponse, PairingRequestedEvent, PendingPairingItem,
+    PersistedStatus, ProgressFrame, SegmentSnapshot, UpdateCheckResponse, UpdateDownloadUrlRequest,
 };
 pub use config::{
-    clamp_ui_scale_percent, default_config_dir, format_extensions_csv, parse_extensions_csv,
-    step_ui_scale_percent, try_default_config_dir, validate_save_dir, CategoryFolderRule,
-    CategoryFolders, GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings,
-    SpawnMode, MAX_CONNECTIONS, MAX_UI_SCALE_PERCENT, MIN_CONNECTIONS, MIN_UI_SCALE_PERCENT,
-    UI_SCALE_AUTO, UI_SCALE_STEPS,
+    clamp_ui_scale_percent, default_config_dir, format_extensions_csv,
+    is_auto_generated_default_ua, parse_extensions_csv, step_ui_scale_percent,
+    try_default_config_dir, validate_save_dir, CategoryFolderRule, CategoryFolders,
+    GeneralSettings, PasswordStore, ProxyAuth, ProxyMode, ProxySettings, Settings, SpawnMode,
+    MAX_CONNECTIONS, MAX_UI_SCALE_PERCENT, MIN_CONNECTIONS, MIN_UI_SCALE_PERCENT, UI_SCALE_AUTO,
+    UI_SCALE_STEPS,
 };
 #[cfg(feature = "engine")]
 pub use engine::{

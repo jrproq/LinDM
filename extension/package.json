@@ -1,6 +1,6 @@
 {
   "name": "rustdownload-extension",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "TypeScript browser extension for rustdownload (Chrome MV3 and Firefox MV2)",

@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -11,6 +13,7 @@ use rustdownload_client::{format_bytes, UiTheme, ABOUT_LINKS};
 use rustdownload_core::{ProxyMode, Settings, SpawnMode, UI_SCALE_AUTO};
 
 use crate::bridge::UpdateCheckState;
+use crate::dialogs::format_pairing_code_display;
 use crate::settings_dialogs;
 use crate::theme::{active_nav_bg, muted_icon_color, tabular_nums};
 use crate::titlebar::render_brand_mark;
@@ -83,43 +86,116 @@ impl SettingsSection {
 
 pub struct SettingsViewState {
     pub scroll_handle: ScrollHandle,
-    pinned_section: Option<SettingsSection>,
+    pinned_section: Cell<Option<SettingsSection>>,
+    pending_programmatic_scroll: Cell<bool>,
+    last_settled_offset_y: Cell<Option<f32>>,
 }
 
 impl Default for SettingsViewState {
     fn default() -> Self {
         Self {
             scroll_handle: ScrollHandle::new(),
-            pinned_section: None,
+            pinned_section: Cell::new(None),
+            pending_programmatic_scroll: Cell::new(false),
+            last_settled_offset_y: Cell::new(None),
         }
     }
 }
 
+pub fn resolve_active_section(
+    offset_y: f32,
+    max_y: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+    section_tops: &[f32],
+) -> SettingsSection {
+    let scrolled = -offset_y;
+    if !max_y.is_finite() || max_y <= 1.0 || scrolled <= 8.0 {
+        return SettingsSection::General;
+    }
+    if scrolled >= (max_y - 24.0) {
+        return SettingsSection::About;
+    }
+    if section_tops.is_empty() {
+        return SettingsSection::General;
+    }
+    let progress = (scrolled / max_y).clamp(0.0, 1.0);
+    let reading_span = (viewport_height - 64.0).max(0.0);
+    let anchor = viewport_top + scrolled + 32.0 + progress * reading_span;
+
+    let mut active_ix = 0usize;
+    for (ix, &top) in section_tops.iter().enumerate() {
+        if top <= anchor {
+            active_ix = ix;
+        } else {
+            break;
+        }
+    }
+    SettingsSection::from_index(active_ix)
+}
+
 impl SettingsViewState {
     pub fn scroll_to(&mut self, section: SettingsSection) {
-        self.pinned_section = Some(section);
+        self.pinned_section.set(Some(section));
+        self.pending_programmatic_scroll.set(true);
+        self.last_settled_offset_y.set(None);
         self.scroll_handle.scroll_to_top_of_item(section.index());
     }
 
-    pub fn clear_pinned_on_manual_scroll(&mut self) -> bool {
-        self.pinned_section.take().is_some()
+    pub fn on_manual_scroll(&mut self) {
+        self.pinned_section.set(None);
+        self.pending_programmatic_scroll.set(false);
+        self.last_settled_offset_y.set(None);
     }
 
     pub fn reset_position(&mut self) {
-        self.pinned_section = Some(SettingsSection::General);
+        self.pinned_section.set(Some(SettingsSection::General));
+        self.pending_programmatic_scroll.set(true);
+        self.last_settled_offset_y.set(None);
         self.scroll_handle.scroll_to_top_of_item(0);
     }
 
     pub fn active_section(&self) -> SettingsSection {
-        if let Some(pinned) = self.pinned_section {
+        let current_y = f32::from(self.scroll_handle.offset().y);
+        if self.pinned_section.get().is_some() {
+            if self.pending_programmatic_scroll.get() {
+                self.pending_programmatic_scroll.set(false);
+                self.last_settled_offset_y.set(Some(current_y));
+            } else if let Some(prev_y) = self.last_settled_offset_y.get() {
+                // Dragging the scrollbar thumb changes offset without firing wheel `on_scroll`.
+                if (current_y - prev_y).abs() > 2.0 {
+                    self.pinned_section.set(None);
+                    self.last_settled_offset_y.set(None);
+                }
+            }
+        }
+        if let Some(pinned) = self.pinned_section.get() {
             return pinned;
         }
+
         let max_y = f32::from(self.scroll_handle.max_offset().y);
-        let offset_y = f32::from(self.scroll_handle.offset().y);
-        if max_y > 8.0 && (-offset_y) >= (max_y - 12.0) {
-            return SettingsSection::About;
+        let bounds = self.scroll_handle.bounds();
+        let viewport_top = f32::from(bounds.top());
+        let viewport_height = f32::from(bounds.size.height);
+        let mut section_tops = Vec::with_capacity(SettingsSection::ALL.len());
+        for ix in 0..SettingsSection::ALL.len() {
+            if let Some(item_bounds) = self.scroll_handle.bounds_for_item(ix) {
+                section_tops.push(f32::from(item_bounds.top()));
+            }
         }
-        SettingsSection::from_index(self.scroll_handle.top_item())
+        if section_tops.len() == SettingsSection::ALL.len() {
+            resolve_active_section(
+                current_y,
+                max_y,
+                viewport_top,
+                viewport_height,
+                &section_tops,
+            )
+        } else if max_y > 8.0 && (-current_y) >= (max_y - 24.0) {
+            SettingsSection::About
+        } else {
+            SettingsSection::from_index(self.scroll_handle.top_item())
+        }
     }
 }
 
@@ -152,9 +228,8 @@ pub fn render_settings_view(
                         .overflow_y_scroll()
                         .track_scroll(&shell.settings_ui.scroll_handle)
                         .on_scroll(cx.listener(|this, _, _, cx| {
-                            if this.settings_ui.clear_pinned_on_manual_scroll() {
-                                cx.notify();
-                            }
+                            this.settings_ui.on_manual_scroll();
+                            cx.notify();
                         }))
                         // Center each direct section block inside the pane while keeping all 6
                         // sections as direct children so ScrollHandle scroll-spy stays accurate.
@@ -744,51 +819,176 @@ fn render_proxy_section(settings: &Settings, cx: &Context<AppShell>) -> impl Int
 }
 
 fn render_browser_section(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoElement {
-    let endpoint = shell.bridge_state(cx).endpoint.clone();
-    let paired = endpoint.extension_token_path().is_file();
-    let status_label = if paired {
-        format!("Paired · Local daemon at {}", endpoint.base_url())
+    let state = shell.bridge_state(cx);
+    let endpoint = state.endpoint.clone();
+    let connected = state.extension_connected;
+    let pending = state.active_pairing().cloned();
+    let (badge_text, badge_border, badge_fg, status_label) = if connected {
+        (
+            "Connected",
+            cx.theme().success,
+            cx.theme().success,
+            format!(
+                "Browser extension connected · Local daemon at {}",
+                endpoint.base_url()
+            ),
+        )
+    } else if pending.is_some() {
+        (
+            "Pending approval",
+            cx.theme().warning,
+            cx.theme().warning,
+            format!(
+                "Waiting for your approval · Local daemon at {}",
+                endpoint.base_url()
+            ),
+        )
     } else {
-        format!("Not paired yet · Local daemon at {}", endpoint.base_url())
+        (
+            "Not connected",
+            cx.theme().border,
+            cx.theme().muted_foreground,
+            format!(
+                "No browser extension connected · Click Connect in the extension popup ({})",
+                endpoint.base_url()
+            ),
+        )
     };
     let host_detail = format!(
         "Native host ID: com.rustdownload.host · Config dir: {}",
         endpoint.config_dir.display()
     );
 
-    let rows = vec![
-        setting_row(
-            "Browser extension",
-            "Intercept browser downloads through the Firefox and Chromium companion extension.",
-            Some(SharedString::from(status_label)),
-            div()
-                .px_2p5()
-                .py_1()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(if paired {
-                    cx.theme().success
-                } else {
-                    cx.theme().border
-                })
-                .text_xs()
-                .text_color(if paired {
-                    cx.theme().success
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(if paired { "Paired" } else { "Unpaired" })
+    let mut rows = Vec::with_capacity(3);
+    if let Some(req) = pending {
+        let formatted_code = format_pairing_code_display(&req.code);
+        let detail = if req.origin.is_empty() {
+            format!("{} · Code {}", req.client_name, formatted_code)
+        } else {
+            format!(
+                "{} · Code {} · {}",
+                req.client_name, formatted_code, req.origin
+            )
+        };
+        let approve_id = req.request_id.clone();
+        let deny_id = req.request_id.clone();
+        rows.push(
+            h_flex()
+                .id("settings-pending-pairing")
+                .test_support()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .px_4()
+                .py_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child("Pending pairing request"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                "Confirm the 6-digit code matches your browser extension popup.",
+                            ),
+                        )
+                        .child(
+                            div()
+                                .pt_0p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_features(tabular_nums())
+                                .text_color(cx.theme().primary)
+                                .truncate()
+                                .child(detail),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-pairing-deny")
+                                .outline()
+                                .small()
+                                .label("Deny")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.deny_pairing(deny_id.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-pairing-approve")
+                                .primary()
+                                .small()
+                                .label("Approve")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.approve_pairing(approve_id.clone(), cx);
+                                })),
+                        ),
+                )
                 .into_any_element(),
-            cx,
-        ),
-        setting_row(
-            "Daemon identity",
-            "Extension pairing tokens stay intact when you reset preferences.",
-            Some(SharedString::from(host_detail)),
-            div().into_any_element(),
-            cx,
-        ),
-    ];
+        );
+    }
+
+    rows.push(setting_row(
+        "Browser extension",
+        "Intercept browser downloads through the Firefox and Chromium companion extension.",
+        Some(SharedString::from(status_label)),
+        div()
+            .id("browser-pairing-badge")
+            .test_support()
+            .px_2p5()
+            .py_1()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(badge_border)
+            .text_xs()
+            .text_color(badge_fg)
+            .child(badge_text)
+            .into_any_element(),
+        cx,
+    ));
+
+    rows.push(setting_row(
+        "Pairing token and daemon identity",
+        "Copy the extension token for manual setup, or reset pairing to rotate the token and disconnect browsers.",
+        Some(SharedString::from(host_detail)),
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("settings-copy-ext-token")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(LucideIcon::Copy).xsmall())
+                    .label("Copy token")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_extension_token(cx);
+                    })),
+            )
+            .child(
+                Button::new("settings-reset-pairing")
+                    .outline()
+                    .small()
+                    .label("Reset pairing")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_extension_pairing(cx);
+                    })),
+            )
+            .into_any_element(),
+        cx,
+    ));
 
     section_block("settings-section-browser", "Browser", rows, cx)
 }
@@ -1010,4 +1210,61 @@ fn render_about_section(shell: &AppShell, cx: &Context<AppShell>) -> impl IntoEl
         vec![header_row, updates_row, links_row],
         cx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_scrollspy_tracks_all_six_sections_smoothly_to_about() {
+        // Realistic section vertical tops for a 634px tall Settings viewport.
+        let tops = [24.0_f32, 620.0, 880.0, 1020.0, 1210.0, 1450.0];
+        let max_y = 1120.0_f32;
+        let viewport_top = 0.0_f32;
+        let viewport_height = 634.0_f32;
+
+        assert_eq!(
+            resolve_active_section(0.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::General
+        );
+        assert_eq!(
+            resolve_active_section(-480.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::Connections
+        );
+        assert_eq!(
+            resolve_active_section(-580.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::Proxy
+        );
+        assert_eq!(
+            resolve_active_section(-760.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::Browser
+        );
+        assert_eq!(
+            resolve_active_section(-860.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::Notifications
+        );
+        assert_eq!(
+            resolve_active_section(-1105.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::About
+        );
+        assert_eq!(
+            resolve_active_section(-1120.0, max_y, viewport_top, viewport_height, &tops),
+            SettingsSection::About
+        );
+
+        // Sweeping monotonically from top to bottom visits every section in non-decreasing order.
+        let mut prev_ix = 0usize;
+        let mut visited = [false; 6];
+        for step in 0..=28 {
+            let offset_y = -(step as f32) * 40.0;
+            let section =
+                resolve_active_section(offset_y, max_y, viewport_top, viewport_height, &tops);
+            assert!(section.index() >= prev_ix);
+            visited[section.index()] = true;
+            prev_ix = section.index();
+        }
+        assert!(visited.into_iter().all(|v| v));
+        assert_eq!(prev_ix, SettingsSection::About.index());
+    }
 }

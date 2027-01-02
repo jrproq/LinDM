@@ -11,7 +11,8 @@ use reqwest::Method;
 use rustdownload_core::api::CancelDownloadRequest;
 use rustdownload_core::{
     validate_download_url, CancelResponse, ErrorBody, HealthResponse, PairDecisionResponse,
-    PairingRequestedEvent, PersistedStatus, Settings, UpdateDownloadUrlRequest,
+    PairingOverviewResponse, PairingRequestedEvent, PendingPairingItem, PersistedStatus, Settings,
+    UpdateDownloadUrlRequest,
 };
 pub use rustdownload_core::{
     CreateDownloadRequest, DownloadItem, DownloadOptions, ProgressFrame, UpdateCheckResponse,
@@ -61,9 +62,9 @@ pub const UI_THEME_FILENAME: &str = "ui-theme.txt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
-    #[default]
     Light,
     Dark,
+    #[default]
     System,
 }
 
@@ -80,10 +81,10 @@ impl UiTheme {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("dark") {
             Self::Dark
-        } else if trimmed.eq_ignore_ascii_case("system") {
-            Self::System
-        } else {
+        } else if trimmed.eq_ignore_ascii_case("light") {
             Self::Light
+        } else {
+            Self::System
         }
     }
 }
@@ -91,7 +92,7 @@ impl UiTheme {
 pub fn load_ui_theme(config_dir: &Path) -> UiTheme {
     fs::read_to_string(config_dir.join(UI_THEME_FILENAME))
         .map(|raw| UiTheme::parse(&raw))
-        .unwrap_or(UiTheme::Light)
+        .unwrap_or(UiTheme::System)
 }
 
 pub fn save_ui_theme(config_dir: &Path, theme: UiTheme) -> std::io::Result<()> {
@@ -751,6 +752,70 @@ impl PairingQueue {
         self.queued.len()
     }
 
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.queued.clear();
+    }
+
+    pub fn remove_by_id(
+        &mut self,
+        request_id: &str,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<Option<(PairingRequest, Duration)>> {
+        if self.active_id() == Some(request_id) {
+            self.active = None;
+            return Some(self.promote_next(now, ttl));
+        }
+        let before = self.queued.len();
+        self.queued
+            .retain(|entry| entry.request.request_id != request_id);
+        if self.queued.len() != before {
+            return Some(None);
+        }
+        None
+    }
+
+    /// Reconciles local queue state with the daemon's authoritative pending list.
+    /// Returns the newly active request if the active pairing changed to a new ID.
+    pub fn reconcile_pending(
+        &mut self,
+        pending: &[PendingPairingItem],
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<PairingRequest> {
+        let prev_active_id = self.active_id().map(str::to_string);
+        let live_ids: HashSet<&str> = pending.iter().map(|p| p.request_id.as_str()).collect();
+
+        if self.active_id().is_some_and(|id| !live_ids.contains(id)) {
+            self.active = None;
+        }
+        self.queued
+            .retain(|entry| live_ids.contains(entry.request.request_id.as_str()));
+
+        if self.active.is_none() {
+            let _ = self.promote_next(now, ttl);
+        }
+
+        for item in pending {
+            let _ = self.enqueue(
+                PairingRequest {
+                    request_id: item.request_id.clone(),
+                    code: item.code.clone(),
+                    client_name: item.client_name.clone(),
+                    origin: item.origin.clone(),
+                },
+                now,
+            );
+        }
+
+        let next_active = self.active().cloned();
+        match (prev_active_id.as_deref(), next_active.as_ref()) {
+            (prev, Some(curr)) if prev != Some(curr.request_id.as_str()) => next_active,
+            _ => None,
+        }
+    }
+
     fn promote_next(&mut self, now: Instant, ttl: Duration) -> Option<(PairingRequest, Duration)> {
         while let Some(entry) = self.queued.pop_front() {
             let elapsed = now.saturating_duration_since(entry.received_at);
@@ -818,6 +883,7 @@ pub enum DaemonEvent {
     Progress(ProgressFrame),
     SettingsLoaded(Settings),
     PairingRequested(PairingRequest),
+    PairingOverviewLoaded(PairingOverviewResponse),
     Shutdown,
 }
 
@@ -1088,6 +1154,14 @@ impl DaemonClient {
         self.resolve_pairing("deny", request_id).await
     }
 
+    pub async fn get_pairing_overview(&self) -> anyhow::Result<PairingOverviewResponse> {
+        self.send_authed(Method::GET, "/api/v1/pair/pending").await
+    }
+
+    pub async fn reset_extension_pairing(&self) -> anyhow::Result<PairingOverviewResponse> {
+        self.send_authed(Method::POST, "/api/v1/pair/reset").await
+    }
+
     pub async fn shutdown_daemon(&self) -> anyhow::Result<()> {
         let _: serde_json::Value = self.send_authed(Method::POST, "/api/v1/shutdown").await?;
         Ok(())
@@ -1205,6 +1279,14 @@ impl DaemonClient {
         {
             return Ok(false);
         }
+        if let Ok(overview) = self.get_pairing_overview().await {
+            if tx
+                .send(DaemonEvent::PairingOverviewLoaded(overview))
+                .is_err()
+            {
+                return Ok(false);
+            }
+        }
 
         while let Some(msg) = ws_stream.next().await {
             if tx.is_closed() {
@@ -1243,6 +1325,24 @@ impl DaemonClient {
                                     }
                                     if let Ok(settings) = self.get_settings().await {
                                         if tx.send(DaemonEvent::SettingsLoaded(settings)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    if let Ok(overview) = self.get_pairing_overview().await {
+                                        if tx
+                                            .send(DaemonEvent::PairingOverviewLoaded(overview))
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                "pairing_changed" => {
+                                    if let Ok(overview) = self.get_pairing_overview().await {
+                                        if tx
+                                            .send(DaemonEvent::PairingOverviewLoaded(overview))
+                                            .is_err()
+                                        {
                                             break;
                                         }
                                     }

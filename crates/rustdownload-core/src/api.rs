@@ -242,6 +242,22 @@ pub struct PairingRequestedEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPairingItem {
+    pub request_id: String,
+    pub code: String,
+    pub client_name: String,
+    #[serde(default)]
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingOverviewResponse {
+    pub connected: bool,
+    #[serde(default)]
+    pub pending: Vec<PendingPairingItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub error: String,
 }

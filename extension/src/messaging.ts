@@ -690,12 +690,21 @@ export async function pollDaemonPairingStatus(
   requestId: string,
   timeoutMs: number = ENQUEUE_TIMEOUT_MS
 ): Promise<PairStatusResult> {
-  const res = await daemonJsonRequest<{ status?: string; token?: string }>(
-    fetchFn,
-    port,
-    `/api/v1/pair/status/${encodeURIComponent(requestId)}`,
-    { method: "GET", cors: true, timeoutMs }
-  );
+  const path = `/api/v1/pair/status/${encodeURIComponent(requestId)}`;
+  // Use POST so Firefox/Zen/LibreWolf with <all_urls> always attach the Origin header.
+  let res = await daemonJsonRequest<{ status?: string; token?: string }>(fetchFn, port, path, {
+    method: "POST",
+    cors: true,
+    body: {},
+    timeoutMs,
+  });
+  if (!res.ok && res.status === 405) {
+    res = await daemonJsonRequest<{ status?: string; token?: string }>(fetchFn, port, path, {
+      method: "GET",
+      cors: true,
+      timeoutMs,
+    });
+  }
   if (!res.ok) {
     return res;
   }

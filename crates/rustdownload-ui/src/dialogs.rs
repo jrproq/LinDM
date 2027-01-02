@@ -4,16 +4,17 @@ use std::path::{Component, Path};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, rems, AppContext as _, ClipboardItem, Context, Entity,
-    Focusable as _, FontWeight, ParentElement as _, PathPromptOptions, SharedString, Styled as _,
-    Window,
+    Focusable as _, FontWeight, InteractiveElement as _, ParentElement as _, PathPromptOptions,
+    SharedString, Styled as _, TestSupportExt as _, Window,
 };
 use rustdownload_client::{
     format_bytes, format_exact_bytes, format_table_status, format_timestamp_local,
-    non_empty_trimmed, CreateDownloadRequest, DownloadView,
+    non_empty_trimmed, CreateDownloadRequest, DownloadView, PairingRequest,
 };
 use rustdownload_core::{
     validate_download_url, validate_save_dir, PersistedStatus, MAX_CONNECTIONS, MIN_CONNECTIONS,
@@ -434,6 +435,114 @@ pub fn open_remove_dialog(
                     ),
             )
     });
+}
+
+pub fn format_pairing_code_display(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {}", &trimmed[..3], &trimmed[3..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn open_pairing_dialog(
+    req: PairingRequest,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> DialogId {
+    let shell_weak = cx.entity().downgrade();
+    let request_id = req.request_id;
+    let client_name = req.client_name;
+    let origin = req.origin;
+    let formatted_code = format_pairing_code_display(&req.code);
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let shell_for_approve = shell_weak.clone();
+        let shell_for_deny = shell_weak.clone();
+        let id_for_approve = request_id.clone();
+        let id_for_deny = request_id.clone();
+
+        dialog
+            .centered()
+            .width(px(440.0))
+            .title("Approve browser connection")
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().foreground)
+                            .child(format!("{client_name} wants to connect to rustdownload.")),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .py_3()
+                            .px_4()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Verify this code matches the browser extension popup"),
+                            )
+                            .child(
+                                div()
+                                    .id("pairing-code-display")
+                                    .test_support()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .font_features(tabular_nums())
+                                    .text_color(cx.theme().foreground)
+                                    .child(formatted_code.clone()),
+                            ),
+                    )
+                    .when(!origin.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(format!("Origin: {origin}")),
+                        )
+                    }),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("pairing-deny-btn")
+                            .outline()
+                            .label("Deny")
+                            .on_click(move |_, window, cx| {
+                                let _ = shell_for_deny.update(cx, |shell, cx| {
+                                    shell.deny_pairing(id_for_deny.clone(), cx);
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("pairing-approve-btn")
+                            .primary()
+                            .label("Approve")
+                            .on_click(move |_, window, cx| {
+                                let _ = shell_for_approve.update(cx, |shell, cx| {
+                                    shell.approve_pairing(id_for_approve.clone(), cx);
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    })
 }
 
 pub fn open_properties_dialog(

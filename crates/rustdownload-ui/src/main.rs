@@ -22,14 +22,16 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::bail;
 use gpui_kit::assets::icon_assets;
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, ThemeMode, WindowExt as _};
 use gpui_kit::{
-    actions, AnyWindowHandle, App, AppContext as _, AssetSource, Context, DisplayId, Entity,
-    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
+    actions, AnyWindowHandle, App, AppContext as _, AssetSource, ClipboardItem, Context, DisplayId,
+    Entity, FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, PathPromptOptions, QuitMode, Render, Result, SharedString, Styled as _,
     Subscription, Task, WeakEntity, Window, WindowId,
 };
@@ -37,7 +39,6 @@ use rustdownload_client::{
     clipboard_download_url, filter_view_ids, is_pausable_status, is_resumable_status,
     load_ui_scale_percent, load_ui_theme, run_daemon_check, save_ui_theme, CreateDownloadRequest,
     DaemonEndpoint, DownloadItem, EndpointArgs, QueueFilter, SortColumn, UiTheme,
-    UI_THEME_FILENAME,
 };
 use rustdownload_core::{
     clamp_ui_scale_percent, step_ui_scale_percent, DownloadOptions, PersistedStatus, Settings,
@@ -55,7 +56,8 @@ use crate::progress_window::ProgressWindowView;
 use crate::settings::SettingsViewState;
 use crate::theme::{
     apply_rustdownload_theme, apply_ui_scale_to_theme, detect_startup_auto_ui_scale,
-    effective_ui_scale, effective_ui_scale_percent, resolve_theme_mode, scaled_rem_size,
+    detect_startup_system_theme_mode, effective_ui_scale, effective_ui_scale_percent,
+    resolve_theme_mode_with_override, scaled_rem_size,
 };
 use crate::tray::{SystemTray, TrayCommand};
 use crate::window_bounds::{
@@ -239,13 +241,7 @@ where
     })
 }
 
-fn load_initial_ui_theme(config_dir: &Path) -> UiTheme {
-    if config_dir.join(UI_THEME_FILENAME).is_file() {
-        load_ui_theme(config_dir)
-    } else {
-        UiTheme::Dark
-    }
-}
+const SCALE_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 fn register_embedded_fonts(cx: &App) {
     let fonts = vec![
@@ -267,7 +263,16 @@ pub struct StartupUiPrefs {
     pub theme: UiTheme,
     pub scale_percent: u16,
     pub auto_scale: f32,
+    pub linux_system_theme: Option<ThemeMode>,
 }
+
+/// Retains a strong reference to `AppCore` in GPUI globals so closing the last
+/// window (or starting with `--minimized`) does not drop `AppCore` and its tray handle.
+struct AppCoreOwner {
+    _core: Entity<AppCore>,
+}
+
+impl Global for AppCoreOwner {}
 
 /// Application-wide state owner that outlives the main window when closed to tray.
 pub struct AppCore {
@@ -276,6 +281,11 @@ pub struct AppCore {
     pub ui_theme: UiTheme,
     pub ui_scale_percent: u16,
     auto_ui_scale: f32,
+    linux_system_theme: Option<ThemeMode>,
+    settings_revision: u64,
+    in_flight_settings_saves: usize,
+    pending_scale_save_task: Option<Task<()>>,
+    active_pairing_dialog: Option<(String, DialogId)>,
     main_window: Option<(AnyWindowHandle, WeakEntity<AppShell>)>,
     progress_windows: HashMap<String, (AnyWindowHandle, WeakEntity<ProgressWindowView>)>,
     completion_windows: HashMap<String, AnyWindowHandle>,
@@ -288,6 +298,8 @@ pub struct AppCore {
     pub last_bulk_pause_ids: Vec<String>,
     #[cfg(test)]
     pub last_bulk_resume_ids: Vec<String>,
+    #[cfg(test)]
+    pub scale_save_dispatches: usize,
     _event_task: Task<()>,
     _command_task: Task<()>,
     _window_closed_sub: Subscription,
@@ -351,6 +363,11 @@ impl AppCore {
             ui_theme: ui_prefs.theme,
             ui_scale_percent: clamp_ui_scale_percent(ui_prefs.scale_percent),
             auto_ui_scale: ui_prefs.auto_scale,
+            linux_system_theme: ui_prefs.linux_system_theme,
+            settings_revision: 0,
+            in_flight_settings_saves: 0,
+            pending_scale_save_task: None,
+            active_pairing_dialog: None,
             main_window: None,
             progress_windows: HashMap::new(),
             completion_windows: HashMap::new(),
@@ -363,10 +380,16 @@ impl AppCore {
             last_bulk_pause_ids: Vec::new(),
             #[cfg(test)]
             last_bulk_resume_ids: Vec::new(),
+            #[cfg(test)]
+            scale_save_dispatches: 0,
             _event_task: event_task,
             _command_task: command_task,
             _window_closed_sub: window_closed_sub,
         }
+    }
+
+    pub fn retain_in_app(core: Entity<AppCore>, cx: &mut App) {
+        cx.set_global(AppCoreOwner { _core: core });
     }
 
     pub fn effective_ui_scale(&self) -> f32 {
@@ -398,30 +421,83 @@ impl AppCore {
         }
     }
 
-    pub fn set_ui_scale_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
-        let clamped = clamp_ui_scale_percent(percent);
+    fn dispatch_settings_save(&mut self, settings: Settings, revision: u64) {
+        self.in_flight_settings_saves += 1;
+        #[cfg(test)]
+        {
+            self.scale_save_dispatches += 1;
+        }
+        self.bridge
+            .save_settings(self.state.client.clone(), settings, revision);
+    }
+
+    fn has_pending_local_settings_edit(&self) -> bool {
+        self.pending_scale_save_task.is_some() || self.in_flight_settings_saves > 0
+    }
+
+    fn apply_ui_scale_change(&mut self, clamped: u16, debounced: bool, cx: &mut Context<Self>) {
         if self.ui_scale_percent == clamped
             && self
                 .state
                 .settings
                 .as_ref()
-                .is_some_and(|s| s.general.ui_scale_percent == clamped)
+                .is_none_or(|s| s.general.ui_scale_percent == clamped)
         {
             return;
         }
+
         self.ui_scale_percent = clamped;
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        let rev = self.settings_revision;
+
+        let mut next = self.effective_settings();
+        next.general.ui_scale_percent = clamped;
+        self.state.settings = Some(next.clone());
         self.apply_ui_scale(cx);
-        self.mutate_and_save_settings(|s| s.general.ui_scale_percent = clamped, cx);
+        cx.notify();
+
+        if debounced {
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SCALE_SAVE_DEBOUNCE).await;
+                let _ = this.update(cx, |core, _| {
+                    core.pending_scale_save_task = None;
+                    if core.settings_revision == rev {
+                        let snapshot = core.effective_settings();
+                        core.dispatch_settings_save(snapshot, rev);
+                    }
+                });
+            });
+            self.pending_scale_save_task = Some(task);
+        } else {
+            self.pending_scale_save_task = None;
+            self.dispatch_settings_save(next, rev);
+        }
+    }
+
+    pub fn set_ui_scale_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        let clamped = clamp_ui_scale_percent(percent);
+        self.apply_ui_scale_change(clamped, false, cx);
     }
 
     pub fn zoom_step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
         let current_pct = effective_ui_scale_percent(self.ui_scale_percent, self.auto_ui_scale);
         let next = step_ui_scale_percent(current_pct, zoom_in);
-        self.set_ui_scale_percent(next, cx);
+        if self.ui_scale_percent == next {
+            return;
+        }
+        self.apply_ui_scale_change(next, true, cx);
     }
 
     pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
-        self.set_ui_scale_percent(UI_SCALE_AUTO, cx);
+        if self.ui_scale_percent == UI_SCALE_AUTO {
+            return;
+        }
+        self.apply_ui_scale_change(UI_SCALE_AUTO, true, cx);
+    }
+
+    #[cfg(test)]
+    pub fn settings_revision(&self) -> u64 {
+        self.settings_revision
     }
 
     pub fn effective_settings(&self) -> Settings {
@@ -500,6 +576,9 @@ impl AppCore {
         let mut started_ids = Vec::new();
         let mut completed_items = Vec::new();
         let mut failed_items = Vec::new();
+        let mut latest_settings_loaded: Option<Settings> = None;
+        let mut pairing_changed = false;
+        let mut new_active_pairing = false;
 
         for event in events {
             let effects = self.state.apply_event(event);
@@ -508,20 +587,53 @@ impl AppCore {
             started_ids.extend(effects.started_ids);
             completed_items.extend(effects.completed_items);
             failed_items.extend(effects.failed_items);
+            if let Some(loaded) = effects.settings_loaded {
+                latest_settings_loaded = Some(loaded);
+            }
+            if let Some((revision, saved)) = effects.settings_saved {
+                self.in_flight_settings_saves = self.in_flight_settings_saves.saturating_sub(1);
+                if revision == self.settings_revision {
+                    self.state.settings = Some(saved);
+                    self.state.notice = None;
+                }
+            }
+            if let Some((revision, err)) = effects.settings_save_failed {
+                self.in_flight_settings_saves = self.in_flight_settings_saves.saturating_sub(1);
+                if revision == self.settings_revision {
+                    self.state.notice = Some(err);
+                }
+            }
+            pairing_changed |= effects.pairing_changed;
+            if effects.new_active_pairing.is_some() {
+                new_active_pairing = true;
+            }
+        }
+
+        if let Some(loaded) = latest_settings_loaded {
+            // Ignore stale SettingsLoaded WS echoes while a local edit or debounced zoom is pending.
+            if !self.has_pending_local_settings_edit() {
+                trigger_startup_update_check |= self.state.apply_settings_snapshot(loaded);
+            }
         }
 
         self.update_tray_active_count();
 
-        if let Some(loaded_scale) = self
-            .state
-            .settings
-            .as_ref()
-            .map(|s| clamp_ui_scale_percent(s.general.ui_scale_percent))
-        {
-            if self.ui_scale_percent != loaded_scale {
-                self.ui_scale_percent = loaded_scale;
-                self.apply_ui_scale(cx);
+        if !self.has_pending_local_settings_edit() {
+            if let Some(loaded_scale) = self
+                .state
+                .settings
+                .as_ref()
+                .map(|s| clamp_ui_scale_percent(s.general.ui_scale_percent))
+            {
+                if self.ui_scale_percent != loaded_scale {
+                    self.ui_scale_percent = loaded_scale;
+                    self.apply_ui_scale(cx);
+                }
             }
+        }
+
+        if pairing_changed || new_active_pairing {
+            self.sync_pairing_dialog(new_active_pairing, cx);
         }
 
         if refresh_downloads {
@@ -621,6 +733,7 @@ impl AppCore {
 
         let core_entity = cx.entity();
         let ui_theme = self.ui_theme;
+        let linux_system_theme = self.linux_system_theme;
         let ui_scale = self.effective_ui_scale();
         let rem_size = scaled_rem_size(ui_scale);
         let (scaled_target, scaled_min) =
@@ -634,7 +747,11 @@ impl AppCore {
                     center_x11_window_if_applicable(window, scaled_target, scaled_min, cx);
                     if ui_theme == UiTheme::System {
                         apply_rustdownload_theme(
-                            resolve_theme_mode(UiTheme::System, window.appearance()),
+                            resolve_theme_mode_with_override(
+                                UiTheme::System,
+                                window.appearance(),
+                                linux_system_theme,
+                            ),
                             ui_scale,
                             cx,
                         );
@@ -650,12 +767,113 @@ impl AppCore {
                 })
             });
             if let Ok((handle, entity)) = task.await {
-                let _ = this.update(cx, |core, _| {
+                let _ = this.update(cx, |core, cx| {
+                    if core.quitting {
+                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                        return;
+                    }
                     core.main_window = Some((handle, entity.downgrade()));
+                    if core.state.active_pairing().is_some() {
+                        core.sync_pairing_dialog(true, cx);
+                    }
                 });
             }
         })
         .detach();
+    }
+
+    fn close_active_pairing_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some((_, dialog_id)) = self.active_pairing_dialog.take() else {
+            return;
+        };
+        if let Some((handle, _)) = self.main_window.as_ref() {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.close_dialog_by_id(dialog_id, cx);
+            });
+        }
+    }
+
+    fn sync_pairing_dialog(&mut self, bring_to_front: bool, cx: &mut Context<Self>) {
+        let active = self.state.active_pairing().cloned();
+        match active {
+            None => {
+                self.close_active_pairing_dialog(cx);
+            }
+            Some(req) => {
+                if self
+                    .active_pairing_dialog
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &req.request_id)
+                {
+                    return;
+                }
+                self.close_active_pairing_dialog(cx);
+                let Some((handle, weak_shell)) = self.main_window.clone() else {
+                    if bring_to_front {
+                        self.show_or_reopen_main_window(false, cx);
+                    }
+                    return;
+                };
+                let req_id = req.request_id.clone();
+                let opened = handle.update(cx, |_, window, cx| {
+                    if bring_to_front {
+                        activate_window_foreground(window, cx);
+                    }
+                    weak_shell
+                        .update(cx, |_, cx| dialogs::open_pairing_dialog(req, window, cx))
+                        .ok()
+                });
+                if let Ok(Some(dialog_id)) = opened {
+                    self.active_pairing_dialog = Some((req_id, dialog_id));
+                }
+            }
+        }
+    }
+
+    pub fn approve_pairing(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if self
+            .active_pairing_dialog
+            .as_ref()
+            .is_some_and(|(id, _)| id == &request_id)
+        {
+            self.close_active_pairing_dialog(cx);
+        }
+        self.bridge
+            .approve_pairing(self.state.client.clone(), request_id);
+        cx.notify();
+    }
+
+    pub fn deny_pairing(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if self
+            .active_pairing_dialog
+            .as_ref()
+            .is_some_and(|(id, _)| id == &request_id)
+        {
+            self.close_active_pairing_dialog(cx);
+        }
+        self.bridge
+            .deny_pairing(self.state.client.clone(), request_id);
+        cx.notify();
+    }
+
+    pub fn reset_extension_pairing(&mut self, cx: &mut Context<Self>) {
+        self.close_active_pairing_dialog(cx);
+        self.bridge
+            .reset_extension_pairing(self.state.client.clone());
+        cx.notify();
+    }
+
+    pub fn copy_extension_token(&mut self, cx: &mut Context<Self>) {
+        match self.state.endpoint.read_extension_token() {
+            Ok(token) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(token));
+                self.state.notice = None;
+            }
+            Err(err) => {
+                self.state.notice = Some(format!("Could not read extension token: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {
@@ -663,7 +881,7 @@ impl AppCore {
             return;
         }
         self.quitting = true;
-        if let Some(tray) = &mut self.tray {
+        if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
         if let Some((handle, _)) = self.main_window.take() {
@@ -674,6 +892,9 @@ impl AppCore {
         }
         for (_, handle) in self.completion_windows.drain() {
             let _ = handle.update(cx, |_, win, _| win.remove_window());
+        }
+        if cx.has_global::<AppCoreOwner>() {
+            cx.remove_global::<AppCoreOwner>();
         }
         cx.quit();
     }
@@ -690,6 +911,7 @@ impl AppCore {
             .is_some_and(|(handle, _)| handle.window_id() == closed_id);
         if closed_main {
             self.main_window = None;
+            self.active_pairing_dialog = None;
             if !self.should_keep_running_in_tray() {
                 self.quit(cx);
             }
@@ -705,9 +927,28 @@ impl AppCore {
         self.ui_theme = pref;
         let _ = save_ui_theme(&self.state.endpoint.config_dir, pref);
         let scale = self.effective_ui_scale();
-        apply_rustdownload_theme(resolve_theme_mode(pref, window.appearance()), scale, cx);
+        apply_rustdownload_theme(
+            resolve_theme_mode_with_override(pref, window.appearance(), self.linux_system_theme),
+            scale,
+            cx,
+        );
         window.set_rem_size(scaled_rem_size(scale));
         cx.notify();
+    }
+
+    pub fn on_window_appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Once the platform reports a live OS appearance change, prefer it over startup probing.
+        self.linux_system_theme = None;
+        if self.ui_theme == UiTheme::System {
+            let scale = self.effective_ui_scale();
+            apply_rustdownload_theme(
+                resolve_theme_mode_with_override(UiTheme::System, window.appearance(), None),
+                scale,
+                cx,
+            );
+            window.set_rem_size(scaled_rem_size(scale));
+            cx.notify();
+        }
     }
 
     pub fn mutate_and_save_settings(
@@ -722,8 +963,11 @@ impl AppCore {
             cx.notify();
             return;
         }
+        self.pending_scale_save_task = None;
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        let rev = self.settings_revision;
         self.state.settings = Some(next.clone());
-        self.bridge.save_settings(self.state.client.clone(), next);
+        self.dispatch_settings_save(next, rev);
         cx.notify();
     }
 
@@ -731,12 +975,14 @@ impl AppCore {
     /// or `extension.token` on disk.
     pub fn reset_settings_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let defaults = Settings::default();
+        self.pending_scale_save_task = None;
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        let rev = self.settings_revision;
         self.ui_scale_percent = UI_SCALE_AUTO;
         self.state.settings = Some(defaults.clone());
-        self.bridge
-            .save_settings(self.state.client.clone(), defaults);
+        self.dispatch_settings_save(defaults, rev);
         self.apply_ui_scale(cx);
-        self.set_ui_theme(UiTheme::Dark, window, cx);
+        self.set_ui_theme(UiTheme::System, window, cx);
         cx.notify();
     }
 
@@ -969,6 +1215,16 @@ impl AppCore {
     }
 
     #[cfg(test)]
+    pub fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+
+    #[cfg(test)]
+    pub fn main_window_handle_for_test(&self) -> Option<AnyWindowHandle> {
+        self.main_window.as_ref().map(|(handle, _)| *handle)
+    }
+
+    #[cfg(test)]
     pub fn register_main_window_for_test(
         &mut self,
         handle: AnyWindowHandle,
@@ -1005,16 +1261,8 @@ impl AppShell {
         });
 
         let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
-            if this.ui_theme(cx) == UiTheme::System {
-                let scale = this.effective_ui_scale(cx);
-                apply_rustdownload_theme(
-                    resolve_theme_mode(UiTheme::System, window.appearance()),
-                    scale,
-                    cx,
-                );
-                window.set_rem_size(scaled_rem_size(scale));
-                cx.notify();
-            }
+            this.core
+                .update(cx, |core, cx| core.on_window_appearance_changed(window, cx));
         });
 
         let core_sub = cx.observe(&core, |_, _, cx| {
@@ -1181,6 +1429,26 @@ impl AppShell {
     pub fn reset_settings_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.core
             .update(cx, |core, cx| core.reset_settings_to_defaults(window, cx));
+    }
+
+    pub fn approve_pairing(&mut self, request_id: String, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.approve_pairing(request_id, cx));
+    }
+
+    pub fn deny_pairing(&mut self, request_id: String, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.deny_pairing(request_id, cx));
+    }
+
+    pub fn reset_extension_pairing(&mut self, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.reset_extension_pairing(cx));
+    }
+
+    pub fn copy_extension_token(&mut self, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.copy_extension_token(cx));
     }
 
     pub fn choose_settings_folder(
@@ -1429,7 +1697,8 @@ fn main() -> anyhow::Result<ExitCode> {
         }
     };
 
-    let initial_theme = load_initial_ui_theme(&endpoint.config_dir);
+    let initial_theme = load_ui_theme(&endpoint.config_dir);
+    let linux_system_theme = detect_startup_system_theme_mode();
     let initial_ui_scale_percent = load_ui_scale_percent(&endpoint.config_dir);
     let auto_ui_scale = detect_startup_auto_ui_scale();
     let initial_scale = effective_ui_scale(initial_ui_scale_percent, auto_ui_scale);
@@ -1451,7 +1720,8 @@ fn main() -> anyhow::Result<ExitCode> {
             register_embedded_fonts(cx);
             let boot_mode = match initial_theme {
                 UiTheme::Light => ThemeMode::Light,
-                UiTheme::Dark | UiTheme::System => ThemeMode::Dark,
+                UiTheme::Dark => ThemeMode::Dark,
+                UiTheme::System => linux_system_theme.unwrap_or(ThemeMode::Dark),
             };
             apply_rustdownload_theme(boot_mode, initial_scale, cx);
 
@@ -1491,6 +1761,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 theme: initial_theme,
                 scale_percent: initial_ui_scale_percent,
                 auto_scale: auto_ui_scale,
+                linux_system_theme,
             };
 
             let core = cx.new(|cx| {
@@ -1504,6 +1775,7 @@ fn main() -> anyhow::Result<ExitCode> {
                     cx,
                 )
             });
+            AppCore::retain_in_app(core.clone(), cx);
 
             if start_minimized {
                 let core_check = core.downgrade();

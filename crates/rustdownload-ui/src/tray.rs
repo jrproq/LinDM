@@ -220,6 +220,7 @@ mod platform {
         runtime: Arc<tokio::runtime::Runtime>,
         handle: Arc<tokio::sync::Mutex<Option<ksni::Handle<RustdownloadTray>>>>,
         online: Arc<AtomicBool>,
+        shutdown_requested: Arc<AtomicBool>,
     }
 
     impl TrayController {
@@ -228,8 +229,10 @@ mod platform {
             tx: mpsc::UnboundedSender<TrayCommand>,
         ) -> Self {
             let online = Arc::new(AtomicBool::new(false));
+            let shutdown_requested = Arc::new(AtomicBool::new(false));
             let handle_slot = Arc::new(tokio::sync::Mutex::new(None));
             let spawn_online = Arc::clone(&online);
+            let spawn_shutdown = Arc::clone(&shutdown_requested);
             let spawn_slot = Arc::clone(&handle_slot);
 
             runtime.spawn(async move {
@@ -239,12 +242,22 @@ mod platform {
                     .await
                 {
                     Ok(handle) => {
+                        if spawn_shutdown.load(Ordering::Acquire) {
+                            handle.shutdown().await;
+                            return;
+                        }
                         handle
                             .update(|tray: &mut RustdownloadTray| {
                                 tray.mark_initial_online_if_not_offline();
                             })
                             .await;
-                        *spawn_slot.lock().await = Some(handle);
+                        let mut slot = spawn_slot.lock().await;
+                        if spawn_shutdown.load(Ordering::Acquire) {
+                            drop(slot);
+                            handle.shutdown().await;
+                        } else {
+                            *slot = Some(handle);
+                        }
                     }
                     Err(err) => {
                         eprintln!(
@@ -258,6 +271,7 @@ mod platform {
                 runtime,
                 handle: handle_slot,
                 online,
+                shutdown_requested,
             }
         }
 
@@ -281,6 +295,7 @@ mod platform {
 
         pub fn shutdown(&self) {
             let slot = Arc::clone(&self.handle);
+            self.shutdown_requested.store(true, Ordering::Release);
             self.online.store(false, Ordering::Release);
             let fut = async move {
                 if let Some(handle) = slot.lock().await.take() {
@@ -503,8 +518,20 @@ mod platform {
     }
 }
 
+#[cfg(test)]
+enum TrayInner {
+    Platform(platform::TrayController),
+    Mock {
+        online: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
 pub struct SystemTray {
+    #[cfg(not(test))]
     inner: platform::TrayController,
+    #[cfg(test)]
+    inner: TrayInner,
 }
 
 impl SystemTray {
@@ -512,21 +539,72 @@ impl SystemTray {
         runtime: Arc<tokio::runtime::Runtime>,
         tx: mpsc::UnboundedSender<TrayCommand>,
     ) -> Self {
+        #[cfg(not(test))]
+        {
+            Self {
+                inner: platform::TrayController::start(runtime, tx),
+            }
+        }
+        #[cfg(test)]
+        {
+            Self {
+                inner: TrayInner::Platform(platform::TrayController::start(runtime, tx)),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_mock_for_test(
+        online: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
-            inner: platform::TrayController::start(runtime, tx),
+            inner: TrayInner::Mock { online, shutdown },
         }
     }
 
     pub fn is_online(&self) -> bool {
-        self.inner.is_online()
+        #[cfg(not(test))]
+        {
+            self.inner.is_online()
+        }
+        #[cfg(test)]
+        {
+            match &self.inner {
+                TrayInner::Platform(inner) => inner.is_online(),
+                TrayInner::Mock { online, .. } => online.load(std::sync::atomic::Ordering::Acquire),
+            }
+        }
     }
 
     pub fn set_active_downloads(&self, count: usize) {
-        self.inner.set_active_downloads(count);
+        #[cfg(not(test))]
+        {
+            self.inner.set_active_downloads(count);
+        }
+        #[cfg(test)]
+        {
+            if let TrayInner::Platform(inner) = &self.inner {
+                inner.set_active_downloads(count);
+            }
+        }
     }
 
     pub fn shutdown(&mut self) {
-        self.inner.shutdown();
+        #[cfg(not(test))]
+        {
+            self.inner.shutdown();
+        }
+        #[cfg(test)]
+        {
+            match &mut self.inner {
+                TrayInner::Platform(inner) => inner.shutdown(),
+                TrayInner::Mock { online, shutdown } => {
+                    online.store(false, std::sync::atomic::Ordering::Release);
+                    shutdown.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
     }
 }
 

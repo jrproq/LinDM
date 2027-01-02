@@ -413,9 +413,16 @@ pub(super) fn load_settings(path: &Path, fallback: Option<Settings>) -> anyhow::
     if path.exists() {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read settings from {}", path.display()))?;
-        let parsed: Settings = serde_json::from_str(&raw)
+        let mut parsed: Settings = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse settings JSON at {}", path.display()))?;
+        if parsed.migrate_on_load() {
+            if let Ok(serialized) = serde_json::to_vec_pretty(&parsed) {
+                let _ = write_private_file(path, &serialized);
+            }
+        }
         return Ok(parsed);
     }
-    Ok(fallback.unwrap_or_default())
+    let mut settings = fallback.unwrap_or_default();
+    settings.migrate_on_load();
+    Ok(settings)
 }

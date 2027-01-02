@@ -25,11 +25,11 @@ pub const MAX_CONCURRENT_DOWNLOADS: u8 = 16;
 
 pub const UI_SCALE_AUTO: u16 = 0;
 
-pub const MIN_UI_SCALE_PERCENT: u16 = 85;
+pub const MIN_UI_SCALE_PERCENT: u16 = 90;
 
-pub const MAX_UI_SCALE_PERCENT: u16 = 150;
+pub const MAX_UI_SCALE_PERCENT: u16 = 140;
 
-pub const UI_SCALE_STEPS: [u16; 7] = [85, 90, 100, 110, 125, 140, 150];
+pub const UI_SCALE_STEPS: [u16; 5] = [90, 100, 110, 125, 140];
 
 const fn default_max_concurrent_downloads() -> u8 {
     DEFAULT_MAX_CONCURRENT_DOWNLOADS
@@ -67,6 +67,14 @@ const fn default_true() -> bool {
 }
 
 pub const DEFAULT_USER_AGENT: &str = concat!("rustdownload/", env!("CARGO_PKG_VERSION"));
+
+/// Returns `true` when `ua` is an auto-generated default `rustdownload/<semver>`
+/// User-Agent so upgrades can refresh the version without touching custom values.
+pub fn is_auto_generated_default_ua(ua: &str) -> bool {
+    ua.trim()
+        .strip_prefix("rustdownload/")
+        .is_some_and(|version| crate::parse_semver(version).is_some())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -748,6 +756,26 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Migrates legacy settings values on load:
+    /// - clamps out-of-range UI scale values (e.g. legacy 85 -> 90, 150 -> 140)
+    /// - refreshes auto-generated `rustdownload/<old>` User-Agent to the current version
+    ///   while preserving any custom User-Agent.
+    pub fn migrate_on_load(&mut self) -> bool {
+        let mut changed = false;
+        let clamped = clamp_ui_scale_percent(self.general.ui_scale_percent);
+        if self.general.ui_scale_percent != clamped {
+            self.general.ui_scale_percent = clamped;
+            changed = true;
+        }
+        if is_auto_generated_default_ua(&self.general.default_ua)
+            && self.general.default_ua.trim() != DEFAULT_USER_AGENT
+        {
+            self.general.default_ua = DEFAULT_USER_AGENT.to_string();
+            changed = true;
+        }
+        changed
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         self.general.validate()?;
         self.proxy.validate()?;
@@ -1206,7 +1234,7 @@ mod tests {
             assert!(settings.validate().is_ok(), "step {step} must be valid");
         }
 
-        for invalid in [1, 84, 151, 200] {
+        for invalid in [1, 85, 89, 141, 150, 200] {
             settings.general.ui_scale_percent = invalid;
             assert!(
                 settings.validate().is_err(),
@@ -1216,15 +1244,49 @@ mod tests {
 
         assert_eq!(clamp_ui_scale_percent(0), 0);
         assert_eq!(clamp_ui_scale_percent(50), MIN_UI_SCALE_PERCENT);
+        assert_eq!(clamp_ui_scale_percent(85), 90);
         assert_eq!(clamp_ui_scale_percent(125), 125);
+        assert_eq!(clamp_ui_scale_percent(150), 140);
         assert_eq!(clamp_ui_scale_percent(250), MAX_UI_SCALE_PERCENT);
 
         assert_eq!(step_ui_scale_percent(100, true), 110);
         assert_eq!(step_ui_scale_percent(100, false), 90);
         assert_eq!(step_ui_scale_percent(125, true), 140);
-        assert_eq!(step_ui_scale_percent(150, true), 150);
-        assert_eq!(step_ui_scale_percent(85, false), 85);
+        assert_eq!(step_ui_scale_percent(140, true), 140);
+        assert_eq!(step_ui_scale_percent(90, false), 90);
         assert_eq!(step_ui_scale_percent(115, true), 125);
         assert_eq!(step_ui_scale_percent(115, false), 110);
+    }
+
+    #[test]
+    fn migrate_on_load_clamps_legacy_scale_and_refreshes_default_ua_only() {
+        let mut legacy = Settings::default();
+        legacy.general.ui_scale_percent = 85;
+        legacy.general.default_ua = "rustdownload/1.0.0".to_string();
+        assert!(legacy.migrate_on_load());
+        assert_eq!(legacy.general.ui_scale_percent, 90);
+        assert_eq!(legacy.general.default_ua, DEFAULT_USER_AGENT);
+        assert!(!legacy.migrate_on_load());
+        assert!(legacy.validate().is_ok());
+
+        let mut high_scale = Settings::default();
+        high_scale.general.ui_scale_percent = 150;
+        high_scale.general.default_ua = "Mozilla/5.0 (Custom Browser)".to_string();
+        assert!(high_scale.migrate_on_load());
+        assert_eq!(high_scale.general.ui_scale_percent, 140);
+        assert_eq!(
+            high_scale.general.default_ua,
+            "Mozilla/5.0 (Custom Browser)"
+        );
+        assert!(high_scale.validate().is_ok());
+
+        // Custom UA with a rustdownload prefix but non-semver suffix stays untouched.
+        let mut custom_prefix = Settings::default();
+        custom_prefix.general.default_ua = "rustdownload/custom-build".to_string();
+        assert!(!custom_prefix.migrate_on_load());
+        assert_eq!(
+            custom_prefix.general.default_ua,
+            "rustdownload/custom-build"
+        );
     }
 }

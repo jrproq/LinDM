@@ -38,7 +38,10 @@ use downloads::{
     pause_all_active, pause_download, promote_queued, resume_download, update_download_options,
     update_download_url,
 };
-use pairing::{approve_pairing, deny_pairing, pair_preflight, pairing_status, request_pairing};
+use pairing::{
+    approve_pairing, deny_pairing, list_pending_pairings, pair_preflight, pairing_status,
+    request_pairing, reset_pairing,
+};
 use progress::{emit_progress_tick, events_ws, publish_ws_event};
 use settings::{check_updates, get_settings, load_settings, update_settings};
 
@@ -221,6 +224,8 @@ struct DaemonInner {
     queue: VecDeque<String>,
 
     extra_headers: HashMap<String, BTreeMap<String, String>>,
+    extension_token: String,
+    extension_connected: bool,
     pairings: HashMap<String, PairingRequest>,
     pair_request_times: VecDeque<Instant>,
 }
@@ -289,7 +294,7 @@ impl Drop for CancelGuard {
 #[derive(Clone)]
 struct AppState {
     token: Arc<String>,
-    extension_token: Arc<String>,
+    extension_token_path: PathBuf,
     settings_path: PathBuf,
     settings_write_lock: Arc<tokio::sync::Mutex<()>>,
     autostart_path: Option<PathBuf>,
@@ -527,7 +532,7 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
     let events_tx_daemon = events_tx.clone();
     let state = AppState {
         token: Arc::new(token.clone()),
-        extension_token: Arc::new(extension_token.clone()),
+        extension_token_path: extension_token_path.clone(),
         settings_path,
         settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         autostart_path: config.autostart_path,
@@ -547,6 +552,8 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<RunningDaemon>
             paused_starting: HashMap::new(),
             queue: VecDeque::from(queued_ids),
             extra_headers: HashMap::new(),
+            extension_token: extension_token.clone(),
+            extension_connected: false,
             pairings: HashMap::new(),
             pair_request_times: VecDeque::new(),
         })),
@@ -635,6 +642,8 @@ fn build_router(state: AppState) -> Router {
             patch(update_download_options).layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES)),
         )
         .route("/api/v1/downloads/:id/file", delete(delete_download_file))
+        .route("/api/v1/pair/pending", get(list_pending_pairings))
+        .route("/api/v1/pair/reset", post(reset_pairing))
         .route("/api/v1/pair/approve/:request_id", post(approve_pairing))
         .route("/api/v1/pair/deny/:request_id", post(deny_pairing))
         .route("/api/v1/updates/check", get(check_updates))
@@ -671,7 +680,10 @@ fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/pair/status/:request_id",
-            get(pairing_status).options(pair_preflight),
+            get(pairing_status)
+                .post(pairing_status)
+                .options(pair_preflight)
+                .layer(DefaultBodyLimit::max(PAIR_BODY_LIMIT_BYTES)),
         )
         .merge(protected)
         .layer(middleware::from_fn(require_loopback_host))
@@ -740,12 +752,26 @@ async fn require_bearer_auth(
         return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     let is_master = constant_time_eq(token.as_bytes(), state.token.as_bytes());
-    let is_ext = constant_time_eq(token.as_bytes(), state.extension_token.as_bytes());
-    let scope = match (is_master, is_ext) {
-        (true, _) => AuthScope::Master,
-        (false, true) => AuthScope::Extension,
-        (false, false) => return api_error(StatusCode::UNAUTHORIZED, "unauthorized"),
+    let (scope, notify_connected) = if is_master {
+        (AuthScope::Master, false)
+    } else {
+        let mut guard = state.lock_inner();
+        let is_ext = constant_time_eq(token.as_bytes(), guard.extension_token.as_bytes());
+        if !is_ext {
+            return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let became_connected = !guard.extension_connected;
+        guard.extension_connected = true;
+        (AuthScope::Extension, became_connected)
     };
+    if notify_connected {
+        publish_ws_event(
+            &state,
+            &WsEvent::Control(ControlWsEvent {
+                kind: "pairing_changed".to_string(),
+            }),
+        );
+    }
     req.extensions_mut().insert(scope);
     next.run(req).await
 }

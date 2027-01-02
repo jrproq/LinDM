@@ -4079,3 +4079,159 @@ async fn patch_download_options_persists_validates_and_updates_active_download_l
     daemon.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn daemon_pairing_supports_post_status_pending_overview_and_token_reset() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let daemon = start_server(test_server_config(&temp, 0)).await?;
+    let api = TestApi::new(&daemon);
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", daemon.addr);
+    let ext_origin = "moz-extension://84421100-1111-2222-3333-444444444444";
+
+    // Fresh daemon starts with extension.token on disk, but connected == false.
+    let initial: rustdownload_core::PairingOverviewResponse =
+        api.get("/api/v1/pair/pending").send().await?.json().await?;
+    assert!(!initial.connected);
+    assert!(initial.pending.is_empty());
+
+    // Request pairing from Firefox/Gecko extension origin.
+    let created: PairRequestResponse = client
+        .post(format!("{base}/api/v1/pair/request"))
+        .header("Origin", ext_origin)
+        .json(&PairRequestBody {
+            client_name: Some("Firefox Extension".to_string()),
+        })
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    // Master endpoint lists the pending pairing request.
+    let with_pending: rustdownload_core::PairingOverviewResponse =
+        api.get("/api/v1/pair/pending").send().await?.json().await?;
+    assert!(!with_pending.connected);
+    assert_eq!(with_pending.pending.len(), 1);
+    assert_eq!(with_pending.pending[0].request_id, created.request_id);
+    assert_eq!(with_pending.pending[0].code, created.code);
+
+    // POST /api/v1/pair/status/:id enforces Origin and returns pending -> approved.
+    let missing_origin = client
+        .post(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+    let pending_post: PairStatusResponse = client
+        .post(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", ext_origin)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pending_post.status, "pending");
+
+    let approve_resp = api
+        .post(&format!("/api/v1/pair/approve/{}", created.request_id))
+        .send()
+        .await?;
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    let approved_post: PairStatusResponse = client
+        .post(format!("{base}/api/v1/pair/status/{}", created.request_id))
+        .header("Origin", ext_origin)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(approved_post.status, "approved");
+    let first_token = approved_post
+        .token
+        .expect("approved pairing must deliver extension token");
+    assert_eq!(first_token, daemon.extension_token);
+
+    // Overview now reports connected == true and no pending requests.
+    let connected_overview: rustdownload_core::PairingOverviewResponse =
+        api.get("/api/v1/pair/pending").send().await?.json().await?;
+    assert!(connected_overview.connected);
+    assert!(connected_overview.pending.is_empty());
+
+    // Resetting pairing rotates extension.token on disk and immediately revokes the old token.
+    let reset_resp: rustdownload_core::PairingOverviewResponse =
+        api.post("/api/v1/pair/reset").send().await?.json().await?;
+    assert!(!reset_resp.connected);
+    assert!(reset_resp.pending.is_empty());
+
+    let rotated_disk = std::fs::read_to_string(&daemon.extension_token_path)?
+        .trim()
+        .to_string();
+    assert_ne!(rotated_disk, first_token);
+
+    let revoked = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&first_token)
+        .send()
+        .await?;
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+    let accepted = client
+        .get(format!("{base}/api/v1/downloads"))
+        .bearer_auth(&rotated_disk)
+        .send()
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_migrates_legacy_scale_and_default_ua_on_startup() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let mut cfg = test_server_config(&temp, 0);
+    cfg.initial_settings = None;
+    std::fs::create_dir_all(&cfg.config_dir)?;
+    let mut legacy = Settings::default();
+    legacy.general.ui_scale_percent = 85;
+    legacy.general.default_ua = "rustdownload/1.0.0".to_string();
+    let settings_path = cfg.config_dir.join("settings.json");
+    std::fs::write(&settings_path, serde_json::to_vec_pretty(&legacy)?)?;
+
+    let daemon = start_server(cfg).await?;
+    let api = TestApi::new(&daemon);
+
+    let loaded: Settings = api.get("/api/v1/settings").send().await?.json().await?;
+    assert_eq!(loaded.general.ui_scale_percent, 90);
+    assert_eq!(
+        loaded.general.default_ua,
+        rustdownload_core::config::DEFAULT_USER_AGENT
+    );
+
+    daemon.shutdown().await?;
+
+    // Custom User-Agent and high legacy scale (150 -> 140) preserve custom UA.
+    let temp2 = TempDir::new()?;
+    let mut cfg2 = test_server_config(&temp2, 0);
+    cfg2.initial_settings = None;
+    std::fs::create_dir_all(&cfg2.config_dir)?;
+    let mut custom = Settings::default();
+    custom.general.ui_scale_percent = 150;
+    custom.general.default_ua = "MyCustomAgent/9.9".to_string();
+    std::fs::write(
+        cfg2.config_dir.join("settings.json"),
+        serde_json::to_vec_pretty(&custom)?,
+    )?;
+
+    let daemon2 = start_server(cfg2).await?;
+    let api2 = TestApi::new(&daemon2);
+    let loaded2: Settings = api2.get("/api/v1/settings").send().await?.json().await?;
+    assert_eq!(loaded2.general.ui_scale_percent, 140);
+    assert_eq!(loaded2.general.default_ua, "MyCustomAgent/9.9");
+
+    daemon2.shutdown().await?;
+    Ok(())
+}

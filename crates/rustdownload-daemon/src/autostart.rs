@@ -719,6 +719,15 @@ mod windows_impl {
             exec_path.trim()
         };
         let quoted = format_windows_run_command(raw_exec)?;
+        let run_value = if Path::new(raw_exec)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("rustdownload.exe"))
+        {
+            format!("{quoted} --minimized")
+        } else {
+            quoted
+        };
         let output = reg_command()
             .args([
                 "add",
@@ -728,7 +737,7 @@ mod windows_impl {
                 "/t",
                 "REG_SZ",
                 "/d",
-                &quoted,
+                &run_value,
                 "/f",
             ])
             .output()

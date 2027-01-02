@@ -12,11 +12,16 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rustdownload_core::{
     PairDecisionResponse, PairRequestBody, PairRequestResponse, PairStatusResponse,
-    PairingRequestedEvent,
+    PairingOverviewResponse, PairingRequestedEvent, PendingPairingItem,
 };
 
+use crate::auth::{generate_hex_token, write_private_file};
+
 use super::progress::publish_ws_event;
-use super::{api_error, random_hex_16, ApiError, AppState, PairingRequest, PairingState, WsEvent};
+use super::{
+    api_error, random_hex_16, ApiError, AppState, ControlWsEvent, PairingRequest, PairingState,
+    WsEvent,
+};
 
 const MAX_PENDING_PAIRINGS: usize = 32;
 const MAX_PENDING_PAIRINGS_PER_ORIGIN: usize = 2;
@@ -220,10 +225,12 @@ pub(super) async fn pairing_status(
     };
 
     let now = Instant::now();
+    let mut notify_pairing_changed = false;
     let outcome = {
         let mut guard = state.lock_inner();
         prune_expired_pairings(&mut guard.pairings, now);
-        match guard.pairings.get_mut(&request_id) {
+        let ext_token = guard.extension_token.clone();
+        let entry_result = match guard.pairings.get_mut(&request_id) {
             None => Ok(PairStatusResponse {
                 status: "expired".to_string(),
                 token: None,
@@ -247,20 +254,103 @@ pub(super) async fn pairing_status(
                     entry.status = PairingState::Consumed;
                     Ok(PairStatusResponse {
                         status: "approved".to_string(),
-                        token: Some((*state.extension_token).clone()),
+                        token: Some(ext_token),
                     })
                 }
                 PairingState::Consumed => {
                     Err((StatusCode::NOT_FOUND, "pairing request already consumed"))
                 }
             },
+        };
+        if let Ok(ref resp) = entry_result {
+            if resp.status == "approved" && !guard.extension_connected {
+                guard.extension_connected = true;
+                notify_pairing_changed = true;
+            }
         }
+        entry_result
     };
+
+    if notify_pairing_changed {
+        publish_ws_event(
+            &state,
+            &WsEvent::Control(ControlWsEvent {
+                kind: "pairing_changed".to_string(),
+            }),
+        );
+    }
 
     match outcome {
         Ok(resp) => with_extension_cors((StatusCode::OK, Json(resp)).into_response(), &ext_origin),
         Err((status, msg)) => with_extension_cors(api_error(status, msg), &ext_origin),
     }
+}
+
+pub(super) async fn list_pending_pairings(
+    State(state): State<AppState>,
+) -> Json<PairingOverviewResponse> {
+    let now = Instant::now();
+    let mut guard = state.lock_inner();
+    prune_expired_pairings(&mut guard.pairings, now);
+    let connected = guard.extension_connected;
+    let mut pending: Vec<(Instant, PendingPairingItem)> = guard
+        .pairings
+        .iter()
+        .filter(|(_, entry)| entry.status == PairingState::Pending)
+        .map(|(id, entry)| {
+            (
+                entry.expires_at,
+                PendingPairingItem {
+                    request_id: id.clone(),
+                    code: entry.code.clone(),
+                    client_name: entry.client_name.clone(),
+                    origin: entry.origin.clone(),
+                },
+            )
+        })
+        .collect();
+    pending.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.request_id.cmp(&b.1.request_id))
+    });
+    Json(PairingOverviewResponse {
+        connected,
+        pending: pending.into_iter().map(|(_, item)| item).collect(),
+    })
+}
+
+pub(super) async fn reset_pairing(
+    State(state): State<AppState>,
+) -> Result<(StatusCode, Json<PairingOverviewResponse>), ApiError> {
+    let new_token = generate_hex_token().map_err(|err| ApiError::internal(err.to_string()))?;
+    let token_path = state.extension_token_path.clone();
+    let payload = format!("{new_token}\n").into_bytes();
+    tokio::task::spawn_blocking(move || write_private_file(&token_path, &payload))
+        .await
+        .map_err(|err| ApiError::internal(format!("failed to rotate extension token: {err}")))?
+        .map_err(|err| ApiError::internal(format!("failed to rotate extension token: {err}")))?;
+
+    {
+        let mut guard = state.lock_inner();
+        guard.extension_token = new_token;
+        guard.extension_connected = false;
+        guard.pairings.clear();
+    }
+
+    publish_ws_event(
+        &state,
+        &WsEvent::Control(ControlWsEvent {
+            kind: "pairing_changed".to_string(),
+        }),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(PairingOverviewResponse {
+            connected: false,
+            pending: Vec::new(),
+        }),
+    ))
 }
 
 pub(super) async fn approve_pairing(
@@ -284,16 +374,25 @@ fn resolve_pairing(
     status_label: &str,
 ) -> Result<(StatusCode, Json<PairDecisionResponse>), ApiError> {
     let now = Instant::now();
-    let mut guard = state.lock_inner();
-    prune_expired_pairings(&mut guard.pairings, now);
+    {
+        let mut guard = state.lock_inner();
+        prune_expired_pairings(&mut guard.pairings, now);
 
-    let Some(entry) = guard.pairings.get_mut(&request_id) else {
-        return Err(ApiError::not_found("pairing request not found or expired"));
-    };
-    if entry.status != PairingState::Pending {
-        return Err(ApiError::conflict("pairing request already resolved"));
+        let Some(entry) = guard.pairings.get_mut(&request_id) else {
+            return Err(ApiError::not_found("pairing request not found or expired"));
+        };
+        if entry.status != PairingState::Pending {
+            return Err(ApiError::conflict("pairing request already resolved"));
+        }
+        entry.status = target_state;
     }
-    entry.status = target_state;
+
+    publish_ws_event(
+        state,
+        &WsEvent::Control(ControlWsEvent {
+            kind: "pairing_changed".to_string(),
+        }),
+    );
 
     Ok((
         StatusCode::OK,

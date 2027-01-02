@@ -6,6 +6,8 @@ use gpui_kit::{
     WindowDecorations, WindowKind, WindowOptions,
 };
 
+use crate::theme::{MAX_UI_SCALE_FACTOR, MIN_UI_SCALE_FACTOR};
+
 pub const WINDOW_APP_ID: &str = "rustdownload";
 
 pub const MAIN_WINDOW_TARGET: (f32, f32) = (1120.0, 680.0);
@@ -25,7 +27,7 @@ pub fn scaled_window_dimensions(
     ui_scale: f32,
 ) -> ((f32, f32), (f32, f32)) {
     let scale = if ui_scale.is_finite() {
-        ui_scale.clamp(0.85, 1.50)
+        ui_scale.clamp(MIN_UI_SCALE_FACTOR, MAX_UI_SCALE_FACTOR)
     } else {
         1.0
     };
@@ -496,15 +498,15 @@ mod tests {
         assert_eq!(b125.size.width, px(1400.0));
         assert_eq!(b125.size.height, px(850.0));
 
-        // At 150% on 1080p, 1120*1.5=1680 and 680*1.5=1020 must clamp to <= 85% workarea.
-        let (t150, m150) = scaled_window_dimensions(MAIN_WINDOW_TARGET, MAIN_WINDOW_MIN, 1.50);
-        let b150 = compute_centered_bounds(
+        // At 140% on 1080p, 1120*1.4=1568 and 680*1.4=952 must clamp to <= 85% workarea.
+        let (t140, m140) = scaled_window_dimensions(MAIN_WINDOW_TARGET, MAIN_WINDOW_MIN, 1.40);
+        let b140 = compute_centered_bounds(
             wa_1080,
-            size(px(t150.0), px(t150.1)),
-            size(px(m150.0), px(m150.1)),
+            size(px(t140.0), px(t140.1)),
+            size(px(m140.0), px(m140.1)),
             MAX_WORKAREA_FRACTION,
         );
-        assert!(f32::from(b150.size.width) <= 1920.0 * MAX_WORKAREA_FRACTION + 1.0);
-        assert!(f32::from(b150.size.height) <= 1040.0 * MAX_WORKAREA_FRACTION + 1.0);
+        assert!(f32::from(b140.size.width) <= 1920.0 * MAX_WORKAREA_FRACTION + 1.0);
+        assert!(f32::from(b140.size.height) <= 1040.0 * MAX_WORKAREA_FRACTION + 1.0);
     }
 }

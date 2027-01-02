@@ -4,13 +4,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context as _;
 use rustdownload_client::{
     classify_filename, detect_newly_started_ids, is_safe_open_path, matches_queue_and_search,
     parent_folder, sanitize_disconnect_message, CreateDownloadRequest, DaemonClient,
     DaemonEndpoint, DaemonEvent, DownloadItem, DownloadTableModel, DownloadView, FileKind,
-    QueueCounts, QueueFilter, SortColumn, UpdateCheckResponse,
+    PairingQueue, PairingRequest, QueueCounts, QueueFilter, SortColumn, UpdateCheckResponse,
+    PAIRING_BANNER_TTL,
 };
 use rustdownload_core::{DownloadOptions, PersistedStatus, Settings};
 use tokio::sync::mpsc;
@@ -125,9 +127,9 @@ pub enum ConnectionState {
 impl ConnectionState {
     pub fn short_label(&self) -> &'static str {
         match self {
-            Self::Connecting => "Connecting",
-            Self::Connected => "Connected",
-            Self::Offline(_) => "Offline",
+            Self::Connecting => "Daemon connecting",
+            Self::Connected => "Daemon connected",
+            Self::Offline(_) => "Daemon offline",
         }
     }
 }
@@ -153,7 +155,19 @@ pub enum BridgeEvent {
     ItemCreated(DownloadItem),
     ItemUpserted(DownloadItem),
     ItemRemoved(String),
-    SettingsSaved(Settings),
+    SettingsSaved {
+        revision: u64,
+        settings: Settings,
+    },
+    SettingsSaveFailed {
+        revision: u64,
+        error: String,
+    },
+    PairingResolved {
+        request_id: String,
+        approved: bool,
+    },
+    PairingReset,
     UpdateCheckFinished {
         manual: bool,
         result: Result<UpdateCheckResponse, String>,
@@ -168,6 +182,11 @@ pub struct BridgeEffects {
     pub completed_items: Vec<DownloadItem>,
     pub failed_items: Vec<DownloadItem>,
     pub trigger_startup_update_check: bool,
+    pub settings_loaded: Option<Settings>,
+    pub settings_saved: Option<(u64, Settings)>,
+    pub settings_save_failed: Option<(u64, String)>,
+    pub pairing_changed: bool,
+    pub new_active_pairing: Option<PairingRequest>,
 }
 
 #[derive(Debug)]
@@ -177,6 +196,8 @@ pub struct BridgeState {
     pub client: Option<DaemonClient>,
     pub model: DownloadTableModel,
     pub settings: Option<Settings>,
+    pub pairing_queue: PairingQueue,
+    pub extension_connected: bool,
     pub update_status: UpdateCheckState,
     startup_update_checked: bool,
     pub notice: Option<String>,
@@ -190,10 +211,23 @@ impl BridgeState {
             client: None,
             model: DownloadTableModel::default(),
             settings: None,
+            pairing_queue: PairingQueue::default(),
+            extension_connected: false,
             update_status: UpdateCheckState::Idle,
             startup_update_checked: false,
             notice: None,
         }
+    }
+
+    pub fn active_pairing(&self) -> Option<&PairingRequest> {
+        self.pairing_queue.active()
+    }
+
+    pub fn apply_settings_snapshot(&mut self, settings: Settings) -> bool {
+        self.settings = Some(settings);
+        let mut effects = BridgeEffects::default();
+        self.maybe_trigger_startup_update_check(&mut effects);
+        effects.trigger_startup_update_check
     }
 
     fn maybe_trigger_startup_update_check(&mut self, effects: &mut BridgeEffects) {
@@ -271,10 +305,25 @@ impl BridgeState {
                 }
             }
             BridgeEvent::Daemon(DaemonEvent::SettingsLoaded(settings)) => {
-                self.settings = Some(settings);
-                self.maybe_trigger_startup_update_check(&mut effects);
+                effects.settings_loaded = Some(settings);
             }
-            BridgeEvent::Daemon(DaemonEvent::PairingRequested(_)) => {}
+            BridgeEvent::Daemon(DaemonEvent::PairingRequested(req)) => {
+                if let Some(active) = self.pairing_queue.enqueue(req, Instant::now()) {
+                    effects.new_active_pairing = Some(active);
+                }
+                effects.pairing_changed = true;
+            }
+            BridgeEvent::Daemon(DaemonEvent::PairingOverviewLoaded(overview)) => {
+                self.extension_connected = overview.connected;
+                if let Some(active) = self.pairing_queue.reconcile_pending(
+                    &overview.pending,
+                    Instant::now(),
+                    PAIRING_BANNER_TTL,
+                ) {
+                    effects.new_active_pairing = Some(active);
+                }
+                effects.pairing_changed = true;
+            }
             BridgeEvent::Daemon(DaemonEvent::Shutdown) => {
                 self.connection =
                     ConnectionState::Offline("Background service stopped.".to_string());
@@ -297,9 +346,32 @@ impl BridgeState {
                 self.model.remove(&id);
                 self.notice = None;
             }
-            BridgeEvent::SettingsSaved(settings) => {
-                self.settings = Some(settings);
+            BridgeEvent::SettingsSaved { revision, settings } => {
+                effects.settings_saved = Some((revision, settings));
+            }
+            BridgeEvent::SettingsSaveFailed { revision, error } => {
+                effects.settings_save_failed = Some((revision, error));
+            }
+            BridgeEvent::PairingResolved {
+                request_id,
+                approved,
+            } => {
+                if let Some(Some((next, _))) =
+                    self.pairing_queue
+                        .remove_by_id(&request_id, Instant::now(), PAIRING_BANNER_TTL)
+                {
+                    effects.new_active_pairing = Some(next);
+                }
+                if approved {
+                    self.notice = None;
+                }
+                effects.pairing_changed = true;
+            }
+            BridgeEvent::PairingReset => {
+                self.extension_connected = false;
+                self.pairing_queue.clear();
                 self.notice = None;
+                effects.pairing_changed = true;
             }
             BridgeEvent::UpdateCheckFinished { manual, result } => match result {
                 Ok(resp) => {
@@ -523,22 +595,93 @@ impl DaemonBridge {
         });
     }
 
-    pub fn save_settings(&self, client: Option<DaemonClient>, settings: Settings) {
+    pub fn save_settings(&self, client: Option<DaemonClient>, settings: Settings, revision: u64) {
         let tx = self.tx.clone();
         let Some(client) = client else {
-            let _ = tx.send(BridgeEvent::ActionError(
-                "Daemon is offline. Settings could not be saved.".to_string(),
-            ));
+            let _ = tx.send(BridgeEvent::SettingsSaveFailed {
+                revision,
+                error: "Daemon is offline. Settings could not be saved.".to_string(),
+            });
             return;
         };
         self.runtime.spawn(async move {
             match client.update_settings(&settings).await {
                 Ok(saved) => {
-                    let _ = tx.send(BridgeEvent::SettingsSaved(saved));
+                    let _ = tx.send(BridgeEvent::SettingsSaved {
+                        revision,
+                        settings: saved,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BridgeEvent::SettingsSaveFailed {
+                        revision,
+                        error: format!("Could not save settings: {err}"),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn approve_pairing(&self, client: Option<DaemonClient>, request_id: String) {
+        let tx = self.tx.clone();
+        let Some(client) = client else {
+            let _ = tx.send(BridgeEvent::ActionError("Daemon is offline.".to_string()));
+            return;
+        };
+        self.runtime.spawn(async move {
+            match client.approve_pairing(&request_id).await {
+                Ok(()) => {
+                    let _ = tx.send(BridgeEvent::PairingResolved {
+                        request_id,
+                        approved: true,
+                    });
                 }
                 Err(err) => {
                     let _ = tx.send(BridgeEvent::ActionError(format!(
-                        "Could not save settings: {err}"
+                        "Could not approve browser pairing: {err}"
+                    )));
+                }
+            }
+        });
+    }
+
+    pub fn deny_pairing(&self, client: Option<DaemonClient>, request_id: String) {
+        let tx = self.tx.clone();
+        let Some(client) = client else {
+            let _ = tx.send(BridgeEvent::ActionError("Daemon is offline.".to_string()));
+            return;
+        };
+        self.runtime.spawn(async move {
+            match client.deny_pairing(&request_id).await {
+                Ok(()) => {
+                    let _ = tx.send(BridgeEvent::PairingResolved {
+                        request_id,
+                        approved: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BridgeEvent::ActionError(format!(
+                        "Could not deny browser pairing: {err}"
+                    )));
+                }
+            }
+        });
+    }
+
+    pub fn reset_extension_pairing(&self, client: Option<DaemonClient>) {
+        let tx = self.tx.clone();
+        let Some(client) = client else {
+            let _ = tx.send(BridgeEvent::ActionError("Daemon is offline.".to_string()));
+            return;
+        };
+        self.runtime.spawn(async move {
+            match client.reset_extension_pairing().await {
+                Ok(_) => {
+                    let _ = tx.send(BridgeEvent::PairingReset);
+                }
+                Err(err) => {
+                    let _ = tx.send(BridgeEvent::ActionError(format!(
+                        "Could not reset browser pairing: {err}"
                     )));
                 }
             }
@@ -817,9 +960,11 @@ mod tests {
     fn bridge_state_transitions_and_progress_updates_work_deterministically() {
         let mut state = BridgeState::new(test_endpoint());
         assert_eq!(state.connection, ConnectionState::Connecting);
+        assert_eq!(state.connection.short_label(), "Daemon connecting");
 
         state.apply_event(BridgeEvent::Daemon(DaemonEvent::Connected));
         assert_eq!(state.connection, ConnectionState::Connected);
+        assert_eq!(state.connection.short_label(), "Daemon connected");
 
         state.apply_event(BridgeEvent::ItemUpserted(make_item(
             "dl-1",
@@ -867,6 +1012,6 @@ mod tests {
             "connection refused 127.0.0.1:7890".to_string(),
         )));
         assert!(matches!(state.connection, ConnectionState::Offline(_)));
-        assert_eq!(state.connection.short_label(), "Offline");
+        assert_eq!(state.connection.short_label(), "Daemon offline");
     }
 }

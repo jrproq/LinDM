@@ -499,7 +499,7 @@ describe("Pairing, context menu, and active downloads", () => {
       routes: {
         "GET /health": jsonResponse({ status: "ok", version: "0.1.0" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-1", code: "482910" }),
-        "GET /api/v1/pair/status/req-1": () => {
+        "POST /api/v1/pair/status/req-1": () => {
           pollCount += 1;
           return pollCount === 1
             ? jsonResponse({ status: "pending" })
@@ -545,7 +545,7 @@ describe("Pairing, context menu, and active downloads", () => {
       routes: {
         "GET /health": jsonResponse({ status: "ok", version: "1.0.0" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-fail", code: "111222" }),
-        "GET /api/v1/pair/status/req-fail": jsonResponse({
+        "POST /api/v1/pair/status/req-fail": jsonResponse({
           status: "approved",
           token: "should-not-report-approved",
         }),
@@ -1170,7 +1170,7 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
       routes: {
         "GET /health": jsonResponse({ status: "ok", version: "1.0.0" }),
         "POST /api/v1/pair/request": jsonResponse({ request_id: "req-deny", code: "112233" }),
-        "GET /api/v1/pair/status/req-deny": jsonResponse({ status: "denied" }),
+        "POST /api/v1/pair/status/req-deny": jsonResponse({ status: "denied" }),
       },
     });
 
@@ -1336,5 +1336,33 @@ describe("Storage error resilience and runtime.onMessage rejection handling", ()
     assert.equal(localGets, 0);
     assert.equal(sessionSets, 1);
     assert.equal(rt.badges.length, 1);
+  });
+
+  test("poll_pairing falls back from POST to GET when talking to an older daemon returning 405", async () => {
+    const rt = await createTestContext({
+      install: true,
+      routes: {
+        "GET /health": jsonResponse({ status: "ok", version: "1.0.1" }),
+        "POST /api/v1/pair/request": jsonResponse({ request_id: "req-legacy", code: "844211" }),
+        "POST /api/v1/pair/status/req-legacy": jsonResponse({ error: "method not allowed" }, 405),
+        "GET /api/v1/pair/status/req-legacy": jsonResponse({
+          status: "approved",
+          token: "legacy-paired-token",
+        }),
+      },
+    });
+
+    const started = await handleStartPairing(rt.deps);
+    assert.deepEqual(started, {
+      ok: true,
+      status: "pending",
+      code: "844211",
+      requestId: "req-legacy",
+    });
+
+    const polled = await handlePollPairing(rt.deps);
+    assert.deepEqual(polled, { ok: true, status: "approved" });
+    const saved = await loadSettings(rt.storage);
+    assert.equal(saved.authToken, "legacy-paired-token");
   });
 });

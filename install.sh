@@ -108,6 +108,13 @@ if [ -x "$native_host" ]; then
             write_host_manifest "${HOME}/.zen/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
             echo "Registered Zen Browser native messaging host for ${gecko_id} (remove ~/.zen/native-messaging-hosts/com.rustdownload.host.json when uninstalling)."
         fi
+        if [ -d "${HOME}/.librewolf" ]; then
+            write_host_manifest "${HOME}/.librewolf/native-messaging-hosts" "\"allowed_extensions\": [\"${gecko_id}\"]"
+            echo "Registered LibreWolf native messaging host for ${gecko_id} (remove ~/.librewolf/native-messaging-hosts/com.rustdownload.host.json when uninstalling)."
+        fi
+        if [ -d "${HOME}/.var/app/org.mozilla.firefox" ] || [ -d "${HOME}/snap/firefox" ]; then
+            echo "Note: Flatpak/Snap Firefox sandboxes native messaging; use Connect to rustdownload in the extension popup and approve the code in rustdownload."
+        fi
     fi
 else
     echo "Note: installed package has no ${native_host}; zero-click pairing disabled."

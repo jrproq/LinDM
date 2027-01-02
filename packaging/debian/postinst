@@ -4,6 +4,9 @@ set -e
 if [ "$1" = "configure" ]; then
     # Remove legacy LinDM launcher files on upgrade to prevent duplicate menu entries.
     rm -f /usr/share/applications/lindm.desktop /usr/share/applications/io.github.lindm.ui.desktop
+    if [ -f /usr/lib/rustdownload/rustdownload-native-host ]; then
+        chmod 0755 /usr/lib/rustdownload/rustdownload-native-host || true
+    fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi
@@ -23,10 +26,14 @@ Browser extension setup:
   Chromium / Chrome / Brave (unpacked):
     Open chrome://extensions, enable Developer mode, click "Load unpacked", and select:
     /usr/share/rustdownload/extensions/chrome
-    Click "Connect" in the popup and approve in rustdownload.
+    Click "Connect to rustdownload" in the popup and approve in rustdownload.
 
-  Firefox:
-    Zero-click pairing is enabled via /usr/lib/mozilla/native-messaging-hosts/com.rustdownload.host.json.
+  Firefox / Zen / LibreWolf:
+    Zero-click pairing for system Firefox is enabled via:
+      /usr/lib/mozilla/native-messaging-hosts/com.rustdownload.host.json
+    Flatpak/Snap browsers and forks without native messaging fall back to one-click
+    in-app approval: click "Connect to rustdownload" in the popup and approve the
+    6-digit code in rustdownload (or under Settings -> Browser).
     For manual temporary loading: open about:debugging#/runtime/this-firefox, click
     "Load Temporary Add-on...", and select /usr/share/rustdownload/extensions/firefox/manifest.json.
 EOF

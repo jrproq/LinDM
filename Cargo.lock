@@ -6942,7 +6942,7 @@ dependencies = [
 
 [[package]]
 name = "rustdownload-client"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6959,7 +6959,7 @@ dependencies = [
 
 [[package]]
 name = "rustdownload-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "bytes",
@@ -6980,7 +6980,7 @@ dependencies = [
 
 [[package]]
 name = "rustdownload-daemon"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -6999,7 +6999,7 @@ dependencies = [
 
 [[package]]
 name = "rustdownload-ui"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",

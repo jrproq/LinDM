@@ -7,8 +7,8 @@ use rustdownload_core::{clamp_ui_scale_percent, UI_SCALE_AUTO};
 
 pub const APP_FONT_FAMILY: &str = "Inter";
 pub const BASE_FONT_SIZE_PX: f32 = 14.0;
-pub const MIN_UI_SCALE_FACTOR: f32 = 0.85;
-pub const MAX_UI_SCALE_FACTOR: f32 = 1.50;
+pub const MIN_UI_SCALE_FACTOR: f32 = 0.90;
+pub const MAX_UI_SCALE_FACTOR: f32 = 1.40;
 
 // Midnight-slate + amber dark palette derived from rustdownload.png.
 pub const DARK_BG: u32 = 0x0B101B;
@@ -263,14 +263,18 @@ pub fn build_light_colors() -> ThemeColor {
     c
 }
 
-pub fn resolve_theme_mode(pref: UiTheme, appearance: WindowAppearance) -> ThemeMode {
+pub fn resolve_theme_mode_with_override(
+    pref: UiTheme,
+    appearance: WindowAppearance,
+    system_override: Option<ThemeMode>,
+) -> ThemeMode {
     match pref {
         UiTheme::Dark => ThemeMode::Dark,
         UiTheme::Light => ThemeMode::Light,
-        UiTheme::System => match appearance {
+        UiTheme::System => system_override.unwrap_or(match appearance {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
             WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
-        },
+        }),
     }
 }
 
@@ -319,21 +323,45 @@ fn parse_scale_factor(raw: &str) -> Option<f32> {
     Some(parsed.clamp(MIN_UI_SCALE_FACTOR, MAX_UI_SCALE_FACTOR))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_gnome_color_scheme(raw: &str) -> Option<ThemeMode> {
+    let cleaned = raw.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
+    match cleaned.as_str() {
+        "prefer-dark" => Some(ThemeMode::Dark),
+        "prefer-light" => Some(ThemeMode::Light),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_gtk_theme_mode(raw: &str) -> Option<ThemeMode> {
+    let cleaned = raw.trim().trim_matches(['\'', '"']);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.contains("dark") {
+        Some(ThemeMode::Dark)
+    } else {
+        Some(ThemeMode::Light)
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn read_gnome_text_scaling_factor() -> Option<f32> {
+fn run_command_with_timeout(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let mut child = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "text-scaling-factor"])
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
 
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -344,7 +372,7 @@ fn read_gnome_text_scaling_factor() -> Option<f32> {
                 if let Some(mut stdout) = child.stdout.take() {
                     let _ = stdout.read_to_string(&mut output);
                 }
-                return parse_scale_factor(&output);
+                return Some(output);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -360,6 +388,60 @@ fn read_gnome_text_scaling_factor() -> Option<f32> {
                 return None;
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_gnome_text_scaling_factor() -> Option<f32> {
+    let output = run_command_with_timeout(
+        "gsettings",
+        &["get", "org.gnome.desktop.interface", "text-scaling-factor"],
+        250,
+    )?;
+    parse_scale_factor(&output)
+}
+
+/// Detects the OS dark/light preference on Linux desktops (GNOME/Zorin `color-scheme`
+/// and `gtk-theme`, with Xfce `xfconf-query` fallback) before the first window opens.
+/// Returns `None` on Windows/macOS where GPUI reads native `WindowAppearance` directly.
+pub fn detect_startup_system_theme_mode() -> Option<ThemeMode> {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) || std::env::var_os("GPUI_KIT_DRIVER").is_some() {
+            return None;
+        }
+        if let Some(raw) = run_command_with_timeout(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "color-scheme"],
+            150,
+        ) {
+            if let Some(mode) = parse_gnome_color_scheme(&raw) {
+                return Some(mode);
+            }
+        }
+        if let Some(raw) = run_command_with_timeout(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "gtk-theme"],
+            150,
+        ) {
+            if let Some(mode) = parse_gtk_theme_mode(&raw) {
+                return Some(mode);
+            }
+        }
+        if let Some(raw) = run_command_with_timeout(
+            "xfconf-query",
+            &["-c", "xsettings", "-p", "/Net/ThemeName"],
+            150,
+        ) {
+            if let Some(mode) = parse_gtk_theme_mode(&raw) {
+                return Some(mode);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -481,6 +563,8 @@ mod tests {
 
         assert_eq!(parse_scale_factor("1.25\n"), Some(1.25));
         assert_eq!(parse_scale_factor("0.5"), Some(MIN_UI_SCALE_FACTOR));
+        assert_eq!(parse_scale_factor("0.85"), Some(0.90));
+        assert_eq!(parse_scale_factor("1.50"), Some(1.40));
         assert_eq!(parse_scale_factor("2.5"), Some(MAX_UI_SCALE_FACTOR));
         assert_eq!(parse_scale_factor("0"), None);
         assert_eq!(parse_scale_factor("-1.0"), None);
@@ -489,10 +573,55 @@ mod tests {
 
         assert!((effective_ui_scale(0, 1.25) - 1.25).abs() < 1e-6);
         assert!((effective_ui_scale(110, 1.25) - 1.10).abs() < 1e-6);
+        assert!((effective_ui_scale(85, 1.0) - 0.90).abs() < 1e-6);
+        assert!((effective_ui_scale(150, 1.0) - 1.40).abs() < 1e-6);
         assert_eq!(effective_ui_scale_percent(0, 1.25), 125);
         assert_eq!(effective_ui_scale_percent(90, 1.25), 90);
         assert_eq!(scaled_rem_size(1.0), px(BASE_FONT_SIZE_PX));
         assert_eq!(scaled_rem_size(1.25), px(BASE_FONT_SIZE_PX * 1.25));
         assert_eq!(scaled_rem_size(f32::NAN), px(BASE_FONT_SIZE_PX));
+    }
+
+    #[test]
+    fn linux_system_theme_parsers_handle_gnome_zorin_and_xfce() {
+        assert_eq!(
+            parse_gnome_color_scheme("'prefer-dark'\n"),
+            Some(ThemeMode::Dark)
+        );
+        assert_eq!(
+            parse_gnome_color_scheme("'prefer-light'\n"),
+            Some(ThemeMode::Light)
+        );
+        assert_eq!(parse_gnome_color_scheme("'default'\n"), None);
+        assert_eq!(parse_gnome_color_scheme(""), None);
+
+        assert_eq!(
+            parse_gtk_theme_mode("'ZorinBlue-Dark'\n"),
+            Some(ThemeMode::Dark)
+        );
+        assert_eq!(parse_gtk_theme_mode("Adwaita-dark"), Some(ThemeMode::Dark));
+        assert_eq!(
+            parse_gtk_theme_mode("'ZorinBlue-Light'\n"),
+            Some(ThemeMode::Light)
+        );
+        assert_eq!(parse_gtk_theme_mode("Greybird"), Some(ThemeMode::Light));
+        assert_eq!(parse_gtk_theme_mode("  ''  "), None);
+
+        assert_eq!(
+            resolve_theme_mode_with_override(
+                UiTheme::System,
+                WindowAppearance::Light,
+                Some(ThemeMode::Dark)
+            ),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme_mode_with_override(
+                UiTheme::Light,
+                WindowAppearance::Dark,
+                Some(ThemeMode::Dark)
+            ),
+            ThemeMode::Light
+        );
     }
 }
